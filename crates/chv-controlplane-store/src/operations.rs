@@ -1319,6 +1319,39 @@ fn resize_replay_from_row(
     })
 }
 
+/// Row 3: durable replay record for a Core-managed volume restore operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreVolumeReplayRecord {
+    pub operation_id: OperationId,
+    pub idempotency_key: String,
+    pub status: OperationStatus,
+    pub operation_type: String,
+    pub resource_id: Option<ResourceId>,
+    pub desired_generation: Option<Generation>,
+    pub expected_generation: Option<Generation>,
+    pub correlation_id: Option<String>,
+    pub dispatch_node_id: Option<String>,
+    pub error_code: Option<String>,
+}
+
+fn restore_volume_replay_from_row(
+    row: SnapshotDeleteReplayRow,
+) -> Result<RestoreVolumeReplayRecord, StoreError> {
+    let record = snapshot_delete_replay_from_row(row)?;
+    Ok(RestoreVolumeReplayRecord {
+        operation_id: record.operation_id,
+        idempotency_key: record.idempotency_key,
+        status: record.status,
+        operation_type: record.operation_type,
+        resource_id: record.resource_id,
+        desired_generation: record.desired_generation,
+        expected_generation: record.expected_generation,
+        correlation_id: record.correlation_id,
+        dispatch_node_id: record.dispatch_node_id,
+        error_code: record.error_code,
+    })
+}
+
 impl OperationRepository {
     pub fn new(pool: StorePool) -> Self {
         Self { pool }
@@ -1636,6 +1669,74 @@ impl OperationRepository {
         .fetch_optional(&self.pool)
         .await?;
         row.map(snapshot_delete_replay_from_row).transpose()
+    }
+
+    /// Row 3: look up one Core-managed restore operation by exact
+    /// idempotency key for accept-time replay validation.
+    pub async fn find_restore_volume_replay_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<RestoreVolumeReplayRecord>, StoreError> {
+        let row: Option<SnapshotDeleteReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(restore_volume_replay_from_row).transpose()
+    }
+
+    /// Row 3: find Core-managed restore operations by the caller-observed
+    /// natural identity `(volume, snapshot name, expected_generation)`.
+    pub async fn find_restore_volume_replays_by_observation(
+        &self,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: Generation,
+    ) -> Result<Vec<RestoreVolumeReplayRecord>, StoreError> {
+        let expected = generation_to_i64(expected_generation)?;
+        let prefixed_name = format!("snapshot_name={snapshot_name}");
+        let rows: Vec<SnapshotDeleteReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations \
+             WHERE operation_type = 'RestoreVolume' \
+               AND resource_id = $1 \
+               AND expected_generation = $2 \
+               AND (correlation_id = $3 OR correlation_id = $4) \
+             ORDER BY requested_at ASC, operation_id ASC \
+             LIMIT 2",
+        )
+        .bind(volume_id.as_str())
+        .bind(expected)
+        .bind(snapshot_name)
+        .bind(prefixed_name)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(restore_volume_replay_from_row)
+            .collect()
+    }
+
+    /// Row 3: read one Core-managed restore replay record by durable id.
+    pub async fn find_restore_volume_replay_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<RestoreVolumeReplayRecord>, StoreError> {
+        let row: Option<SnapshotDeleteReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(restore_volume_replay_from_row).transpose()
     }
 
     /// Row 16: look up one Core-managed resize operation by exact
@@ -2189,6 +2290,252 @@ impl OperationRepository {
         }
 
         validate_resize_expected_generation(&mut tx, volume_id, expected_generation).await?;
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(&input.idempotency_key)
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(
+                input
+                    .desired_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(generation_to_i64(expected_generation)?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+        tx.commit().await?;
+        Ok(OperationReceipt {
+            operation_id: input.operation_id.clone(),
+            status: input.status,
+            operation_type: input.operation_type.clone(),
+            resource_id: input.resource_id.clone(),
+            created: true,
+        })
+    }
+
+    /// Row 3: Core-managed `RestoreVolume` accept with an auto-reserved
+    /// dispatch generation. The caller-observed `expected_generation` is
+    /// validated against `volume_desired_state.desired_generation` and
+    /// journaled in the same `BEGIN IMMEDIATE` transaction.
+    pub async fn create_or_get_auto_generation_for_restore_volume(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        volume_id: &ResourceId,
+        expected_generation: Generation,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        if expected_generation.get() == 0 {
+            return Err(StoreError::Conflict {
+                entity: "volume_restore",
+                id: volume_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let (idempotency_key, generation) = match key {
+            AutoOperationKey::Fixed(key) => {
+                if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
+                    let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+                    ensure_replay_identity(
+                        &receipt,
+                        &input.operation_type,
+                        input.resource_id.as_ref(),
+                    )?;
+                    ensure_replay_expected_generation(
+                        &receipt,
+                        recorded,
+                        expected_generation,
+                        volume_id,
+                        "volume_restore",
+                    )?;
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                if let Some((receipt, generation)) = find_restore_natural_replay_tx(
+                    &mut tx,
+                    input.resource_id.as_ref(),
+                    &input.operation_type,
+                    volume_id,
+                    expected_generation,
+                    input.correlation_id.as_deref(),
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (key, generation)
+            }
+            AutoOperationKey::PerGeneration(build) => {
+                if let Some((receipt, generation)) = find_restore_natural_replay_tx(
+                    &mut tx,
+                    input.resource_id.as_ref(),
+                    &input.operation_type,
+                    volume_id,
+                    expected_generation,
+                    input.correlation_id.as_deref(),
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (build(generation), generation)
+            }
+        };
+
+        validate_restore_expected_generation(&mut tx, volume_id, expected_generation).await?;
+
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(idempotency_key.as_str())
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(generation)?))
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(generation_to_i64(expected_generation)?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            if let Some(row) = select_operation_by_key(&mut tx, &idempotency_key).await? {
+                let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+                ensure_replay_identity(
+                    &receipt,
+                    &input.operation_type,
+                    input.resource_id.as_ref(),
+                )?;
+                ensure_replay_expected_generation(
+                    &receipt,
+                    recorded,
+                    expected_generation,
+                    volume_id,
+                    "volume_restore",
+                )?;
+                tx.rollback().await?;
+                return Ok((receipt, generation));
+            }
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+
+        tx.commit().await?;
+        Ok((
+            OperationReceipt {
+                operation_id: input.operation_id.clone(),
+                status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
+                created: true,
+            },
+            generation,
+        ))
+    }
+
+    /// Row 3: explicit-generation counterpart of
+    /// [`Self::create_or_get_auto_generation_for_restore_volume`].
+    pub async fn create_or_get_for_restore_volume(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+        volume_id: &ResourceId,
+        expected_generation: Generation,
+    ) -> Result<OperationReceipt, StoreError> {
+        if expected_generation.get() == 0 {
+            return Err(StoreError::Conflict {
+                entity: "volume_restore",
+                id: volume_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        if let Some(row) = select_operation_by_key(&mut tx, &input.idempotency_key).await? {
+            let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+            ensure_replay_identity(&receipt, &input.operation_type, input.resource_id.as_ref())?;
+            ensure_replay_expected_generation(
+                &receipt,
+                recorded,
+                expected_generation,
+                volume_id,
+                "volume_restore",
+            )?;
+            ensure_replay_desired_generation(
+                &receipt,
+                generation,
+                input.desired_generation,
+                volume_id,
+                "volume_restore",
+            )?;
+            tx.rollback().await?;
+            return Ok(receipt);
+        }
+
+        if let Some((receipt, recorded_generation)) = find_restore_natural_replay_tx(
+            &mut tx,
+            input.resource_id.as_ref(),
+            &input.operation_type,
+            volume_id,
+            expected_generation,
+            input.correlation_id.as_deref(),
+        )
+        .await?
+        {
+            ensure_replay_desired_generation(
+                &receipt,
+                recorded_generation,
+                input.desired_generation,
+                volume_id,
+                "volume_restore",
+            )?;
+            tx.rollback().await?;
+            return Ok(receipt);
+        }
+
+        validate_restore_expected_generation(&mut tx, volume_id, expected_generation).await?;
         let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
             .bind(input.operation_id.as_str())
             .bind(&input.idempotency_key)
@@ -6198,6 +6545,142 @@ async fn validate_delete_snapshot_expected_generation(
     }
 }
 
+async fn find_restore_natural_replay_tx(
+    conn: &mut SqliteConnection,
+    resource_id: Option<&ResourceId>,
+    operation_type: &str,
+    volume_id: &ResourceId,
+    expected_generation: Generation,
+    correlation_id: Option<&str>,
+) -> Result<Option<(OperationReceipt, Generation)>, StoreError> {
+    if operation_type != "RestoreVolume" {
+        return Ok(None);
+    }
+    let Some(resource_id) = resource_id else {
+        return Ok(None);
+    };
+    if resource_id != volume_id {
+        return Err(StoreError::Conflict {
+            entity: "volume_restore",
+            id: volume_id.to_string(),
+            reason: format!("operation subject {resource_id} does not match volume {volume_id}"),
+        });
+    }
+    let Some(snapshot_name) = snapshot_name_from_correlation(correlation_id) else {
+        return Ok(None);
+    };
+    let expected = generation_to_i64(expected_generation)?;
+    let prefixed_name = format!("snapshot_name={snapshot_name}");
+    let rows: Vec<SnapshotDeleteReplayRow> = sqlx::query_as(
+        "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                desired_generation, expected_generation, correlation_id, \
+                dispatch_node_id, error_code \
+         FROM operations \
+         WHERE operation_type = 'RestoreVolume' \
+           AND resource_id = $1 \
+           AND expected_generation = $2 \
+           AND (correlation_id = $3 OR correlation_id = $4) \
+         ORDER BY requested_at ASC, operation_id ASC \
+         LIMIT 2",
+    )
+    .bind(volume_id.as_str())
+    .bind(expected)
+    .bind(snapshot_name)
+    .bind(prefixed_name)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut matches = rows
+        .into_iter()
+        .map(restore_volume_replay_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    match matches.len() {
+        0 => Ok(None),
+        1 => {
+            let Some(record) = matches.pop() else {
+                return Ok(None);
+            };
+            let generation = record
+                .desired_generation
+                .filter(|generation| generation.get() > 0)
+                .ok_or_else(|| StoreError::Conflict {
+                    entity: "volume_restore",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} has no positive durable desired_generation; replay \
+                         authority cannot be proven",
+                        record.operation_id
+                    ),
+                })?;
+            let expected_i64 = generation_to_i64(expected_generation)?;
+            if record.expected_generation.map(Generation::get) != Some(expected_i64 as u64) {
+                return Err(StoreError::Conflict {
+                    entity: "volume_restore",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} was journaled with expected_generation {:?}, not {}",
+                        record.operation_id, record.expected_generation, expected_i64
+                    ),
+                });
+            }
+            Ok(Some((
+                OperationReceipt {
+                    operation_id: record.operation_id,
+                    status: record.status,
+                    operation_type: record.operation_type,
+                    resource_id: record.resource_id,
+                    created: false,
+                },
+                generation,
+            )))
+        }
+        _ => Err(StoreError::Conflict {
+            entity: "volume_restore",
+            id: volume_id.to_string(),
+            reason: format!(
+                "multiple RestoreVolume operations for volume {volume_id} and snapshot \
+                 '{snapshot_name}' were journaled with expected_generation {expected}; \
+                 refusing an ambiguous replay"
+            ),
+        }),
+    }
+}
+
+async fn validate_restore_expected_generation(
+    conn: &mut SqliteConnection,
+    volume_id: &ResourceId,
+    expected: Generation,
+) -> Result<(), StoreError> {
+    if expected.get() == 0 {
+        return Err(StoreError::Conflict {
+            entity: "volume_restore",
+            id: volume_id.to_string(),
+            reason: "expected_generation must be greater than zero".to_string(),
+        });
+    }
+    let expected_i64 = generation_to_i64(expected)?;
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = $1",
+    )
+    .bind(volume_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    match current {
+        Some(current) if current > 0 && current == expected_i64 => Ok(()),
+        Some(current) => Err(StoreError::Conflict {
+            entity: "volume_restore",
+            id: volume_id.to_string(),
+            reason: format!(
+                "expected_generation {} does not match the current volume generation {}",
+                expected_i64, current
+            ),
+        }),
+        None => Err(StoreError::NotFound {
+            entity: "volume_desired_state",
+            id: volume_id.to_string(),
+        }),
+    }
+}
+
 async fn find_resize_natural_replay_tx(
     conn: &mut SqliteConnection,
     resource_id: Option<&ResourceId>,
@@ -7690,6 +8173,389 @@ mod tests {
         assert!(
             matches!(conflict, StoreError::Conflict { ref reason, .. }
                 if reason.contains("multiple DeleteVolumeSnapshot")),
+            "duplicate natural-key rows must fail closed: {conflict:?}"
+        );
+    }
+
+    fn snapshot_restore_operation_input(
+        operation_id: &str,
+        idempotency_key: &str,
+        desired_generation: u64,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> OperationCreateInput {
+        OperationCreateInput {
+            operation_id: OperationId::new(operation_id).expect("operation id"),
+            idempotency_key: idempotency_key.to_string(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new(volume_id).unwrap()),
+            operation_type: "RestoreVolume".to_string(),
+            status: OperationStatus::Pending,
+            requested_by: Some("tester".into()),
+            updated_by: None,
+            desired_generation: Some(Generation::new(desired_generation)),
+            observed_generation: None,
+            correlation_id: Some(snapshot_name.into()),
+            requested_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn auto_snapshot_restore_input(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> AutoOperationCreateInput {
+        AutoOperationCreateInput {
+            operation_id: OperationId::new(operation_id).expect("operation id"),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new(volume_id).expect("volume id")),
+            operation_type: "RestoreVolume".to_string(),
+            status: OperationStatus::Pending,
+            requested_by: Some("tester".into()),
+            updated_by: None,
+            observed_generation: None,
+            correlation_id: Some(snapshot_name.to_string()),
+            requested_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_volume_replay_rejects_mismatched_explicit_generation_in_store() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(&pool, "vol-restore-g", "node-restore-g").await;
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-restore-g").unwrap();
+        let key = "request:op-restore-g";
+
+        let created = repo
+            .create_or_get_for_restore_volume(
+                &snapshot_restore_operation_input(
+                    "op-restore-g",
+                    key,
+                    5,
+                    "vol-restore-g",
+                    "snap-1",
+                ),
+                "node-restore-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("initial explicit-G restore");
+        assert!(created.created);
+
+        for forged_generation in [4, 6] {
+            let result = repo
+                .create_or_get_for_restore_volume(
+                    &snapshot_restore_operation_input(
+                        "op-restore-g-forged",
+                        key,
+                        forged_generation,
+                        "vol-restore-g",
+                        "snap-1",
+                    ),
+                    "node-restore-g",
+                    &volume_id,
+                    Generation::new(1),
+                )
+                .await;
+            let error = match result {
+                Ok(_) => panic!("a replay with a different explicit G must conflict"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, StoreError::Conflict { ref reason, .. }
+                    if reason.contains("desired_generation")),
+                "unexpected replay error for G={forged_generation}: {error:?}"
+            );
+        }
+
+        let replay = repo
+            .create_or_get_for_restore_volume(
+                &snapshot_restore_operation_input(
+                    "op-restore-g-second",
+                    key,
+                    5,
+                    "vol-restore-g",
+                    "snap-1",
+                ),
+                "node-restore-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("the original explicit G remains an idempotent replay");
+        assert!(!replay.created);
+        assert_eq!(replay.operation_id.as_str(), "op-restore-g");
+
+        let row: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT operation_id, desired_generation, expected_generation, status \
+             FROM operations WHERE idempotency_key = ?",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .expect("read journaled operation");
+        assert_eq!(
+            row,
+            (
+                "op-restore-g".to_string(),
+                Some(5),
+                Some(1),
+                "Pending".to_string()
+            )
+        );
+        let operation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(operation_count, 1);
+    }
+
+    #[tokio::test]
+    async fn auto_restore_duplicate_natural_key_converges_without_second_row() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(&pool, "vol-restore-auto", "node-restore-auto").await;
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-restore-auto").unwrap();
+        let key = || {
+            AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!(
+                    "RestoreVolume:node-restore-auto:vol-restore-auto:{generation}:snapshot_name=snap-1"
+                )
+            }))
+        };
+
+        let (first_receipt, first_generation) = repo
+            .create_or_get_auto_generation_for_restore_volume(
+                &auto_snapshot_restore_input("RestoreVolume-first", "vol-restore-auto", "snap-1"),
+                key(),
+                "node-restore-auto",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("first auto restore");
+        assert!(first_receipt.created);
+
+        let (second_receipt, second_generation) = repo
+            .create_or_get_auto_generation_for_restore_volume(
+                &auto_snapshot_restore_input("RestoreVolume-second", "vol-restore-auto", "snap-1"),
+                key(),
+                "node-restore-auto",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("concurrent natural-key replay converges");
+        assert!(!second_receipt.created);
+        assert_eq!(second_receipt.operation_id, first_receipt.operation_id);
+        assert_eq!(second_generation, first_generation);
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1, "duplicate natural accepts must journal one row");
+
+        let replay = repo
+            .find_restore_volume_replay_by_operation_id(&first_receipt.operation_id)
+            .await
+            .expect("read restore replay by operation id")
+            .expect("journaled restore replay row");
+        assert_eq!(replay.expected_generation, Some(Generation::new(1)));
+        assert_eq!(replay.desired_generation, Some(first_generation));
+        assert_eq!(replay.correlation_id.as_deref(), Some("snap-1"));
+
+        let by_observation = repo
+            .find_restore_volume_replays_by_observation(&volume_id, "snap-1", Generation::new(1))
+            .await
+            .expect("lookup restore observations");
+        assert_eq!(by_observation, vec![replay]);
+
+        let by_key = repo
+            .find_restore_volume_replay_by_key(&format!("request:{}", first_receipt.operation_id))
+            .await;
+        // The key was per-generation, not request:<id>; just assert the lookup
+        // is well-formed and returns None rather than a foreign row.
+        assert!(by_key.expect("lookup missing key").is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_restore_duplicate_natural_key_converges_or_conflicts_on_generation() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(&pool, "vol-restore-explicit", "node-restore-exp")
+            .await;
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-restore-explicit").unwrap();
+
+        let first = repo
+            .create_or_get_for_restore_volume(
+                &snapshot_restore_operation_input(
+                    "op-restore-natural-first",
+                    "request:op-restore-natural-first",
+                    5,
+                    "vol-restore-explicit",
+                    "snap-1",
+                ),
+                "node-restore-exp",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("initial explicit restore");
+        assert!(first.created);
+
+        let converged = repo
+            .create_or_get_for_restore_volume(
+                &snapshot_restore_operation_input(
+                    "op-restore-natural-second",
+                    "request:op-restore-natural-second",
+                    5,
+                    "vol-restore-explicit",
+                    "snap-1",
+                ),
+                "node-restore-exp",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("different explicit key with same natural identity converges");
+        assert!(!converged.created);
+        assert_eq!(converged.operation_id.as_str(), "op-restore-natural-first");
+
+        let conflict = match repo
+            .create_or_get_for_restore_volume(
+                &snapshot_restore_operation_input(
+                    "op-restore-natural-forged-g",
+                    "request:op-restore-natural-forged-g",
+                    6,
+                    "vol-restore-explicit",
+                    "snap-1",
+                ),
+                "node-restore-exp",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+        {
+            Ok(_) => panic!("different requested dispatch generation must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(conflict, StoreError::Conflict { ref reason, .. }
+                if reason.contains("desired_generation")),
+            "unexpected conflict: {conflict:?}"
+        );
+
+        // A stale expected_generation conflicts inside the transaction too.
+        let stale = repo
+            .create_or_get_for_restore_volume(
+                &snapshot_restore_operation_input(
+                    "op-restore-stale",
+                    "request:op-restore-stale",
+                    5,
+                    "vol-restore-explicit",
+                    "snap-1",
+                ),
+                "node-restore-exp",
+                &volume_id,
+                Generation::new(2),
+            )
+            .await;
+        match stale {
+            Err(StoreError::Conflict { ref reason, .. })
+                if reason.contains("expected_generation") => {}
+            Err(error) => panic!("stale expected_generation must conflict: {error:?}"),
+            Ok(_) => panic!("stale expected_generation must conflict"),
+        }
+        assert!(matches!(
+            repo.create_or_get_auto_generation_for_restore_volume(
+                &auto_snapshot_restore_input("op-restore-zero", "vol-restore-explicit", "snap-1",),
+                AutoOperationKey::Fixed("request:op-restore-zero".into()),
+                "node-restore-exp",
+                &volume_id,
+                Generation::new(0),
+            )
+            .await,
+            Err(StoreError::Conflict { .. })
+        ));
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn restore_natural_key_duplicate_journal_rows_fail_closed() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(
+            &pool,
+            "vol-restore-ambiguous",
+            "node-restore-ambiguous",
+        )
+        .await;
+        for (operation_id, idempotency_key, requested_at) in [
+            (
+                "op-restore-ambiguous-a",
+                "key-restore-a",
+                1_700_000_000_000_i64,
+            ),
+            (
+                "op-restore-ambiguous-b",
+                "key-restore-b",
+                1_700_000_000_001_i64,
+            ),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_by, desired_generation,
+                    expected_generation, correlation_id, dispatch_node_id,
+                    requested_at, updated_at)
+                   VALUES ($1, $2, 'volume', 'vol-restore-ambiguous',
+                           'RestoreVolume', 'Pending', 'tester', 5,
+                           1, 'snap-1', 'node-restore-ambiguous',
+                           strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
+                           strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'))"#,
+            )
+            .bind(operation_id)
+            .bind(idempotency_key)
+            .bind(requested_at)
+            .execute(&pool)
+            .await
+            .expect("seed duplicate restore journal row");
+        }
+
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-restore-ambiguous").unwrap();
+        let input = snapshot_restore_operation_input(
+            "op-restore-ambiguous-third",
+            "request:op-restore-ambiguous-third",
+            5,
+            "vol-restore-ambiguous",
+            "snap-1",
+        );
+        let conflict = match repo
+            .create_or_get_for_restore_volume(
+                &input,
+                "node-restore-ambiguous",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+        {
+            Ok(receipt) => panic!(
+                "duplicate natural-key rows must conflict, got operation {}",
+                receipt.operation_id
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(conflict, StoreError::Conflict { ref reason, .. }
+                if reason.contains("multiple RestoreVolume")),
             "duplicate natural-key rows must fail closed: {conflict:?}"
         );
     }

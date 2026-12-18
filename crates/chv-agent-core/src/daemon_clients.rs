@@ -1219,6 +1219,10 @@ impl StordClient {
             }),
             volume_id: volume_id.to_string(),
             snapshot_name: snapshot_name.to_string(),
+            // Legacy wire behavior is unchanged: idempotent, session-based.
+            require_detached: false,
+            require_exists: false,
+            expected_generation: 0,
         };
         let span = tracing::info_span!(
             "restore_snapshot",
@@ -1227,6 +1231,56 @@ impl StordClient {
         let result = self
             .client_for(StordMethod::RestoreSnapshot)
             .restore_snapshot(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?;
+        map_prepare_result(&result, "restore_snapshot", volume_id)
+    }
+
+    /// Core-managed restore with an atomic detached fence and operation-scoped
+    /// idempotency. The legacy [`Self::restore_snapshot`] remains the non-Core
+    /// path with its zero/false fence defaults.
+    pub async fn restore_snapshot_core(
+        &mut self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        expected_generation: u64,
+    ) -> Result<(), ChvError> {
+        if operation_id.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "operation_id".to_string(),
+                reason: "Core snapshot restore requires an operation id".to_string(),
+            });
+        }
+        if expected_generation == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot restore requires a positive expected_generation".to_string(),
+            });
+        }
+        let req = RestoreSnapshotRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.to_string(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            require_detached: true,
+            require_exists: true,
+            expected_generation,
+        };
+        let span = tracing::info_span!("restore_snapshot_core", operation_id);
+        let result = self
+            .client_for(StordMethod::RestoreSnapshot)
+            .restore_snapshot(with_operation_id(req, Some(operation_id)))
             .instrument(span)
             .await
             .map(tonic::Response::into_inner)

@@ -2818,6 +2818,185 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Execute a detached standalone data-volume snapshot restore (row 3).
+    ///
+    /// The caller has already journaled the operation and its durable volume
+    /// provenance was checked at CP accept time. The executor re-checks the
+    /// command/subject boundary and fences execution on this node's
+    /// authoritative volume generation. Only detached local raw `data`
+    /// volumes with no attachments, cached handles, or lease evidence reach
+    /// stord; restore never creates a session or VM-axis projection.
+    async fn restore_volume(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        use chv_hypervisor_api::resources::{
+            is_known_backend_class, normalize_declared_image_type,
+        };
+        let MutationCommand::RestoreVolume {
+            volume_id,
+            snapshot_name,
+            source_generation,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let subject_volume = operation
+            .operation
+            .volume_id()
+            .ok_or(RuntimeFailure::InvalidRequest)?;
+        if subject_volume.as_str() != volume_id.as_str() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if !chv_common::is_safe_id(volume_id.as_str())
+            || !chv_common::is_safe_id(&snapshot_name)
+            || !chv_common::is_safe_id(&owner_id)
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if snapshot_name.len() > 255
+            || snapshot_name.trim() != snapshot_name
+            || snapshot_name.starts_with("snapshot_name=")
+            || source_generation.get() == 0
+            || expected_generation.get() == 0
+            || i64::try_from(expected_generation.get()).is_err()
+            || volume_kind != "data"
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if !is_known_backend_class(&backend_class) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if backend_class != "local" {
+            warn!(
+                volume_id = volume_id.as_str(),
+                backend_class = %backend_class,
+                operation_id = op_id,
+                "refusing core-managed volume restore: only backend class local is qualified"
+            );
+            return Err(RuntimeFailure::Unsupported);
+        }
+        // G is the auto-reserved dispatch/journal generation. Keep it bound
+        // to the operation row; E is the caller-observed precondition and is
+        // deliberately compared to the node's observation instead.
+        if operation
+            .request_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.legacy_generation)
+            != Some(source_generation.get())
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let spec: serde_json::Value = if volume_spec_json.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_slice(&volume_spec_json).map_err(|_| RuntimeFailure::InvalidRequest)?
+        };
+        let object = spec.as_object().ok_or(RuntimeFailure::InvalidRequest)?;
+        for key in object.keys() {
+            if key == "nfs"
+                || key.contains("nfs")
+                || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+            {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+            if !matches!(key.as_str(), "image_type" | "migratable") {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        }
+        match object.get("image_type") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(raw)) => {
+                let normalized = normalize_declared_image_type(raw.trim())
+                    .map_err(|_| RuntimeFailure::InvalidRequest)?;
+                if normalized != "raw" {
+                    return Err(RuntimeFailure::InvalidRequest);
+                }
+            }
+            Some(_) => return Err(RuntimeFailure::InvalidRequest),
+        }
+        match object.get("migratable") {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(_)) => {}
+            Some(_) => return Err(RuntimeFailure::InvalidRequest),
+        }
+        // The restore precondition is the caller-observed volume generation E.
+        // The dispatch generation G is internal reservation bookkeeping and
+        // must never be compared to the node observation.
+        match self
+            .volume_generation
+            .observed_generation(volume_id.as_str())
+            .await
+        {
+            Some(observed) if observed > 0 && observed == expected_generation.get() => {}
+            Some(observed) => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected_generation.get(),
+                    observed_generation = observed,
+                    operation_id = op_id,
+                    "refusing snapshot restore: node generation does not match the caller-observed generation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+            None => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected_generation.get(),
+                    operation_id = op_id,
+                    "refusing snapshot restore: this node has no authoritative generation observation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+        }
+        // Detachment means no attachment of ANY kind, not merely no running
+        // VM: stopped-VM references, projected disks, unparseable fragments,
+        // and cached handles all fail closed.
+        if let Some(owner) = self.volume_in_use.any_attachment(volume_id.as_str()).await {
+            warn!(
+                volume_id = volume_id.as_str(),
+                owner = %owner,
+                operation_id = op_id,
+                "refusing snapshot restore: durable attachment or cached handle evidence exists"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        let in_memory_attachment = match self.side_effects.lock() {
+            Ok(map) => map.iter().find_map(|(vm_id, effects)| {
+                effects
+                    .volumes
+                    .iter()
+                    .any(|(id, _, _)| id == volume_id.as_str())
+                    .then(|| vm_id.clone())
+            }),
+            Err(_) => Some("<unknown>".to_string()),
+        };
+        if let Some(vm_id) = in_memory_attachment {
+            warn!(
+                volume_id = volume_id.as_str(),
+                vm_id,
+                operation_id = op_id,
+                "refusing snapshot restore: an in-memory VM side-effect entry still owns the volume"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        self.resources
+            .restore_volume_snapshot(
+                volume_id.as_str(),
+                &snapshot_name,
+                Some(op_id),
+                Some(expected_generation.get()),
+            )
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
     /// Execute a VM snapshot (E04).
     ///
     /// A running guest is paused first so the hypervisor snapshot is
@@ -2932,6 +3111,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             }
             OperationKind::CreateVolume => self.create_volume(&operation, op_id).await,
             OperationKind::ResizeVolume => self.resize_volume(&operation, op_id).await,
+            OperationKind::RestoreVolume => self.restore_volume(&operation, op_id).await,
             OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and

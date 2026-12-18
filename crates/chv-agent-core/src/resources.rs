@@ -411,6 +411,60 @@ impl HostResourceController for AgentResourceController {
             .await
     }
 
+    async fn restore_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> Result<(), ChvError> {
+        validate_restore_volume_snapshot_request(
+            volume_id,
+            snapshot_name,
+            operation_id,
+            expected_generation,
+        )?;
+        // Restore must never probe cleanliness by releasing (or otherwise
+        // mutating) the volume lease. Refuse if this process still has a live
+        // open or any cached lease authority; the control plane's dispatch
+        // fencing covers the durable lease row.
+        if let Some(manager) = &self.volume_leases {
+            if manager.has_live_open(volume_id) {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: volume_id.to_string(),
+                    reason: "a local live open remains; refusing to restore the snapshot"
+                        .to_string(),
+                });
+            }
+            if let Some(epoch) = manager.cached_epoch(volume_id).await {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: volume_id.to_string(),
+                    reason: format!(
+                        "cached lease authority for epoch {epoch} remains; refusing to restore the snapshot"
+                    ),
+                });
+            }
+        }
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        // One Core-only stord call owns the atomic detached check, the
+        // operation-scoped restore claim, snapshot identity verification, and
+        // the verified copy. A separate stat-then-restore sequence would
+        // reopen the attach/identity race.
+        let operation_id = operation_id.ok_or_else(|| ChvError::InvalidArgument {
+            field: "operation_id".to_string(),
+            reason: "Core snapshot restore requires an operation id".to_string(),
+        })?;
+        let expected_generation = expected_generation
+            .filter(|generation| *generation > 0)
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot restore requires a positive expected_generation".to_string(),
+            })?;
+        client
+            .restore_snapshot_core(volume_id, snapshot_name, operation_id, expected_generation)
+            .await
+    }
+
     async fn prepare_volume_clone(
         &self,
         source_volume_id: &str,
@@ -836,6 +890,69 @@ fn validate_provision_volume_request(
                 reason: "migratable must be 'true' or 'false'".to_string(),
             });
         }
+    }
+    Ok(())
+}
+
+/// Re-validate the row-3 detached local raw restore contract at the
+/// production controller boundary (defense in depth; the Core runtime owns
+/// the journaled validation). Only canonical snapshot names, safe ids, a
+/// positive generation, and a non-empty operation id may reach stord.
+fn validate_restore_volume_snapshot_request(
+    volume_id: &str,
+    snapshot_name: &str,
+    operation_id: Option<&str>,
+    expected_generation: Option<u64>,
+) -> Result<(), ChvError> {
+    if !chv_common::is_safe_id(volume_id) {
+        return Err(ChvError::InvalidArgument {
+            field: "volume_id".to_string(),
+            reason: format!(
+                "'{volume_id}' is not a safe volume id (must be a single path component)"
+            ),
+        });
+    }
+    if !chv_common::is_safe_id(snapshot_name) {
+        return Err(ChvError::InvalidArgument {
+            field: "snapshot_name".to_string(),
+            reason: format!(
+                "'{snapshot_name}' is not a safe snapshot name (must be a single path component)"
+            ),
+        });
+    }
+    if snapshot_name.len() > 255 {
+        return Err(ChvError::InvalidArgument {
+            field: "snapshot_name".to_string(),
+            reason: "snapshot_name must be at most 255 bytes".to_string(),
+        });
+    }
+    if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=") {
+        return Err(ChvError::InvalidArgument {
+            field: "snapshot_name".to_string(),
+            reason: "snapshot_name must be canonical (no surrounding whitespace and no 'snapshot_name=' prefix)"
+                .to_string(),
+        });
+    }
+    if operation_id.map(str::trim).unwrap_or_default().is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "operation_id".to_string(),
+            reason: "Core snapshot restore requires a non-empty operation id".to_string(),
+        });
+    }
+    let Some(generation) = expected_generation else {
+        return Err(ChvError::InvalidArgument {
+            field: "expected_generation".to_string(),
+            reason: "Core snapshot restore requires a positive expected_generation".to_string(),
+        });
+    };
+    if generation == 0 || i64::try_from(generation).is_err() {
+        return Err(ChvError::InvalidArgument {
+            field: "expected_generation".to_string(),
+            reason: format!(
+                "Core snapshot restore requires expected_generation in 1..={}",
+                i64::MAX
+            ),
+        });
     }
     Ok(())
 }
@@ -1350,6 +1467,7 @@ mod tests {
         destroy_calls: Arc<StdMutex<Vec<stord_proto::DestroyVolumeRequest>>>,
         destroy_response: Arc<StdMutex<Option<stord_proto::Result>>>,
         delete_snapshot_calls: Arc<StdMutex<Vec<stord_proto::DeleteSnapshotRequest>>>,
+        restore_snapshot_calls: Arc<StdMutex<Vec<stord_proto::RestoreSnapshotRequest>>>,
         create_calls: Arc<StdMutex<Vec<stord_proto::CreateVolumeRequest>>>,
         create_response: Arc<StdMutex<Option<stord_proto::CreateVolumeResponse>>>,
     }
@@ -1501,8 +1619,12 @@ mod tests {
         }
         async fn restore_snapshot(
             &self,
-            _req: Request<stord_proto::RestoreSnapshotRequest>,
+            req: Request<stord_proto::RestoreSnapshotRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
+            self.restore_snapshot_calls
+                .lock()
+                .unwrap()
+                .push(req.into_inner());
             Err(Status::unimplemented(""))
         }
         async fn delete_snapshot(
@@ -3077,6 +3199,183 @@ mod tests {
                 "{label} must be InvalidArgument, got {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn restore_volume_snapshot_validation_requires_canonical_ids_operation_and_generation() {
+        validate_restore_volume_snapshot_request("vol-a", "snap-1", Some("op-1"), Some(3))
+            .expect("valid restore request");
+        type RestoreCase<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<u64>);
+        let long_snapshot = "a".repeat(256);
+        let cases: Vec<RestoreCase<'_>> = vec![
+            ("unsafe volume", "../vol", "snap-1", Some("op-1"), Some(3)),
+            ("unsafe snapshot", "vol-a", "../snap", Some("op-1"), Some(3)),
+            ("empty snapshot", "vol-a", "", Some("op-1"), Some(3)),
+            (
+                "whitespace snapshot",
+                "vol-a",
+                " snap-1 ",
+                Some("op-1"),
+                Some(3),
+            ),
+            (
+                "prefixed snapshot",
+                "vol-a",
+                "snapshot_name=snap-1",
+                Some("op-1"),
+                Some(3),
+            ),
+            ("missing operation", "vol-a", "snap-1", None, Some(3)),
+            ("empty operation", "vol-a", "snap-1", Some("  "), Some(3)),
+            ("missing generation", "vol-a", "snap-1", Some("op-1"), None),
+            ("zero generation", "vol-a", "snap-1", Some("op-1"), Some(0)),
+            (
+                "generation exceeds signed journal bound",
+                "vol-a",
+                "snap-1",
+                Some("op-1"),
+                Some(i64::MAX as u64 + 1),
+            ),
+            (
+                "snapshot name exceeds 255 bytes",
+                "vol-a",
+                &long_snapshot,
+                Some("op-1"),
+                Some(3),
+            ),
+        ];
+        for (label, volume_id, snapshot_name, operation_id, generation) in cases {
+            let error = validate_restore_volume_snapshot_request(
+                volume_id,
+                snapshot_name,
+                operation_id,
+                generation,
+            )
+            .expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label}: expected InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_volume_snapshot_forwards_detached_exists_and_generation_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let restore_calls = sink.restore_snapshot_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"));
+        let result = controller
+            .restore_volume_snapshot("vol-a", "snap-1", Some("op-restore-1"), Some(7))
+            .await;
+        match result {
+            Err(ChvError::BackendUnavailable { backend, reason }) => {
+                assert_eq!(backend, "stord");
+                assert!(
+                    reason.contains("not implemented"),
+                    "expected stord unimplemented probe, got {reason}"
+                );
+            }
+            other => panic!("validated restore must reach stord: {other:?}"),
+        }
+        let calls = restore_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let request = &calls[0];
+        assert_eq!(
+            request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+            Some("op-restore-1")
+        );
+        assert_eq!(request.volume_id, "vol-a");
+        assert_eq!(request.snapshot_name, "snap-1");
+        assert!(request.require_detached);
+        assert!(request.require_exists);
+        assert_eq!(request.expected_generation, 7);
+    }
+
+    #[tokio::test]
+    async fn restore_volume_snapshot_refuses_live_or_cached_lease_before_stord() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        seed_lease_hint(
+            &cache,
+            "vol-cached",
+            "node-1",
+            "nfs",
+            "/mnt/chv-shared/vol-cached.img",
+            HashMap::new(),
+        )
+        .await;
+        let manager = VolumeLeaseManager::new(
+            Arc::new(RecordingReleaseAuthority::default()),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager.clone());
+        let error = controller
+            .restore_volume_snapshot("vol-cached", "snap-1", Some("op-restore"), Some(7))
+            .await
+            .expect_err("cached lease authority must block snapshot restore");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-cached"),
+            "expected VolumeInUse, got {error:?}"
+        );
+        assert!(
+            cache.lock().await.volume_leases.contains_key("vol-cached"),
+            "snapshot restore must never release or clear lease authority"
+        );
+
+        let sink = RecordingStord::default();
+        let restore_calls = sink.restore_snapshot_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager.clone());
+        let nfs_opts = chv_hypervisor_api::resources::nfs_locator_options(
+            "/mnt/chv-shared",
+            "0x5f3a1c2b0000000a",
+            "raw",
+            false,
+        )
+        .unwrap();
+        controller
+            .open_volume(
+                "vol-live-lease",
+                "nfs",
+                "/mnt/chv-shared/vol-live-lease.img",
+                false,
+                nfs_opts,
+                Some("op-open-live"),
+            )
+            .await
+            .expect("lease-authorized open succeeds");
+        assert!(manager.has_live_open("vol-live-lease"));
+        let error = controller
+            .restore_volume_snapshot("vol-live-lease", "snap-1", Some("op-restore-live"), Some(7))
+            .await
+            .expect_err("a live lease open must block snapshot restore");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-live-lease"),
+            "expected VolumeInUse, got {error:?}"
+        );
+        assert!(
+            restore_calls.lock().unwrap().is_empty(),
+            "the lease refusal must happen before any stord restore"
+        );
+        assert!(manager.has_live_open("vol-live-lease"));
     }
 
     #[tokio::test]

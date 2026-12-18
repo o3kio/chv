@@ -315,6 +315,39 @@ pub trait StorageBackend: Send + Sync + 'static {
         snapshot_name: &str,
     ) -> Result<(), ChvError>;
 
+    /// Whether this backend implements [`Self::restore_snapshot_verified`].
+    ///
+    /// The Core restore handler checks this before writing a pending durable
+    /// claim, so a backend that only inherits the default refusal can never
+    /// strand unresolved pending crash evidence. The default is `false`.
+    fn supports_verified_snapshot_restore(&self) -> bool {
+        false
+    }
+
+    /// Verify the snapshot artifact's per-creation identity immediately before
+    /// restoring it, then atomically publish the restored volume carrier.
+    ///
+    /// Implementations MUST open the canonical snapshot without following a
+    /// final-component symlink, prove it is a regular file, and confirm its
+    /// identity equals `expected_identity` (missing/empty/changed fails closed
+    /// without touching the volume). The copy must be cancellation-safe and
+    /// publish via a temp file and atomic rename, leaving the live volume
+    /// unchanged on any failure or cancellation. The default refuses because a
+    /// name-only restore cannot honor a Core durable identity claim.
+    async fn restore_snapshot_verified(
+        &self,
+        volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+        _expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: self.backend_id().to_string(),
+            reason: "this backend cannot verify snapshot identity before restore".to_string(),
+        })
+    }
+
     async fn delete_snapshot(
         &self,
         volume_id: &str,
@@ -695,6 +728,22 @@ impl StorageBackend for Box<dyn StorageBackend> {
             .await
     }
 
+    fn supports_verified_snapshot_restore(&self) -> bool {
+        (**self).supports_verified_snapshot_restore()
+    }
+
+    async fn restore_snapshot_verified(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        (**self)
+            .restore_snapshot_verified(volume_id, handle, snapshot_name, expected_identity)
+            .await
+    }
+
     async fn delete_snapshot(
         &self,
         volume_id: &str,
@@ -921,5 +970,16 @@ mod tests {
             validate_write_bounds(u64::MAX, 1, u64::MAX),
             Err(ChvError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn boxed_backend_forwards_verified_snapshot_restore_capability() {
+        // Production erases the selected backend to `Box<dyn StorageBackend>`;
+        // without forwarding, Core restore would always be refused as
+        // unsupported in the field while direct-construction tests passed.
+        let local: Box<dyn StorageBackend> = Box::new(crate::local::LocalFileBackend::new(
+            std::path::PathBuf::from("/tmp/unused-stord-runtime"),
+        ));
+        assert!(local.supports_verified_snapshot_restore());
     }
 }

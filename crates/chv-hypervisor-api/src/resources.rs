@@ -610,6 +610,24 @@ pub trait HostResourceController: Send + Sync + 'static {
         expected_generation: Option<u64>,
     ) -> Result<(), ChvError>;
 
+    /// Restore one named snapshot onto a detached standalone volume.
+    ///
+    /// The Core executor calls this only after its provenance, generation,
+    /// attachment, cached-handle, and lease gates pass. Implementations MUST
+    /// validate the safe volume id, canonical snapshot name, positive expected
+    /// generation, and non-empty operation id before contacting stord, and
+    /// MUST NOT create an open session, handle, or lease. Stord owns the
+    /// atomic detached fence, operation-scoped restore claim, snapshot
+    /// identity verification, and verified copy; in-band refusals are typed
+    /// errors and are never flattened to success.
+    async fn restore_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+        expected_generation: Option<u64>,
+    ) -> Result<(), ChvError>;
+
     /// Materialize a clone of `source_volume_id` under the artifact name
     /// `clone_name` (E04).
     ///

@@ -212,6 +212,29 @@ pub enum MutationCommand {
         /// for standalone `data` volumes only.
         volume_kind: String,
     },
+    /// Restore one named snapshot onto a detached standalone volume.
+    ///
+    /// The operation subject is the owning volume. Every provenance field is
+    /// validated before journaling and re-validated by the agent/runtime.
+    RestoreVolume {
+        volume_id: VolumeId,
+        snapshot_name: String,
+        /// Auto-reserved dispatch/journal generation (`meta.desired_state_version`).
+        source_generation: ResourceVersion,
+        /// Caller-observed generation the restore is fenced on. Must be positive
+        /// and match the current desired generation before journaling.
+        expected_generation: ResourceVersion,
+        /// Durable `volumes.storage_class` provenance. Core restore is qualified
+        /// for the local backend class only.
+        backend_class: String,
+        /// Durable volume facts (`image_type`, `migratable`, export identity).
+        /// Local restore requires no NFS export linkage and raw artifacts.
+        volume_spec_json: Vec<u8>,
+        /// Durable `volumes.owner_id` provenance.
+        owner_id: String,
+        /// Durable `volumes.volume_kind` provenance; Core supports `data` only.
+        volume_kind: String,
+    },
     SnapshotVm {
         vm_id: VmId,
         snapshot_name: String,
@@ -242,7 +265,8 @@ impl MutationCommand {
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
             | Self::CreateVolume { volume_id, .. }
-            | Self::ResizeVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
+            | Self::ResizeVolume { volume_id, .. }
+            | Self::RestoreVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
             Self::CloneVolume {
                 target_volume_id, ..
             } => OperationSubject::Volume(target_volume_id.clone()),
@@ -268,7 +292,8 @@ impl MutationCommand {
             | Self::DeleteVolume { .. }
             | Self::DeleteVolumeSnapshot { .. }
             | Self::CreateVolume { .. }
-            | Self::ResizeVolume { .. } => None,
+            | Self::ResizeVolume { .. }
+            | Self::RestoreVolume { .. } => None,
         }
     }
 
@@ -291,6 +316,9 @@ impl MutationCommand {
                 source_generation, ..
             }
             | Self::ResizeVolume {
+                source_generation, ..
+            }
+            | Self::RestoreVolume {
                 source_generation, ..
             } => Some(*source_generation),
             _ => None,
@@ -325,7 +353,8 @@ impl MutationCommand {
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
             | Self::CreateVolume { volume_id, .. }
-            | Self::ResizeVolume { volume_id, .. } => {
+            | Self::ResizeVolume { volume_id, .. }
+            | Self::RestoreVolume { volume_id, .. } => {
                 vec![OperationSubject::Volume(volume_id.clone())]
             }
             Self::AttachVolume { vm_id, attachment } => {
@@ -369,6 +398,7 @@ impl MutationCommand {
             Self::DeleteVolumeSnapshot { .. } => OperationKind::DeleteVolumeSnapshot,
             Self::CreateVolume { .. } => OperationKind::CreateVolume,
             Self::ResizeVolume { .. } => OperationKind::ResizeVolume,
+            Self::RestoreVolume { .. } => OperationKind::RestoreVolume,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
         }
     }
@@ -1220,7 +1250,8 @@ impl OperationService {
             | MutationCommand::DeleteVolume { .. }
             | MutationCommand::DeleteVolumeSnapshot { .. }
             | MutationCommand::CreateVolume { .. }
-            | MutationCommand::ResizeVolume { .. } => {
+            | MutationCommand::ResizeVolume { .. }
+            | MutationCommand::RestoreVolume { .. } => {
                 // Volume commands are validated and accepted without any
                 // desired VM (see the early subject branch above).
                 Ok(None)
@@ -1239,6 +1270,26 @@ fn validate_snapshot_name(snapshot_name: &str) -> Result<()> {
         return Err(OperationServiceError::Invalid(
             "snapshot_name must be at most 255 bytes".to_owned(),
         ));
+    }
+    Ok(())
+}
+
+/// Strict path-safe identifier mirrored locally from
+/// `chv_common::is_safe_id` (this crate is dependency-isolated from
+/// `chv-common`). Accepts only non-empty ASCII letters, digits, `.`, `_`,
+/// and `-`, with no `..`. Used for row-3 Core restore identity fields so the
+/// operations/journals boundary matches the agent runtime, controller, and
+/// stord `is_safe_id` gates.
+fn require_strict_safe_id(value: &str, field: &str) -> Result<()> {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !value.contains("..");
+    if !safe {
+        return Err(OperationServiceError::Invalid(format!(
+            "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')"
+        )));
     }
     Ok(())
 }
@@ -1552,6 +1603,110 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             let _ = migratable;
             Ok(())
         }
+        MutationCommand::RestoreVolume {
+            volume_id,
+            snapshot_name,
+            source_generation,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            require_strict_safe_id(volume_id.as_str(), "volume_id")?;
+            require_strict_safe_id(owner_id, "owner_id")?;
+            validate_snapshot_name(snapshot_name)?;
+            require_strict_safe_id(snapshot_name, "snapshot_name")?;
+            if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=")
+            {
+                return Err(OperationServiceError::Invalid(
+                    "snapshot_name must be canonical (no surrounding whitespace and no \
+                     'snapshot_name=' prefix)"
+                        .to_owned(),
+                ));
+            }
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if expected_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "expected_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if i64::try_from(expected_generation.get()).is_err() {
+                return Err(OperationServiceError::Invalid(format!(
+                    "expected_generation must fit the signed journal column (1..={})",
+                    i64::MAX
+                )));
+            }
+            if !RESTORE_VOLUME_BACKEND_CLASSES.contains(&backend_class.as_str()) {
+                return Err(OperationServiceError::Invalid(format!(
+                    "core-managed restore_volume only qualifies backend_class local, got '{backend_class}'"
+                )));
+            }
+            if volume_kind != "data" {
+                return Err(OperationServiceError::Invalid(format!(
+                    "volume_kind must be 'data' for core-managed restore_volume, got '{volume_kind}'"
+                )));
+            }
+            let spec: serde_json::Value = if volume_spec_json.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_slice(volume_spec_json).map_err(|error| {
+                    OperationServiceError::Invalid(format!(
+                        "volume_spec_json is not valid JSON: {error}"
+                    ))
+                })?
+            };
+            let object = spec.as_object().ok_or_else(|| {
+                OperationServiceError::Invalid("volume_spec_json must be a JSON object".to_owned())
+            })?;
+            for key in object.keys() {
+                if key == "nfs"
+                    || key.contains("nfs")
+                    || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+                {
+                    return Err(OperationServiceError::Invalid(
+                        "core-managed local restore_volume must not carry an nfs/export identity"
+                            .to_owned(),
+                    ));
+                }
+                if !matches!(key.as_str(), "image_type" | "migratable") {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "local volume restore does not accept spec field '{key}' (only image_type and migratable)"
+                    )));
+                }
+            }
+            match object.get("image_type") {
+                None | Some(serde_json::Value::Null) => {
+                    // Legacy/normalized rows may omit or null image_type; local
+                    // raw is the qualified default.
+                }
+                Some(serde_json::Value::String(raw)) => {
+                    if raw.trim() != "raw" {
+                        return Err(OperationServiceError::Invalid(format!(
+                            "core-managed local restore_volume only qualifies raw artifacts, got image_type '{raw}'"
+                        )));
+                    }
+                }
+                Some(_) => {
+                    return Err(OperationServiceError::Invalid(
+                        "image_type must be a string or null".to_owned(),
+                    ));
+                }
+            }
+            match object.get("migratable") {
+                None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(_)) => {}
+                Some(_) => {
+                    return Err(OperationServiceError::Invalid(
+                        "migratable must be a boolean or null".to_owned(),
+                    ));
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1563,6 +1718,7 @@ const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm"
 const DELETE_SNAPSHOT_BACKEND_CLASSES: &[&str] = &["local", "local-file", "localdisk"];
 const CREATE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
 const RESIZE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
+const RESTORE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {
@@ -4419,6 +4575,316 @@ mod tests {
                 "{label} must fail validation, got {error:?}"
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_volume_command(
+        volume_id: &str,
+        snapshot_name: &str,
+        owner_id: &str,
+        volume_kind: &str,
+        backend_class: &str,
+        source_generation: u64,
+        expected_generation: u64,
+        volume_spec_json: &[u8],
+    ) -> MutationCommand {
+        MutationCommand::RestoreVolume {
+            volume_id: VolumeId::new(volume_id).unwrap(),
+            snapshot_name: snapshot_name.to_owned(),
+            source_generation: version(source_generation),
+            expected_generation: version(expected_generation),
+            backend_class: backend_class.to_owned(),
+            volume_spec_json: volume_spec_json.to_vec(),
+            owner_id: owner_id.to_owned(),
+            volume_kind: volume_kind.to_owned(),
+        }
+    }
+
+    #[test]
+    fn restore_volume_command_is_volume_subject_and_validates_qualification() {
+        let (_dir, _path, mut service) = service();
+        let command = restore_volume_command(
+            "vol-restore",
+            "snap-1",
+            "u-operator",
+            "data",
+            "local",
+            4,
+            3,
+            br#"{"image_type":"raw","migratable":true}"#,
+        );
+        assert_eq!(
+            command.subject(),
+            OperationSubject::Volume(VolumeId::new("vol-restore").unwrap())
+        );
+        assert!(command.vm_id().is_none());
+        assert_eq!(command.kind(), OperationKind::RestoreVolume);
+        assert_eq!(command.source_generation(), Some(version(4)));
+        assert_eq!(
+            command.lock_subjects(),
+            vec![OperationSubject::Volume(
+                VolumeId::new("vol-restore").unwrap()
+            )]
+        );
+
+        let accepted = service
+            .submit(volume_submission(
+                command.clone(),
+                "restore-1",
+                "restore-key",
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::RestoreVolume);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-restore").unwrap())
+        );
+        assert_eq!(accepted.operation.status, OperationStatus::Accepted);
+
+        let mut null_spec = command.clone();
+        if let MutationCommand::RestoreVolume {
+            volume_spec_json, ..
+        } = &mut null_spec
+        {
+            *volume_spec_json = br#"{"image_type":null,"migratable":null}"#.to_vec();
+        }
+        let accepted_null = service
+            .submit(volume_submission(
+                null_spec,
+                "restore-null",
+                "restore-null-key",
+            ))
+            .unwrap();
+        assert_eq!(accepted_null.disposition, Acceptance::Accepted);
+
+        let mut empty_spec = command.clone();
+        if let MutationCommand::RestoreVolume {
+            volume_spec_json, ..
+        } = &mut empty_spec
+        {
+            *volume_spec_json = Vec::new();
+        }
+        let accepted_empty = service
+            .submit(volume_submission(
+                empty_spec,
+                "restore-empty",
+                "restore-empty-key",
+            ))
+            .unwrap();
+        assert_eq!(accepted_empty.disposition, Acceptance::Accepted);
+
+        let mut nfs_spec = command.clone();
+        if let MutationCommand::RestoreVolume {
+            volume_spec_json, ..
+        } = &mut nfs_spec
+        {
+            *volume_spec_json = br#"{"nfs":{"mount_path":"/mnt"}}"#.to_vec();
+        }
+        let invalid = vec![
+            (
+                "empty snapshot",
+                restore_volume_command("vol-bad", "", "u", "data", "local", 4, 3, b"{}"),
+            ),
+            (
+                "whitespace snapshot",
+                restore_volume_command("vol-bad", " snap-1", "u", "data", "local", 4, 3, b"{}"),
+            ),
+            (
+                "prefixed snapshot",
+                restore_volume_command(
+                    "vol-bad",
+                    "snapshot_name=snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    b"{}",
+                ),
+            ),
+            (
+                "long snapshot",
+                restore_volume_command(
+                    "vol-bad",
+                    &"a".repeat(256),
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    b"{}",
+                ),
+            ),
+            (
+                "unsafe volume id",
+                restore_volume_command("../vol", "snap-1", "u", "data", "local", 4, 3, b"{}"),
+            ),
+            (
+                "unsafe owner id",
+                restore_volume_command("vol-bad", "snap-1", "../u", "data", "local", 4, 3, b"{}"),
+            ),
+            (
+                "non-ascii volume id",
+                restore_volume_command("vol-é", "snap-1", "u", "data", "local", 4, 3, b"{}"),
+            ),
+            (
+                "unsafe snapshot name",
+                restore_volume_command("vol-bad", "snap/escape", "u", "data", "local", 4, 3, b"{}"),
+            ),
+            (
+                "non-object spec",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"["raw"]"#,
+                ),
+            ),
+            (
+                "unknown spec key",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"size_bytes":4096}"#,
+                ),
+            ),
+            (
+                "non-bool migratable",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"migratable":"yes"}"#,
+                ),
+            ),
+            (
+                "arbitrary nfs key",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"nfs_extra":"x"}"#,
+                ),
+            ),
+            (
+                "mount_path key",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"mount_path":"/mnt"}"#,
+                ),
+            ),
+            (
+                "non-local backend",
+                restore_volume_command("vol-bad", "snap-1", "u", "data", "ceph", 4, 3, b"{}"),
+            ),
+            (
+                "nfs backend",
+                restore_volume_command("vol-bad", "snap-1", "u", "data", "nfs", 4, 3, b"{}"),
+            ),
+            (
+                "non-data kind",
+                restore_volume_command("vol-bad", "snap-1", "u", "iso", "local", 4, 3, b"{}"),
+            ),
+            (
+                "invalid spec json",
+                restore_volume_command("vol-bad", "snap-1", "u", "data", "local", 4, 3, b"{"),
+            ),
+            (
+                "qcow2 spec",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"image_type":"qcow2"}"#,
+                ),
+            ),
+            (
+                "unknown image type",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"image_type":"vmdk"}"#,
+                ),
+            ),
+            (
+                "export_ref spec",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"export_ref":"exp-1"}"#,
+                ),
+            ),
+            (
+                "nfs_mount_path spec",
+                restore_volume_command(
+                    "vol-bad",
+                    "snap-1",
+                    "u",
+                    "data",
+                    "local",
+                    4,
+                    3,
+                    br#"{"nfs_mount_path":"/mnt"}"#,
+                ),
+            ),
+        ];
+        for (index, (label, command)) in invalid.into_iter().enumerate() {
+            let key = format!("restore-invalid-{index}");
+            let error = service
+                .submit(volume_submission(command, &format!("op-{key}"), &key))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must fail validation, got {error:?}"
+            );
+        }
+        // The NFS-shaped spec from the mutated fixture must also be refused.
+        let error = service
+            .submit(volume_submission(
+                nfs_spec,
+                "op-restore-nfs-spec",
+                "restore-nfs-spec",
+            ))
+            .expect_err("nfs spec");
+        assert!(matches!(error, OperationServiceError::Invalid(_)));
     }
 
     fn adapt_nfs_delete_command(spec: &serde_json::Value) -> MutationCommand {

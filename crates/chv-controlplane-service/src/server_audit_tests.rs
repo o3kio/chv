@@ -2677,6 +2677,11 @@ async fn call_snapshot_rpc(
                         node_id: "node-a".into(),
                         volume_id: "vol-a".into(),
                         snapshot_name: "snap-1".into(),
+                        expected_generation: 0,
+                        backend_class: String::new(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: String::new(),
+                        volume_kind: String::new(),
                     },
                     "node-a",
                     &operation,
@@ -3506,12 +3511,13 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
 }
 
 #[tokio::test]
-async fn server_audit_snapshot_restore_capability_denial_writes_one_direct_row_and_no_outbox() {
+async fn server_audit_snapshot_restore_pre_journal_refusal_writes_one_direct_row_and_no_outbox() {
     let db = TestDb::new().await;
-    // E04 moved snapshot-create and clone onto the Core journal path, so
-    // the remaining pre-journaling core-managed refusals are restore and
-    // delete-snapshot (`ensure_volume_snapshot_family_supported`). Restore
-    // is representative of that shared pre-check.
+    // Row 3: core-managed restore is qualified only for detached local raw
+    // `data` volumes with a positive caller-observed generation. This
+    // legacy-shaped request (expected_generation = 0) must fail closed
+    // before journaling and leave one direct failed audit row with no
+    // outbox entry.
     seed_core_managed_node(&db, "node-a").await;
     seed_snapshot_volume(
         &db.pool,
@@ -3527,14 +3533,16 @@ async fn server_audit_snapshot_restore_capability_denial_writes_one_direct_row_a
 
     let status = call_snapshot_rpc(&server, SnapshotRpc::Restore, "op-capability-denied")
         .await
-        .expect_err("a core-managed node must refuse the restore before journaling");
+        .expect_err(
+            "a core-managed restore without a positive generation must refuse before journaling",
+        );
     assert_eq!(
         status.code(),
         Code::InvalidArgument,
-        "the accept-time capability rejection is a 400"
+        "the accept-time qualification rejection is a 400"
     );
     assert!(
-        status.message().contains("core-managed"),
+        status.message().contains("positive expected_generation"),
         "got: {}",
         status.message()
     );
@@ -3575,7 +3583,7 @@ async fn server_audit_snapshot_restore_capability_denial_writes_one_direct_row_a
 #[tokio::test]
 async fn accept_failure_terminalises_the_operation_and_clears_its_snapshot_marker() {
     let db = TestDb::new().await;
-    seed_node(&db, "node-a", None).await;
+    seed_legacy_authority_node(&db, "node-a").await;
     seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
     let service = lifecycle_impl(&db);
 
@@ -3598,6 +3606,11 @@ async fn accept_failure_terminalises_the_operation_and_clears_its_snapshot_marke
                 node_id: "node-a".into(),
                 volume_id: "vol-a".into(),
                 snapshot_name: "snap-1".into(),
+                expected_generation: 0,
+                backend_class: String::new(),
+                volume_spec_json: Vec::new(),
+                owner_id: String::new(),
+                volume_kind: String::new(),
             },
             None,
         )
@@ -3638,7 +3651,7 @@ async fn accept_failure_terminalises_the_operation_and_clears_its_snapshot_marke
 #[tokio::test]
 async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
     let db = TestDb::new().await;
-    seed_node(&db, "node-a", None).await;
+    seed_legacy_authority_node(&db, "node-a").await;
     seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
     let service = lifecycle_impl(&db);
 
@@ -3671,6 +3684,11 @@ async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
                 node_id: "node-a".into(),
                 volume_id: "vol-a".into(),
                 snapshot_name: "snap-1".into(),
+                expected_generation: 0,
+                backend_class: String::new(),
+                volume_spec_json: Vec::new(),
+                owner_id: String::new(),
+                volume_kind: String::new(),
             },
             None,
         )
@@ -3744,6 +3762,11 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
                         node_id: "node-a".into(),
                         volume_id: "vol-a".into(),
                         snapshot_name: "snap-1".into(),
+                        expected_generation: 0,
+                        backend_class: String::new(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: String::new(),
+                        volume_kind: String::new(),
                     },
                     Some(&coupling),
                 )

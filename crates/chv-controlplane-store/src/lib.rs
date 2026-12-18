@@ -139,8 +139,8 @@ pub use operations::{
     CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion,
     OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
     ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, ResizeVolumeReplayRecord,
-    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard,
-    VmTeardownOperation, VolumePlacementGuard, VolumeTopologyRevert,
+    RestoreVolumeReplayRecord, SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalCompletion,
+    TerminalStatusGuard, VmTeardownOperation, VolumePlacementGuard, VolumeTopologyRevert,
     BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 pub use placement::{

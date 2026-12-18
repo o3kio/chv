@@ -315,8 +315,11 @@ enabled = false
 #
 # Eligibility is per node: only a legacy-authority node that advertises the
 # `legacy_copy_replay_v1` capability is offloaded. Core-managed snapshot and
-# clone stay on the journal path, and core-managed restore keeps its
-# terminal UNIMPLEMENTED refusal.
+# clone stay on the journal path, and a Core-managed restore row (positive
+# durable expected_generation) is excluded from this legacy copy lane and
+# dispatched through the Core journal path for qualified local detached raw
+# `data` volumes only; non-qualified core-managed restore requests are refused
+# before journaling/dispatch, while legacy rows keep the direct-stord contract.
 #
 # The supervision state is in memory in one control-plane process. It is not
 # an exactly-once guarantee across a restart: a row orphaned by a crash is

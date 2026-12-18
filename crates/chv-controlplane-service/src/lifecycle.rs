@@ -10,10 +10,11 @@ use chv_controlplane_store::{
     NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
     NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
     OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetOutcome,
-    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
-    VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
-    VolumeLeaseRepository, VolumePlacementGuard, VolumeResizePatchInput,
-    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO,
+    RestoreVolumeReplayRecord, SnapshotDeleteReplayRecord, SnapshotIntentClear,
+    TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput,
+    VmTeardownOperation, VolumeAttachmentPatchInput, VolumeLeaseRepository, VolumePlacementGuard,
+    VolumeResizePatchInput, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
+    DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -121,7 +122,6 @@ pub trait LifecycleService: Send + Sync {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
-    /// `audit` follows [`Self::snapshot_volume`].
     async fn delete_volume_snapshot(
         &self,
         request: proto::DeleteVolumeSnapshotRequest,
@@ -461,6 +461,42 @@ struct CoreSnapshotDeleteReplay {
     /// The dispatch/journal generation reserved by the first accept. A replay
     /// must return and persist this value, never a generation supplied by the
     /// retried request.
+    desired_generation: Generation,
+    error_code: Option<String>,
+}
+
+/// Row 3: durable authority class selected for volume restore.
+///
+/// Exactly `legacy` retains the historical direct-stord path. Exactly
+/// `core-managed` journals a Core operation. Missing/NULL/`core-native`/
+/// unknown values are refused rather than collapsed into either path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RestoreVolumeAuthority {
+    Legacy,
+    CoreManaged,
+}
+
+/// Row 3: durable provenance and caller-observed generation for a
+/// Core-managed volume restore. Every field except the validated caller
+/// observation is derived from durable volume/node records.
+#[derive(Debug, Clone)]
+struct CoreRestoreVolumePlan {
+    node_id: NodeId,
+    expected_generation: Generation,
+    backend_class: String,
+    volume_spec_json: Vec<u8>,
+    owner_id: String,
+    volume_kind: String,
+}
+
+/// Row 3: validated durable replay record for a Core-managed volume restore.
+#[derive(Debug, Clone)]
+struct CoreRestoreVolumeReplay {
+    operation_id: OperationId,
+    idempotency_key: String,
+    status: OperationStatus,
+    dispatch_node_id: NodeId,
+    expected_generation: Generation,
     desired_generation: Generation,
     error_code: Option<String>,
 }
@@ -816,68 +852,6 @@ impl LifecycleServiceImplementation {
                  with the reserved 'snapshot_name=' prefix"
                     .into(),
             ));
-        }
-        Ok(())
-    }
-
-    /// #378: accept-time rejection of the still-unimplemented volume
-    /// snapshot *restore/delete* surfaces on core-managed nodes. E04 moved
-    /// snapshot-create and clone to the Core execution path (see
-    /// `snapshot_volume` / `clone_volume`), so they no longer call this
-    /// helper. The agent's fail-closed dispatch (`Unimplemented`) remains
-    /// the enforcement boundary for restore/delete; this check is UX
-    /// hardening so an operator gets an immediate `InvalidArgument` (HTTP
-    /// 400 through the BFF's `map_ack`) instead of a 200-accepted operation
-    /// that burns ~70 s of dispatch retries against a node that will never
-    /// execute it. Must be called BEFORE any journaling: a rejection leaves
-    /// no operations row and no desired-state intent. Fails OPEN on unknown
-    /// mode (NULL / never reported / legacy / core-native) — a node whose
-    /// inventory has not landed keeps accepting exactly as before.
-    ///
-    /// #495 review: the node checked is the node the dispatch actually
-    /// uses. The orchestrator resolves the dispatch node from the VOLUMES
-    /// row — `(SELECT node_id FROM volumes WHERE volume_id =
-    /// operations.resource_id)` in the claim queries — never from the
-    /// request, so this resolves `volumes.node_id` for the volume the
-    /// request names; the request's own `node_id` field is advisory for
-    /// this check on the restore/delete-snapshot surfaces (the
-    /// BFF always sends the volume's node anyway). Fails OPEN when the
-    /// volume's node is unknown (no `volumes` row yet, a NULL
-    /// `volumes.node_id` — the column is `ON DELETE SET NULL` — or an
-    /// unparseable stored value): the mode check is hardening only, the
-    /// agent-side enforcement is the backstop, and a missing volume row
-    /// must not change the pre-#378 accept-then-fail-later shape.
-    async fn ensure_volume_snapshot_family_supported(
-        &self,
-        volume_id: &ResourceId,
-        surface: &str,
-    ) -> Result<(), ControlPlaneServiceError> {
-        let volume_node = self
-            .desired_state_repo
-            .get_volume_summary(volume_id)
-            .await?
-            .and_then(|summary| summary.node_id)
-            .and_then(|node| NodeId::new(node).ok());
-        match volume_node {
-            Some(node_id) => self.ensure_node_not_core_managed(&node_id, surface).await,
-            None => Ok(()),
-        }
-    }
-
-    /// The mode check itself, on an already-resolved node. It is called only
-    /// via `ensure_volume_snapshot_family_supported` by `restore_volume`;
-    /// E04 routed snapshot-create and clone to Core, and this change routes
-    /// snapshot deletion to Core, so those surfaces no longer call it.
-    async fn ensure_node_not_core_managed(
-        &self,
-        node_id: &NodeId,
-        surface: &str,
-    ) -> Result<(), ControlPlaneServiceError> {
-        let mode = self.node_repo.get_authority_mode(node_id).await?;
-        if mode.as_deref() == Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
-            return Err(ControlPlaneServiceError::InvalidArgument(format!(
-                "volume {surface} is not supported on core-managed nodes"
-            )));
         }
         Ok(())
     }
@@ -1346,6 +1320,7 @@ impl LifecycleServiceImplementation {
                 volume_id.as_str(),
                 snapshot_name,
                 probe_operation_id,
+                "snapshot deletion",
             )
             .await?
         {
@@ -1367,6 +1342,542 @@ impl LifecycleServiceImplementation {
         })
     }
 
+    /// Resolve the volume's durable node and authority for snapshot restore.
+    ///
+    /// The request node is advisory: dispatch is driven by `volumes.node_id`,
+    /// so the same durable row decides whether this is the historical
+    /// direct-stord path or a Core journal operation. Missing/NULL/
+    /// `core-native`/unknown authority is refused (fail closed).
+    async fn resolve_restore_volume_authority(
+        &self,
+        volume_id: &ResourceId,
+    ) -> Result<
+        (
+            RestoreVolumeAuthority,
+            chv_controlplane_store::VolumeSummaryRow,
+            NodeId,
+        ),
+        ControlPlaneServiceError,
+    > {
+        let summary = self
+            .desired_state_repo
+            .get_volume_summary(volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "volume restore requires a durable volume record for {volume_id}"
+                ))
+            })?;
+        let node_id = summary
+            .node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no owning node; restore authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let authority = match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => RestoreVolumeAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => RestoreVolumeAuthority::CoreManaged,
+            other => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume restore on node {node_id} requires an explicit 'legacy' or 'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        };
+        Ok((authority, summary, node_id))
+    }
+
+    async fn refuse_core_restore_replay_on_legacy(
+        &self,
+        meta: &proto::RequestMeta,
+        request_node_id: &NodeId,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<(), ControlPlaneServiceError> {
+        // Residual caveat: this downgrade refusal can identify a Core row only
+        // when the replay carries an explicit operation id or a positive
+        // caller-observed generation. An E = 0 request with
+        // desired_state_version = "auto" has no Core identity to look up and
+        // retains the historical legacy path.
+        let replay_key = if !meta.operation_id.trim().is_empty() {
+            Some(format!("request:{}", meta.operation_id.trim()))
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            None
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            Some(format!(
+                "RestoreVolume:{}:{}:{}:snapshot_name={}",
+                request_node_id, volume_id, dispatch_generation, snapshot_name
+            ))
+        };
+        let mut core_record = None;
+        if let Some(key) = replay_key {
+            if let Some(record) = self
+                .operation_repo
+                .find_restore_volume_replay_by_key(&key)
+                .await?
+            {
+                if record.operation_type == "RestoreVolume"
+                    && record.resource_id.as_ref() == Some(volume_id)
+                    && record.expected_generation.is_some()
+                {
+                    core_record = Some(record);
+                }
+            }
+        }
+        if core_record.is_none() && expected_generation > 0 {
+            let matches = self
+                .operation_repo
+                .find_restore_volume_replays_by_observation(
+                    volume_id,
+                    snapshot_name,
+                    Generation::new(expected_generation),
+                )
+                .await?;
+            core_record = matches
+                .into_iter()
+                .find(|record| record.expected_generation.is_some());
+        }
+        if let Some(record) = core_record {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was accepted as Core-managed for volume {volume_id} snapshot '{snapshot_name}' with expected_generation {}, but the volume node is now 'legacy'; refusing to replay or downgrade that operation",
+                record.operation_id, expected_generation
+            )));
+        }
+        Ok(())
+    }
+
+    async fn lookup_core_restore_replay(
+        &self,
+        meta: &proto::RequestMeta,
+        volume_node_id: &NodeId,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<Option<CoreRestoreVolumeReplay>, ControlPlaneServiceError> {
+        if expected_generation == 0 {
+            return Ok(None);
+        }
+        let record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("request:{}", meta.operation_id.trim());
+            self.operation_repo
+                .find_restore_volume_replay_by_key(&key)
+                .await?
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let mut matches = self
+                .operation_repo
+                .find_restore_volume_replays_by_observation(
+                    volume_id,
+                    snapshot_name,
+                    Generation::new(expected_generation),
+                )
+                .await?;
+            if matches.len() > 1 {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "multiple RestoreVolume operations for volume {volume_id} and snapshot '{snapshot_name}' were journaled with expected_generation {expected_generation}; refusing an ambiguous replay"
+                )));
+            }
+            matches.pop()
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            let key = format!(
+                "RestoreVolume:{}:{}:{}:snapshot_name={}",
+                volume_node_id, volume_id, dispatch_generation, snapshot_name
+            );
+            self.operation_repo
+                .find_restore_volume_replay_by_key(&key)
+                .await?
+        };
+        record
+            .map(|record| {
+                self.validate_core_restore_replay(
+                    record,
+                    meta,
+                    volume_id,
+                    snapshot_name,
+                    expected_generation,
+                )
+            })
+            .transpose()
+    }
+
+    fn validate_core_restore_replay(
+        &self,
+        record: RestoreVolumeReplayRecord,
+        meta: &proto::RequestMeta,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<CoreRestoreVolumeReplay, ControlPlaneServiceError> {
+        if record.operation_type != "RestoreVolume"
+            || record.resource_id.as_ref() != Some(volume_id)
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this RestoreVolume on volume {}",
+                record.operation_id,
+                record.operation_type,
+                record
+                    .resource_id
+                    .as_ref()
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>"),
+                volume_id
+            )));
+        }
+        let recorded_name = snapshot_name_from_correlation(record.correlation_id.as_deref());
+        if recorded_name != Some(snapshot_name) {
+            return Err(Self::snapshot_replay_name_conflict(
+                &record.operation_id,
+                "RestoreVolume",
+                volume_id,
+                recorded_name.unwrap_or("<missing>"),
+                snapshot_name,
+            ));
+        }
+        let recorded_expected = record.expected_generation.ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has no Core expected_generation; it cannot be replayed as a Core-managed volume restore",
+                record.operation_id
+            ))
+        })?;
+        if recorded_expected.get() == 0 || recorded_expected.get() != expected_generation {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled with expected_generation {}, not {}; a replay must repeat the original observed generation",
+                record.operation_id, recorded_expected, expected_generation
+            )));
+        }
+        let recorded_desired = record
+            .desired_generation
+            .filter(|generation| generation.get() > 0)
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "Core restore operation {} has no positive durable desired_generation; replay authority cannot be proven",
+                    record.operation_id
+                ))
+            })?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            let requested_desired = Self::desired_generation_from_meta(meta)?;
+            if requested_desired != recorded_desired {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {}, not {}; a replay must repeat the original dispatch generation",
+                    record.operation_id, recorded_desired, requested_desired
+                )));
+            }
+        }
+        let dispatch_node = record
+            .dispatch_node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "Core restore operation {} has no durable dispatch node; replay authority cannot be proven",
+                    record.operation_id
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "Core restore operation {} has an invalid durable dispatch node id '{node}'",
+                        record.operation_id
+                    ))
+                })
+            })?;
+
+        Ok(CoreRestoreVolumeReplay {
+            operation_id: record.operation_id,
+            idempotency_key: record.idempotency_key,
+            status: record.status,
+            dispatch_node_id: dispatch_node,
+            expected_generation: recorded_expected,
+            desired_generation: recorded_desired,
+            error_code: record.error_code,
+        })
+    }
+
+    /// Validate all Core-only restore accept fences and capture durable
+    /// provenance. No operation, event, audit, or desired-state row is written
+    /// here.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_core_restore_volume(
+        &self,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        request: &proto::RestoreVolumeRequest,
+        summary: &chv_controlplane_store::VolumeSummaryRow,
+        node_id: &NodeId,
+        probe_operation_id: &str,
+    ) -> Result<CoreRestoreVolumePlan, ControlPlaneServiceError> {
+        use chv_hypervisor_api::resources::{
+            normalize_declared_image_type, normalize_storage_class,
+        };
+        if request.expected_generation == 0 {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "Core-managed volume restore requires a positive expected_generation".into(),
+            ));
+        }
+        if snapshot_name.len() > 255
+            || !chv_common::is_safe_id(snapshot_name)
+            || snapshot_name == "."
+            || snapshot_name == ".."
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume restore requires a canonical safe snapshot_name, got \
+                 '{snapshot_name}'"
+            )));
+        }
+        if !chv_common::is_safe_id(volume_id.as_str()) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume restore requires a safe volume id, got '{}'",
+                volume_id
+            )));
+        }
+        if summary.volume_kind.as_deref() != Some("data") {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume restore requires a standalone volume_kind 'data' (volume {volume_id} has {:?}); attached/boot volumes remain legacy-only",
+                summary.volume_kind.as_deref().unwrap_or("unknown")
+            )));
+        }
+        let backend_class =
+            normalize_storage_class(summary.storage_class.as_deref().unwrap_or("local"));
+        if backend_class != "local" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume restore only qualifies backend class 'local', got '{backend_class}' for volume {volume_id}"
+            )));
+        }
+        if summary
+            .export_ref
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed local volume restore refuses volume {volume_id} because it carries durable export provenance '{}'",
+                summary.export_ref.as_deref().unwrap_or_default()
+            )));
+        }
+        let image_type =
+            normalize_declared_image_type(summary.image_type.trim()).map_err(|reason| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "volume {volume_id} has invalid durable image_type: {reason}"
+                ))
+            })?;
+        if image_type != "raw" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed local volume restore only qualifies image_type 'raw', got '{image_type}' for volume {volume_id}"
+            )));
+        }
+        let owner_id = summary
+            .owner_id
+            .as_deref()
+            .filter(|owner| chv_common::is_safe_id(owner))
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no safe durable owner provenance"
+                ))
+            })?
+            .to_string();
+
+        // Caller-supplied provenance is transport only and may be empty, but a
+        // non-empty value must not contradict the durable row.
+        if !request.backend_class.trim().is_empty()
+            && normalize_storage_class(&request.backend_class) != backend_class
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "restore request backend_class '{}' does not match durable class '{backend_class}' for volume {volume_id}",
+                request.backend_class
+            )));
+        }
+        if !request.owner_id.is_empty() && request.owner_id != owner_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "restore request owner_id does not match durable owner provenance for volume {volume_id}"
+            )));
+        }
+        if !request.volume_kind.is_empty() && request.volume_kind != "data" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "restore request volume_kind '{}' does not match durable 'data' for volume {volume_id}",
+                request.volume_kind
+            )));
+        }
+        if !request.volume_spec_json.is_empty() {
+            let spec: serde_json::Value = serde_json::from_slice(&request.volume_spec_json)
+                .map_err(|error| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "restore request volume_spec_json is not valid JSON: {error}"
+                    ))
+                })?;
+            let object = spec.as_object().ok_or_else(|| {
+                ControlPlaneServiceError::InvalidArgument(
+                    "restore request volume_spec_json must be a JSON object".into(),
+                )
+            })?;
+            for key in object.keys() {
+                if key == "nfs"
+                    || key.contains("nfs")
+                    || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+                {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "Core-managed local restore refuses NFS/export spec field '{key}' for volume {volume_id}"
+                    )));
+                }
+                if !matches!(key.as_str(), "image_type" | "migratable") {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "Core-managed restore does not accept spec field '{key}' for volume {volume_id}"
+                    )));
+                }
+            }
+            if let Some(value) = object.get("image_type") {
+                if !value.is_null() {
+                    let declared = value.as_str().ok_or_else(|| {
+                        ControlPlaneServiceError::InvalidArgument(
+                            "restore spec image_type must be a string".into(),
+                        )
+                    })?;
+                    let normalized =
+                        normalize_declared_image_type(declared.trim()).map_err(|reason| {
+                            ControlPlaneServiceError::InvalidArgument(format!(
+                                "restore spec image_type {reason}"
+                            ))
+                        })?;
+                    if normalized != image_type {
+                        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                            "restore spec image_type '{normalized}' does not match durable image_type '{image_type}' for volume {volume_id}"
+                        )));
+                    }
+                }
+            }
+            if let Some(value) = object.get("migratable") {
+                if !value.is_null() {
+                    let declared = value.as_bool().ok_or_else(|| {
+                        ControlPlaneServiceError::InvalidArgument(
+                            "restore spec migratable must be a boolean".into(),
+                        )
+                    })?;
+                    if declared != summary.migratable {
+                        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                            "restore spec migratable {declared} does not match durable {} for volume {volume_id}",
+                            summary.migratable
+                        )));
+                    }
+                }
+            }
+        }
+
+        type RestoreStateRow = (i64, Option<String>, Option<String>, Option<String>);
+        let vds: Option<RestoreStateRow> = sqlx::query_as(
+            "SELECT desired_generation, attached_vm_id, snapshot_op, snapshot_operation_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read restore state for volume {volume_id}: {e}"
+            ))
+        })?;
+        let (current_generation, attached_vm_id, snapshot_op, snapshot_operation_id) =
+            vds.ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no volume_desired_state row; restore generation and detachment cannot be proven"
+                ))
+            })?;
+        let expected_i64 = i64::try_from(request.expected_generation).map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "expected_generation {} exceeds the maximum persistable value {}",
+                request.expected_generation,
+                i64::MAX
+            ))
+        })?;
+        if current_generation <= 0 || current_generation != expected_i64 {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "expected_generation {} does not match volume {volume_id} current generation {current_generation}",
+                request.expected_generation
+            )));
+        }
+        if let Some(vm_id) = attached_vm_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume restore requires a detached volume; {volume_id} is attached to VM {vm_id}"
+            )));
+        }
+        if snapshot_op.is_some() || snapshot_operation_id.is_some() {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has an in-flight snapshot-family operation marker; refusing a second restore owner"
+            )));
+        }
+
+        let volume_id_for_lease = ResourceId::new(volume_id.as_str()).map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("invalid volume id {volume_id}: {e}"))
+        })?;
+        let lease = VolumeLeaseRepository::new(self.desired_state_repo.pool().clone())
+            .get(&volume_id_for_lease)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read durable lease for volume {volume_id}: {e}"
+                ))
+            })?;
+        if let Some(lease) = lease {
+            match destroy_lease_gate(
+                volume_id.as_str(),
+                Some(DestroyLeaseRow::from(&lease)),
+                chv_common::now_unix_ms(),
+            ) {
+                Ok(DestroyLeaseClearance::Expired) => {}
+                Ok(_) => {}
+                Err(refusal) => {
+                    return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has a live storage lease: {}",
+                        refusal.message
+                    )));
+                }
+            }
+        }
+
+        if !self
+            .probe_snapshot_exists(
+                node_id.as_str(),
+                volume_id.as_str(),
+                snapshot_name,
+                probe_operation_id,
+                "volume restore",
+            )
+            .await?
+        {
+            return Err(ControlPlaneServiceError::NotFound(format!(
+                "snapshot {snapshot_name} does not exist on volume {volume_id}"
+            )));
+        }
+
+        let volume_spec_json = serde_json::to_vec(&serde_json::json!({
+            "image_type": image_type,
+            "migratable": summary.migratable,
+        }))
+        .map_err(|error| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to serialize restore provenance for volume {volume_id}: {error}"
+            ))
+        })?;
+
+        Ok(CoreRestoreVolumePlan {
+            node_id: node_id.clone(),
+            expected_generation: Generation::new(request.expected_generation),
+            backend_class: backend_class.to_string(),
+            volume_spec_json,
+            owner_id,
+            volume_kind: "data".to_string(),
+        })
+    }
+
     /// Production snapshot existence probe through the owning agent. An
     /// unavailable agent is never interpreted as an absent snapshot.
     async fn probe_snapshot_exists(
@@ -1375,6 +1886,7 @@ impl LifecycleServiceImplementation {
         volume_id: &str,
         snapshot_name: &str,
         operation_id: &str,
+        surface: &str,
     ) -> Result<bool, ControlPlaneServiceError> {
         if let Some(probe) = &self.snapshot_probe {
             return probe
@@ -1382,10 +1894,9 @@ impl LifecycleServiceImplementation {
                 .await;
         }
         let egress = self.node_egress.as_ref().ok_or_else(|| {
-            ControlPlaneServiceError::Unsupported(
-                "Core-managed snapshot deletion requires a configured snapshot existence probe"
-                    .into(),
-            )
+            ControlPlaneServiceError::Unsupported(format!(
+                "Core-managed {surface} requires a configured snapshot existence probe"
+            ))
         })?;
         let node = Self::parse_node_id(node_id.to_string())?;
         let resolved =
@@ -2127,6 +2638,7 @@ impl LifecycleServiceImplementation {
                     let subject = match operation_type {
                         "DeleteVolumeSnapshot" => "snapshot delete",
                         "ResizeVolume" => "volume resize",
+                        "RestoreVolume" => "volume restore",
                         _ => "generation-fenced operation",
                     };
                     ControlPlaneServiceError::Internal(format!(
@@ -2148,6 +2660,17 @@ impl LifecycleServiceImplementation {
                     "ResizeVolume" => {
                         self.operation_repo
                             .create_or_get_auto_generation_for_resize_volume(
+                                &input,
+                                key,
+                                admission_node.as_str(),
+                                volume_id,
+                                expected_generation,
+                            )
+                            .await
+                    }
+                    "RestoreVolume" => {
+                        self.operation_repo
+                            .create_or_get_auto_generation_for_restore_volume(
                                 &input,
                                 key,
                                 admission_node.as_str(),
@@ -2234,6 +2757,7 @@ impl LifecycleServiceImplementation {
                     let subject = match operation_type {
                         "DeleteVolumeSnapshot" => "snapshot delete",
                         "ResizeVolume" => "volume resize",
+                        "RestoreVolume" => "volume restore",
                         _ => "generation-fenced operation",
                     };
                     ControlPlaneServiceError::Internal(format!(
@@ -2254,6 +2778,16 @@ impl LifecycleServiceImplementation {
                     "ResizeVolume" => {
                         self.operation_repo
                             .create_or_get_for_resize_volume(
+                                &create_input,
+                                admission_node.as_str(),
+                                volume_id,
+                                expected_generation,
+                            )
+                            .await
+                    }
+                    "RestoreVolume" => {
+                        self.operation_repo
+                            .create_or_get_for_restore_volume(
                                 &create_input,
                                 admission_node.as_str(),
                                 volume_id,
@@ -4755,38 +5289,212 @@ impl LifecycleService for LifecycleServiceImplementation {
         request: proto::RestoreVolumeRequest,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-        let meta = self.meta_from_request(request.meta)?;
-        let node_id = Self::parse_node_id(request.node_id)?;
-        let volume_id = Self::parse_volume_id(request.volume_id)?;
-        Self::validate_snapshot_name(&request.snapshot_name)?;
+        let meta = self.meta_from_request(request.meta.clone())?;
+        let request_node_id = Self::parse_node_id(request.node_id.clone())?;
+        let volume_id = Self::parse_volume_id(request.volume_id.clone())?;
+        let snapshot_name = request.snapshot_name.clone();
+        Self::validate_snapshot_name(&snapshot_name)?;
 
-        // #378: reject before journaling (same volume-node resolution the
-        // dispatch uses — see snapshot_volume).
-        self.ensure_volume_snapshot_family_supported(&volume_id, "restore")
-            .await?;
+        // Row 3: resolve the durable authority explicitly. Direct-stord is
+        // authorized only by exact `legacy`; a Core journal only by exact
+        // `core-managed`. Missing/NULL/`core-native`/unknown modes fail closed.
+        let (authority, volume_summary, volume_node_id) =
+            self.resolve_restore_volume_authority(&volume_id).await?;
+        let core_managed = matches!(authority, RestoreVolumeAuthority::CoreManaged);
+        let mut replay_idempotency_key = None;
+        let mut replay_generation = None;
+        let (journal_node_id, expected_generation) = match authority {
+            RestoreVolumeAuthority::Legacy => {
+                // Historical direct-stord acceptance is preserved for genuinely
+                // new work, but a Core-accepted row must never downgrade here.
+                self.refuse_core_restore_replay_on_legacy(
+                    &meta,
+                    &request_node_id,
+                    &volume_id,
+                    &snapshot_name,
+                    request.expected_generation,
+                )
+                .await?;
+                (request_node_id, None)
+            }
+            RestoreVolumeAuthority::CoreManaged => {
+                // Replay recognition precedes generation, attachment/lease,
+                // marker, and snapshot-existence probes: after a succeeded
+                // restore the generation/marker state can no longer describe
+                // the original request.
+                let replay = self
+                    .lookup_core_restore_replay(
+                        &meta,
+                        &volume_node_id,
+                        &volume_id,
+                        &snapshot_name,
+                        request.expected_generation,
+                    )
+                    .await?;
+                if let Some(replay) = replay {
+                    match replay.status {
+                        OperationStatus::Succeeded => {
+                            tracing::debug!(
+                                operation_id = %replay.operation_id,
+                                volume_id = %volume_id,
+                                snapshot_name = %snapshot_name,
+                                "idempotently replaying a succeeded Core volume restore without probes or intent writes"
+                            );
+                            return Ok(Self::ok_ack(
+                                &replay.operation_id,
+                                "restore volume accepted",
+                            ));
+                        }
+                        OperationStatus::Failed
+                            if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
+                        {
+                            return Err(Self::node_removed_during_admission());
+                        }
+                        OperationStatus::Pending
+                        | OperationStatus::Accepted
+                        | OperationStatus::Running
+                        | OperationStatus::RetryPending
+                        | OperationStatus::AwaitingOperatorInput
+                        | OperationStatus::Failed => {
+                            tracing::debug!(
+                                operation_id = %replay.operation_id,
+                                volume_id = %volume_id,
+                                snapshot_name = %snapshot_name,
+                                status = replay.status.as_str(),
+                                "reusing the journaled Core volume-restore operation"
+                            );
+                            replay_idempotency_key = Some(replay.idempotency_key.clone());
+                            replay_generation = Some(replay.desired_generation);
+                            (replay.dispatch_node_id, Some(replay.expected_generation))
+                        }
+                        status => {
+                            return Err(ControlPlaneServiceError::Conflict(format!(
+                                "operation {} is already terminal with status {}; a new volume restore requires a new operation id and observation",
+                                replay.operation_id,
+                                status.as_str()
+                            )));
+                        }
+                    }
+                } else {
+                    let plan = self
+                        .prepare_core_restore_volume(
+                            &volume_id,
+                            &snapshot_name,
+                            &request,
+                            &volume_summary,
+                            &volume_node_id,
+                            if meta.operation_id.trim().is_empty() {
+                                "restore-accept-probe"
+                            } else {
+                                meta.operation_id.trim()
+                            },
+                        )
+                        .await?;
+                    debug_assert_eq!(plan.node_id, volume_node_id);
+                    debug_assert_eq!(plan.expected_generation.get(), request.expected_generation);
+                    tracing::debug!(
+                        volume_id = %volume_id,
+                        snapshot_name = %snapshot_name,
+                        backend_class = %plan.backend_class,
+                        volume_spec_bytes = plan.volume_spec_json.len(),
+                        owner_id = %plan.owner_id,
+                        volume_kind = %plan.volume_kind,
+                        "resolved durable Core volume-restore provenance"
+                    );
+                    (plan.node_id, Some(plan.expected_generation))
+                }
+            }
+        };
 
-        // E04 live-leg fix: `RestoreVolume` also dispatches its snapshot
-        // name from `operations.correlation_id` (see `snapshot_volume`).
-        let (operation_id, desired_generation, operation_created) = self
-            .create_operation_and_emit_with_correlation(
+        // E04 live-leg fix: `RestoreVolume` dispatches its snapshot name from
+        // `operations.correlation_id` (raw name; legacy discriminator prefixed).
+        // Core-managed rows pass the caller-observed generation into the
+        // specialized store path; explicit legacy passes None (E=NULL).
+        let pre_create_replay = replay_idempotency_key.is_some();
+        let (operation_id, mut desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "RestoreVolume",
-                node_id.clone(),
+                journal_node_id,
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
-                Some(format!("snapshot_name={}", request.snapshot_name)),
-                Some(request.snapshot_name.clone()),
+                Some(format!("snapshot_name={}", snapshot_name)),
+                Some(snapshot_name.clone()),
+                None,
+                None,
+                expected_generation,
+                replay_idempotency_key,
+                replay_generation,
             )
             .await?;
+
+        if core_managed && !operation_created && !pre_create_replay {
+            let record = self
+                .operation_repo
+                .find_restore_volume_replay_by_operation_id(&operation_id)
+                .await?
+                .ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "store reported replay of Core restore operation {operation_id} but the journal row is missing"
+                    ))
+                })?;
+            let replay = self.validate_core_restore_replay(
+                record,
+                &meta,
+                &volume_id,
+                &snapshot_name,
+                request.expected_generation,
+            )?;
+            desired_generation = replay.desired_generation;
+            match replay.status {
+                OperationStatus::Succeeded => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        snapshot_name = %snapshot_name,
+                        "idempotently replaying a concurrently journaled succeeded Core volume restore"
+                    );
+                    return Ok(Self::ok_ack(
+                        &replay.operation_id,
+                        "restore volume accepted",
+                    ));
+                }
+                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
+                    return Err(Self::node_removed_during_admission());
+                }
+                OperationStatus::Pending
+                | OperationStatus::Accepted
+                | OperationStatus::Running
+                | OperationStatus::RetryPending
+                | OperationStatus::AwaitingOperatorInput
+                | OperationStatus::Failed => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        snapshot_name = %snapshot_name,
+                        status = replay.status.as_str(),
+                        "reusing the concurrently journaled Core volume-restore operation"
+                    );
+                }
+                status => {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation {} is already terminal with status {}; a new volume restore requires a new operation id and observation",
+                        replay.operation_id,
+                        status.as_str()
+                    )));
+                }
+            }
+        }
+
         self.ensure_snapshot_replay_matches(
             &operation_id,
             operation_created,
             "RestoreVolume",
             &volume_id,
-            &request.snapshot_name,
+            &snapshot_name,
         )
         .await?;
-        self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
+        self.backfill_dispatch_payload(&operation_id, operation_created, &snapshot_name)
             .await?;
 
         self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
@@ -4799,7 +5507,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
                         snapshot_op: Some("restore".to_string()),
-                        snapshot_name: Some(request.snapshot_name),
+                        snapshot_name: Some(snapshot_name.clone()),
                         snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },

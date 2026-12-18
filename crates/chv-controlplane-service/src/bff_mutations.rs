@@ -972,9 +972,17 @@ impl ControlPlaneMutationService {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: Option<u64>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
+        if let Some(expected) = expected_generation {
+            if i64::try_from(expected).is_err() {
+                return Err(BffError::BadRequest(format!(
+                    "expected_generation {expected} must fit in a signed 64-bit integer"
+                )));
+            }
+        }
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         let row = sqlx::query_as::<_, VolumeLookupRow>(
@@ -1012,6 +1020,14 @@ impl ControlPlaneMutationService {
                     node_id: row.node_id.clone(),
                     volume_id: volume_id.clone(),
                     snapshot_name,
+                    expected_generation: expected_generation.unwrap_or(0),
+                    // Durable provenance is resolved by the lifecycle from
+                    // the volume/node rows; caller-supplied values would be
+                    // an authority claim and are deliberately not trusted.
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
                 },
                 coupling.as_ref(),
             )
@@ -1737,21 +1753,35 @@ impl MutationService for ControlPlaneMutationService {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: Option<u64>,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        self.restore_volume_snapshot_inner(volume_id, snapshot_name, requested_by, None)
-            .await
+        self.restore_volume_snapshot_inner(
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            requested_by,
+            None,
+        )
+        .await
     }
 
     async fn restore_volume_snapshot_with_audit(
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: Option<u64>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
-        self.restore_volume_snapshot_inner(volume_id, snapshot_name, requested_by, audit)
-            .await
+        self.restore_volume_snapshot_inner(
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            requested_by,
+            audit,
+        )
+        .await
     }
 
     async fn delete_volume_snapshot(
@@ -4039,6 +4069,141 @@ mod tests {
         assert_eq!(owner, None, "NULL authority uses legacy ownerless marker");
         assert_eq!(correlation.as_deref(), Some("size=4096"));
         assert_eq!(expected, None);
+    }
+
+    /// Row 3: the BFF restore path keeps legacy HTTP compatibility. Absence
+    /// (`None`), explicit zero, and an ignored positive value on an explicit
+    /// legacy node all journal E = NULL while preserving the snapshot name and
+    /// restore marker.
+    #[tokio::test]
+    async fn restore_volume_snapshot_legacy_expected_generation_is_optional() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = power_service(&pool);
+
+        for (idx, requested) in [None, Some(0), Some(7)].into_iter().enumerate() {
+            let node_id = format!("node-bff-restore-legacy-{idx}");
+            let volume_id = format!("vol-bff-restore-legacy-{idx}");
+            seed_volume(&pool, &node_id, &volume_id).await;
+            sqlx::query(
+                "INSERT INTO node_inventory \
+                 (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+                 VALUES (?, 'x86_64', 1, 1024, 'legacy')",
+            )
+            .bind(&node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let response = service
+                .restore_volume_snapshot(
+                    volume_id.clone(),
+                    "snap-legacy".into(),
+                    requested,
+                    "user-1".into(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("legacy restore with {requested:?} must accept: {e:?}"));
+            assert!(response.accepted);
+
+            let (expected_generation, correlation_id, operation_id): (
+                Option<i64>,
+                Option<String>,
+                String,
+            ) = sqlx::query_as(
+                "SELECT expected_generation, correlation_id, operation_id \
+                 FROM operations \
+                 WHERE operation_type = 'RestoreVolume' AND resource_id = ?",
+            )
+            .bind(&volume_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                expected_generation, None,
+                "legacy restore with {requested:?} must journal E = NULL"
+            );
+            assert_eq!(correlation_id.as_deref(), Some("snap-legacy"));
+            let (snapshot_op, snapshot_name, snapshot_operation_id): (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            ) = sqlx::query_as(
+                "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(&volume_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(snapshot_op.as_deref(), Some("restore"));
+            assert_eq!(snapshot_name.as_deref(), Some("snap-legacy"));
+            assert_eq!(
+                snapshot_operation_id.as_deref(),
+                Some(operation_id.as_str())
+            );
+        }
+    }
+
+    /// Row 3: a Core-managed restore requires a positive generation at the
+    /// lifecycle boundary, which the BFF exposes as a caller error before any
+    /// journal or state write.
+    #[tokio::test]
+    async fn restore_volume_snapshot_core_requires_positive_expected_generation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_core_resize_volume(&pool, "node-bff-restore-core", "vol-bff-restore-core").await;
+        let service = power_service(&pool);
+
+        for requested in [None, Some(0)] {
+            let err = service
+                .restore_volume_snapshot(
+                    "vol-bff-restore-core".into(),
+                    "snap-core".into(),
+                    requested,
+                    "user-1".into(),
+                )
+                .await
+                .expect_err("Core restore without positive generation must be refused");
+            match err {
+                BffError::BadRequest(message) => assert!(
+                    message.contains("positive expected_generation"),
+                    "unexpected message: {message}"
+                ),
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+            let operations: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM operations WHERE operation_type = 'RestoreVolume'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(operations, 0, "{requested:?}: no journal row");
+            assert_eq!(outbox_rows(&pool).await, 0, "{requested:?}: no outbox row");
+        }
+    }
+
+    /// Row 3: values that cannot fit the durable signed journal column are a
+    /// caller error at the BFF seam, before any lookup or lifecycle call.
+    #[tokio::test]
+    async fn restore_volume_snapshot_rejects_unrepresentable_expected_generation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let service = power_service(&pool);
+        let err = service
+            .restore_volume_snapshot(
+                "vol-bff-restore-overflow".into(),
+                "snap-overflow".into(),
+                Some(u64::MAX),
+                "user-1".into(),
+            )
+            .await
+            .expect_err("u64::MAX cannot be journaled as i64");
+        match err {
+            BffError::BadRequest(message) => assert!(
+                message.contains("signed 64-bit"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+        assert_eq!(outbox_rows(&pool).await, 0);
     }
 
     #[tokio::test]

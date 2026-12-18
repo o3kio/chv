@@ -6149,20 +6149,62 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "restore_volume")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy stord volume restore side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "restore_volume is unsupported in core-managed mode",
-            ));
-        }
         let marker_present = legacy_copy_replay_requested(&req);
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Row 3: on a core-managed node a qualified detached standalone local
+        // raw data-volume restore is journaled and executed by Core under the
+        // volume's single-writer lock. The runtime owns provenance, generation,
+        // attachment/lease gates and the verified stord restore. The legacy
+        // direct-stord (+ copy replay fence) path below remains unchanged for
+        // non-core-managed nodes and all non-qualified cases.
+        if let Some(ref authority) = self.core_authority {
+            if meta.target_node_id != inner.node_id {
+                return Err(Status::invalid_argument(
+                    "meta.target_node_id must match request node_id",
+                ));
+            }
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &inner.node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::Restore {
+                    volume_id: inner.volume_id.clone(),
+                    snapshot_name: inner.snapshot_name.clone(),
+                    expected_generation: inner.expected_generation,
+                    backend_class: inner.backend_class.clone(),
+                    volume_spec_json: inner.volume_spec_json.clone(),
+                    owner_id: inner.owner_id.clone(),
+                    volume_kind: inner.volume_kind.clone(),
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         // #959 PR 2 restore asymmetry: a pre-#959 control plane maps every
         // non-`ok` RestoreVolume ack to terminal `Failed`/`DISPATCH_FAILED`
         // and clears the in-flight marker, so an `in_progress` ack here would
@@ -8353,6 +8395,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Volume(volume_id),
                 )
             }
+            proto::CoreOperationKind::RestoreVolume => {
+                let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::RestoreVolume,
+                    cellhv_core_types::OperationSubject::Volume(volume_id),
+                )
+            }
             proto::CoreOperationKind::SnapshotVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -8372,7 +8422,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             proto::CoreOperationKind::Unspecified => {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
-                 DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, SNAPSHOT_VM, or UPDATE_VM)",
+                 DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, RESTORE_VOLUME, \
+                 SNAPSHOT_VM, or UPDATE_VM)",
                 ))
             }
         };
@@ -13308,6 +13359,11 @@ mod tests {
             node_id: "node-1".to_string(),
             volume_id: "vol-restore-replay".to_string(),
             snapshot_name: "snap-restore-replay".to_string(),
+            expected_generation: 0,
+            backend_class: String::new(),
+            volume_spec_json: Vec::new(),
+            owner_id: String::new(),
+            volume_kind: String::new(),
         };
         // The first dispatch must also carry the marker: only a marker-carrying
         // dispatch engages the restore fence (old CPs keep pre-#959 behaviour).
@@ -13371,6 +13427,11 @@ mod tests {
             node_id: "node-1".to_string(),
             volume_id: "vol-restore-old-cp".to_string(),
             snapshot_name: "snap-restore-old-cp".to_string(),
+            expected_generation: 0,
+            backend_class: String::new(),
+            volume_spec_json: Vec::new(),
+            owner_id: String::new(),
+            volume_kind: String::new(),
         };
 
         let first = proto::lifecycle_service_server::LifecycleService::restore_volume(
@@ -13427,6 +13488,11 @@ mod tests {
             node_id: "node-1".to_string(),
             volume_id: "vol-restore-old-cp-live".to_string(),
             snapshot_name: "snap-restore-old-cp-live".to_string(),
+            expected_generation: 0,
+            backend_class: String::new(),
+            volume_spec_json: Vec::new(),
+            owner_id: String::new(),
+            volume_kind: String::new(),
         };
 
         let first = {
@@ -13745,6 +13811,11 @@ mod tests {
                 node_id: "node-1".to_string(),
                 volume_id: "vol-restore-refused".to_string(),
                 snapshot_name: "snap-restore-refused".to_string(),
+                expected_generation: 0,
+                backend_class: String::new(),
+                volume_spec_json: Vec::new(),
+                owner_id: String::new(),
+                volume_kind: String::new(),
             }),
         )
         .await
@@ -14656,6 +14727,290 @@ mod tests {
                 .iter()
                 .all(|entry| entry.operation.kind
                     != cellhv_core_types::OperationKind::ResizeVolume),
+            "refused requests must journal nothing"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors the proto restore request fields
+    fn core_restore_volume_request(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+        backend_class: &str,
+        spec_json: &[u8],
+        owner_id: &str,
+        volume_kind: &str,
+    ) -> proto::RestoreVolumeRequest {
+        proto::RestoreVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "cp".to_string(),
+                target_node_id: "node-1".to_string(),
+                desired_state_version: "1".to_string(),
+                request_unix_ms: 1,
+            }),
+            node_id: "node-1".to_string(),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            expected_generation,
+            backend_class: backend_class.to_string(),
+            volume_spec_json: spec_json.to_vec(),
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn core_managed_restore_volume_journals_local_detached_restore_and_replays() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || {
+            core_restore_volume_request(
+                "op-core-restore-local",
+                "vol-core-restore-local",
+                "snap-1",
+                1,
+                "local",
+                br#"{"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("qualified core-managed restore must be accepted");
+        let ack = resp.into_inner().result.expect("ack result");
+        assert_eq!(
+            ack.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted restore is in progress, never ok"
+        );
+
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::RestoreVolume)
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one restore row journaled");
+        let entry = entries[0];
+        assert_eq!(
+            entry.operation.subject,
+            cellhv_core_types::OperationSubject::Volume(
+                cellhv_core_types::VolumeId::new("vol-core-restore-local").unwrap()
+            )
+        );
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+        let cellhv_core_operations::MutationCommand::RestoreVolume {
+            volume_id,
+            snapshot_name,
+            source_generation,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } = command
+        else {
+            panic!("expected RestoreVolume command");
+        };
+        assert_eq!(volume_id.as_str(), "vol-core-restore-local");
+        assert_eq!(snapshot_name, "snap-1");
+        assert_eq!(source_generation, cellhv_core_types::ResourceVersion::ONE);
+        assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
+        assert_eq!(backend_class, "local");
+        assert_eq!(
+            volume_spec_json,
+            br#"{"image_type":"raw","migratable":true}"#.to_vec()
+        );
+        assert_eq!(owner_id, "u-operator");
+        assert_eq!(volume_kind, "data");
+
+        // GetOperationStatus maps RestoreVolume to its volume subject and kind.
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-core-restore-local",
+                    proto::CoreOperationKind::RestoreVolume,
+                    "vol-core-restore-local",
+                    1,
+                ),
+            )
+            .await
+            .expect("restore status readable"),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+        assert_eq!(
+            observation.kind,
+            proto::CoreOperationKind::RestoreVolume as i32
+        );
+        assert_eq!(observation.subject_id, "vol-core-restore-local");
+
+        // Replay returns the accepted/in-progress ack, then terminal ok once
+        // the executor finishes, without journaling a duplicate row.
+        let replay = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("in-progress replay ack");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let operation_id = entry.operation.id.clone();
+        let token = cellhv_core_operations::AttemptToken::new("core-restore-attempt").unwrap();
+        authority
+            .execution_handle()
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim restore");
+        authority
+            .execution_handle()
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .expect("finish restore");
+        let replay = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal replay ack");
+        let ack = replay.into_inner().result.unwrap();
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+
+        // Reusing the external operation id with different parameters is
+        // refused and never creates a second journal row.
+        let conflict = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            Request::new(core_restore_volume_request(
+                "op-core-restore-local",
+                "vol-core-restore-local",
+                "snap-2",
+                1,
+                "local",
+                br#"{"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )),
+        )
+        .await
+        .expect_err("different parameters must not replay as success");
+        assert!(
+            matches!(
+                conflict.code(),
+                tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+            ),
+            "unexpected conflict code: {}",
+            conflict.code()
+        );
+        let after = authority.operations().await.unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(
+                    |entry| entry.operation.kind == cellhv_core_types::OperationKind::RestoreVolume
+                )
+                .count(),
+            1
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_restore_volume_refuses_unqualified_requests_before_journal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let base = || {
+            core_restore_volume_request(
+                "op-core-restore-bad",
+                "vol-bad",
+                "snap-1",
+                1,
+                "local",
+                br#"{"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )
+        };
+        let mut cases: Vec<(&'static str, proto::RestoreVolumeRequest)> = Vec::new();
+        let mut push = |label: &'static str, mutate: fn(&mut proto::RestoreVolumeRequest)| {
+            let mut request = base();
+            mutate(&mut request);
+            cases.push((label, request));
+        };
+        push("unsafe volume id", |r| r.volume_id = "../vol".to_string());
+        push("empty snapshot name", |r| r.snapshot_name = String::new());
+        push("unsafe snapshot name", |r| {
+            r.snapshot_name = "../snap".to_string()
+        });
+        push("whitespace snapshot name", |r| {
+            r.snapshot_name = " snap-1".to_string()
+        });
+        push("prefixed snapshot name", |r| {
+            r.snapshot_name = "snapshot_name=snap-1".to_string()
+        });
+        push("zero expected generation", |r| r.expected_generation = 0);
+        push("unsafe owner", |r| r.owner_id = "../owner".to_string());
+        push("empty owner", |r| r.owner_id = String::new());
+        push("non-data kind", |r| r.volume_kind = "root".to_string());
+        push("non-local class", |r| r.backend_class = "lvm".to_string());
+        push("nfs class", |r| r.backend_class = "nfs".to_string());
+        push("unknown class", |r| r.backend_class = "bogus".to_string());
+        push("declared qcow2", |r| {
+            r.volume_spec_json = br#"{"image_type":"qcow2"}"#.to_vec()
+        });
+        push("nfs block", |r| {
+            r.volume_spec_json =
+                br#"{"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#
+                    .to_vec()
+        });
+        push("unknown spec key", |r| {
+            r.volume_spec_json = br#"{"image_type":"raw","export_ref":"x"}"#.to_vec()
+        });
+        push("target node mismatch", |r| {
+            r.meta.as_mut().unwrap().target_node_id = "node-2".to_string()
+        });
+        push("request node mismatch", |r| {
+            r.node_id = "node-2".to_string()
+        });
+
+        for (label, request) in cases {
+            let error = proto::lifecycle_service_server::LifecycleService::restore_volume(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            let expected = if label == "request node mismatch" {
+                tonic::Code::PermissionDenied
+            } else {
+                tonic::Code::InvalidArgument
+            };
+            assert_eq!(
+                error.code(),
+                expected,
+                "{label} must be refused with {expected:?}: {error}"
+            );
+        }
+        assert!(
+            authority.operations().await.unwrap().iter().all(
+                |entry| entry.operation.kind != cellhv_core_types::OperationKind::RestoreVolume
+            ),
             "refused requests must journal nothing"
         );
         authority.shutdown().await.unwrap();
@@ -20639,6 +20994,27 @@ mod tests {
                     )
                     .unwrap(),
                     cellhv_core_operations::MutationCommand::DeleteVolumeSnapshot {
+                        volume_id,
+                        snapshot_name: "snap-status".to_owned(),
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
+                        expected_generation: cellhv_core_types::ResourceVersion::ONE,
+                        backend_class: "local".to_owned(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: "u-status".to_owned(),
+                        volume_kind: "data".to_owned(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::RestoreVolume => {
+                let volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::RestoreVolume {
                         volume_id,
                         snapshot_name: "snap-status".to_owned(),
                         source_generation: cellhv_core_types::ResourceVersion::ONE,

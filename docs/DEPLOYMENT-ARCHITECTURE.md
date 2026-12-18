@@ -827,12 +827,16 @@ found it.
   operation per attempt (10 s / 20 s / 40 s backoff, at most 3 attempts),
   then marks the VM terminally Failed with `CREATE_REDRIVE_EXHAUSTED`. A
   re-drive is always a new operation, never a resurrection of a terminal one.
-- **#378 → #495** — the volume snapshot family (snapshot/clone/restore/
-  delete-snapshot) is rejected at accept time on core-managed nodes: HTTP 400
-  before any journaling (no operations row, no desired-state intent, no clone
-  target row), keyed on the node authority mode carried in inventory and
-  failing open on an unknown mode; the agent-side `Unimplemented` dispatch
-  refusal remains the enforcement backstop.
+- **#378 → #495 (superseded in part)** — the historical blanket accept-time
+  rejection for the volume snapshot family on core-managed nodes has been
+  superseded: snapshot-create/clone use the Core-journaled stopped-volume E04
+  path, and post-rc.23 local-only Core slices cover standalone create, resize,
+  delete-snapshot, and restore (post-cut on `main`, not in rc.22/rc.23).
+  Non-local, attached, and export-linked cases remain refused and legacy-only;
+  current boundaries are authoritative in
+  [`docs/specs/ops/mode-feature-matrix.md`](specs/ops/mode-feature-matrix.md)
+  and
+  [`docs/specs/ops/legacy-authority-retirement.md`](specs/ops/legacy-authority-retirement.md).
 - **#355 → #565/#566/#567; #360 → #452** — network policy now dispatches
   end-to-end (journaled update → fan-out to nodes with live attached VMs),
   the dead UI firewall editor was removed (#451), and legacy empty-ruleset

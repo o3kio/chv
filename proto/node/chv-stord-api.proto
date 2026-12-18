@@ -192,6 +192,31 @@ message RestoreSnapshotRequest {
   Meta meta = 1;
   string volume_id = 2;
   string snapshot_name = 3;
+  // Core-only fences. Legacy callers leave these false/zero, preserving the
+  // historical direct-stord restore behavior.
+  //
+  // require_detached: refuse if any stord session exists for the volume,
+  // under the same session-mutation gate that makes the check atomic with
+  // the backend restore.
+  bool require_detached = 4;
+  // require_exists: a new Core operation must not acknowledge restore of a
+  // snapshot that does not exist. The operation-scoped durable claim
+  // distinguishes a same-operation replay after a completed/ambiguous send.
+  bool require_exists = 5;
+  // expected_generation: caller-observed volume generation E that fenced the
+  // Core operation. The durable restore claim records and re-verifies it so
+  // an operation id cannot be replayed under another observation generation.
+  // Legacy callers leave it zero.
+  //
+  // The durable claim is also bound to the snapshot artifact's per-creation
+  // identity token (a `user.*` extended attribute on the local runtime
+  // filesystem); an absent or changed identity fails closed without
+  // overwriting the volume. Committed replay claims are retained for 7 days;
+  // an expired committed claim is treated as absent on probe and lazily
+  // pruned/reclaimed on begin, so a replay presented after expiry is a new
+  // operation requiring fresh observation. Pending claims are never pruned or
+  // expired.
+  uint64 expected_generation = 6;
 }
 
 message DeleteSnapshotRequest {

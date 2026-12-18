@@ -295,7 +295,8 @@ impl ProjectingCoreRuntime {
             | MutationCommand::DeleteVolume { .. }
             | MutationCommand::DeleteVolumeSnapshot { .. }
             | MutationCommand::CreateVolume { .. }
-            | MutationCommand::ResizeVolume { .. } => false,
+            | MutationCommand::ResizeVolume { .. }
+            | MutationCommand::RestoreVolume { .. } => false,
         }
     }
 }

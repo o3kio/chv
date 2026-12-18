@@ -11499,6 +11499,11 @@ fn restore_request(node: &str, volume: &str) -> proto::RestoreVolumeRequest {
         node_id: node.into(),
         volume_id: volume.into(),
         snapshot_name: "snap-1".into(),
+        expected_generation: 0,
+        backend_class: String::new(),
+        volume_spec_json: Vec::new(),
+        owner_id: String::new(),
+        volume_kind: String::new(),
     }
 }
 
@@ -11602,6 +11607,36 @@ async fn seed_core_snapshot_delete_volume(pool: &StorePool, volume_id: &str, nod
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// Row 3: the Core restore qualification shares the same complete durable
+/// standalone-volume provenance as Core snapshot delete (detached local raw
+/// `data`, safe owner, no export provenance, generation 1).
+async fn seed_core_restore_volume(pool: &StorePool, volume_id: &str, node_id: &str) {
+    seed_core_snapshot_delete_volume(pool, volume_id, node_id).await;
+}
+
+fn core_restore_request(
+    node: &str,
+    volume: &str,
+    expected_generation: u64,
+) -> proto::RestoreVolumeRequest {
+    let mut request = restore_request(node, volume);
+    request.expected_generation = expected_generation;
+    request
+}
+
+async fn seed_live_volume_lease(pool: &StorePool, volume_id: &str, node_id: &str) {
+    VolumeLeaseRepository::new(pool.clone())
+        .acquire(
+            &ResourceId::new(volume_id).unwrap(),
+            &NodeId::new(node_id).unwrap(),
+            "op-lease-holder",
+            LeasePurpose::Write,
+            chv_common::now_unix_ms(),
+        )
+        .await
+        .expect("seed live volume lease");
 }
 
 /// Simulate the durable outcome of a successful Core dispatch. The operation
@@ -13237,24 +13272,29 @@ async fn snapshot_volume_accepts_core_managed_node() {
 }
 
 #[tokio::test]
-async fn restore_volume_rejects_core_managed_node() {
-    let (service, pool) = snapshot_family_test_service().await;
+async fn restore_volume_core_managed_requires_positive_expected_generation() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
     seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
-    seed_volume_on_node(&pool, "vol-cm-1", "node-cm").await;
+    seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
 
     let result = service
         .restore_volume(restore_request("node-cm", "vol-cm-1"), None)
         .await;
     match result {
         Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
-            assert_eq!(
-                msg, "volume restore is not supported on core-managed nodes",
-                "got: {msg}"
+            assert!(
+                msg.contains("expected_generation"),
+                "the refusal must name the missing generation fence: {msg}"
             );
         }
         other => panic!("expected invalid-argument, got {other:?}"),
     }
     assert_nothing_journaled(&pool, "vol-cm-1").await;
+    assert!(
+        probe.calls().is_empty(),
+        "Core restore qualification must refuse before the snapshot probe"
+    );
 }
 
 #[tokio::test]
@@ -14127,6 +14167,990 @@ async fn delete_volume_snapshot_core_pre_journal_refusals() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Row 3: Core-managed standalone volume restore lifecycle tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn restore_volume_accepts_core_managed_detached_data_volume() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+    let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+    request.meta.as_mut().unwrap().operation_id = "op-core-restore-1".into();
+    request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    // Matching transport provenance is accepted; it must never override the
+    // durable row.
+    request.backend_class = "local".into();
+    request.owner_id = "owner-1".into();
+    request.volume_kind = "data".into();
+    request.volume_spec_json = br#"{"image_type":"raw","migratable":false}"#.to_vec();
+    let ack = service
+        .restore_volume(request, None)
+        .await
+        .expect("Core-managed detached local raw restore must be accepted");
+    let operation_id = ack.result.expect("ack result").operation_id;
+
+    let (journal_node, operation_type, stored_e, stored_g, correlation, idempotency_key): (
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT dispatch_node_id, operation_type, expected_generation, desired_generation, \
+                correlation_id, idempotency_key FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "RestoreVolume");
+    assert_eq!(journal_node.as_deref(), Some("node-cm"));
+    assert_eq!(stored_e, Some(1));
+    assert!(
+        stored_g.is_some_and(|generation| generation > 1),
+        "auto-reserved dispatch generation must be distinct from E: {stored_g:?}"
+    );
+    assert_eq!(correlation.as_deref(), Some("snap-1"));
+    assert_eq!(idempotency_key, "request:op-core-restore-1");
+
+    let marker: SnapshotMarkerRow = sqlx::query_as(
+        "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (
+            stored_g,
+            Some("restore".to_string()),
+            Some("snap-1".to_string()),
+            Some(operation_id),
+            Some("test-user".to_string()),
+        )
+    );
+    assert_eq!(
+        probe.calls(),
+        vec![(
+            "node-cm".to_string(),
+            "vol-cm-1".to_string(),
+            "snap-1".to_string(),
+            "op-core-restore-1".to_string(),
+        )],
+        "the existence probe must use durable volume-node placement"
+    );
+}
+
+#[tokio::test]
+async fn restore_volume_core_replays_success_without_probe_or_mutation() {
+    for caller_operation_id in [Some("op-core-restore-replay-success"), None] {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            caller_operation_id.unwrap_or_default().into();
+        let first = service
+            .restore_volume(request.clone(), None)
+            .await
+            .expect("the first Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+        let stored_generation: i64 =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(stored_generation > 1);
+        mark_core_snapshot_delete_succeeded(&pool, &operation_id, "vol-cm-1").await;
+        probe.set_reply(Ok(false));
+
+        let marker_before: SnapshotMarkerRow = sqlx::query_as(
+            "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                    requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let operations_before = operation_count(&pool).await;
+        let events_before = operation_event_count(&pool, &operation_id).await;
+        let probe_calls_before = probe.calls().len();
+
+        let replay = service
+            .restore_volume(request, None)
+            .await
+            .expect("a response-loss retry must replay the recorded success");
+        assert_eq!(
+            replay.result.expect("ack result").operation_id,
+            operation_id
+        );
+        assert_eq!(operation_count(&pool).await, operations_before);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "a successful replay must not append a fresh dispatch event"
+        );
+        assert_eq!(
+            probe.calls().len(),
+            probe_calls_before,
+            "a successful replay must not re-probe the snapshot"
+        );
+        let marker_after: SnapshotMarkerRow = sqlx::query_as(
+            "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                    requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker_after, marker_before);
+        assert_eq!(marker_after.1, None);
+        assert_eq!(marker_after.3, None);
+    }
+}
+
+/// An authority downgrade must not make an already-journaled Core restore
+/// fall through the legacy accept path and rewrite the journal/marker.
+#[tokio::test]
+async fn restore_volume_core_replay_after_legacy_downgrade_is_refused_without_mutation() {
+    for caller_operation_id in [Some("op-core-restore-downgrade"), None] {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            caller_operation_id.unwrap_or_default().into();
+        let first = service
+            .restore_volume(request.clone(), None)
+            .await
+            .expect("the Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+
+        sqlx::query(
+            "UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-cm'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let operation_before: (String, Option<i64>, Option<i64>, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT status, desired_generation, expected_generation, correlation_id, \
+                        idempotency_key FROM operations WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let marker_before: SnapshotMarkerRow = sqlx::query_as(
+            "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                    requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let events_before = operation_event_count(&pool, &operation_id).await;
+        let probe_calls_before = probe.calls().len();
+
+        let result = service.restore_volume(request, None).await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                if message.contains("Core-managed") && message.contains("legacy")),
+            "downgraded Core restore replay must fail closed, got {result:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "the refused replay must not append an operation event"
+        );
+        assert_eq!(
+            probe.calls().len(),
+            probe_calls_before,
+            "the authority downgrade must be decided before any mutable probe"
+        );
+        let operation_after: (String, Option<i64>, Option<i64>, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT status, desired_generation, expected_generation, correlation_id, \
+                        idempotency_key FROM operations WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operation_after, operation_before);
+        let marker_after: SnapshotMarkerRow = sqlx::query_as(
+            "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                    requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker_after, marker_before,
+            "the refused replay must leave the Core marker untouched"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_volume_core_retry_failed_reuses_journal_identity() {
+    for caller_operation_id in [Some("op-core-restore-retry-failed"), None] {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            caller_operation_id.unwrap_or_default().into();
+        let first = service
+            .restore_volume(request.clone(), None)
+            .await
+            .expect("the first Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+        sqlx::query(
+            "UPDATE operations SET status = 'Failed', error_code = 'AGENT_UNAVAILABLE' \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        probe.set_reply(Err(()));
+
+        let retry = service
+            .restore_volume(request, None)
+            .await
+            .expect("a retryable failure must reuse the journaled operation");
+        assert_eq!(retry.result.expect("ack result").operation_id, operation_id);
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            probe.calls().len(),
+            1,
+            "retry must reuse the accept journal, not re-run the mutable probe"
+        );
+        let (status, desired_generation, expected_generation): (String, i64, i64) = sqlx::query_as(
+            "SELECT status, desired_generation, expected_generation \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Accepted");
+        assert!(desired_generation > expected_generation);
+        assert_eq!(expected_generation, 1);
+        let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker,
+            (
+                Some("restore".into()),
+                Some("snap-1".into()),
+                Some(operation_id)
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_volume_core_replay_refuses_terminal_non_success() {
+    for (status, error_code) in [
+        ("Failed", Some("NODE_REMOVED")),
+        ("Rejected", None),
+        ("Cancelled", None),
+        ("Stale", None),
+        ("Conflict", None),
+    ] {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            format!("op-restore-terminal-{}", status.to_ascii_lowercase());
+        let first = service
+            .restore_volume(request.clone(), None)
+            .await
+            .expect("the first Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+        sqlx::query("UPDATE operations SET status = ?, error_code = ? WHERE operation_id = ?")
+            .bind(status)
+            .bind(error_code)
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE volume_desired_state SET snapshot_op = NULL, snapshot_name = NULL, \
+             snapshot_operation_id = NULL WHERE volume_id = 'vol-cm-1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        probe.set_reply(Err(()));
+        let events_before = operation_event_count(&pool, &operation_id).await;
+
+        let result = service.restore_volume(request, None).await;
+        assert!(
+            result.is_err(),
+            "{status}/{error_code:?} must not acknowledge a terminal non-success: {result:?}"
+        );
+        if status == "Failed" && error_code == Some("NODE_REMOVED") {
+            assert!(
+                matches!(
+                    &result,
+                    Err(ControlPlaneServiceError::ClusterApi { code, message, .. })
+                        if code == "NODE_NOT_FOUND" && message.contains("removed")
+                ),
+                "NODE_REMOVED keeps its dedicated admission refusal: {result:?}"
+            );
+        }
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "{status}/{error_code:?} must not append a dispatch event"
+        );
+        assert_eq!(
+            probe.calls().len(),
+            1,
+            "{status}/{error_code:?} must be decided from the journal before probing"
+        );
+        let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker, (None, None, None));
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, status);
+    }
+}
+
+#[tokio::test]
+async fn restore_volume_core_replay_conflicts_on_mismatched_identity() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+    let mut first_request = core_restore_request("node-cm", "vol-cm-1", 1);
+    first_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    first_request.meta.as_mut().unwrap().operation_id = "op-core-restore-replay-identity".into();
+    service
+        .restore_volume(first_request.clone(), None)
+        .await
+        .expect("the first Core restore is accepted");
+    let probe_calls_before = probe.calls().len();
+
+    let mut wrong_name = first_request.clone();
+    wrong_name.snapshot_name = "snap-other".into();
+    let result = service.restore_volume(wrong_name, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(_))),
+        "same caller operation id with another snapshot must conflict: {result:?}"
+    );
+
+    let mut wrong_generation = first_request;
+    wrong_generation.expected_generation = 2;
+    let result = service.restore_volume(wrong_generation, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(_))),
+        "same caller operation id with another observed generation must conflict: {result:?}"
+    );
+    assert_eq!(
+        probe.calls().len(),
+        probe_calls_before,
+        "identity conflicts must be decided from the journal before probing"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let stored_name: String = sqlx::query_scalar(
+        "SELECT snapshot_name FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_name, "snap-1");
+}
+
+#[tokio::test]
+async fn restore_volume_core_replay_rejects_mismatched_dispatch_generation() {
+    for replayed_generation in [4_u64, 6] {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+        let mut first_request = core_restore_request("node-cm", "vol-cm-1", 1);
+        first_request.meta.as_mut().unwrap().operation_id =
+            format!("op-core-restore-dispatch-generation-{replayed_generation}");
+        first_request.meta.as_mut().unwrap().desired_state_version = "5".into();
+        let first = service
+            .restore_volume(first_request.clone(), None)
+            .await
+            .expect("the explicitly-generated Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+
+        let operation_before: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT status, desired_generation, expected_generation, idempotency_key \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operation_before.1, Some(5));
+        assert_eq!(operation_before.2, Some(1));
+        let marker_before: SnapshotMarkerRow = sqlx::query_as(
+            "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                    requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let events_before = operation_event_count(&pool, &operation_id).await;
+        let probe_calls_before = probe.calls().len();
+
+        let mut replay = first_request;
+        replay.meta.as_mut().unwrap().desired_state_version = replayed_generation.to_string();
+        let result = service.restore_volume(replay, None).await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                if message.contains("desired_generation")),
+            "a replay with G={replayed_generation} must conflict instead of mutating the \
+             accepted operation: {result:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "a mismatched-G replay must not append an operation event"
+        );
+        assert_eq!(
+            probe.calls().len(),
+            probe_calls_before,
+            "a mismatched-G replay must be decided from the journal before probing"
+        );
+        let operation_after: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT status, desired_generation, expected_generation, idempotency_key \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operation_after, operation_before);
+        let marker_after: SnapshotMarkerRow = sqlx::query_as(
+            "SELECT desired_generation, snapshot_op, snapshot_name, snapshot_operation_id, \
+                    requested_by FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker_after, marker_before,
+            "a mismatched-G replay must leave the accepted marker untouched"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_volume_core_replay_accepts_matching_explicit_generation() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+    let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+    request.meta.as_mut().unwrap().operation_id = "op-core-restore-matching-g".into();
+    request.meta.as_mut().unwrap().desired_state_version = "5".into();
+    let first = service
+        .restore_volume(request.clone(), None)
+        .await
+        .expect("the first explicit-generation Core restore is accepted");
+    let operation_id = first.result.expect("ack result").operation_id;
+
+    let replay = service
+        .restore_volume(request, None)
+        .await
+        .expect("the same explicit dispatch generation must replay");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        probe.calls().len(),
+        1,
+        "a recognized replay must not repeat the accept-time probe"
+    );
+    let operation: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, expected_generation FROM operations \
+         WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation, (Some(5), Some(1)));
+    let marker: (Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, snapshot_op, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (Some(5), Some("restore".to_string()), Some(operation_id))
+    );
+}
+
+#[tokio::test]
+async fn restore_volume_core_auto_replay_refuses_ambiguous_natural_key() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+    for (operation_id, key, generation) in [
+        (
+            "op-restore-ambiguous-a",
+            "request:restore-ambiguous-a",
+            2_i64,
+        ),
+        (
+            "op-restore-ambiguous-b",
+            "request:restore-ambiguous-b",
+            3_i64,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations (operation_id, idempotency_key, resource_kind, \
+             resource_id, operation_type, status, desired_generation, \
+             expected_generation, correlation_id, dispatch_node_id) \
+             VALUES (?, ?, 'volume', 'vol-cm-1', 'RestoreVolume', 'Failed', \
+                     ?, 1, 'snap-1', 'node-cm')",
+        )
+        .bind(operation_id)
+        .bind(key)
+        .bind(generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+    request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    request.meta.as_mut().unwrap().operation_id = String::new();
+    let result = service.restore_volume(request, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(_))),
+        "ambiguous natural replay identity must fail closed: {result:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+    assert!(
+        probe.calls().is_empty(),
+        "ambiguous replay must fail before the mutable snapshot probe"
+    );
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, None);
+}
+
+#[tokio::test]
+async fn restore_volume_core_new_missing_snapshot_still_fails_closed() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+
+    let mut first_request = core_restore_request("node-cm", "vol-cm-1", 1);
+    first_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    first_request.meta.as_mut().unwrap().operation_id = String::new();
+    let first = service
+        .restore_volume(first_request, None)
+        .await
+        .expect("the first Core restore is accepted");
+    let operation_id = first.result.expect("ack result").operation_id;
+    let current_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    mark_core_snapshot_delete_succeeded(&pool, &operation_id, "vol-cm-1").await;
+    probe.set_reply(Ok(false));
+
+    let mut genuinely_new = core_restore_request("node-cm", "vol-cm-1", current_generation as u64);
+    genuinely_new.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    genuinely_new.meta.as_mut().unwrap().operation_id = String::new();
+    let result = service.restore_volume(genuinely_new, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::NotFound(_))),
+        "a new restore of an absent snapshot must stay NotFound: {result:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        probe.calls().len(),
+        2,
+        "only the genuinely new request reaches the existence probe"
+    );
+}
+
+#[tokio::test]
+async fn restore_volume_core_pre_journal_refusals() {
+    // Each case starts from a complete durable Core-managed volume and breaks
+    // exactly one precondition. All must refuse before an operation, event,
+    // audit, or desired-state marker exists.
+    for case in [
+        "zero_expected_generation",
+        "unpersistable_expected_generation",
+        "stale_expected_generation",
+        "attached_to_stopped_vm",
+        "not_data_volume",
+        "unsupported_backend",
+        "nfs_export_provenance",
+        "qcow2_image_type",
+        "unknown_image_type",
+        "missing_owner",
+        "unsafe_owner",
+        "missing_desired_state",
+        "marker_conflict",
+        "lease_live",
+        "non_canonical_snapshot",
+        "long_snapshot_name",
+        "missing_snapshot",
+        "probe_unavailable",
+        "missing_authority",
+        "core_native_authority",
+        "unknown_authority",
+    ] {
+        let probe = match case {
+            "missing_snapshot" => FixedSnapshotExistenceProbe::new(Ok(false)),
+            "probe_unavailable" => FixedSnapshotExistenceProbe::new(Err(())),
+            _ => FixedSnapshotExistenceProbe::new(Ok(true)),
+        };
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().operation_id = format!("op-restore-{case}");
+
+        match case {
+            "zero_expected_generation" => request.expected_generation = 0,
+            "unpersistable_expected_generation" => {
+                request.expected_generation = i64::MAX as u64 + 1;
+            }
+            "stale_expected_generation" => request.expected_generation = 2,
+            "attached_to_stopped_vm" => {
+                seed_vm_authoritative_node(&pool, "vm-stopped", Some("node-cm"), None).await;
+                sqlx::query(
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-stopped' \
+                     WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "not_data_volume" => {
+                sqlx::query(
+                    "UPDATE volumes SET volume_kind = 'vm-snapshot' WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "unsupported_backend" => {
+                sqlx::query(
+                    "UPDATE volumes SET storage_class = 'ceph' WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "nfs_export_provenance" => {
+                sqlx::query(
+                    "UPDATE volumes SET storage_class = 'nfs', export_ref = 'export-1' \
+                     WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "qcow2_image_type" => {
+                sqlx::query("UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-cm-1'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "unknown_image_type" => {
+                sqlx::query(
+                    "UPDATE volumes SET image_type = 'future-image' WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "missing_owner" => {
+                sqlx::query("UPDATE volumes SET owner_id = NULL WHERE volume_id = 'vol-cm-1'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "unsafe_owner" => {
+                sqlx::query(
+                    "UPDATE volumes SET owner_id = 'unsafe owner!' WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "missing_desired_state" => {
+                sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = 'vol-cm-1'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "marker_conflict" => {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET snapshot_op = 'create', \
+                     snapshot_name = 'other', snapshot_operation_id = 'op-other' \
+                     WHERE volume_id = 'vol-cm-1'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "lease_live" => {
+                seed_live_volume_lease(&pool, "vol-cm-1", "node-cm").await;
+            }
+            "non_canonical_snapshot" => {
+                request.snapshot_name = "snap/evil".into();
+            }
+            "long_snapshot_name" => {
+                request.snapshot_name = "a".repeat(256);
+            }
+            "missing_authority" => {
+                sqlx::query(
+                    "UPDATE node_inventory SET authority_mode = NULL WHERE node_id = 'node-cm'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "core_native_authority" => {
+                sqlx::query(
+                    "UPDATE node_inventory SET authority_mode = 'core-native' \
+                     WHERE node_id = 'node-cm'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "unknown_authority" => {
+                sqlx::query(
+                    "UPDATE node_inventory SET authority_mode = 'future-mode' \
+                     WHERE node_id = 'node-cm'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            _ => {}
+        }
+
+        let result = service.restore_volume(request, None).await;
+        let expected_case = match case {
+            "stale_expected_generation" | "marker_conflict" => "Conflict",
+            "zero_expected_generation"
+            | "unpersistable_expected_generation"
+            | "attached_to_stopped_vm"
+            | "not_data_volume"
+            | "unsupported_backend"
+            | "nfs_export_provenance"
+            | "qcow2_image_type"
+            | "unknown_image_type"
+            | "non_canonical_snapshot"
+            | "long_snapshot_name" => "InvalidArgument",
+            "missing_snapshot" => "NotFound",
+            "probe_unavailable" => "NodeUnavailable",
+            _ => "FailedPrecondition",
+        };
+        let actual_case = match &result {
+            Err(ControlPlaneServiceError::InvalidArgument(_)) => "InvalidArgument",
+            Err(ControlPlaneServiceError::Conflict(_)) => "Conflict",
+            Err(ControlPlaneServiceError::FailedPrecondition(_)) => "FailedPrecondition",
+            Err(ControlPlaneServiceError::NotFound(_)) => "NotFound",
+            Err(ControlPlaneServiceError::NodeUnavailable(_)) => "NodeUnavailable",
+            other => panic!("{case}: unexpected result {other:?}"),
+        };
+        assert_eq!(actual_case, expected_case, "{case}: {result:?}");
+        if case == "marker_conflict" {
+            let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(ops, 0, "a rejected request must not journal an operation");
+            let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+                 FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                marker,
+                (
+                    Some("create".to_string()),
+                    Some("other".to_string()),
+                    Some("op-other".to_string())
+                ),
+                "the refused restore must not steal or rewrite the existing marker"
+            );
+        } else {
+            assert_nothing_journaled(&pool, "vol-cm-1").await;
+        }
+        let expected_probe_calls =
+            usize::from(matches!(case, "missing_snapshot" | "probe_unavailable"));
+        assert_eq!(
+            probe.calls().len(),
+            expected_probe_calls,
+            "{case}: only existence observation cases may reach the probe"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_volume_core_rejects_contradictory_request_provenance() {
+    type RequestMutation = fn(&mut proto::RestoreVolumeRequest);
+    let cases: [(&str, RequestMutation); 13] = [
+        ("backend_mismatch", |r| r.backend_class = "ceph".into()),
+        ("owner_mismatch", |r| r.owner_id = "other-owner".into()),
+        ("kind_mismatch", |r| r.volume_kind = "boot".into()),
+        ("spec_invalid_json", |r| {
+            r.volume_spec_json = b"not-json".to_vec();
+        }),
+        ("spec_not_object", |r| {
+            r.volume_spec_json = b"[]".to_vec();
+        }),
+        ("spec_nfs_key", |r| {
+            r.volume_spec_json = br#"{"nfs":{}}"#.to_vec();
+        }),
+        ("spec_nfs_substring", |r| {
+            r.volume_spec_json = br#"{"nfs_mount":"x"}"#.to_vec();
+        }),
+        ("spec_export_ref", |r| {
+            r.volume_spec_json = br#"{"export_ref":"export-1"}"#.to_vec();
+        }),
+        ("spec_unknown_field", |r| {
+            r.volume_spec_json = br#"{"backend_class":"local"}"#.to_vec();
+        }),
+        ("spec_image_type_type", |r| {
+            r.volume_spec_json = br#"{"image_type":123}"#.to_vec();
+        }),
+        ("spec_image_type_mismatch", |r| {
+            r.volume_spec_json = br#"{"image_type":"qcow2"}"#.to_vec();
+        }),
+        ("spec_image_type_invalid", |r| {
+            r.volume_spec_json = br#"{"image_type":"future-image"}"#.to_vec();
+        }),
+        ("spec_migratable_value", |r| {
+            r.volume_spec_json = br#"{"migratable":true}"#.to_vec();
+        }),
+    ];
+    for (case, mutate) in cases {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().operation_id = format!("op-provenance-{case}");
+        mutate(&mut request);
+
+        let result = service.restore_volume(request, None).await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::InvalidArgument(_))),
+            "{case}: contradictory provenance must be refused pre-journal: {result:?}"
+        );
+        assert_nothing_journaled(&pool, "vol-cm-1").await;
+        assert!(
+            probe.calls().is_empty(),
+            "{case}: provenance validation must precede the snapshot probe"
+        );
+    }
+
+    // Wrong JSON types for the two allowed fields are also refused.
+    for (case, spec) in [
+        (
+            "spec_migratable_type",
+            br#"{"migratable":"yes"}"#.as_slice(),
+        ),
+        (
+            "spec_image_type_null_ok_only",
+            br#"{"image_type":null}"#.as_slice(),
+        ),
+    ] {
+        let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+        let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_core_restore_volume(&pool, "vol-cm-1", "node-cm").await;
+        let mut request = core_restore_request("node-cm", "vol-cm-1", 1);
+        request.meta.as_mut().unwrap().operation_id = format!("op-provenance-{case}");
+        request.volume_spec_json = spec.to_vec();
+
+        let result = service.restore_volume(request, None).await;
+        if case == "spec_image_type_null_ok_only" {
+            assert!(
+                result.is_ok(),
+                "a null image_type in transport spec is allowed when durable provenance is raw: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(ControlPlaneServiceError::InvalidArgument(_))),
+                "{case}: wrong spec value type must be refused pre-journal: {result:?}"
+            );
+            assert_nothing_journaled(&pool, "vol-cm-1").await;
+        }
+        assert!(
+            probe.calls().is_empty() || case == "spec_image_type_null_ok_only",
+            "{case}: invalid provenance must not reach the probe"
+        );
+    }
+}
+
 #[tokio::test]
 async fn restore_volume_accepts_legacy_and_threads_snapshot_name() {
     // E04 live-leg regression: RestoreVolume dispatches its snapshot name
@@ -14136,18 +15160,28 @@ async fn restore_volume_accepts_legacy_and_threads_snapshot_name() {
     seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
     seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
 
+    let mut request = restore_request("node-leg", "vol-leg-1");
+    // The legacy wire predates the Core generation fence. Zero means "not
+    // supplied" and must remain accepted; legacy journals no precondition.
+    request.expected_generation = 0;
     let ack = service
-        .restore_volume(restore_request("node-leg", "vol-leg-1"), None)
+        .restore_volume(request, None)
         .await
         .expect("legacy restore must be accepted");
     assert_eq!(ack.result.expect("ack result").status, "OK");
 
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'RestoreVolume'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+    let (status, expected_generation): (String, Option<i64>) = sqlx::query_as(
+        "SELECT status, expected_generation FROM operations \
+         WHERE operation_type = 'RestoreVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(status, "Accepted");
+    assert_eq!(
+        expected_generation, None,
+        "legacy restore must preserve the historical E=NULL journal"
+    );
     let correlation: Option<String> = sqlx::query_scalar(
         "SELECT correlation_id FROM operations WHERE operation_type = 'RestoreVolume'",
     )
@@ -14416,9 +15450,8 @@ async fn snapshot_family_ignores_core_managed_request_node_when_volume_on_legacy
 #[tokio::test]
 async fn snapshot_family_uses_volume_node_for_remaining_decisions() {
     // Request names a legacy node, volume is owned by a core-managed
-    // node: both restore refusal and Core snapshot-delete admission are
-    // decided from the VOLUME's durable node, never the advisory request
-    // node.
+    // node: Core restore and Core snapshot-delete admission are decided
+    // from the VOLUME's durable node, never the advisory request node.
     let probe = FixedSnapshotExistenceProbe::new(Ok(true));
     let (service, pool) = core_snapshot_delete_test_service(probe.clone()).await;
     seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
@@ -14431,21 +15464,39 @@ async fn snapshot_family_uses_volume_node_for_remaining_decisions() {
         .expect("E04 snapshot-create must accept on a core-managed volume node");
     assert_eq!(ack.result.expect("ack result").status, "OK");
 
-    let result = service
-        .restore_volume(restore_request("node-leg", "vol-mismatch-cm"), None)
-        .await;
-    match result {
-        Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
-            assert_eq!(
-                msg, "volume restore is not supported on core-managed nodes",
-                "got: {msg}"
-            );
-        }
-        other => panic!("expected invalid-argument for restore, got {other:?}"),
-    }
+    // Use separate volumes so each in-flight snapshot-family marker does not
+    // (correctly) serialize the next operation behind it.
+    seed_core_restore_volume(&pool, "vol-mismatch-cm-restore", "node-cm").await;
+    let mut restore = core_restore_request("node-leg", "vol-mismatch-cm-restore", 1);
+    restore.meta.as_mut().unwrap().operation_id = "op-restore-via-volume-node".into();
+    let ack = service
+        .restore_volume(restore, None)
+        .await
+        .expect("Core restore must be accepted using the volume's node");
+    let restore_operation_id = ack.result.expect("ack result").operation_id;
+    let journal_node: Option<String> =
+        sqlx::query_scalar("SELECT dispatch_node_id FROM operations WHERE operation_id = ?")
+            .bind(&restore_operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(journal_node.as_deref(), Some("node-cm"));
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-mismatch-cm-restore'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (
+            Some("restore".to_string()),
+            Some("snap-1".to_string()),
+            Some(restore_operation_id)
+        )
+    );
 
-    // Use a separate volume so the in-flight SnapshotVolume marker above
-    // does not (correctly) serialize this delete behind it.
     seed_core_snapshot_delete_volume(&pool, "vol-mismatch-cm-del", "node-cm").await;
     let mut delete = delete_snapshot_request("node-leg", "vol-mismatch-cm-del");
     delete.meta.as_mut().unwrap().operation_id = "op-delete-via-volume-node".into();
@@ -14462,8 +15513,8 @@ async fn snapshot_family_uses_volume_node_for_remaining_decisions() {
             .unwrap();
     assert_eq!(journal_node.as_deref(), Some("node-cm"));
 
-    // Restore refuses pre-journal; only snapshot-create and the Core delete
-    // were journaled. The probe also saw the durable volume node.
+    // All three operations were journaled, and both probes target the
+    // volume's durable node.
     let operation_types: Vec<String> =
         sqlx::query_scalar("SELECT operation_type FROM operations ORDER BY operation_type")
             .fetch_all(&pool)
@@ -14473,13 +15524,15 @@ async fn snapshot_family_uses_volume_node_for_remaining_decisions() {
         operation_types,
         vec![
             "DeleteVolumeSnapshot".to_string(),
+            "RestoreVolume".to_string(),
             "SnapshotVolume".to_string()
         ]
     );
-    assert_eq!(
-        probe.calls()[0].0,
-        "node-cm",
-        "the probe must target the volume's durable node"
+    let probe_calls = probe.calls();
+    assert_eq!(probe_calls.len(), 2);
+    assert!(
+        probe_calls.iter().all(|call| call.0 == "node-cm"),
+        "every probe must target the volume's durable node: {probe_calls:?}"
     );
 }
 

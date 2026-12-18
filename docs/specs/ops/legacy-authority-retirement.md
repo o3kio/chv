@@ -135,24 +135,34 @@ is the inverse gate: available only in core-managed mode.
 ### Control-plane/BFF authority-mode branches
 
 - `crates/chv-controlplane-service/src/lifecycle.rs` —
-  `ensure_volume_snapshot_family_supported` / `ensure_node_not_core_managed`
-  reject the still-unsupported volume restore (`restore_volume`) surface on
-  core-managed nodes. `clone_volume` and snapshot-create do not call this
-  check because E04 routed them to the Core execution path, and
-  `delete_volume_snapshot` resolves explicit authority: exact `core-managed`
-  routes standalone local-carrier `data` deletions through Core (#1103),
-  while exact `legacy` keeps the historic direct-stord path (missing/unknown
-  authority fails closed). The node-removal stop/force-stop branch uses the
-  reported `authority_mode` to avoid `ForceStopVm` on core-managed nodes.
+  `restore_volume` resolves explicit authority from the durable volume/node
+  row: exact `core-managed` routes detached local raw `data` restores through
+  the qualified Core path (positive caller-observed generation, canonical safe
+  snapshot name, snapshot-existence probe before journaling), while exact
+  `legacy` keeps the historic direct-stord path; missing/NULL/`core-native`/
+  unknown authority fails closed before journaling. `delete_volume_snapshot`
+  resolves explicit authority the same way: exact `core-managed` routes
+  standalone local-carrier `data` deletions through Core (#1103), while exact
+  `legacy` keeps the historic direct-stord path (missing/unknown authority
+  fails closed). `clone_volume` and snapshot-create route to the Core path
+  without this check; the old `ensure_volume_snapshot_family_supported` /
+  `ensure_node_not_core_managed` blanket restore refusal was removed with
+  row 3. The node-removal stop/force-stop branch uses the reported
+  `authority_mode` to avoid `ForceStopVm` on core-managed nodes.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — core-managed
-  `ForceStopVm` fast-fail and authority-aware `CreateVolume`/`ResizeVolume`
-  dispatch, plus the core-managed async execution/observation paths that
-  coexist with legacy dispatch. Create and resize dispatch resolve authority
-  fail-open: missing/NULL is treated as `legacy` (preserving pre-#378 nodes),
-  explicit `core-managed` enters the Core lane, explicit `core-native`/unknown
-  values and a replay mode mismatch refuse pre-send (pre-marker rows are
-  implicitly legacy-accepted, dispatch on legacy/NULL nodes, and refuse on
-  core-managed nodes); the Core-managed arms derive all provenance from durable
+  `ForceStopVm` fast-fail and authority-aware `CreateVolume`/`ResizeVolume`/
+  `RestoreVolume` dispatch, plus the core-managed async execution/observation
+  paths that coexist with legacy dispatch. Create and resize dispatch resolve
+  authority fail-open: missing/NULL is treated as `legacy` (preserving
+  pre-#378 nodes), explicit `core-managed` enters the Core lane, explicit
+  `core-native`/unknown values and a replay mode mismatch refuse pre-send
+  (pre-marker rows are implicitly legacy-accepted, dispatch on legacy/NULL
+  nodes, and refuse on core-managed nodes). Restore resolves authority
+  fail-closed (only exact `legacy`/`core-managed`), distinguishes Core rows
+  by durable positive `expected_generation` (legacy rows keep NULL), rechecks
+  durable provenance/generation/attachment/lease/marker before dispatch, and
+  never sends Core restore rows through the legacy copy replay lane even
+  after a node downgrade; the Core-managed arms derive all provenance from durable
   volume rows. Create qualifies only local raw `data` volumes with no NFS export
   linkage; resize qualifies only detached local raw `data` standalone volumes
   with no NFS export linkage, positive bounded growth-only sizes, and a positive
@@ -188,7 +198,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 |---|---|---|---|---|
 | 1 | Standalone `CreateVolume` (`AgentServer::create_volume`, BFF `/v1/volumes/create`) | Accepted on legacy for all classes. Core-managed create is qualified **only** for backend class `local` raw `data` volumes with no NFS export linkage: BFF/CP authority checks, Core-journaled `CreateVolume` (migration `0010_create_volume_operation.sql`), executor/projection, and stord operation-scoped provision-only path with durable claims and no session/lease. Non-local classes remain refused on core-managed nodes and legacy-only; no claim of all-class retirement is made | Non-local core-managed create still needs either a backend-qualified Core provision/probe implementation or an explicit unsupported disposition/removal before the legacy handler can be deleted | **Open — local-only qualification** |
 | 2 | Volume delete | Legacy stord destroy; #1080 added Core `DeleteVolume` with provenance/class/lease/attachment/generation checks, executor reclaim, and tests (`6b1b66b0`) | Retain evidence; no removal blocker remaining for delete itself | **Closed — #1080** |
-| 3 | Volume restore (`restore_volume`) | Legacy effector; agent returns `unimplemented`, CP `ensure_volume_snapshot_family_supported` returns `InvalidArgument` on core-managed | Implement Core operation/executor/projection or explicitly retire the supported API and remove handlers/routes | **Open** |
+| 3 | Volume restore (`restore_volume`) | Legacy direct-stord restore is preserved only on explicit `legacy` nodes and journals `expected_generation = NULL`. Core-managed restore is qualified **only** for detached standalone local raw `data` volumes with no NFS/export linkage, safe volume/owner IDs, canonical safe snapshot name (≤255 bytes), a positive caller-observed `expected_generation` (≤`i64::MAX`) matching current desired generation, snapshot existence proven by the read-only probe before journaling, and no attachments/leases/marker conflicts: Core-journaled `RestoreVolume` (additive migration `0012_restore_volume_operation.sql`), executor/projection, and operation-scoped stord pending/committed restore claims requiring backend verified-restore capability with verified xattr-identity/no-follow restore. Missing/NULL/`core-native`/unknown authority, non-local classes (`lvm`/`ceph`/`iscsi`/`nfs`), qcow2/unknown images, attached volumes, and live/ambiguous leases fail closed; Core-row replay after a downgrade to legacy is refused when it carries an explicit operation id or positive caller-observed generation (an `E = 0`/`desired_state_version = "auto"` replay retains the historical legacy path). `StatVolumeSnapshot` proves existence only, so restore has no accept-time capacity/size qualification | Non-local classes, qcow2/unknown images, and attached volumes remain refused on core-managed nodes and legacy-only; no all-class/all-case retirement claim is made | **Open — local detached raw qualification** |
 | 4 | VM snapshot restore (`restore_snapshot`) | Legacy effector; agent returns `unimplemented` in core-managed (`snapshot_vm` itself is routed to Core) | Implement Core restore or explicitly scope out/snapshot-restore-disallow with call-path removal | **Open** |
 | 5 | Live migration (`migrate_vm`/`MigrateVm`) | Core-managed agent returns `unimplemented`; CP migration state machine has no core-managed lane; E09 lane ran legacy (lane deviation); #1050 fence now refuses `migration.live` on legacy | Add Core migration/re-homing commands, executor state machine and CP orchestration; qualify in core-managed and record evidence (no qualification claim now) | **Open** |
 | 6 | Drain semantics / CP-driven re-homing | Legacy reconciler requests migrations and tracks drain; core-managed blocks drain + raises `drain_blocked`, no re-home path implemented | Implement CP-driven re-home/evacuation for core-managed nodes (and its failure/rollback semantics), or record explicit operator procedure and verify no supported deployment relies on auto-evacuation; align docs/tests | **Open** |
@@ -215,13 +225,16 @@ map to this checklist as follows:
    until recorded.
 2. No supported deployment depends on legacy mutation/AgentServer-only RPCs —
    blocked by checklist rows 1 (non-local classes remain legacy-only),
-   3–6, 8–10, 13, and 16 (non-local classes remain legacy-only; row 16
-   non-local/attached resize remains legacy-only).
+   3 (non-local/qcow2/attached restore remains legacy-only), 4–6, 8–10, 13,
+   and 16 (non-local classes remain legacy-only; row 16 non-local/attached
+   resize remains legacy-only).
 3. Compatibility adapter paths have replacement or documented intentionally
-   unsupported status — blocked by rows 1 (non-local classes), 3–6, 8–10, 13,
-   and 16 (non-local and attached resize).
+   unsupported status — blocked by rows 1 (non-local classes), 3 (non-local/
+   qcow2/attached restore), 4–6, 8–10, 13, and 16 (non-local and attached
+   resize).
 4. Remaining Core executor gaps implemented or explicitly out of scope —
-   blocked by row 8 (network attach/detach), the non-local/attached
+   blocked by row 8 (network attach/detach), the non-local/qcow2/attached
+   volume-restore qualification gap in row 3, the non-local/attached
    volume-resize qualification gap in row 16, and the other open lifecycle
    parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
@@ -323,6 +336,81 @@ Row 16 update (2026-12-18, local detached raw growth-only qualification):
   dispositioned and the legacy handler is removed; this change does not claim
   full row 16 retirement. Design writeup:
   [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
+
+Row 3 update (2026-12-18, local detached raw qualification):
+
+- standalone volume restore now has a Core-managed path **only** for detached
+  local raw `data` standalone volumes without NFS/export linkage, safe
+  volume/owner IDs, a canonical safe snapshot name, a positive caller-observed
+  `expected_generation` equal to the volume's current desired generation,
+  snapshot existence proven by the read-only probe before journaling, and no
+  attachments, live/ambiguous leases, or conflicting snapshot-family marker.
+  **Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images,
+  attached volumes, and lease-blocked volumes remain refused on core-managed
+  nodes and legacy-only**; the legacy direct-stord path preserves all other
+  behavior byte-for-byte and journals `expected_generation = NULL`. No claim
+  of all-class/all-case retirement is made. Row 3 remains
+  **Open — local detached raw qualification** until those classes/cases are
+  implemented/qualified or explicitly dispositioned and the legacy handler is
+  removed.
+- authority resolution is explicit and fail-closed: exact `legacy` keeps the
+  historic direct-stord restore, exact `core-managed` enters the Core path,
+  and missing/NULL/`core-native`/unknown authority refuses before journaling
+  or side effects. A Core-journaled row replayed after a downgrade to `legacy`
+  refuses rather than silently reverting to direct-stord behavior when it
+  carries an explicit operation id or positive caller-observed generation (an
+  `E = 0`/`desired_state_version = "auto"` replay retains the historical
+  legacy path). The BFF restore mutation accepts optional
+  `expected_generation` (absent/NULL/zero stays legacy-compatible; malformed
+  values are `BadRequest`; Core-managed accept requires a positive value
+  fitting the signed journal column).
+- the control plane derives provenance only from durable `volumes`/
+  `volume_desired_state`/node facts, re-validates qualification before
+  journaling and before dispatch, preserves the `snapshot_op = "restore"`
+  marker and operation-owner terminal clearing, and maps Core restore into the
+  execution-acked/observation/status families. Legacy `RestoreVolume` rows
+  keep bounded/synchronous copy behavior; Core restore rows (durable positive
+  expected generation) are excluded from the legacy copy replay lane even if
+  the node later reports `legacy`.
+- additive proto fields carry durable provenance; the Core model adds
+  `OperationKind::RestoreVolume`/`MutationCommand::RestoreVolume` with additive
+  migration `0012_restore_volume_operation.sql` (no standalone Core volume
+  table). The agent adapter validates and translates the legacy RPC before
+  journaling, maps `GetOperationStatus` to a volume subject, and the Core
+  runtime re-validates subject/provenance/class/raw/no-export/kind/generation/
+  attachment/lease/session facts under the volume lock before calling the
+  operation-scoped stord restore. Succeeded operation replay returns the
+  original operation without mutating state; stale generations conflict.
+- stord requires the selected backend to advertise
+  `supports_verified_snapshot_restore()` (default false; local opts in) and
+  refuses other backends with `SNAPSHOT_UNSUPPORTED_BACKEND` before probe,
+  claim insertion, or byte copy. It persists durable `snapshot_restores`
+  pending/committed claims (committed records retained for 7 days; an expired
+  committed claim is treated as absent on probe and lazily deleted/reclaimed on
+  begin so it is not replay authority; pending claims are never pruned or
+  expired) keyed by operation + volume + snapshot + expected generation and
+  bound to the snapshot xattr identity. Snapshot names are capped at 255 bytes
+  and generations must fit `1..=i64::MAX` across Core/agent/runtime/stord
+  boundaries. Replay of a pending claim with a missing or changed snapshot
+  identity fails closed instead of inferring success. Verified restore opens
+  the canonical snapshot with no-follow/cloexec flags, proves the xattr
+  identity on the same descriptor the copy reads, refuses symlink/non-regular/
+  missing/empty/mismatched artifacts and non-regular destinations, creates its
+  temporary exclusively with `create_new` + `O_NOFOLLOW` (unlinking a stale
+  regular temp before exclusive retry, never truncating or following it), and
+  keeps the cancellation-safe temp cleanup/atomic rename behavior. When the
+  additive Core fences are absent/zero the legacy restore path is byte-for-byte
+  unchanged. Legacy rows journal `expected_generation = NULL` and gain no Core
+  fence; a Core-row replay after a downgrade to legacy is refused only when it
+  carries an explicit operation id or positive caller-observed generation (an
+  `E = 0`/`desired_state_version = "auto"` replay retains the historical
+  legacy path).
+- **Capacity/size boundary:** the accept-time `StatVolumeSnapshot` probe
+  returns only existence, not snapshot size or destination capacity. Core
+  restore therefore performs no accept-time capacity/size comparison; the
+  stord copy preserves the verified snapshot bytes and surfaces filesystem
+  exhaustion (`ENOSPC`/`EDQUOT`) as a runtime resource-exhaustion refusal.
+  Design writeup: [`row-3-volume-restore.md`](../../design/row-3-volume-restore.md).
 
 Not changed (intentionally, because removal is not yet safe):
 

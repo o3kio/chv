@@ -1030,6 +1030,9 @@ async fn hydrated_nfs_session_class_names_nfs_capacity_on_restore() {
             meta: None,
             volume_id: "vol-1".to_string(),
             snapshot_name: "snap1".to_string(),
+            require_detached: false,
+            require_exists: false,
+            expected_generation: 0,
         })
         .await
         .unwrap()
