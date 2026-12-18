@@ -479,8 +479,8 @@ jobs:
       - name: Check install-doc links and anchors
         run: python3 -B scripts/check-docs-links.py
 
-      - name: Check deployment architecture and release history links
-        run: python3 -B scripts/check-docs-links.py docs/DEPLOYMENT-ARCHITECTURE.md docs/release/history.md
+      - name: Check deployment architecture, release, and release evidence links
+        run: python3 -B scripts/check-docs-links.py docs/DEPLOYMENT-ARCHITECTURE.md docs/release docs/evidence/production-readiness/v0.4.0-rc23
 
       - name: Check ADR and decision links
         run: python3 -B scripts/check-docs-links.py docs/specs/adr docs/decisions
