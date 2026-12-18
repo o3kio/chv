@@ -27,7 +27,10 @@ symbol names are the contract.
   by `load_agent_config()`. The fence refuses `legacy` with
   `cluster.enabled`, `migration.live.enabled`, `storage.nfs.enabled`,
   `network.vlan.enabled`, `ha.enabled`, `backup.enabled`, or
-  `deployment.topology = multi-host`.
+  `deployment.topology = multi-host`. ADR-051/E14 (design-only) proposes an
+  additional default-off `control_plane_replication.enabled` gate, not present
+  in the current binary; when implemented it must be added to this fence, and
+  `ha.enabled` is planned to become a refusal/no-op compatibility gate.
 - `cmd/chv-agent/src/main.rs` — legacy startup composition: explicit warning,
   `Reconciler::new_legacy`, legacy provider/console/metrics/supervisor/
   AgentServer wiring, and legacy volume-lease restoration. `core-native`

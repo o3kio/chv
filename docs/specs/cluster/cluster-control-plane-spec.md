@@ -2,36 +2,44 @@
 
 **Status:** Proposed — 2026-12-08
 **Owner:** `chv-controlplane-service` (orchestrator, enrollment, placement) and `chv-controlplane-store` (SQLite)
-**Authority:** [ADR-011](../adr/011-single-node-controlplane.md) (single CP, unchanged), [ADR-029](../adr/029-multi-host-dispatch.md) (remote dispatch), [ADR-003](../adr/003-node-state-machine.md) (partition policy); new ADR-030 `docs/specs/adr/030-cluster-topology-and-control-plane-availability.md` (Proposed) extends ADR-011
+**Authority:** [ADR-011](../adr/011-single-node-controlplane.md) (single active writer, amended by [ADR-051](../adr/051-active-passive-control-plane-replication.md)), [ADR-029](../adr/029-multi-host-dispatch.md) (remote dispatch), [ADR-003](../adr/003-node-state-machine.md) (partition policy), [ADR-030](../adr/030-cluster-topology-and-control-plane-availability.md) (Proposed; availability amended by ADR-051); [ADR-051](../adr/051-active-passive-control-plane-replication.md) (active-passive control-plane replication)
 
 **Program:** [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §D2.
 **Contract:** proposed [`chv-cluster-api-v1`](../contracts/chv-cluster-api-v1.md). The contract owns wire numbering; this spec names fields only.
 
 ## 1. Purpose
 
-Define how one `chv-controlplane` (CP) manages a 3–5 host cluster: join,
-advertise, inventory, heartbeat, health, placement, drain, removal, partition
-behavior, and cold-standby recovery. It fixes CP behavior only. It creates no
-second transport (ADR-029), no second storage authority (ADR-028; the interim
-NFS class is in [nfs-shared-storage-spec.md](nfs-shared-storage-spec.md)), and
-no second scheduler.
+Define how one active `chv-controlplane` (CP) manages a 3–5 host cluster:
+join, advertise, inventory, heartbeat, health, placement, drain, removal,
+partition behavior, and active-passive replication/fenced recovery. It fixes CP
+behavior only. It creates no second serving CP, no second transport (ADR-029),
+no second storage authority (ADR-028; the interim NFS class is in
+[nfs-shared-storage-spec.md](nfs-shared-storage-spec.md)), and no second
+scheduler.
 
 ## 2. Scope
 
-- One CP process, one SQLite database, one CA (ADR-011 posture preserved).
+- One active CP process/SQLite writer, one CA (ADR-011 as amended by ADR-051);
+one passive, non-serving replica on a second host when eligible.
 - Membership lifecycle: enroll, advertise, inventory, heartbeat, health, cordon,
   drain, maintenance, uncordon, remove, revoke.
 - Placement: required `node_id` when >1 schedulable node, least-allocated
   policy, anti-affinity data model.
 - CP↔node partition and node↔CP partition behavior.
-- Cold-standby DB + certificate backup/restore with an explicit RTO.
+- Active-passive SQLite replication (verified snapshot bundle + continuous
+  commit-ordered stream with durable peer ack) and manual fenced restore/
+  promotion with an explicit RTO.
 - CP-side API/proto surface; transport delegated to ADR-029.
 
 ## 3. Non-goals
 
-- Control-plane HA: no leader election, replicated SQLite, or automatic
-  failover. Membership quorum (ADR-030 §4) is not CP HA; CP HA is a separate
-  future ADR (brief §D2, §5).
+- Automatic control-plane HA/failover: no leader election, consensus database,
+  active-active/multi-writer SQLite, or automatic promotion. Membership quorum
+  (ADR-030 §4) is not CP replication/promotion quorum. Active-passive
+  replication and manual fenced promotion are specified in ADR-051 and
+  [`control-plane-replication-spec.md`](control-plane-replication-spec.md).
+- Tenant VM/volume backup/restore (ADR-036/E11); CP bundles/tables/routes are
+  separate.
 - Multi-site / stretched-cluster DR, or a general bin-packing scheduler.
 - Tenant network/storage semantics (VLAN and NFS specs).
 - Redefining ADR-029 cryptography, identity, endpoint semantics, or fallback.
@@ -49,20 +57,29 @@ no second scheduler.
 | Endpoint generation | ADR-029 counter that invalidates pooled agent channels. |
 | Placement decision | Persisted binding of a create/migrate intent to a node plus inputs. |
 | Split CP | Two CP processes with distinct DBs claiming the same nodes. |
-| Cold standby | Operator-restored second CP; not a running peer. |
+| Passive peer | Node agent storing encrypted replication artifacts and durably acknowledging positions; never a serving CP or SQLite writer. |
+| Promotion | Manual, explicitly fenced restore of a verified point that increments `cluster_epoch` and mints a new `cp_instance_id`. |
 
 ## 5. Architecture
 
 ### 5.1 Shape
 
 ```text
- chvctl/UI ─► chv-controlplane (ONE active)
+ chvctl/UI ─► chv-controlplane (ONE active writer)
                BFF · orchestrator · placement · enrollment/CA · reaper
+               replication coordinator · snapshots · optional S3 upload
                SQLite (WAL)
                  │ mTLS TCP (ADR-029)
-        ┌────────┼────────┐
-     node A    node B   node C … (3–5 hosts)
-     agent+stord+nwd on each
+        ┌────────┼─────────────────┐
+     node A    node B (passive      node C … (3–5 hosts)
+     agent+stord+nwd   artifact peer  agent+stord+nwd
+                     agent+stord+nwd)
+
+The passive peer is not a control plane: it stores encrypted artifacts over
+the existing agent mTLS listener and never serves API/gRPC, opens SQLite
+writable, runs CP workers, dispatches agents, or accepts mutations. The active
+CP selects an eligible second host deterministically (lowest non-CP enrolled
+node unless one is configured) and reports `local_only` when none exists.
 ```
 
 The CP is the only writer of cluster intent. Agents execute cached desired state
@@ -116,8 +133,10 @@ satisfies ADR-029 D-MH7's "deterministic and auditable".
 
 **Anti-affinity:** named CP-owned groups of VM ids with `enforcement ∈
 {soft, hard}`. `hard` makes the placement predicate a refusal; `soft` records a
-violation and warns. HA pairs are `hard` ([ha-failover-spec.md](ha-failover-spec.md)
-§5.4). Membership changes never move a running VM implicitly.
+violation and warns. The former HA-lite pair rule is historical and
+superseded by [ADR-051](../adr/051-active-passive-control-plane-replication.md);
+operator-defined anti-affinity groups remain supported. Membership changes
+never move a running VM implicitly.
 
 ### 5.4 Dispatch
 
@@ -162,8 +181,9 @@ Drain evacuates only **migratable** VMs ([live-migration spec](live-migration-cl
 §5.3). Local-disk, NAT/overlay, qcow2-shared, non-shared-memory, and passthrough
 VMs block the drain with a typed per-VM report. The CP MUST NOT stop, delete, or
 silently migrate a blocking VM. `DrainNodeRequest.allow_workload_stop`
-(`control-plane-node.proto:439`) stays `false` for cluster drain; stop-and-
-evacuate is an HA/operator action.
+(`control-plane-node.proto:439`) stays `false` for cluster drain; explicit
+stop-and-evacuate is an operator action. No automatic host/VM HA action exists
+(ADR-051 supersedes HA-lite).
 
 ### 6.3 Cluster state (derived, not stored authority)
 
@@ -197,7 +217,7 @@ Names/numbers/status codes are owned there; below is the required behavior set.
 | `CordonNode` / `UncordonNode` | Separate "no new placements" from "evacuate"; drain currently conflates them. |
 | `RemoveNode` | Terminal tombstone + in-flight operation reaping (P2.7 shape undecided). |
 | `GetClusterState` | Derived state, member health, blocked reasons (BFF-facing, read-only). |
-| `NodeInventory` additions | `advertise_addr`, `agent_grpc_port`, `agent_transport`, `cpu_baseline_fingerprint`, `fencing_provider`, `fencing_state`, `export_ids[]`, `network_realizations[]`. Additive; no renumbering. |
+| `NodeInventory` additions | `advertise_addr`, `agent_grpc_port`, `agent_transport`, `cpu_baseline_fingerprint`, `export_ids[]`, `network_realizations[]`. Additive; no renumbering. The former HA-lite `fencing_*` fields are superseded (ADR-051) and not proposed. |
 | `SetNodeLabels`, `SetNodeSchedulable` | Operator placement metadata; immutable during a non-terminal operation. |
 | `MigrateVmRequest.mode` | `shared_storage_memory` \| `local_precopy` ([live-migration spec](live-migration-cluster-spec.md) §7); enum additive, HTTP field `mode`. |
 
@@ -224,7 +244,7 @@ UTC `text` as in `0001_initial.sql`.
 | `advertise_addr`, `agent_grpc_address`, `agent_grpc_server_name` | ADR-029 learned endpoint. |
 | `agent_endpoint_generation`, `agent_transport` | Pool eviction key; `unix`\|`tcp`. |
 | `schedulable`, `lifecycle_state`, `health_state` | Cordon bit; §6.1; `healthy`\|`suspect`\|`unreachable`\|`unknown`. |
-| `fencing_provider`, `fencing_credential_ref` | HA input ([HA spec](ha-failover-spec.md)). |
+| `fencing_provider`, `fencing_credential_ref` | Historical HA-lite fields only; superseded by ADR-051 and not part of cluster-1.0. |
 | `cpu_baseline_fingerprint` | Homogeneous-CPU preflight. |
 | `removed_at`, `tombstone_reason` | Removal audit. |
 
@@ -260,7 +280,7 @@ its health is `suspect`, but that is not a second failure clock.
 | `inventory.interval` | 10 s | Report cadence. |
 | `inventory.stale_after` | 45 s | Not schedulable; health `suspect`. |
 | `t_unreachable` | 30 s (D-CL3) | Health `unreachable`; drain/migrate source refuses. |
-| `t_fence_eligible` | 60 s (D-CL3) | HA fencing may begin only with quorum. |
+| `t_fence_eligible` | 60 s (D-CL3) | Historical HA-lite constant; no automatic fencing action exists (superseded by ADR-051). |
 | `operation.reaper_interval` | 60 s | Existing reaper cadence. |
 
 The migration precondition "source heartbeat fresh ≤ 30 s"
@@ -274,35 +294,44 @@ its stricter value unless the contract records a change.
 Running VMs continue; agents execute cached state. Creates, migrations, deletes,
 topology mutations, and membership changes are denied (the API is the CP).
 Agents queue bounded telemetry and flush on reconnect (ADR-011).
-Recovery: restore/restart, integrity-check SQLite, wait `Recovering → Ready`.
+Running workloads and guest networking continue (ADR-006). Recovery is a
+manual, fenced promotion of the newest verified replica/snapshot point
+(ADR-051 §5): verify integrity, restore DB + matching credential key + certs +
+cluster identity, run `adopt --new-instance`, distribute the signed trust
+update and record a durable ack from every enrolled, non-removed agent, then
+wait `Recovering → Ready`. No automatic failover; VMs are not restarted.
 
 ### 9.2 Node down
 
-Health `unreachable` after `t_unreachable` (30 s, D-CL3); cluster `Degraded`. Without HA, VMs on the node
-stay down until it returns or an operator acts; the CP MUST NOT restart them
-elsewhere on its own. With HA and fencing, the HA controller owns restart.
+Health `unreachable` after `t_unreachable` (30 s, D-CL3); cluster `Degraded`.
+VMs on the node stay down until it returns or an operator acts; the CP MUST NOT
+restart them elsewhere on its own (HA-lite is superseded by ADR-051).
 Inventory for an unreachable node is **stale, not deleted**; placement MUST NOT
 use stale capacity, and stale storage/network observations are `unknown`, never
 healthy.
 
 ### 9.3 Two CP instances (split CP)
 
-There is no election, so two CPs must be impossible to run accidentally:
+There is no election, so two serving CPs must be impossible to run
+accidentally:
 
 1. Startup takes an exclusive DB-directory lock plus a DB file-identity check;
    a second CP on the same DB fails startup.
-2. A second CP on a *copied* DB is the dangerous case. `cluster_identity`
+2. A passive replica stores encrypted artifacts only and never serves or opens
+   SQLite writable; it cannot become an active CP without promotion.
+3. A second CP on a *copied* DB is the dangerous case. `cluster_identity`
    (UUID in the DB and `/etc/chv/cluster_id`) MUST match; a restored DB is
-   promoted with `adopt --new-instance`, which mints a new `cp_instance_id` and
-   increments `cluster_epoch` (ADR-030 §2, D-CL5). Agents accept only instance
-   ids in their operator-signed trust set, refuse a lower epoch, and **fail
-   closed on equal epoch with a different instance id**.
+   promoted with `adopt --new-instance` after recorded old-CP stop/fence
+   confirmation, minting new `cp_instance_id` and incrementing `cluster_epoch`
+   (ADR-030 §2, D-CL5, ADR-051 §5). Agents accept only instance ids in their
+   signed, durably applied trust set, refuse a lower epoch, and **fail closed
+   on equal epoch with a different instance id**.
 4. Detection: conflicting preferred generations cause the agent to refuse a
    regressing generation and report `SPLIT_CONTROL_PLANE`.
 
-Resolution is operator-only: stop the unauthorized CP, restore the authoritative
-DB, re-enroll nodes if the wrong CP minted their certificates; no automatic
-repair is claimed.
+Resolution is operator-only: stop/fence the unauthorized CP, restore the
+authoritative verified point, re-enroll nodes if the wrong CP minted their
+certificates; no automatic repair or automatic failover is claimed.
 
 ### 9.4 Stale generation
 
@@ -315,14 +344,17 @@ automatic retry.
 ### 9.5 Clock skew
 
 The CP NEVER orders events by agent wall-clock; `reported_unix_ms` is an
-observation and freshness uses CP receipt time. Skew > 60 s is a node warning
-and blocks HA actions on that node ([HA spec](ha-failover-spec.md) §6), because
-fencing and leases are time-based. Audit/evidence timestamps are CP-generated.
+observation and freshness uses CP receipt time. Skew > 60 s is a node warning and blocks automatic lease/HA-lite actions that
+would depend on it; cluster-1.0 has no host HA/fencing action (superseded by
+ADR-051). Audit/evidence timestamps are CP-generated.
 
 ### 9.6 DB corruption/loss
 
-Startup integrity check fails closed (ADR-011). Recovery is restore from backup
-(§12) plus node re-report; no partial repair in v1.
+Startup integrity check fails closed (ADR-011). Recovery is verified restore/
+promotion from the newest contiguous replica/snapshot point (§12,
+[`control-plane-replication-spec.md`](control-plane-replication-spec.md)) plus
+node re-report; gaps/checksum failures fail closed to `restore_required` and no
+partial repair is attempted in v1.
 
 ## 10. Security
 
@@ -341,8 +373,10 @@ unqualified.
 Placement/membership mutations require an operator role and are audit-logged;
 removal and revocation are admin-only. Inventory is untrusted input: sizes,
 labels, and capability claims are bounded and validated, and a node cannot
-enlarge its schedulable capacity past a configured ceiling. The cold-standby
-bundle contains the CA key and DB and MUST be encrypted at rest (§12.2).
+enlarge its schedulable capacity past a configured ceiling. The replication
+snapshot bundle contains the CA key, DB, credential-encryption key, and cluster
+identity; it MUST be client-side encrypted with a separate recovery key (§12.2,
+ADR-051) and never stored plaintext or sent over untrusted transport.
 
 ## 11. Observability
 
@@ -355,11 +389,25 @@ bundle contains the CA key and DB and MUST be encrypted at rest (§12.2).
 | `chv_drain_blocked_vms` | gauge | `node_id` |
 | `chv_cp_dispatch_failures_total` | counter | `node_id`, `method`, `class` |
 | `chv_cluster_clock_skew_seconds` | gauge | `node_id` |
+| `chv_cp_replication_state` | gauge (one-hot) | `state` |
+| `chv_cp_replication_lag_seconds` | gauge | none |
+| `chv_cp_replication_peer_ack_age_seconds` | gauge | none |
+| `chv_cp_replication_failures_total` | counter | `reason` |
+| `chv_cp_snapshot_last_verified_timestamp_seconds` | gauge | none |
+| `chv_cp_snapshot_failures_total` | counter | `reason` |
+| `chv_cp_s3_state` | gauge (one-hot) | `state` |
+| `chv_cp_s3_last_success_timestamp_seconds` | gauge | none |
 
 Logs: one structured event per membership transition, placement decision, drain
-block, and split-CP detection with `node_id`, `operation_id`, `generation`.
+block, split-CP detection, replication generation/state transition, snapshot
+verification/retention, S3 upload, and promotion/restore with `node_id`,
+`operation_id`, `generation`, and no secrets.
 Alerts: not `Ready` > 10 min; node `unreachable` > 5 min; inventory age > 2×
-stale; `SPLIT_CONTROL_PLANE` (page).
+stale; `SPLIT_CONTROL_PLANE` (page); peer lag/ack age over threshold;
+`restore_required`; missing/stale verified snapshot; required S3 failure.
+Replication status is exposed via `GET /v1/control-plane/sync` with states
+`in_sync`, `syncing`, `degraded`, `local_only`, `restore_required` (and
+`disabled`) plus separate S3 state; see the replication contract.
 
 ## 12. Performance and SLO
 
@@ -367,9 +415,9 @@ stale; `SPLIT_CONTROL_PLANE` (page).
 
 | Objective | Target | Measurement |
 |---|---|---|
-| RTO (cold standby) | **≤ 60 min** for 5 nodes | Timed drill: loss declared → restored CP serving reads + accepting inventory (host provisioning, DB restore, cert restore, reconnect). |
-| RPO (management state) | **≤ 1 h** | Age of newest restorable DB backup at loss. |
-| RPO (certs/CA) | 0 for issued material | Certs backed up with every DB backup; CA loss without backup = full re-enrollment (disclosed). |
+| RTO (manual fenced promotion) | **≤ 60 min** for 5 nodes (design target) | Timed drill: loss declared → stop/fence confirmed → restore/promote → restored CP serving reads + accepting inventory. |
+| RPO (management state) | newest durable peer acknowledgement during normal operation; **≤ 15 min** fallback to newest verified local/peer/S3 snapshot | Age/lag of acked `(generation, position)` or newest verified snapshot at loss; never zero. |
+| RPO (certs/CA) | restore-point age | Certs/CA, credential key, and cluster identity are inside every verified bundle; CA loss without a restorable bundle = full re-enrollment (disclosed). |
 
 The RTO covers the management plane only; running VMs are unaffected and are not
 part of the number. No scale claim beyond 5 nodes / 100 VMs: design targets are
@@ -377,17 +425,31 @@ inventory apply p99 < 50 ms, placement p99 < 50 ms, 10 concurrent reports
 unqueueued — measured in [qualification](cluster-qualification-spec.md), not
 claimed.
 
-### 12.2 Backup (cold standby)
+### 12.2 Replication and verified snapshots
 
-1. SQLite online backup every 15 min to `/var/lib/chv/backups/`, retaining 96
-   copies, in addition to the existing pre-migration backups (last 10,
-   ADR-011). Unverifiable backups are deleted.
-2. Bundle CA cert+key, CP server and client-CA material, node CA, and the
-   cluster-id file with the DB; encrypt the bundle.
-3. Off-host copy by the operator (rsync/S3); CHV ships no off-host transport in
-   v1.
-4. Restore drill: stop CP, verify integrity, place cluster id, restore certs,
-   start, confirm `Recovering → Ready`, confirm no re-enrollment storm.
+Normative detail is in [ADR-051](../adr/051-active-passive-control-plane-replication.md),
+[`control-plane-replication-spec.md`](control-plane-replication-spec.md), and
+[`chv-control-plane-replication-v1`](../contracts/chv-control-plane-replication-v1.md).
+
+1. Periodic SQLite online snapshot every 15 min, retaining 96 verified copies
+   under `/var/lib/chv/backups/control-plane/`, in addition to the existing
+   pre-migration backups (last 10, ADR-011). Snapshots use SQLite online backup/
+   `VACUUM INTO`, pass `PRAGMA integrity_check`, and are deleted/quarantined on
+   verification failure, never overwriting the newest good copy.
+2. Bundle the DB, `/etc/chv/encryption.key`, configured CA/CP certificate/key
+   material (`/etc/chv/certs/` and `/etc/chv/pki/` layouts), and cluster
+   identity; encrypt client-side with a per-bundle DEK wrapped by a separate
+   recovery key that never enters the bundle or S3.
+3. If an eligible second host exists, replicate encrypted artifacts to its
+   agent receiver by default over the existing mTLS listener with durable
+   acknowledgements; also maintain a checkpoint-safe commit-ordered stream with
+   generations/positions. S3 upload of verified encrypted snapshot bundles is
+   optional in v1 (`required = false` default) and can become mandatory later
+   without format change; RustFS is the reference S3-compatible test target.
+4. Restore/promotion drill: stop and fence old CP with recorded confirmation,
+   verify newest contiguous point, place cluster identity, restore DB/key/certs,
+   run `adopt --new-instance`, distribute trust update, start, confirm
+   `Recovering → Ready`, no VM recreation, and no re-enrollment storm.
 
 ## 13. Rollback
 
@@ -409,16 +471,26 @@ with a new identity.
 4. Partition 2 min: VMs run, creates denied, heal converges, no duplicate ops.
 5. Split CP: copied DB with different cluster id refused; same id + same DB
    path fails the lock.
-6. Clock skew 5 min: placement uses CP time; HA blocked with a typed reason.
-7. Cold-standby restore within §12.1 RTO, with timed transcript and post-restore
-   create/delete.
+6. Clock skew 5 min: placement uses CP time; skew warning is emitted with a
+   typed reason; no automatic HA/fencing action exists in cluster-1.0.
+7. Active-passive promotion/restore within §12.1 RTO, with timed transcript
+   and post-restore create/delete; peer ack/restart reset, offline-peer
+   generation boundary, gap/checksum `restore_required`, fenced/stale-CP refusal,
+   optional/required S3 (RustFS), and all WebUI sync states (ADR-051 gates).
+8. Control-plane outage with running VMs: guest connectivity continues, VMs are
+   not restarted, management mutations/migrations are denied, and agents
+   reconverge after recovery.
 
 ## 15. Open questions
 
-1. Is CP HA in scope, and does it require replacing SQLite (separate ADR)?
-2. Split heartbeat from inventory, and at what cadence for 20+ nodes?
-3. Does `RemoveNode` retain inventory history indefinitely?
-4. Is the cluster-id check sufficient, or is an out-of-band arbiter required?
-5. Is soft anti-affinity needed in v1, or only `hard`?
-6. Who owns per-node capacity ceilings — CP config, node config, or both?
-7. Should a "HA would be refused here" fencing-status surface ship before HA?
+1. Resolved by ADR-051: active-passive SQLite replication/manual fenced
+   promotion is in scope; automatic CP failover/leader election is not.
+2. Which checkpoint-safe WAL/change capture mechanism and default peer quota/
+   retention profile will E14 select after crash/backpressure qualification?
+3. Split heartbeat from inventory, and at what cadence for 20+ nodes?
+4. Does `RemoveNode` retain inventory history indefinitely?
+5. Is the cluster-id check sufficient, or is an out-of-band arbiter required?
+6. Is soft anti-affinity needed in v1, or only `hard`?
+7. Who owns per-node capacity ceilings — CP config, node config, or both?
+8. Should a legacy host-HA refusal/deprecation notice surface remain for older
+   configs? HA-lite is superseded by ADR-051, so this is informational only.

@@ -47,8 +47,9 @@ chv_cluster_node_present == 1` for one minute. Triage:
    (`ClusterMetricsAbsent`, `process_start_time_seconds` restarts).
 3. Do not treat the node as failed lifecycle state from this alert alone:
    health is a freshness-bounded observation, not lifecycle
-   (cluster-control-plane-spec §6.1; cluster API §3.7). Evacuation/HA
-   decisions belong to E09/E12.
+   (cluster-control-plane-spec §6.1; cluster API §3.7). Evacuation decisions
+   belong to E09; control-plane replication/recovery belongs to E14
+   (HA-lite/E12 is superseded by ADR-051).
 
 The series is per enrolled node. A node that never reported renders the stale
 bound + 1 with `chv_cluster_node_present = 1`, so missing evidence is never
@@ -95,13 +96,24 @@ produces is dead on arrival, which is exactly what
 | Cutover unknown | `MIGRATION_CUTOVER_UNKNOWN` journal code | E09 |
 | Compatibility refusal | `chv_compat_refusals_total{code}` | E10 |
 | Backup RPO violation | `chv_backup_rpo_violations_total{job_id}` | E11 |
-| Fence failed / unknown | `chv_ha_fence_total{result}` | E12 |
-| Quorum lost | `chv_cluster_quorum_state{state="lost"}` | E12 |
-| HA restart over RTO | `chv_ha_restart_latency_seconds` | E12 |
+| Historical HA fence failed/unknown | `chv_ha_fence_total{result}` | E12 (superseded; do not add new emitters) |
+| Quorum lost | `chv_cluster_quorum_state{state="lost"}` | membership quorum (D-CL4; not CP replication/promotion) |
+| Historical HA restart over RTO | `chv_ha_restart_latency_seconds` | E12 (superseded; do not add new emitters) |
+| CP replication state `restore_required`/`degraded` | `chv_cp_replication_state{state}` | E14 (design-only; add rule with emitter) |
+| CP peer ack age over threshold | `chv_cp_replication_peer_ack_age_seconds` | E14 (design-only; add rule with emitter) |
+| CP replication lag over threshold | `chv_cp_replication_lag_seconds` | E14 (design-only; add rule with emitter) |
+| CP replication failures | `chv_cp_replication_failures_total{reason}` | E14 (design-only; add rule with emitter) |
+| CP snapshot missing/stale/failure | `chv_cp_snapshot_last_verified_timestamp_seconds`, `chv_cp_snapshot_failures_total{reason}` | E14 (design-only; add rule with emitter) |
+| CP S3 state degraded/required failure | `chv_cp_s3_state{state}`, `chv_cp_s3_last_success_timestamp_seconds` | E14 (design-only; separate from peer state) |
 
 `chv_cluster_quorum_state{state="not_applicable"}` is emitted today because a
-single active control plane (ADR-011) has no voter set. E12 replaces the sample
-when a voter set exists; the name and label are fixed by D-CL12.
+single active control plane (ADR-011) has no voter set; it describes membership
+quorum only and is **not** a control-plane replication state. Membership quorum
+(D-CL4) is not used for CP promotion; ADR-051 promotes manually and fenced.
+The CP replication/S3 metrics above are proposed in D-CL12 and are added with
+their emitters, not before (as with every rule in this table). ADR-051
+supersedes the former HA-lite host-fencing/automatic VM restart direction, so no
+new HA-lite emitter is added.
 
 ## Query set
 

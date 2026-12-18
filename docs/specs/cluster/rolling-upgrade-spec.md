@@ -62,7 +62,9 @@ control-plane order, and what happens when a host upgrade fails.
 ### 5.1 Preconditions (rollout start)
 
 1. Cluster `Ready` (not `Partitioned`), every node inventory fresh.
-2. Quorum healthy; no HA failover in progress.
+2. Membership quorum healthy; no migration/restore in progress. Membership
+   quorum is not CP replication/promotion quorum (ADR-051); the CP promotion
+   path is manual and fenced.
 3. No in-flight migration, backup, restore, or volume operation.
 4. Target release artifacts available and digest/signature verified (see §10).
 5. Compatibility matrix declares `CP_target ↔ agent_N-1` support; otherwise
@@ -70,8 +72,11 @@ control-plane order, and what happens when a host upgrade fails.
    `CP_N-1 ↔ agent_target` is **not** required: worker-first is refused. The
    bootstrap upgrade from a pre-cluster release uses the stop-based exception
    (D-CL11) and does not claim live evacuation.
-6. Every host has a fencing provider if HA is enabled; otherwise HA VMs are
-   drained by stop (explicitly acknowledged) or the rollout is refused.
+6. HA-lite host fencing/automatic VM restart is superseded (ADR-051/E14) and
+   not required. For a host running the passive CP replication peer, the rollout
+   records the replication generation/state and expects fail-closed
+   `restore_required` on skew until the upgraded active CP re-establishes a
+   compatible generation.
 7. A fresh CP backup exists (§11, and [backup spec](backup-restore-spec.md)).
 
 ### 5.2 Per-host cycle
@@ -100,8 +105,9 @@ stop (`--allow-workload-stop`), which is recorded per VM in the rollout evidence
 ### 5.3 Host order
 
 Deterministic: control plane host last (it is the orchestrator), then nodes by
-`node_id` ascending, except that a node hosting an HA group's only remaining
-member is deferred to the end. No randomization; the order is persisted in the
+`node_id` ascending, with any passive control-plane replication peer recorded
+in the rollout journal. Historical HA-group deferral is superseded by
+ADR-051. No randomization; the order is persisted in the
 rollout record and reproducible.
 
 Rationale for CP-last: the CP must run the rollout. CP-first is the *release*

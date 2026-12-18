@@ -20,8 +20,9 @@ Relationship to existing decisions:
   the datapath; this ADR defines what "implemented" means for the cluster.
 - **Consumed by** [ADR-033](033-live-migration-shared-storage.md) (network
   preflight and cutover), [ADR-030](030-cluster-topology-and-control-plane-availability.md)
-  (node readiness), and [ADR-034](034-ha-fencing-and-failure-recovery.md)
-  (fenced-node replacement).
+  (node readiness). The former ADR-034 fenced-node replacement consumer is
+  superseded by ADR-051/E14; network facts remain consumed by node readiness,
+  placement, migration, and verification.
 - **Does not amend** ADR-004, ADR-011, ADR-028, or ADR-029.
 
 ## Context
@@ -352,11 +353,11 @@ Mapped to the program waves (brief §6).
   no CHV DHCP, destination `NetworkReady`.
 - Destination tap pre-creation and post-cutover GARP wiring.
 
-**Wave 6/7 — Backup and HA**
+**Wave 6/7 — Backup and (historical) HA**
 
-- Backup reads network metadata; no datapath change. ADR-034 replacement
-  placement reads the same network facts; a fenced node's VLANs are not
-  re-created differently on the replacement host.
+- Backup reads network metadata; no datapath change. The superseded ADR-034
+  replacement placement direction would have read the same network facts;
+  ADR-051/E14 does not propose automatic replacement placement or VM restart.
 
 **Wave 8 — Qualification**
 
@@ -409,6 +410,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/032-vlan-network/`.
 - [ADR-031 — Shared-Storage Migration Substrate](031-shared-storage-migration-substrate.md)
 - [ADR-033 — Live Migration on Shared Storage](033-live-migration-shared-storage.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
+  (superseded by ADR-051)
 - [`../../plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §4 D5, §6
 - [`../../DEPLOYMENT-ARCHITECTURE.md`](../../DEPLOYMENT-ARCHITECTURE.md) §3, §7
 - `proto/node/chv-nwd-api.proto:16-30` (`TopologySpec`)

@@ -5,7 +5,7 @@ in §11. Implementation starts with W0 (lab refresh) and W3 (E04) in parallel.
 **Release track:** `v0.4.0-rc.18` is **superseded** as the stable base;
 `v0.4.0-rc.19` was cut and published on 2026-12-14 and opened its Stage C
 window, but it is not qualified (the exact-tag real-KVM lane has not run).
-**Cluster track:** `cluster-1.0` epics E01/E03/E04/E07/E08/E09, then E10–E13.
+**Cluster track:** `cluster-1.0` epics E01/E03/E04/E07/E08/E09, then E10/E11/E14/E13 (E12 superseded by ADR-051/E14).
 **Test environment:** the three nested-KVM lab nodes on this host
 (`192.168.122.11/.12/.13`), not bare metal. Every result from it is **lab
 evidence**, never a qualification claim.
@@ -38,8 +38,9 @@ the first test environment. Specifically:
   failure injection) and record failures, not just passes.
 
 **Not claimed by this plan:** bare-metal qualification, a blackout SLO, 5-node
-scale/soak, HA/fencing, or that `nfs` is the strategic storage architecture.
-Those stay with E13/E12 and their stated lanes.
+scale/soak, automatic HA/fencing (E12 superseded by ADR-051/E14), or that
+`nfs` is the strategic storage architecture. Those stay with E13/E14 and their
+stated lanes; E14 is design-only.
 
 ## 2. Ground truth (2026-12-12)
 
@@ -108,7 +109,8 @@ issue open. Sources: live GitHub, the epic docs, and the evidence files.
 | #871 | E09 live migration | E09-lab two-node real-NFS lane, handoff/phase machine, rollback/no-source-resume, most of the refusal matrix | core-managed `migrate_vm`/`cancel_migration` refusals; send-error resume race vs the no-resume rule; 3-node lane (needs E03); missing `MIGRATION_CPU_INCOMPATIBLE`/`MIGRATION_DEST_CAPACITY`/`MIGRATION_SEED_LOCAL`; no shared-mode GARP; no blackout measurement; 5-node/100-migration runs stay E13 | none |
 | #872 | E10 rolling upgrade | epic/contract only | everything; depends on E09 | none |
 | #873 | E11 backup | epic/contract + 501 fence | everything; depends E04 + E07 | none |
-| #874 | E12 HA-lite | epic/spec + refusal boundary evidence | everything; depends E07/E09/E11 | none |
+| #874 | E12 HA-lite (superseded by ADR-051/E14) | epic/spec + refusal boundary evidence only; historical, do not implement | n/a — replaced by E14 active-passive CP replication (#1112) | none |
+| #1112 | E14 CP replication (replaces E12) | design-only: ADR-051, replication spec/contract, epic, analysis, DR runbook/qualification lane updates | implementation and E13 qualification evidence; depends E01/E02/E06/E11 | none |
 | #875 | E13 qualification | epic/spec; existing qual lanes are single-host | scale/chaos/security/field pack | none |
 | #480 | full-stack test | E01/E03/E07/E09 component lanes exist separately | one 3-node scenario matrix including live migration, storage, networking, failure injection, with results recorded | none |
 | #700 | dedicated `chv-stord` user | option B accepted for `v0.4.0` (shipped `User=chv` + systemd sandbox); issue closed `not_planned`; option A deferred post-stable in [#1028](https://github.com/o3kio/chv/issues/1028) | named hardware validator; migration + stord access tests; clean-install/lifecycle/KVM requalification | none |
@@ -117,7 +119,8 @@ issue open. Sources: live GitHub, the epic docs, and the evidence files.
 ## 4. Ordering and rationale
 
 The program brief's dependency graph still holds:
-`E01 → (E02) → E03/E04/E07 → E08/E09 → E10/E11 → E12 → E13`.
+`E01 → (E02) → E03/E04/E07 → E08/E09 → E10/E11 → E14 → E13` (E12 superseded
+by E14/ADR-051).
 
 The practical order for this host is:
 
@@ -143,8 +146,9 @@ The practical order for this host is:
    plus the 3-node lane. E03 is only required for the VLAN-backed migration
    scenario/E09-qual, not for a bridged tenant network.
 8. **#480 scenario matrix (W7).** Uses W0–W6; records failures as findings.
-9. **E10/E11/E12/E13 (W8).** Sequential by dependency; E11 can start once E04
-   and E07 are done even if E10 is not.
+9. **E10/E11/E14/E13 (W8).** Sequential by dependency; E11 can start once E04
+   and E07 are done even if E10 is not. E12 is superseded; E14 is design-only
+   until its issue and implementation evidence exist.
 
 E01 can close before E07/E09. E07 can close after its 3-node lane; 5-node
 attach races and NFS disconnect stay E13. E09's 5-node/100-migration/SLO work
@@ -162,7 +166,7 @@ stays E13; the 3-node functional lane is the near-term gate.
 | 3 | W5 E03 3-node VLAN | W0 | W4 |
 | 4 | W6 E09 core-managed + 3-node | W1/W2 (W5 for the VLAN scenario) | — |
 | 5 | W7 #480 scenario matrix | W0/W2/W5/W6 | — |
-| 6 | W8 E10/E11/E12/E13 | W3/W6 | E11 can start after W3+W2 |
+| 6 | W8 E10/E11/E14/E13 | W3/W6 | E11 can start after W3+W2; E12 superseded |
 
 ### W0 — Test environment refresh (small, 1–2 days)
 
@@ -418,8 +422,10 @@ hiding it in the evidence prose.
   durable per-node state. Depends W6.
 - **E11** backup/restore: pause-snapshot-resume, NFS export, manifests,
   restore validation. Depends W3 + W2; can run before E10 if capacity allows.
-- **E12** HA-lite: quorum, ownership epoch, fencing, restart ordering. Depends
-  E07/E09/E11.
+- **E14** active-passive control-plane replication and recovery: verified
+  bundles, durable peer ack, optional S3, manual fenced promotion, sync UI.
+  Depends E01/E02/E06/E11 (ADR-051; supersedes E12 HA-lite host
+  fencing/restart). E12 is historical only.
 - **E13** qualification: 3/5-node scale, 40–100 VMs, chaos, security, support
   matrix, field evidence.
 - **#700** dedicated `chv-stord` user: option B accepted for `v0.4.0`

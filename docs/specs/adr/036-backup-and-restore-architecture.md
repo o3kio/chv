@@ -19,7 +19,7 @@ Relationship to existing decisions:
   does not advertise them and E04 does not provide them.
 - **Depends on** [ADR-033](033-live-migration-shared-storage.md) only for the
   pause/resume primitive; backup is not migration.
-- **Complements** control-plane database backup (ADR-011, ADR-030 §6). This ADR
+- **Complements** control-plane database backup/replication (ADR-011, ADR-051). This ADR
   backs up **tenant data and VM definitions**; it does not back up the CP
   SQLite database, certificates, or `cluster_identity`. A full disaster
   recovery needs both, and the runbook MUST say so.
@@ -124,7 +124,7 @@ A backup captures, for one VM:
   CHV/CH versions, snapshot mode, consistency level, timestamps.
 
 It does **not** capture the control-plane database, certificates, or
-`cluster_identity`; those are the CP backup unit (ADR-030 §6). A "full DR"
+`cluster_identity`; those are the CP replication/backup unit (ADR-051). A "full DR"
 restore requires both and is a documented two-part procedure.
 
 ### 2. Consistency model
@@ -410,7 +410,7 @@ snapshots and Wave 4 NFS.
 
 **Wave 7 — HA/DR integration**
 
-- The DR runbook combines CP restore (ADR-030 §6) with tenant restore (this
+- The DR runbook combines CP restore/promotion (ADR-051) with tenant restore (this
   ADR); a drill validates the combined procedure.
 
 **Wave 8 — Qualification**
@@ -462,7 +462,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/036-backup-restore/`.
 13. **RPO/RTO**: over at least 20 scheduled jobs, `chv_backup_rpo_seconds`
     matches the schedule and alerts on breach; restore RTO is measured and
     published for a reference dataset.
-14. **Full DR drill**: restore the CP database (ADR-030) plus tenant VMs
+14. **Full DR drill**: restore/promote the CP database (ADR-051) plus tenant VMs
     (this ADR) into a rebuilt cluster; documented order, measured total time,
     and a per-step result.
 15. **Fence removal**: with gates 1–14 green on both targets, remove
@@ -474,7 +474,8 @@ Evidence artifacts under `docs/evidence/cluster-1.0/036-backup-restore/`.
 ## Related documents
 
 - [ADR-031 — Shared-Storage Migration Substrate](031-shared-storage-migration-substrate.md); [ADR-033 — Live Migration on Shared Storage](033-live-migration-shared-storage.md); [ADR-035 — Rolling Upgrade and Cluster Compatibility](035-rolling-upgrade-and-cluster-compatibility.md)
-- [ADR-030 — Cluster Topology and Control-Plane Availability](030-cluster-topology-and-control-plane-availability.md) (CP backup unit, cold standby)
+- [ADR-051 — Active-Passive Control-Plane SQLite Replication and Recovery](051-active-passive-control-plane-replication.md) (CP replication/backup unit)
+- [ADR-030 — Cluster Topology and Control-Plane Availability](030-cluster-topology-and-control-plane-availability.md) (membership/identity; availability model amended by ADR-051)
 - [ADR-011 — Single-Node Control Plane with SQLite](011-single-node-controlplane.md) (pre-migration `.bak`); [ADR-012 — Block-Level Disk Migration](012-disk-migration-precopy.md)
 - [`../../plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §4 D8, §6 Wave 6, §12
 - [`../../DEPLOYMENT-ARCHITECTURE.md`](../../DEPLOYMENT-ARCHITECTURE.md) §7

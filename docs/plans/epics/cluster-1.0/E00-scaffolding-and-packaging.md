@@ -76,7 +76,7 @@ unix-only agent listener is `TOPOLOGY_MISMATCH` (ADR-029 §7).
 3. Split nfpm packaging and adjust `scripts/install.sh` role logic.
 4. Create the evidence directory and the index with one row per epic.
 5. Add a contract/ADR index page under `docs/specs/contracts/README.md`
-   (`proposed:` file) linking all seven contracts.
+   (`proposed:` file) linking the cluster contracts.
 
 ## 8. Error handling
 

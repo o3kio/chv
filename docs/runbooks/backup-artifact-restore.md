@@ -10,13 +10,20 @@
 - Target VM is **stopped** before disk replacement
 - Sufficient disk space on the target node for the artifact + working copy
 
-> **CHV cannot create backup artifacts.** The backup/restore API is
-> hard-fenced (`501 NOT_IMPLEMENTED`): no job runs, no artifact is shipped,
+> **CHV cannot create tenant backup artifacts.** The tenant backup/restore API
+> is hard-fenced (`501 NOT_IMPLEMENTED`): no job runs, no artifact is shipped,
 > and no restore executes. This runbook documents a **manual** disk
 > replacement using an artifact that already exists outside CHV. If you have
 > no such artifact, there is nothing to restore — start a real backup process
 > with your own tooling now. See
 > [`DEPLOYMENT-ARCHITECTURE.md`](../DEPLOYMENT-ARCHITECTURE.md) §7.
+>
+> **Control-plane state is unrelated to this runbook.** ADR-051/E14
+> active-passive SQLite replication and verified control-plane recovery bundles
+> (design-only today) restore the control-plane DB, `/etc/chv/encryption.key`,
+> CA/CP certificates, and cluster identity. They never contain or restore VM
+> disks/volumes. For control-plane recovery see
+> [`control-plane-dr.md`](control-plane-dr.md).
 
 ---
 

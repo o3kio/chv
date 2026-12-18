@@ -1,8 +1,10 @@
 # HA Failover Spec (HA-lite)
 
-**Status:** Proposed — 2026-12-08
+**Status:** SUPERSEDED by [ADR-051](../adr/051-active-passive-control-plane-replication.md) / E14 (2026-12-18). Historical; do not implement the host-fencing/VM-restart direction. Replacement: [`control-plane-replication-spec.md`](control-plane-replication-spec.md).
+
+Original status: Proposed — 2026-12-08
 **Owner:** `chv-controlplane-service` (HA controller — Proposed module) and `chv-agent` (watchdog/self-fence hooks, restart execution)
-**Authority:** [ADR-011](../adr/011-single-node-controlplane.md) (CP stays single; HA is VM-only), [ADR-003](../adr/003-node-state-machine.md) (node health/partition), [ADR-029](../adr/029-multi-host-dispatch.md) (dispatch/identities); new ADR-034 `docs/specs/adr/034-ha-fencing-and-failure-recovery.md` (Proposed)
+**Authority:** historical [ADR-034](../adr/034-ha-fencing-and-failure-recovery.md) (superseded by ADR-051), [ADR-011](../adr/011-single-node-controlplane.md) as amended by ADR-051 (single active writer plus passive peer), [ADR-003](../adr/003-node-state-machine.md) (node health/partition), [ADR-029](../adr/029-multi-host-dispatch.md) (dispatch/identities)
 
 **Program:** [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §D6 (Wave 7).
 **Contract:** proposed [`chv-ha-policy-v1`](../contracts/chv-ha-policy-v1.md).
@@ -29,8 +31,13 @@ platform cannot prove the failed host is stopped, it MUST NOT restart its VMs.
 
 ## 3. Non-goals
 
-- **Control-plane HA.** The CP remains a single active process (ADR-011). HA
-  covers VMs, not the management plane; CP outage does not trigger failover.
+- **Control-plane availability.** The CP remains a single active writer (ADR-011
+  as amended by ADR-051). This historical spec covers VMs only; CP recovery is
+  active-passive SQLite replication with manual fenced promotion (ADR-051/E14),
+  not VM HA-lite. A CP outage does not trigger VM failover.
+- **CP replication quorum.** The historical 2-node refusal and voter quorum
+  apply only to this superseded VM HA-lite route, never to a two-host
+  active-passive CP pair.
 - Automatic failover without a fencing provider. No fencing = HA disabled
   (fail-closed), never "best effort".
 - Storage-level replication or failover (NFS availability is the NAS vendor's

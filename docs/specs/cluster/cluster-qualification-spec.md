@@ -2,7 +2,7 @@
 
 **Status:** Proposed — 2026-12-08
 **Owner:** Qualification harness (`scripts/integration/qual/`, new multi-node lanes) with release engineering
-**Authority:** [ADR-029](../adr/029-multi-host-dispatch.md) (no multi-host claim from containers), [ADR-012](../adr/012-disk-migration-precopy.md)/[live-migration spec](../component/live-migration-spec.md) (migration claims); new ADR-030–036 evidence requirements; program brief §9–§10
+**Authority:** [ADR-029](../adr/029-multi-host-dispatch.md) (no multi-host claim from containers), [ADR-012](../adr/012-disk-migration-precopy.md)/[live-migration spec](../component/live-migration-spec.md) (migration claims), [ADR-051](../adr/051-active-passive-control-plane-replication.md) (control-plane replication/promotion gates); new ADR-030–036 evidence requirements (ADR-034/E12 superseded by ADR-051); program brief §9–§10
 
 **Program:** [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §9 (definition of done) and §10 (development protocol).
 **Evidence root:** `docs/evidence/cluster-1.0/`.
@@ -21,8 +21,8 @@ evidence here exists and is reviewed (brief §9).
 - 3-node and 5-node qualification lanes.
 - Nested-KVM CI lanes vs bare-metal evidence lanes.
 - The scenario matrix (lifecycle, migration, failure injection, storage
-  disconnect, network partition, CP restart, upgrade, backup/restore, HA fence,
-  scale 40–100 VMs).
+  disconnect, network partition, CP restart, upgrade, backup/restore,
+  active-passive control-plane replication/fenced promotion, scale 40–100 VMs).
 - Soak duration, thresholds, and forbidden outcomes.
 - Evidence artifacts, naming, and review.
 - Data-integrity checks, the no-flake policy, and the security checklist.
@@ -30,9 +30,11 @@ evidence here exists and is reviewed (brief §9).
 
 ## 3. Non-goals
 
-- Proving Windows guest support, AD/SSO/MFA, Ceph/iSCSI, VXLAN overlay, CP HA,
-  or multi-site DR. These are adjacent tracks (brief §5) and MUST NOT appear as
-  cluster-1.0 claims.
+- Proving Windows guest support, AD/SSO/MFA, Ceph/iSCSI, VXLAN overlay,
+  automatic control-plane HA/failover, active-active SQLite, or multi-site DR.
+  These are adjacent tracks (brief §5) and MUST NOT appear as cluster-1.0
+  claims. Active-passive control-plane replication with manual fenced
+  promotion is in scope (ADR-051/E14).
 - Replacing the existing single-host campaign; those remain the single-host
   evidence.
 - Performance benchmarking as a product claim. Numbers are baselines, not
@@ -65,9 +67,9 @@ capped by the weakest lane that produced the evidence:
 | Multi-host dispatch | 3-node nested-KVM lane + one 3-node bare-metal run |
 | Shared-storage live migration | 3- and 5-node nested-KVM lanes **and** 3- and 5-node bare-metal runs |
 | VLAN access-mode networking | 3-node lane on real switches (bare metal) |
-| HA failover | 3- and 5-node bare-metal runs with real BMCs |
+| CP replication/recovery | `cluster-2-bm` two-host active-passive lane (real CP + passive peer) + `cluster-1-bm` single-host local-only + RustFS S3 lane; bare metal required for the claim. Superseded VM HA-lite (ADR-034/E12) has no cluster-1.0 claim. |
 | Rolling upgrade | 3- and 5-node lanes (nested for the script; bare metal for the claim) |
-| Backup/restore | 3-node lane + 10 restore drills; bare metal for the claim |
+| Tenant backup/restore (proposed E11/ADR-036) | 3-node lane + 10 restore drills; bare metal for the claim; gated on E11 implementation, distinct from CP replication |
 
 Containers MUST NOT be used to claim multi-host behavior (ADR-029
 "Qualification gates": no claim from multiple processes on one kernel).
@@ -80,6 +82,12 @@ Containers MUST NOT be used to claim multi-host behavior (ADR-029
   shared qualification host.
 - `cluster-5-ci`: five such VMs when capacity allows; otherwise a scheduled
   nightly lane with a documented host requirement.
+- `cluster-1-ci`: one VM host running the CP and its node agent with no second
+  enrolled node; single-host `local_only` lane.
+- `cluster-2-ci`: two VMs with separate kernels, one active CP host and one
+  passive peer host (both with node agents); records whether the CP is
+  co-located on a node host or on a separate management host/VM, plus the
+  RustFS/S3-compatible TLS endpoint for S3 scenarios.
 - Purpose: regression on every merge to `main` for scenarios that fit; fast
   feedback.
 - Limitation: shared CPU/memory/disk makes timing noisy; CI asserts correctness
@@ -87,35 +95,49 @@ Containers MUST NOT be used to claim multi-host behavior (ADR-029
 
 ### 6.2 Evidence lanes (bare metal)
 
+- `cluster-1-bm`, `cluster-2-bm`: one/two physical hosts, real kernels/NICs;
+  `cluster-2-bm` is the two-host active-passive CP promotion/recovery lane.
+  BMCs/switch/NAS are present where the scenario needs them; the external
+  RustFS/S3-compatible TLS endpoint is recorded.
 - `cluster-3-bm`, `cluster-5-bm`: physical hosts, real NICs/switch VLANs, real
   BMCs (IPMI/Redfish), real NAS.
-- Required for: the release claim, blackout p99, HA fencing, VLAN/switch
-  behavior, soak, and any number in the support matrix.
+- Required for: the release claim, blackout p99, CP replication/fenced
+  promotion, VLAN/switch behavior, soak, and any number in the support matrix.
 - Host hardware, switch/NAS model and firmware, CHV/Cloud Hypervisor versions,
   and kernel are recorded; "bare metal" is never claimed for a VM.
 
 ### 6.3 Reference topology
 
 ```text
-             ┌──────────────┐
-  mgmt net ──┤ CP host (1)  │  (may be one of the 3/5 nodes for lab only)
-             └──────┬───────┘
+             ┌──────────────┐          ┌──────────────────┐
+  mgmt net ──┤ CP host (1)  │◄─ mTLS ──►│ passive peer host│
+             └──────┬───────┘          │ (artifact store) │
+                    │                  └──────────────────┘
         ┌───────────┼───────────┐
      node-1      node-2      node-3   … node-5
         └───────────┴───────────┘
               storage net ── NAS (NFS export)
               tenant net  ── switch access ports (VLANs)
-              fence net   ── BMC VLAN
+              S3 (optional) ── RustFS / TLS endpoint
 ```
 
 The CP MAY run on a node in the lab; the evidence lane SHOULD run it on a
 separate management host to exercise CP independence (CP loss ≠ node loss).
-Both placements are recorded.
+The passive peer is an enrolled node agent with the artifact receiver; it does
+not serve CP traffic. Both placements and the expected/observed peer node id
+are recorded: when the CP is co-located on a node host, that host is excluded
+and the lowest remaining eligible `node_id` (for example `node2`) is selected;
+when the CP runs on a separate management host, every enrolled node is
+eligible and the lowest `node_id` is selected deterministically. A single-host
+local-only lane (`cluster-1-ci`/`cluster-1-bm`) is required for the
+`local_only` gate.
 
 ## 7. Scenario matrix
 
 Each scenario has an id, lane applicability, assertion, and evidence artifact.
-`3`/`5` = node counts; `BM` = bare metal required for the claim.
+`1`/`2`/`3`/`5` = `cluster-<n>-ci` and/or `cluster-<n>-bm` lanes; `CI+BM` =
+both nested-KVM CI and bare-metal lanes; `BM` = bare-metal lane required for
+the claim.
 
 | ID | Scenario | Lanes | Pass assertion |
 |---|---|---|---|
@@ -130,9 +152,9 @@ Each scenario has an id, lane applicability, assertion, and evidence artifact.
 | M5 | Migration network is not isolated | 3 CI | refused `MIGRATION_NETWORK_UNISOLATED` **unconditionally** (no toggle) |
 | M6 | `pause_first=true` with `mode=shared_storage_memory`; absent `mode` | 3 CI | refused `MIGRATION_PAUSE_FIRST_UNSUPPORTED`; absent mode still runs legacy `local_precopy` |
 | M7 | Unverified host clocks during migration | 3 CI | `blackout_unknown=true`; no fabricated or progress-derived value |
-| F1 | Kill a non-HA node with running VMs | 3,5 BM | VMs down (no auto-restart); cluster `Degraded`; no corruption |
+| F1 | Kill a node with running VMs (no automatic VM failover) | 3,5 BM | VMs down (no auto-restart); cluster `Degraded`; no corruption |
 | F2 | CP process kill/restart during create and during migration | 3,5 CI | VMs keep running; operations reconcile; no duplicate side effects |
-| F3 | CP host loss (separate CP host) | 3,5 BM | management RTO ≤ 60 min from cold standby; VMs unaffected |
+| F3 | CP host loss and manual fenced promotion from verified replica/snapshot | 3,5 BM + 2 BM | stop/fence old CP recorded; verified point selected; DB+key+certs+identity restore; epoch/new instance/signed trust update and acks; Recovering→Ready; RPO/RTO measured; VMs unaffected/unrecreated |
 | F4 | Node reboot with running VMs (no HA) | 3 BM | documented behavior; no silent data claim |
 | S1 | NFS server disconnect 60 s during VM I/O | 3 BM | I/O stalls/fails as documented; no silent success; export `Degraded` |
 | S2 | NFS server disconnect during migration | 3 BM | pre-cutover rollback; no split-VM |
@@ -148,21 +170,25 @@ Each scenario has an id, lane applicability, assertion, and evidence artifact.
 | U3 | CP upgrade with VMs running | 3,5 CI | management outage ≤ 5 min; VMs unaffected |
 | U4 | Abort mid-rollout; mixed fleet smoke | 3 CI | documented mixed state; smoke passes |
 | U5 | Pre-cluster fleet → cluster release via the live path | 3 CI | refused `BootstrapUpgradeRequired`; then succeeds through the documented stop-based bootstrap |
-| B1 | Backup → `Uploaded` → `Verified` → `RestoreValidated`, 10 drills | 3 BM | each restore boots and passes health; checksums match; RPO advances only on `Verified` |
-| B2 | Checksum corruption / partial artifact | 3 CI | `Invalid`; not offered for restore; RPO unchanged |
-| B3 | 30-day retention simulation | 3 CI | only the expired set deleted |
-| B4 | Large volume on a no-reflink export | 3 CI | refused `BACKUP_PAUSE_WINDOW_EXCEEDED` before pausing, or an explicitly longer window |
-| B5 | Plaintext NFS / non-TLS S3 target | 3 CI | refused `BACKUP_TRANSPORT_UNQUALIFIED`; no bypass |
-| H1 | Kill a host with HA VMs, 20× | 3,5 BM | fence confirmed; restart within RTO; **no double-write**; ownership and volume epochs advance in one transaction |
-| H2 | Fence failure (BMC unreachable) | 3 BM | no restart; `Blocked`; alert; self-attestation does not unblock |
-| H3 | Returning fenced node | 3 BM | `OWNERSHIP_STALE`; does not start old VMs |
-| H4 | Split-VM forced | 3 CI | detected; no auto-repair |
-| H5 | Anti-affinity with a 2-member HA group | 3 BM | no co-location |
-| H6 | 4-voter cluster 2–2 partition; 3–1 partition | 3 CI | 2–2 → `QUORUM_LOST`, no failover; 3–1 → failover |
-| H7 | Operator `force-restart --no-guarantee` without a confirmed fence | 3 CI | restart is labelled outside the HA guarantee; the fence gate is not satisfied |
-| H8 | 2-node cluster HA enable | 3 CI | refused at enable time (`QUORUM_LOST`); no claim |
+| B1 | **Proposed tenant backup (E11/ADR-036):** Backup → `Uploaded` → `Verified` → `RestoreValidated`, 10 drills | 3 BM | each restore boots and passes health; checksums match; RPO advances only on `Verified` |
+| B2 | **Proposed tenant backup (E11/ADR-036):** Checksum corruption / partial artifact | 3 CI | `Invalid`; not offered for restore; RPO unchanged |
+| B3 | **Proposed tenant backup (E11/ADR-036):** 30-day retention simulation | 3 CI | only the expired set deleted |
+| B4 | **Proposed tenant backup (E11/ADR-036):** Large volume on a no-reflink export | 3 CI | refused `BACKUP_PAUSE_WINDOW_EXCEEDED` before pausing, or an explicitly longer window |
+| B5 | **Proposed tenant backup (E11/ADR-036):** Plaintext NFS / non-TLS S3 target | 3 CI | refused `BACKUP_TRANSPORT_UNQUALIFIED`; no bypass |
+| H1–H8 | **Historical VM HA-lite scenarios (ADR-034/E12, superseded by ADR-051)** | — | Not cluster-1.0 gates; do not run for an active claim. Historical assertions are retained in `E12-ha-lite.md` only. Membership quorum scenarios remain covered by N1/N2 and D-CL4 tests; a two-host active-passive CP pair is not subject to the historical 2-node VM HA-lite refusal. |
+| R1 | Single-host local-only replication | 1 CI+BM | no eligible peer → `local_only`; local verified snapshots run; no S3 required |
+| R2 | Automatic two-host peer selection and configured-peer outage | 2 CI+BM | expected peer node id selected deterministically without `peer_node_id` (`node2` when CP is co-located, lowest eligible `node_id` when CP is separate); configured peer disappears → `degraded`/`CP_REPLICATION_PEER_UNAVAILABLE`, no silent switch |
+| R3 | Snapshot bundle integrity (DB + `/etc/chv/encryption.key` + CA/CP certs + cluster identity) | 2 CI+BM | `PRAGMA integrity_check` passes; missing key/wrong key/checksum mismatch rejected; newest verified copy retained and never overwritten |
+| R4 | Continuous base + commit-ordered stream and durable ack | 2 CI+BM | committed writes replicate; ack survives peer agent restart; socket/sent/unverified bytes never count; torn/live file copy rejected |
+| R5 | Crash/checkpoint/schema-migration boundaries and CP restart | 2 CI | kill active/peer pre-ack, post-ack, mid-checkpoint, during migration; resume from last verified `(generation, position)`; no silent gap; restart resets `in_sync` → `syncing` |
+| R6 | Offline peer beyond retention / backpressure | 2 CI | backlog bounded; no silent WAL/segment skip; new verified generation required; reconnect converges and status truthful |
+| R7 | Split-brain and stale-CP refusal | 2 CI | passive DB/copied DB without promotion/trust update is refused by agents; equal epoch with different instance id fails closed; returned old CP refused |
+| R8 | Fenced restore/promotion from verified point | 2 BM | recorded stop/fence confirmation; matching recovery key; DB+key+certs+identity restored; epoch increment/new instance/trust update; `Recovering → Ready`; no VM recreation; measured RPO/RTO |
+| R9 | S3 optional/required with RustFS | 2 CI+BM | TLS + `PutObject` succeeds; `required=false` S3 outage leaves peer/local healthy with separate S3 state; `required=true` fails backup run/alerts with unchanged format; plain HTTP refused |
+| R10 | WebUI/status truthfulness | 2 CI+BM | all enabled states (`in_sync`, `syncing`, `degraded`, `local_only`, `restore_required`) plus `disabled` observable; `in_sync` only after fresh durable ack; S3-only failure does not degrade peer; browser never reads SQLite |
+| R11 | Control-plane outage continuity | 2,3,5 CI+BM | running VMs/guest networking survive full CP outage; management mutations/migrations denied; no VM restarted; agents reconverge and flush after recovery |
 | Q1 | 72 h soak with steady load | 5 BM | see §8 |
-| Q2 | Clock skew 5 min on one node | 3 CI | excluded from HA; placement uses CP time |
+| Q2 | Clock skew 5 min on one node | 3 CI | excluded from failure/HA claims; placement uses CP time |
 
 Scenario ids are stable; evidence files reference them. A scenario that cannot
 run blocks the release; it is not skipped.
@@ -171,7 +197,7 @@ run blocks the release; it is not skipped.
 
 **Soak.** 72 h continuous at 5 nodes (Proposed); a 24 h smoke soak runs nightly.
 Load: 40–100 VMs (target 100 for the 5-node lane), steady CPU/memory/disk I/O,
-a migration every 30 min, a backup every 6 h, one rolling host restart per 24 h,
+a migration every 30 min, a tenant backup every 6 h once E11 exists plus the proposed ADR-051 verified-snapshot cadence, one rolling host restart per 24 h,
 one network partition per 24 h, one CP restart per 24 h. Assertions: no VM lost;
 no data-integrity failure; no unbounded memory/fd growth in CP/agent/stord/nwd;
 no orphaned VMM/tap/volume; blackout p99 within SLO; management API error rate
@@ -183,11 +209,12 @@ daemon that restarts itself is a finding even if VMs survive.
 | Data integrity | 0 failures across all scenarios (checksums, fsck, no double-write) |
 | VM loss | 0 in non-destructive scenarios |
 | Migration | 100/100 successful; blackout p99 ≤ 5 s, target ≤ 1 s |
-| HA | 20/20 restarts; 0 double-writes; RTO p95 ≤ 5 min |
-| Backup | 10/10 restores boot + health; 0 checksum mismatches |
+| CP replication | 0 silent gaps/checksum failures; peer ack durable across restart; `in_sync` never stale; 0 split brain/stale-writer acceptance |
+| Tenant backup (proposed E11/ADR-036) | 10/10 restores boot + health; 0 checksum mismatches |
 | Upgrade | 0 VM loss; N-1 matrix holds; CP outage ≤ 5 min p95 |
 | Partition | 0 false failovers; 0 duplicate operations after heal |
-| Management RTO | ≤ 60 min (cold-standby drill) |
+| Management RTO | ≤ 60 min (manual fenced promotion drill) |
+| Management RPO | newest durably acked replication point in normal operation; ≤ 15 min fallback to newest verified snapshot; never zero |
 | Flake | 0 unexplained failures (§9.2) |
 
 Any threshold miss fails the lane; a miss with a documented root cause and a
@@ -202,9 +229,10 @@ linked fix may be re-run, but the original failure stays in the evidence.
    never from a live file under write).
 2. **Guest-level `fsck`** (or the guest's own integrity check) after every
    failure-injection scenario that could have produced a torn write.
-3. **Double-write detection:** for every HA/fence drill, verify exactly one
-   writer epoch on each NFS volume (`holder_node_id` history) and compare the
-   volume digest against the last known-good backup where feasible.
+3. **Double-write detection:** for every storage/migration/promotion drill,
+   verify exactly one writer epoch on each NFS volume (`holder_node_id`
+   history) and compare the volume digest against the last known-good backup
+   where feasible.
 4. **Split-VM detection:** at most one agent reports Running for a VM at any
    sampled instant; any sample with two is a failure.
 5. **Operation idempotency:** after every CP/agent crash, no duplicate volume
@@ -256,10 +284,12 @@ never overwrite.
 |---|---|
 | Migration blackout p99 | agent events + guest probe ([live-migration spec](live-migration-cluster-spec.md) §12) |
 | Migration success 100/100 | CP migrations table |
-| HA RTO p95 ≤ 5 min | `ha_events` |
-| Management RTO ≤ 60 min | timed restore drill |
-| Backup RPO observed ≤ interval | backup runs table |
-| Restore RTO ≤ 30 min p95 | restore runs |
+| CP replication lag/ack age, `in_sync` freshness | `chv_cp_replication_*` (D-CL12) |
+| CP snapshot last verified/failures, S3 state | `chv_cp_snapshot_*`, `chv_cp_s3_*` |
+| Management RTO ≤ 60 min | timed fenced promotion drill |
+| Management RPO observed | acked `(generation, position)` / newest verified snapshot at failure |
+| Tenant backup RPO observed ≤ interval (proposed E11/ADR-036) | backup runs table |
+| Tenant restore RTO ≤ 30 min p95 (proposed E11/ADR-036) | restore runs |
 | Inventory freshness p99 < 45 s | node metrics |
 | API error rate < 0.1 % (excl. injected) | BFF/CP metrics |
 | No double-write / split-VM | §9.1 checks |
@@ -279,16 +309,26 @@ asserted:
 3. **Secrets:** agent tokens, migration signing secret, encryption key, BMC
    credentials, S3 keys — file modes, no logs, no process args, rotation path.
 4. **Storage:** NFS export exposure limited to the storage network; UID/root
-   squash posture recorded; lease/epoch fencing proven (S5, H1); no plaintext
-   backup artifact unless explicitly allowed.
+   squash posture recorded; lease/epoch fencing proven (S5); no plaintext
+   tenant or CP backup artifact unless explicitly allowed. CP snapshot bundles
+   are client-side encrypted with a per-bundle DEK wrapped by a separate
+   recovery key that never enters the bundle or S3.
 5. **Network:** VLANs are access-mode only; the IPv4-only firewall limitation is
    documented; no CHV DHCP on a cluster L2; the migration network is isolated.
-6. **Fencing:** BMC on an out-of-band network; TLS verified for Redfish;
-   credentials encrypted; fence actions audited and rate-limited.
+6. **Fencing/promotion:** historical BMC fencing is superseded (ADR-051);
+   promotion requires recorded stop/network-power fence confirmation, epoch
+   increment, new `cp_instance_id`, and signed trust update. Passive peer never
+   serves or opens SQLite writable; `restore_required` fails closed. Recovery
+   key custody is separate from `/etc/chv/encryption.key` and agent node
+   credentials.
 7. **Privilege:** service users (`chv`, `chv-stord`), systemd capabilities,
    `CAP_SYS_ADMIN` for nwd acknowledged; #700 same-UID residual documented.
-8. **API authz:** admin-only routes (revoke, fence, restore, delete-backup)
-   enforced in the handler, not just the UI; audit rows present.
+8. **API authz:** admin-only routes (revoke, delete-backup) enforced in the
+   handler, not just the UI; audit rows present. Proposed promotion/restore is
+   the operator CLI `chv-controlplane adopt`, not an HTTP route, and must
+   require recorded fence confirmation plus an audit row. Sync status is
+   read-only for authenticated admin/viewer roles through the BFF; no direct
+   SQLite access.
 9. **Data paths:** restore cannot overwrite a source; delete requires an erasure
    policy; no path traversal in volume/snapshot/backup names.
 10. **Supply chain:** release artifact digests verified; the package-signing gap
@@ -302,9 +342,9 @@ linked verification evidence in the same PR:
 - data-loss paths (snapshot, restore, destroy, lease force-release, NFS copy);
 - isolation/sandboxing (VLAN realization, nft rules, network namespaces);
 - mTLS/authz and identity (ADR-029 changes, token handling, BMC credentials);
-- lifecycle authority (Core executor, HA restart, CP placement);
+- lifecycle authority (Core executor, CP replication/restore/promotion, CP placement);
 - migrations (DB schema, forward-compat window);
-- privilege grants (new capabilities, BMC access, root-squash exceptions).
+- privilege grants (new capabilities, recovery-key access, root-squash exceptions).
 
 A PR touching these without the disclosure is not mergeable, regardless of green
 tests. The reviewer checks the disclosure against the evidence bundle.
@@ -325,8 +365,7 @@ tests. The reviewer checks the disclosure against the evidence bundle.
    rollout outside it is unsupported and must be disclosed.
 6. The matrix is updated in the same release PR as the evidence; a release with
    evidence but no matrix update is incomplete (brief §9 item 9).
-7. Adjacent tracks (Windows, AD, Ceph/iSCSI, VXLAN, CP HA) stay listed as
-   **blocked/adjacent**, never as supported rows (brief §5).
+7. Adjacent tracks (Windows, AD, Ceph/iSCSI, VXLAN, automatic CP HA/active-active) stay listed as **blocked/adjacent**, never as supported rows (brief §5). Active-passive CP replication uses the `R1`–`R11` scenarios defined in this spec (mapping to ADR-051 gates 1–11 plus its gate-12 evidence record) and its own row once evidenced.
 8. Interim classes (the `nfs` class) are labeled **interim** with the sunset
    condition until the Volvisor flip.
 

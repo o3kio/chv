@@ -5,7 +5,7 @@ This runbook covers the credential set and configuration for a
 over mTLS TCP instead of the single-host Unix socket.
 
 It is the operational counterpart to
-[ADR-029](../../specs/adr/029-multi-host-dispatch.md). It does not describe the
+[ADR-029](../specs/adr/029-multi-host-dispatch.md). It does not describe the
 fabric (ADR-021 / E03), shared storage (ADR-031 / E07), or live migration
 (ADR-033 / E09).
 
@@ -364,7 +364,7 @@ bounded to the time between receiving the response and writing the marker.
 2. Mint a one-time bootstrap token and place it on the node as
    `/etc/chv/bootstrap.token` (owner `root:chv`, mode `0640`). The token is
    stored as a SHA-256 hash in `bootstrap_tokens`; see
-   [`docs/DEPLOYMENT.md`](../../DEPLOYMENT.md) §10 for the exact insert.
+   [`docs/DEPLOYMENT.md`](../DEPLOYMENT.md) §10 for the exact insert.
    `scripts/mint-node-bootstrap.sh` mints the credential from step 3 and prints
    that insert; it is the supported path.
 3. Mint that node's enrollment bootstrap credential (§2) and place the pair on
@@ -664,6 +664,8 @@ The rotation contract is covered by:
 - Fabric/VXLAN realization and per-node tap placement — ADR-021, E03.
 - Shared storage and its export identity — ADR-031, E07.
 - Live migration cutover — ADR-033, E09.
-- Fencing and HA takeover — E12.
+- Active-passive control-plane replication and manual fenced promotion — E14 /
+  ADR-051 (design-only). Superseded HA-lite host fencing/VM takeover (E12) is
+  not implemented.
 - Certificate issuance automation for the two control-plane leaves; v1 is an
   operator-run script plus a restart.

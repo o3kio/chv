@@ -25,8 +25,9 @@ Out of scope:
   hooks (v1 is crash-consistent `pause → snapshot → resume`);
 - backup of local-storage volumes (only `nfs`/shared volumes are backed up in
   v1; a local-storage VM is refused at job creation);
-- backup of the control-plane database and PKI. Those are covered by the
-  cold-standby procedure in ADR-030, not by this contract;
+- backup of the control-plane database and PKI. Those are covered by ADR-051
+  and [`chv-control-plane-replication-v1`](chv-control-plane-replication-v1.md),
+  not by this contract;
 - tenant self-service restore portals.
 
 **Current state:** every backup/restore route is fenced with HTTP 501

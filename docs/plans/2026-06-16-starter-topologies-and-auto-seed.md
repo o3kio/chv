@@ -23,8 +23,7 @@ capability surface is discoverable on first contact.
 ## 2. The six starter topologies
 
 The picks are grounded in independent reference-architecture research
-(see [`/tmp/chv-starter-topology-research.md`](/tmp/chv-starter-topology-research.md)
-or the appendix below). Each row is realizable with CHV primitives only —
+(see the appendix below). Each row is realizable with CHV primitives only —
 no managed cloud services.
 
 | # | Starter | Source(s) | Operator scope axis | VM count | Networks | Datastores |

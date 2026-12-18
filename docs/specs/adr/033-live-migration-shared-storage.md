@@ -23,9 +23,10 @@ Relationship to existing decisions:
   dirty-bitmap problem is not on the path.
 - **Consumes** [ADR-032](032-cluster-network-vlan-model.md) for the migration
   network, guest-network L2 continuity, GARP, and MTU checks.
-- **Consumed by** [ADR-034](034-ha-fencing-and-failure-recovery.md) (fenced
-  recovery uses the same cutover ordering) and [ADR-035](035-rolling-upgrade-and-cluster-compatibility.md)
-  (drain evacuates VMs with this mode).
+- **Consumed by** [ADR-035](035-rolling-upgrade-and-cluster-compatibility.md)
+  (drain evacuates VMs with this mode). The former ADR-034 HA-lite consumer is
+  superseded by ADR-051/E14; live-migration ownership/lease invariants remain
+  in force.
 - **Does not amend** ADR-004, ADR-011, ADR-012, ADR-021, ADR-028, or ADR-029.
 
 ## Context
@@ -466,10 +467,11 @@ Mapped to the program waves (brief §6).
 - End-to-end on the 3-host lane with ADR-031 storage and ADR-032 network.
 - Blackout measurement on the migration record.
 
-**Wave 7 — HA integration**
+**Wave 7 — (Historical) HA integration**
 
-- ADR-034's fenced recovery reuses the same ordering; no separate cutover
-  code.
+- The superseded ADR-034 fenced-recovery direction would have reused the same
+  ordering; no separate cutover code is proposed. ADR-051/E14 control-plane
+  replication does not restart or migrate VMs.
 
 **Wave 8 — Hardening**
 
@@ -530,6 +532,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/033-live-migration/`.
   Shared-Storage Migration Substrate](031-shared-storage-migration-substrate.md)
 - [ADR-032 — Cluster Network and VLAN Model](032-cluster-network-vlan-model.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
+  (superseded by ADR-051; ownership/lease invariants remain in force)
 - [ADR-035 — Rolling Upgrade and Cluster Compatibility](035-rolling-upgrade-and-cluster-compatibility.md)
 - [ADR-036 — Backup and Restore Architecture](036-backup-and-restore-architecture.md)
 - [ADR-012 — Block-Level Disk Migration](012-disk-migration-precopy.md)

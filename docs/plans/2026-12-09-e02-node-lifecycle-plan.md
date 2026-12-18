@@ -23,20 +23,26 @@ Close the remaining E02 gaps on top of the merged E05/E06 work:
 
 - Live migration/evacuation (E09). Drain either blocks or stops; it never
   "migrates off".
-- BMC/PDU fencing implementation (E12). Every removal of an unreachable node
-  is refused with `NODE_REMOVAL_UNSAFE`; no fence is fabricated.
+- BMC/PDU fencing / HA-lite takeover implementation (ADR-034/E12, superseded
+  by ADR-051) — not an active deliverable. Every removal of an unreachable
+  node is refused with `NODE_REMOVAL_UNSAFE`; no fence is fabricated, and
+  passive control-plane replication (E14) does not change removal safety.
 - `volume_leases` schema/ownership (E07). E02 calls a documented lease-release
   hook; today it is a no-op because no lease table exists. E07 MUST wire the
   real release into the same removal transaction.
 - Full persisted `membership_state` liveness transitions. E02 stores the
   membership base (`enrolled`/`active`/`cordoned`/`maintenance`/`removed`);
   `suspect`/`unreachable` remain a read-time projection from the D-CL3
-  heartbeat timeline until E12 owns membership/HA.
+  heartbeat timeline; persisted liveness/membership transitions remain an
+  ADR-030 obligation (E12 was superseded by E14/ADR-051 and does not own
+  automatic host failover).
 - E01 authenticated TCP/mTLS transport. This work stays on the existing
   Unix-socket dispatch.
 - D-CL4 quorum gating for destructive lifecycle changes. E02 refuses an unsafe
-  removal but does not consult or implement a quorum; E12 owns the voter set and
-  the quorum decision that gates removal in an HA control plane.
+  removal but does not consult or implement a quorum. D-CL4 membership quorum
+  remains an ADR-030 obligation (the former E12 owner is superseded by
+  ADR-051/E14); membership quorum gates destructive lifecycle changes but is
+  **not** control-plane replication/promotion quorum and never elects a CP.
 
 ## 3. Removal execution model (decision)
 
@@ -53,8 +59,9 @@ Close the remaining E02 gaps on top of the merged E05/E06 work:
 4. refuses with `NODE_REMOVAL_UNSAFE` when:
    - any workload may still run and `allow_workload_stop=false`;
    - the node is unreachable (**without exception**): no confirmed hard
-     power-off exists until E12, so neither a VM stop nor an empty workload
-     set can prove the host is off. Certificate revocation is not a fence;
+     power-off exists (the former ADR-034/E12 fence path is superseded), so
+     neither a VM stop nor an empty workload set can prove the host is off.
+     Certificate revocation is not a fence;
 5. with `allow_workload_stop=true` on a reachable node, journals a normal
    `StopVm` intent for every may-run VM, then polls observed
    `runtime_status == "Stopped"`. After the graceful window (`timeout / 2`, or
@@ -116,10 +123,11 @@ Production default: 60 s timeout, 500 ms poll, graceful window 30 s
 (`timeout / 2`).
 
 D-CL4 quorum gating is explicitly out of scope: E02 makes removal safe against
-workloads and stale observations, but it is not an HA quorum authority. E12
-must place the quorum decision in front of this store transaction when
-membership/HA lands; until then a single active control plane (ADR-011) is the
-authority.
+workloads and stale observations, but it is not an HA quorum authority. The
+D-CL4 membership-quorum decision must be placed in front of this store
+transaction when membership work lands; the former E12 owner is superseded by
+ADR-051/E14. Until then a single active control plane (ADR-011 as amended by
+ADR-051 for one passive replica) is the authority.
 
 ## 4. Data model
 
@@ -139,7 +147,8 @@ Notes:
 - `membership_state` vocabulary: `enrolled | active | cordoned | maintenance |
   removed` (ADR-030 §3). It is a **base** state; read-time projections may
   present `suspect`/`unreachable` from the heartbeat without persisting that
-  transition (E12 owns persisted liveness membership).
+  transition (persisted liveness membership remains an ADR-030 obligation;
+  E12 is superseded by ADR-051/E14).
 - No `volume_leases` change here (E07).
 - The `live_vms` view is unchanged; removal must not use the VM-delete
   tombstone predicate.
@@ -411,7 +420,8 @@ UI types (`ui/src/lib/bff/types.ts`)
 
 - 3-node explicit placement, drain one, remove one, schedulable counts/audit.
 - 5-node two concurrent drains and CP restart mid-drain.
-- Real BMC/PDU fence path (E12).
+- Real BMC/PDU fence path (former E12/ADR-034; superseded by ADR-051, not
+  pursued).
 These remain deferred and must be listed in the evidence as lab-dependent.
 
 ### Evidence
@@ -420,7 +430,8 @@ These remain deferred and must be listed in the evidence as lab-dependent.
 
 - commands run, results, and the exact local limitations;
 - removal decision (sync stop-and-confirm) and its safety argument;
-- explicit deferrals: E01 transport, E07 lease release, E12 fencing,
+- explicit deferrals: E01 transport, E07 lease release, superseded E12 fencing,
+  E14 passive replication (no change to removal safety),
   3/5-node lanes;
 - note that certificate revocation is not a data-plane fence and removal
   requires a new `node_id` to re-enroll.
@@ -454,7 +465,8 @@ failures.
   `NODE_REMOVAL_UNSAFE`, idempotent retry, stop intents remain durable.
 - A tombstone hides a still-running agent. Mitigation: refuse every
   unreachable node; require confirmed `Stopped`; never treat certificate
-  revocation as a fence. E12 owns real fencing.
+  revocation as a fence. Real host fencing was ADR-034/E12 and is superseded
+  by ADR-051; no automatic fence/takeover exists.
 - Lease release is not wired. Mitigation: explicit E07 dependency; no lease
   table exists today, so no lease can leak in this release.
 - Removing a node with VMs that were never observed. Mitigation: fail closed

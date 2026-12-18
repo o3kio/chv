@@ -33,7 +33,10 @@ config load when any cluster-1.0 feature gate is enabled:
 `cluster.enabled`, `migration.live.enabled`, `storage.nfs.enabled`,
 `network.vlan.enabled`, `ha.enabled`, `backup.enabled`, or
 `deployment.topology = "multi-host"`. The error names the offending key(s) and
-the `core-managed` remediation.
+the `core-managed` remediation. ADR-051/E14 (design-only) proposes a separate
+default-off `control_plane_replication.enabled` gate, not present in the
+current binary; when implemented it must be added to this fence, and
+`ha.enabled` is planned to become a refusal/no-op compatibility gate.
 
 Single-host `legacy` with those gates off remains a compatibility path for
 existing nodes; it still logs the explicit opt-in warning and keeps the

@@ -87,6 +87,18 @@ not a correctness claim of immediate list convergence.
 
 `taskStream` (`#lib/stores/task-stream.svelte.ts`) connects to `/v1/tasks/stream` via fetch-based SSE and calls `liveState.handleTaskCompleted()` for every terminal task. This updates the sidebar and page state without user interaction.
 
+### Control-Plane Replication Sync (Proposed — ADR-051/E14, Design-Only)
+
+Not implemented. ADR-051/E14 proposes a read-only sync indicator sourced from
+the server-owned `GET /v1/control-plane/sync` state: `disabled` (gate off),
+`local_only` (gate on, no eligible peer), and `in_sync`, `syncing`,
+`degraded`, or `restore_required`. `in_sync` is shown only after a fresh
+durable ack of the current committed position; the browser never reads SQLite
+directly, restart resets to `syncing`, and separate S3 state
+(`disabled`, `pending`, `in_sync`, `degraded`, `required_failed`) is displayed
+without altering the peer replication state. Exact fields and validation are in
+[`chv-control-plane-replication-v1`](../contracts/chv-control-plane-replication-v1.md).
+
 ### Fallback
 
 If the SSE stream fails (401, network error), `taskStream` falls back to POST polling every 10s.

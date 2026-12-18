@@ -18,8 +18,9 @@
 - Replacement hardware, or VMs in an external cloud provider, for all CHV roles (control plane and hypervisor nodes)
 - CHV installation media/packages
 - Network configuration (IPs, DNS, VLANs) documented or recoverable
-- Database backup from the control plane
-- Certificate backup (or willingness to rotate all certs)
+- Control-plane database backup/bundle from the control plane
+- Matching `/etc/chv/encryption.key`, certificate/CA backup (or willingness to rotate all certs), and `cluster_identity`/`/etc/chv/cluster_id`
+- Note: ADR-051/E14 verified snapshots, passive-peer replication, optional S3 upload, and fenced `adopt --new-instance` are **design-only** today; current backups are raw DB copies plus separately copied key/certs (see `OPERATIONS.md` and `control-plane-dr.md`)
 
 ---
 
@@ -39,7 +40,7 @@ CHV recovery follows a strict startup order. Do not skip steps.
 
 ## 2. Rebuild the Control Plane
 
-Follow [Control Plane DR](control-plane-dr.md) — Scenario A (control-plane host rebuild) in full.
+Follow [Control Plane DR](control-plane-dr.md) — Scenario A (control-plane host rebuild) in full. Fence the old control plane first; restore DB + matching key + certs (`/etc/chv/certs/` and/or `/etc/chv/pki/`) + cluster identity; never start two active control planes.
 
 Key additional steps for a full site recovery:
 
@@ -63,7 +64,7 @@ If the old control plane and the DB backup are both lost, reconstruct the topolo
 - List of all VM IDs and their hypervisor assignments
 - Volume IDs and storage backend configuration
 - Network/VLAN assignments
-- External backup tooling configuration (CHV has no backup schedules to restore)
+- External backup tooling configuration (CHV has no implemented backup schedules to restore; ADR-051 control-plane replication/backup is design-only)
 
 > **Prevention:** Export this data regularly:
 > ```bash
@@ -374,10 +375,12 @@ If you have a volume backup artifact, restore it manually to the `chv-stord` dat
 
 ## 7. Backup Configuration
 
-**There is nothing to reconfigure: CHV has no backup engine.** The
-backup/restore API is hard-fenced (`501 NOT_IMPLEMENTED`), no schedules can be
-created, and no new jobs are queued. Any `backup_schedules` rows present in a
-restored database are inert; the worker will not create jobs from them.
+**There is nothing to reconfigure: CHV has no tenant backup engine.** The
+tenant backup/restore API is hard-fenced (`501 NOT_IMPLEMENTED`), no schedules
+can be created, and no new jobs are queued. Any `backup_schedules` rows present
+in a restored database are inert; the worker will not create jobs from them.
+Control-plane database replication/verified snapshots (ADR-051/E14) are a
+separate design-only path and do not create tenant artifacts.
 
 Re-establish your **external** backup process (the one that produced the
 artifacts you restored from) and verify it is writing to off-host storage
@@ -446,7 +449,7 @@ aws s3 ls s3://my-backup-bucket/chv/ --recursive | grep $(date +%Y%m%d)
 
 1. **Document the root cause** in your incident tracker
 2. **Update network diagrams** if they changed during rebuild
-3. **Verify your external backup process is still running** — the incident may have disrupted it; CHV has no backup schedules to check
+3. **Verify your external backup process is still running** — the incident may have disrupted it; CHV has no implemented backup schedules to check (ADR-051 replication is design-only)
 4. **Run a restore drill** within 48 hours to ensure the recovered system can actually restore from your external artifacts
 5. **Update this runbook** if any steps didn't work as expected
 6. **Treat tenant-data protection as your responsibility** — CHV does not implement backup/restore, so the manual steps here are the whole story

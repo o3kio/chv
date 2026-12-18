@@ -18,7 +18,7 @@ depends_on:
   - E09
   - E10
   - E11
-  - E12
+  - E14
 ---
 
 ## 1. Summary
@@ -37,13 +37,14 @@ is described as production-capable without it.
 
 - Scale: 3 and 5 hosts, 40–100 VMs, sustained load, live migrations, drains.
 - Chaos: node kill, network partition, storage disconnect, CP restart,
-  migration cancel/failure, fence timeout, active-I/O lease expiry,
-  post-cutover CP crash, no-reflink backup, bootstrap upgrade.
+  migration cancel/failure, active-I/O lease expiry, post-cutover CP crash,
+  no-reflink backup, bootstrap upgrade, passive peer outage/backpressure,
+  replication gap/checksum, fenced promotion/stale-CP refusal.
 - Security: mTLS posture, lease/epoch integrity, credential redaction,
   override audit (no self-attestation), unconditional migration isolation,
-  tenant isolation on VLANs.
-- Performance: blackout percentiles, migration throughput, HA RTO, backup
-  RPO/RTO, restore time.
+  tenant isolation on VLANs, recovery-key/bundle secret handling.
+- Performance: blackout percentiles, migration throughput, CP replication
+  lag/ack age, promotion RTO, management RPO, backup RPO/RTO, restore time.
 - Field qualification notes and the support matrix.
 
 ## 4. Non-goals
@@ -54,7 +55,7 @@ is described as production-capable without it.
 
 ## 5. Dependencies
 
-- All epics E00–E12. This is the terminal gate.
+- All active epics E00–E11 and E14 (E12 superseded). This is the terminal gate.
 
 ## 6. Design
 
@@ -82,19 +83,24 @@ tier actually reached, never the tier intended.
 1. Define scenario matrix and pass/fail assertions per contract SLO.
 2. Harness: provision 3/5 nested-KVM hosts, install packages, enroll.
 3. Scale runs: 40–100 VMs, live migration loop, drain/upgrade, soak.
-4. Chaos runs: kill/partition/disconnect/CP-restart/cancel/fence-timeout,
-   active-I/O lease expiry, post-cutover CP crash, no-reflink backup,
-   bootstrap upgrade.
-5. Gates that are specifically non-negotiable before any claim (D-CL1…D-CL12):
+4. Chaos runs: kill/partition/disconnect/CP-restart/cancel, active-I/O lease
+   expiry, post-cutover CP crash, no-reflink backup, bootstrap upgrade,
+   passive-peer outage/retention pressure, replication gap/checksum, fenced
+   promotion and stale-epoch refusal.
+5. Gates that are specifically non-negotiable before any claim (D-CL1…D-CL13):
    - concurrent lease race has exactly one winner and rename is never treated
      as CAS;
    - a holder under active I/O that loses renewal pauses then stops; failure to
      do either reports `write_unfenced` and no grant follows;
    - `send_migration` success is cutover and the source never auto-resumes,
      including after a CP crash;
-   - an even cluster (4 voters) fails over only with 3 reachable; 2–2 does not;
-   - a 2-node cluster refuses HA at enable time;
-   - a self-attested or `--no-guarantee` restart never satisfies the fence gate;
+   - membership quorum (D-CL4) is not CP replication/promotion quorum; the
+     passive CP peer is not a voter;
+   - ADR-051 gates pass: local-only, deterministic peer selection, verified
+     bundle integrity (DB + key + certs + identity), durable peer ack across
+     restart, peer outage/retention fail-closed `restore_required`, split-brain/
+     stale-CP refusal, fenced promotion epoch/trust and no VM recreation,
+     RustFS optional/required S3, and truthful WebUI sync states;
    - migration isolation is enforced unconditionally; a combined
      storage/migration segment is refused;
    - backup `Uploaded` does not advance RPO; `Verified` does; the drill produces
@@ -150,8 +156,10 @@ the scenario "looked fine".
 
 - `docs/specs/cluster/cluster-qualification-spec.md`
 - `docs/plans/2026-12-08-chv-cluster-program-brief.md` (§9 DoD)
-- All seven contracts under `docs/specs/contracts/`
+- The cluster contracts under `docs/specs/contracts/` (including the seven core contracts and `chv-control-plane-replication-v1.md`)
 - `docs/specs/contracts/chv-cluster-compatibility-matrix-v1.md` (§7)
+- `docs/specs/contracts/chv-control-plane-replication-v1.md`
+- `docs/plans/epics/cluster-1.0/E14-control-plane-replication.md`
 - `CONTRIBUTING.md` (high-risk change disclosure)
 - `docs/release/PIPELINE.md` (release gate integration)
 

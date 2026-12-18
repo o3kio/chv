@@ -2,11 +2,19 @@
 
 ## Status
 
-Proposed — 2026-12-08. Drafted for the `cluster-1.0` program
+Superseded by [ADR-051](051-active-passive-control-plane-replication.md)
+(2026-12-18). Retained for history; do not implement the host-fencing/VM-restart
+direction in this ADR. The replacement is active-passive replication of the
+control-plane SQLite database with manual fenced promotion (E14). ADR-030
+membership/liveness/identity invariants and ADR-031/ADR-033 live-migration
+ownership/volume-lease invariants remain in force where ADR-051 does not amend
+them.
+
+Original status: Proposed — 2026-12-08. Drafted for the `cluster-1.0` program
 ([brief](../../plans/2026-12-08-chv-cluster-program-brief.md) D6) and its
 timeline ([transition plan](../../plans/2026-11-02-multihost-and-volvisor-transition.md)).
 
-Relationship to existing decisions:
+Relationship to existing decisions (historical):
 
 - **Depends on** [ADR-031](031-shared-storage-migration-substrate.md) (shared
   volumes + single-writer lease) and [ADR-033](033-live-migration-shared-storage.md)
@@ -17,8 +25,9 @@ Relationship to existing decisions:
 - **Consumes** [ADR-032](032-cluster-network-vlan-model.md) network facts for
   replacement placement.
 - **Upholds** [ADR-011](011-single-node-controlplane.md): the control plane
-  remains a single active instance. This ADR is host HA, not control-plane HA;
-  CP HA remains out of scope (ADR-030 §8).
+  remains a single active instance (now amended by ADR-051 for one passive,
+  non-serving replica). This ADR was host HA, not control-plane HA; it is
+  superseded as CHV's proposed HA solution by ADR-051.
 - **Extends** [ADR-006](006-partition-policy.md): the partition policy stays in
   force on every node; HA never lets a partitioned node start new work.
 - **Does not amend** ADR-004, ADR-012, ADR-021, ADR-028, or ADR-029.

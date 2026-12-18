@@ -52,7 +52,11 @@ If the full archive is too large, at minimum back up
 `/var/lib/chv/controlplane.db`, `/var/lib/chv/backups/`, and `/etc/chv`
 (including `certs/` and `encryption.key`). The control plane also writes a
 pre-migration database backup under `/var/lib/chv/backups/` and keeps the last
-10.
+10. Those pre-migration copies are raw DB-only backups (best-effort WAL
+checkpoint; no key, CA/CP certificates, or cluster identity), not ADR-051
+verified bundles. Follow the [control-plane DR runbook](../runbooks/control-plane-dr.md)
+for current manual fenced recovery; ADR-051/E14 active-passive replication is
+design-only and not implemented.
 
 ### 3. Record the current versions
 

@@ -39,7 +39,7 @@ creates new volumes and a new VM, never overwrites the source, and is only
 
 - Incremental/CDC backups or application-consistent hooks.
 - Local-storage VM backup (refused at job creation).
-- CP database/PKI backup (cold-standby procedure in ADR-030).
+- CP database/PKI backup/replication (ADR-051 / E14; separate from this epic).
 - Cross-cluster restore.
 
 ## 5. Dependencies

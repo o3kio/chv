@@ -54,10 +54,14 @@ been exercised end-to-end on a real host. The canonical envelope is
   code-supported and lab-exercised on nested KVM, but multi-host operation is
   not qualified or supported. Stretched-L2 fabric behavior remains
   design-only.
-- **No HA, clustering, or failover.** The supported profile remains one control
-  plane and one node.
-- **No backup/restore engine.** The API returns `501 NOT_IMPLEMENTED`; tenant
-  data and database backups are the operator's responsibility.
+- **No automatic HA, failover, or multi-control-plane clustering.** The
+  supported profile remains one control plane and one node. Active-passive
+  control-plane SQLite replication with manual fenced promotion is design-only
+  ([ADR-051](../specs/adr/051-active-passive-control-plane-replication.md), E14).
+- **No tenant backup/restore engine.** The tenant API returns `501
+  NOT_IMPLEMENTED`; tenant data and current database backups are the
+  operator's responsibility (verified periodic CP bundles are design-only,
+  ADR-051/E14).
 - **No live migration across hosts.** Pause-first migration on one host is the
   only operator-facing mode.
 - **No arm64.** No arm64 artifact is published, and neither installer will
