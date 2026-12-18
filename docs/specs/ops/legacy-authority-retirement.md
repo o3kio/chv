@@ -48,14 +48,17 @@ Compatibility-routed to Core in `core-managed` (translate and submit through
 volumes only; non-local classes fail closed before journaling),
 `attach_volume`, `detach_volume`, `snapshot_volume`, `clone_volume`,
 `delete_volume_snapshot` (standalone `data` volumes on the local carrier
-family; non-local classes fail closed), `snapshot_vm`, `resize_vm`, and
-`apply_vm_desired_state` (generation 1 creates; generations ≥ 2 are
-compute-only `UpdateVm` desired-definition updates).
+family; non-local classes fail closed), `resize_volume` (detached local raw
+`data` standalone volumes growth-only with a positive `expected_generation`;
+non-local classes, qcow2/unknown images, and attached volumes fail closed
+before journaling), `snapshot_vm`, `resize_vm`, and `apply_vm_desired_state`
+(generation 1 creates; generations ≥ 2 are compute-only `UpdateVm`
+desired-definition updates).
 
 Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
 effector still present for `legacy`: `apply_node_desired_state`,
 `apply_volume_desired_state`, `apply_network_desired_state`,
-`resize_volume`, `restore_volume`, `pause_vm`,
+`restore_volume`, `pause_vm`,
 `resume_vm`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
 `resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `migrate_vm`, `update_overlay`,
@@ -80,7 +83,8 @@ is the inverse gate: available only in core-managed mode.
   the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete`,
   compute-only `UpdateVm` for VMs; `AttachVolume`/`DetachVolume`; volume
   `Create` (local raw `data` only), `Delete`, `Snapshot`, `DeleteSnapshot`
-  (standalone local-carrier `data` only), `Clone`; VM `Snapshot`),
+  (standalone local-carrier `data` only), `Resize` (detached local raw `data`
+  growth-only only), `Clone`; VM `Snapshot`),
   deterministic namespaced operation IDs/idempotency mapping,
   durable audit metadata, and fail-closed refusal of forced actions and
   unmapped or immutable legacy fields. This module is retained in `core-managed`
