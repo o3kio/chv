@@ -1,8 +1,9 @@
 # Published release verification — v0.4.0-rc.23
 
 **Status:** `PUBLISHED; ARTIFACT VERIFIED` — the GitHub pre-release and its
-asset identity/integrity checks are complete. This is not an install, KVM,
-fresh-host, or Stage C qualification result.
+asset identity/integrity checks are complete. This record proves published
+artifact identity and integrity only; it is not a KVM, fresh-host, or Stage C
+qualification result.
 
 ## Release identity
 
@@ -82,9 +83,12 @@ checksum sidecar, DEBs, and RPMs.
 - This verification proves published artifact identity and integrity only.
 - It does not prove install, upgrade, uninstall, lifecycle, storage, network,
   migration, fault, or performance behavior.
-- Exact-tag real-KVM and fresh-host lanes have **not run** on rc.23; fresh-host
-  is withheld until the exact-tag KVM lane passes. Artifact verification does
-  not replace those lanes, and rc.23 is unqualified.
+- The exact-tag [real-KVM full lane](real-kvm-full-lane.md) passed 6/6 (run
+  50303508733) and the exact-tag [fresh-host lane](fresh-host-qualification.md)
+  passed 4/4 (run 50313279730) on the rc.23 tag commit. Both are recorded
+  separately; artifact verification does not replace those lanes, and rc.23 is
+  still unqualified until a clean install of the published artifact opens the
+  Stage C window.
 - The [rc.22 exact-tag real-KVM lane](../v0.4.0-rc22/real-kvm-full-lane.md)
   failed overall (3/6 scenarios passed) and is historical evidence for rc.22
   only. No evidence, qualification, or Stage C window transfers to rc.23.
