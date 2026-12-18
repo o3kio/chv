@@ -37,7 +37,7 @@
 			out:fly={{ y: -20, duration: 200 }}
 			class="toast-wrapper"
 		>
-			<Toast id={t.id} type={t.type} message={t.message} />
+			<Toast id={t.id} type={t.type} message={t.message} action={t.action} />
 		</div>
 	{/each}
 </div>

@@ -336,9 +336,17 @@ export type CreateVmRequest = {
 };
 
 export type CreateVmResponse = {
+	accepted?: boolean;
+	/** Canonical BFF card: create returns task_id, legacy shape used operation_id. */
+	task_id?: string | null;
+	operation_id?: string;
 	vm_id: string;
-	operation_id: string;
-	status: string;
+	summary?: string;
+	status?: string;
+	recorded_status?: string | null;
+	next_refresh_path?: string;
+	error_code?: string | null;
+	error_message?: string | null;
 };
 
 export type MutateVmRequest = {
@@ -351,9 +359,14 @@ export type MutateVmRequest = {
 
 export type MutateVmResponse = {
 	accepted: boolean;
-	task_id: string;
+	task_id: string | null;
 	vm_id: string;
 	summary: string;
+	recorded_status?: string | null;
+	retried_after?: string;
+	next_refresh_path?: string;
+	error_code?: string | null;
+	error_message?: string | null;
 };
 
 export type GetVmConsoleRequest = {
@@ -530,6 +543,14 @@ export type ListTasksResponse = {
 	items: TaskListItem[];
 	page: PageMeta;
 	filters: FilterMeta;
+};
+
+export type GetTaskRequest = {
+	task_id: string;
+};
+
+export type GetTaskResponse = {
+	detail: TaskListItem;
 };
 
 export type InfrastructureEvent = {

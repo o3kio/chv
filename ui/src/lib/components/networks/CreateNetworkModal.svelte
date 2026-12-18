@@ -22,6 +22,7 @@
 	} from './networkForm.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { createNetwork, updateNetwork } from '#lib/bff/networks.ts';
+	import { networkOperationContext } from '#lib/webui/network-operation-context.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 	import type {
 		CreateNetworkInput,
@@ -58,7 +59,6 @@
 	let role = $state<NetworkRole>('tenant');
 	let submitting = $state(false);
 	let formError = $state('');
-
 	let nameError = $state('');
 	let bridgeNameError = $state('');
 	let cidrError = $state('');
@@ -163,8 +163,8 @@
 				};
 				await mutateWithRefresh(() => updateNetwork(data, getStoredToken() ?? undefined), {
 					patterns: ['networks:'],
-					successMessage: `Network "${name}" updated successfully`,
-					errorMessage: 'Failed to update network'
+					errorMessage: 'Failed to update network',
+					operation: networkOperationContext('update', { id: data.network_id, name: name.trim() })
 				});
 			} else {
 				const data: CreateNetworkInput = {
@@ -179,8 +179,8 @@
 				};
 				await mutateWithRefresh(() => createNetwork(data, getStoredToken() ?? undefined), {
 					patterns: ['networks:'],
-					successMessage: `Network "${name}" created successfully`,
-					errorMessage: 'Failed to create network'
+					errorMessage: 'Failed to create network',
+					operation: networkOperationContext('create', { name: name.trim() })
 				});
 			}
 			open = false;

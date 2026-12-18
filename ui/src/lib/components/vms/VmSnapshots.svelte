@@ -52,8 +52,16 @@
 				() => restoreSnapshot({ vm_id: vmId, snapshot_id: target.snapshot_id }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: 'Snapshot restore accepted',
-					errorMessage: 'Snapshot restore failed'
+					errorMessage: 'Snapshot restore failed',
+					operation: {
+						action: 'RestoreSnapshot',
+						actionLabel: 'Restore snapshot',
+						targetKind: 'snapshot',
+						targetId: target.snapshot_id,
+						targetLabel: `${vmId}/${target.snapshot_id}`,
+						pendingNote: 'The guest state is not restored until the operation completes.',
+						expectOperationReference: true
+					}
 				}
 			);
 			restoreOpen = false;
@@ -75,8 +83,15 @@
 				() => deleteSnapshot({ vm_id: vmId, snapshot_id: target.snapshot_id }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: 'Snapshot deletion accepted',
-					errorMessage: 'Snapshot deletion failed'
+					errorMessage: 'Snapshot deletion failed',
+					allowMissingOperationReference: true,
+					operation: {
+						action: 'DeleteSnapshot',
+						actionLabel: 'Delete snapshot',
+						targetKind: 'snapshot',
+						targetId: target.snapshot_id,
+						targetLabel: `${vmId}/${target.snapshot_id}`
+					}
 				}
 			);
 			deleteOpen = false;

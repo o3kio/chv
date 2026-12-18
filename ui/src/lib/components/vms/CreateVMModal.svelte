@@ -5,8 +5,13 @@
 	import { listNetworks } from '#lib/bff/networks.ts';
 	import { listNodes } from '#lib/bff/nodes.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
-	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { mutateWithRefresh, isMutationOutcomeError } from '#lib/stores/mutation.svelte.ts';
+	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
+	import { normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
+	import { createVmOperationContext } from '#lib/webui/vm-operation-context.ts';
+	import { buildCreateVmPayload } from '#lib/webui/create-vm-payload.ts';
 	import VmStep1Form from './VmStep1Form.svelte';
+	import OperationOutcomeNotice from './OperationOutcomeNotice.svelte';
 	import VmStep2Form from './VmStep2Form.svelte';
 	import VmReviewPanel from './VmReviewPanel.svelte';
 	import CreateVMModalFooter from './CreateVMModalFooter.svelte';
@@ -63,6 +68,14 @@
 	let submitting = $state(false);
 	let formError = $state('');
 	let nameError = $state('');
+	let outcomeOperationId = $state<string | null>(null);
+	let outcomeKey = $state<string | null>(null);
+	let outcomeTarget = $state('');
+	const outcome = $derived(
+		outcomeOperationId
+			? operationOutcomes.byOperationId(outcomeOperationId)
+			: operationOutcomes.byKey(outcomeKey)
+	);
 
 	const nameRegex = /^[a-z0-9-]+$/;
 
@@ -83,6 +96,9 @@
 		vsockEnabled = false;
 		formError = '';
 		nameError = '';
+		outcomeOperationId = null;
+		outcomeKey = null;
+		outcomeTarget = '';
 	}
 
 	async function loadData() {
@@ -160,80 +176,55 @@
 
 	async function handleSubmit(event?: Event) {
 		event?.preventDefault();
-
 		submitting = true;
 		formError = '';
+		outcomeOperationId = null;
+		outcomeKey = null;
 
 		const token = getStoredToken() ?? undefined;
-
-		let cloudInitUserdata: string | undefined;
-		const hasUser = username.trim() !== '';
-		const hasSshKey = sshKey.trim() !== '';
-		const hasCustomUserdata = userData.trim() !== '' && userData.trim() !== '#cloud-config';
-
-		if (hasUser || hasSshKey || hasCustomUserdata) {
-			let parts: string[] = ['#cloud-config'];
-			if (hasUser || hasSshKey) {
-				parts.push('users:');
-				parts.push(`  - name: ${username.trim() || 'admin'}`);
-				parts.push('    sudo: ALL=(ALL) NOPASSWD:ALL');
-				parts.push('    shell: /bin/bash');
-				if (hasSshKey) {
-					parts.push('    ssh_authorized_keys:');
-					for (const key of sshKey.trim().split('\n').filter(k => k.trim())) {
-						parts.push(`      - ${key.trim()}`);
-					}
-				}
-			}
-			if (hasCustomUserdata) {
-				const customLines = userData.trim().split('\n');
-				const startIdx = customLines[0].trim() === '#cloud-config' ? 1 : 0;
-				const extra = customLines.slice(startIdx).join('\n').trim();
-				if (extra) {
-					parts.push(extra);
-				}
-			}
-			cloudInitUserdata = parts.join('\n') + '\n';
-		}
-
-		const overrides: Record<string, boolean | string> = {};
-		for (const [key, value] of Object.entries(hvOverrides)) {
-			if (value !== undefined) overrides[key] = value;
-		}
-
-		const data = {
-			name: name.trim(),
-			image_id: imageId,
-			network_id: networkId || 'default',
+		const data = buildCreateVmPayload({
+			name,
+			imageId,
+			networkId,
+			placementTarget,
 			vcpu,
-			memory_mb: memoryMb,
-			volume_size_gb: volumeSizeGb,
-			requested_by: 'webui',
-			...(placementTarget === 'auto'
-				? { placement: { policy: 'least-allocated' as const } }
-				: {
-						node_id: placementTarget,
-						placement: { policy: 'explicit' as const }
-					}),
-			...(cloudInitUserdata ? { cloud_init_userdata: cloudInitUserdata } : {}),
-			...(Object.keys(overrides).length > 0 ? { hypervisor_overrides: overrides } : {}),
-			...(vsockEnabled ? { vsock_enabled: true } : {})
-		};
+			memoryMb,
+			volumeSizeGb,
+			userData,
+			username,
+			sshKey,
+			hvOverrides,
+			vsockEnabled
+		});
+		const operation = createVmOperationContext(name);
+		outcomeTarget = name.trim();
 
 		try {
-			await mutateWithRefresh(
-				() => createVm(data, token),
-				{
-					patterns: ['vms:'],
-					successMessage: 'Instance created',
-					errorMessage: 'Could not create instance',
-				}
-			);
-			open = false;
-			onSuccess?.();
+			const result = await mutateWithRefresh(() => createVm(data, token), {
+				patterns: ['vms:'],
+				successMessage: 'Instance created',
+				errorMessage: 'Could not create instance',
+				operation
+			});
+			const normalized = normalizeMutationResponse(result, operation);
+			if (normalized.disposition === 'operation' && normalized.operation) {
+				outcomeOperationId = normalized.operation.operationId;
+				return;
+			}
+			if (normalized.disposition === 'synchronous') {
+				open = false;
+				onSuccess?.();
+			}
 		} catch (err) {
-			const message = err instanceof Error ? err.message : 'Could not create instance';
-			formError = message;
+			if (isMutationOutcomeError(err)) {
+				if (err.outcomePhase === 'rejected') formError = err.message;
+				else {
+					outcomeKey = err.outcomeKey ?? null;
+					outcomeOperationId = err.operationId ?? null;
+				}
+			} else {
+				formError = err instanceof Error ? err.message : 'Could not create instance';
+			}
 		} finally {
 			submitting = false;
 		}
@@ -277,7 +268,9 @@
 		</div>
 	{/if}
 
-	{#if step === 1}
+	{#if outcome}
+		<OperationOutcomeNotice entry={outcome} fallbackTarget={outcomeTarget} />
+	{:else if step === 1}
 		<VmStep1Form
 			bind:name
 			bind:imageId
@@ -324,6 +317,7 @@
 		<CreateVMModalFooter
 			{step}
 			{submitting}
+			done={Boolean(outcome)}
 			canProceedToStep2={canProceedToStep2}
 			onCancel={() => (open = false)}
 			onNext={() => (step += 1)}

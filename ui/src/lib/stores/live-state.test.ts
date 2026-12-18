@@ -131,7 +131,7 @@ describe('liveState', () => {
 		vi.mocked(listNodes).mockRejectedValueOnce(new Error('network down'));
 		vi.mocked(listVms).mockRejectedValueOnce(new Error('network down'));
 		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-		await liveState.fetchInventory();
+		await expect(liveState.fetchInventory()).rejects.toThrow('network down');
 
 		expect(liveState.inventoryError).toBe('network down');
 		expect(liveState.inventoryLoaded).toBe(true);
@@ -148,6 +148,35 @@ describe('liveState', () => {
 		await liveState.fetchInventory();
 		expect(liveState.inventoryError).toBeNull();
 		consoleError.mockRestore();
+	});
+
+	it('preserves prior inventory and propagates refresh failure truthfully', async () => {
+		vi.mocked(listNodes).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		vi.mocked(listVms).mockResolvedValue({
+			items: [
+				{
+					vm_id: 'vm-1',
+					name: 'web',
+					node_id: 'n-1',
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: 'Running',
+					health: 'healthy'
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 1 },
+			filters: { applied: {} }
+		} as any);
+		await liveState.fetchInventory();
+		expect(liveState.vms).toHaveLength(1);
+		vi.mocked(listVms).mockRejectedValue(new Error('inventory down'));
+
+		await expect(liveState.fetchInventory()).rejects.toThrow('inventory down');
+		expect(liveState.vms).toHaveLength(1);
+		expect(liveState.vms[0].id).toBe('vm-1');
 	});
 
 	it('returns stale data on fetch error if cache exists', async () => {
@@ -256,6 +285,14 @@ describe('liveState', () => {
 			} finally {
 				vi.useRealTimers();
 			}
+		});
+
+		it('propagates fetchInventory failure from invalidateAndRefresh so callers can report refresh-unknown', async () => {
+			vi.spyOn(liveState, 'fetchInventory').mockRejectedValue(new Error('sidebar refresh failed'));
+
+			await expect(
+				liveState.invalidateAndRefresh({ patterns: ['vms:'], sidebar: true })
+			).rejects.toThrow('sidebar refresh failed');
 		});
 
 		it('is a no-op under SSR (browser=false)', async () => {

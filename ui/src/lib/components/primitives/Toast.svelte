@@ -1,14 +1,15 @@
 <script lang="ts">
-	import { toast, type ToastType } from '#lib/stores/toast.svelte.ts';
+	import { toast, type ToastAction, type ToastType } from '#lib/stores/toast.svelte.ts';
 	import { CheckCircle2, AlertTriangle, Info as InfoIcon, X } from 'lucide-svelte';
 
 	interface Props {
 		id: string;
 		type: ToastType;
 		message: string;
+		action?: ToastAction;
 	}
 
-	let { id, type, message }: Props = $props();
+	let { id, type, message, action }: Props = $props();
 
 	function handleDismiss() {
 		toast.dismiss(id);
@@ -30,7 +31,17 @@
 	</div>
 
 	<div class="toast-content">
-		{message}
+		<span class="toast-message">{message}</span>
+		{#if action}
+			<a
+				class="toast-action"
+				href={action.href}
+				aria-label={action.ariaLabel ?? action.label}
+				data-testid="toast-action"
+			>
+				{action.label}
+			</a>
+		{/if}
 	</div>
 
 	<button
@@ -81,10 +92,26 @@
 
 	.toast-content {
 		flex: 1;
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
 		font-size: 11px;
 		font-weight: 600;
 		color: var(--content-text);
 		line-height: 1.4;
+	}
+
+	.toast-action {
+		align-self: flex-start;
+		font-size: 11px;
+		font-weight: 600;
+		color: var(--color-info);
+		text-decoration: underline;
+	}
+
+	.toast-action:focus-visible {
+		outline: 2px solid var(--color-info);
+		outline-offset: 2px;
 	}
 
 	.toast-close {

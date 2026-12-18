@@ -66,7 +66,7 @@
 					}, token),
 					{
 						patterns: ['images:'],
-						successMessage: 'Image import started',
+						successMessage: 'Image metadata imported',
 						errorMessage: 'Could not import image',
 					}
 				);

@@ -61,6 +61,13 @@
 					patterns: ['nodes:'],
 					successMessage: `Host action accepted`,
 					errorMessage: 'Action failed',
+					operation: {
+						action,
+						actionLabel: `Node ${action.replace('_', ' ')}`,
+						targetKind: 'node',
+						targetId: node_id,
+						targetLabel: detail.summary.name
+					}
 				}
 			);
 		} catch (err: any) {

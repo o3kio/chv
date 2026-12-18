@@ -7,6 +7,7 @@
 		onNext?: () => void;
 		onBack?: () => void;
 		onSubmit?: () => void;
+		done?: boolean;
 	}
 
 	let {
@@ -16,13 +17,22 @@
 		onCancel = () => {},
 		onNext = () => {},
 		onBack = () => {},
-		onSubmit = () => {}
+		onSubmit = () => {},
+		done = false
 	}: Props = $props();
 
 	const canProceed = $derived(typeof canProceedToStep2 === 'function' ? canProceedToStep2() : canProceedToStep2);
 </script>
 
-{#if step === 1}
+{#if done}
+	<button
+		type="button"
+		onclick={onCancel}
+		class="px-4 py-2 rounded-sm border border-line text-ink bg-white hover:bg-chrome transition-colors"
+	>
+		Close
+	</button>
+{:else if step === 1}
 	<button
 		type="button"
 		onclick={onCancel}

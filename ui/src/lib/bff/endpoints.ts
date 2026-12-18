@@ -21,6 +21,7 @@ export const BFFEndpoints = {
 	deleteVm: '/v1/vms/delete',
 	resizeVm: '/v1/vms/resize',
 	listTasks: '/v1/tasks',
+	getTask: '/v1/tasks/get',
 	listClusters: '/v1/clusters',
 	listNetworks: '/v1/networks',
 	getNetwork: '/v1/networks/get',

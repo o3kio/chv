@@ -1,0 +1,383 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('$app/env/public', () => ({ PUBLIC_CHV_API_BASE_URL: '' }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(), refreshAll: vi.fn() }));
+vi.mock('#lib/bff/tasks.ts', () => ({ getTask: vi.fn() }));
+
+import { getTask } from '#lib/bff/tasks.ts';
+import { OperationOutcomeStore } from './operation-outcome.svelte';
+import { toast } from './toast.svelte';
+import { normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
+
+function accept(store: OperationOutcomeStore, opId: string) {
+	const context = {
+		action: 'CreateVm',
+		actionLabel: 'Create VM',
+		targetKind: 'vm',
+		targetId: 'vm-1',
+		targetLabel: 'web-1',
+		expectOperationReference: true
+	};
+	const normalized = normalizeMutationResponse({ accepted: true, task_id: opId, vm_id: 'vm-1' }, context);
+	return store.recordAccepted(context, normalized, { vm_id: 'vm-1' });
+}
+
+describe('OperationOutcomeStore', () => {
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		vi.mocked(getTask).mockReset();
+		toast.clear();
+	});
+
+	it('separates submitting, accepted-running and terminal success states', () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const key = store.begin({ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' });
+		expect(store.byKey(key)?.phase).toBe('submitting');
+		accept(store, 'op-1');
+		expect(store.byOperationId('op-1')?.phase).toBe('accepted-running');
+		expect(infoSpy).toHaveBeenCalledTimes(1);
+
+		store.recordTerminalTask({
+			task_id: 'op-1',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		});
+
+		const entry = store.byOperationId('op-1');
+		expect(entry?.phase).toBe('terminal-success');
+		expect(entry?.targetLabel).toBe('web-1');
+		expect(successSpy).toHaveBeenCalledTimes(1);
+		expect(successSpy.mock.calls[0]?.[0]).toContain('Completed');
+		expect(successSpy.mock.calls[0]?.[0]).toContain('op-1');
+	});
+
+	it('deduplicates duplicate terminal events across repeated delivery', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		const task = {
+			task_id: 'op-1',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		};
+
+		store.recordTerminalTask(task);
+		store.recordTerminalTask(task);
+		store.recordTerminalTask({ ...task, status: 'Completed' });
+
+		expect(successSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('deduplicates repeated terminal failure notifications as well as success', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-fail');
+		const task = {
+			task_id: 'op-fail',
+			status: 'Rejected',
+			summary: 'StartVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			error_code: 'AGENT_REJECTED',
+			error_message: 'boot refused'
+		};
+
+		store.recordTerminalTask(task);
+		store.recordTerminalTask({ ...task, status: 'Failed' });
+
+		expect(store.byOperationId('op-fail')?.phase).toBe('terminal-failure');
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('treats an explicit recorded cancellation replay as terminal-cancelled evidence', () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const normalized = normalizeMutationResponse(
+			{
+				accepted: true,
+				task_id: 'op-cancel',
+				vm_id: 'vm-1',
+				recorded_status: 'Cancelled',
+				error_code: 'OPERATOR_CANCELLED',
+				error_message: 'cancelled by operator'
+			},
+			context
+		);
+		store.recordAccepted(context, normalized, { vm_id: 'vm-1' });
+
+		const entry = store.byOperationId('op-cancel');
+		expect(entry).toMatchObject({
+			phase: 'terminal-cancelled',
+			recordedStatus: 'Cancelled',
+			errorCode: 'OPERATOR_CANCELLED',
+			errorMessage: 'cancelled by operator',
+			targetLabel: 'web-1'
+		});
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(infoSpy).toHaveBeenCalledTimes(1);
+		const message = infoSpy.mock.calls[0]?.[0] as string;
+		expect(message).toContain('Cancelled');
+		expect(message).toContain('OPERATOR_CANCELLED');
+		expect(message).toContain('cancelled by operator');
+	});
+
+	it('retains recorded failure code, message and target from terminal task evidence', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-start');
+		store.recordTerminalTask({
+			task_id: 'op-start',
+			status: 'Failed',
+			summary: 'StartVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			error_code: 'UNSUPPORTED_BY_AGENT',
+			error_message: 'boot refused'
+		});
+
+		const entry = store.byOperationId('op-start');
+		expect(entry).toMatchObject({
+			phase: 'terminal-failure',
+			errorCode: 'UNSUPPORTED_BY_AGENT',
+			errorMessage: 'boot refused',
+			targetId: 'vm-1',
+			targetLabel: 'web-1'
+		});
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		const message = errorSpy.mock.calls[0]?.[0] as string;
+		expect(message).toContain('Failed');
+		expect(message).toContain('UNSUPPORTED_BY_AGENT');
+		expect(message).toContain('boot refused');
+		expect(message).toContain('web-1');
+	});
+
+	it('keeps a terminal success when a later refresh fails and surfaces the refresh error separately', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordTerminalTask({
+			task_id: 'op-1',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		});
+
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'terminal-success',
+			refreshError: 'inventory 503'
+		});
+		expect(successSpy).toHaveBeenCalledTimes(1);
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		expect((errorSpy.mock.calls[0]?.[1] as any)?.key).toBe('op:op-1:refresh');
+	});
+
+	it('reconciles via the task GET API and confirms terminal state after route changes', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		vi.mocked(getTask).mockResolvedValue({
+			detail: {
+				task_id: 'op-1',
+				status: 'Succeeded',
+				operation: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				actor: 'webui',
+				started_unix_ms: 1,
+				finished_unix_ms: 2
+			}
+		});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+
+		await store.reconcile('op-1', 'token');
+
+		expect(getTask).toHaveBeenCalledWith({ task_id: 'op-1' }, 'token');
+		expect(store.byOperationId('op-1')?.phase).toBe('terminal-success');
+		expect(successSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('reconciles a refresh-unknown entry from task GET and does not downgrade a terminal entry', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+		vi.mocked(getTask).mockResolvedValue({
+			detail: {
+				task_id: 'op-1',
+				status: 'Succeeded',
+				operation: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				actor: 'webui',
+				started_unix_ms: 1,
+				finished_unix_ms: 2
+			}
+		});
+
+		await store.reconcile('op-1', 'token');
+		expect(store.byOperationId('op-1')?.phase).toBe('terminal-success');
+		expect(successSpy).toHaveBeenCalledTimes(1);
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+
+		// A later stale/non-terminal GET response must not un-confirm terminal state.
+		vi.mocked(getTask).mockResolvedValue({
+			detail: {
+				task_id: 'op-1',
+				status: 'Running',
+				operation: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				actor: 'webui',
+				started_unix_ms: 1
+			}
+		});
+		await store.reconcile('op-1', 'token');
+		expect(store.byOperationId('op-1')?.phase).toBe('terminal-success');
+	});
+
+	it('does not downgrade a terminal task event that arrives before the accepted response', () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const requestKey = store.begin(context);
+		store.recordTerminalTask({
+			task_id: 'op-race',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		});
+		expect(store.byOperationId('op-race')?.phase).toBe('terminal-success');
+
+		const normalized = normalizeMutationResponse(
+			{ accepted: true, task_id: 'op-race', vm_id: 'vm-1' },
+			context
+		);
+		const entry = store.recordAccepted(context, normalized, { vm_id: 'vm-1' }, requestKey);
+
+		expect(entry?.phase).toBe('terminal-success');
+		expect(store.byKey(requestKey)).toBeUndefined();
+		expect(store.byOperationId('op-race')).toMatchObject({
+			phase: 'terminal-success',
+			actionLabel: 'Create VM',
+			targetId: 'vm-1',
+			targetLabel: 'web-1'
+		});
+		expect(infoSpy).not.toHaveBeenCalled();
+		expect(successSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('cleans the pending request key on duplicate terminal delivery even without a recorded status', () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = { action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' };
+		const normalized = {
+			disposition: 'operation' as const,
+			accepted: true,
+			operation: { operationId: 'op-dup-null' },
+			recordedState: 'terminal-failure' as const
+		};
+		store.recordAccepted(context, normalized);
+		expect(store.byOperationId('op-dup-null')).toMatchObject({
+			phase: 'terminal-failure',
+			recordedStatus: null
+		});
+		const requestKey = store.begin(context);
+
+		const duplicate = store.recordAccepted(
+			context,
+			{ ...normalized, recordedState: 'terminal-failure' },
+			undefined,
+			requestKey
+		);
+
+		expect(duplicate?.phase).toBe('terminal-failure');
+		expect(store.byKey(requestKey)).toBeUndefined();
+		expect(infoSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('leaves the existing outcome intact when reconciliation fails', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+		vi.mocked(getTask).mockRejectedValue(new Error('task api unavailable'));
+
+		await expect(store.reconcile('op-1', 'token')).rejects.toThrow('task api unavailable');
+
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'refresh-unknown',
+			operationId: 'op-1',
+			targetLabel: 'web-1',
+			refreshError: 'inventory 503'
+		});
+	});
+
+	it('reports refresh-unknown without dropping accepted operation reference', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+		const entry = store.byOperationId('op-1');
+		expect(entry).toMatchObject({
+			phase: 'refresh-unknown',
+			operationId: 'op-1',
+			targetLabel: 'web-1',
+			refreshError: 'inventory 503'
+		});
+		expect((errorSpy.mock.calls[0]?.[1] as any)?.action.href).toBe('/tasks?query=op-1');
+	});
+});

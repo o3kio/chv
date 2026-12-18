@@ -141,6 +141,123 @@ describe('TaskStreamStore', () => {
 		store.disconnect();
 	});
 
+	it('deduplicates a terminal event across reconnect', async () => {
+		const task: TaskUpdate = {
+			task_id: 'op-reconnect',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-123',
+			event_unix_ms: Date.now(),
+		};
+		const encoder = new TextEncoder();
+		const payload = encoder.encode(`data: ${JSON.stringify({ items: [task] })}\n\n`);
+		const handler = vi.fn();
+		const store = new TaskStreamStore();
+		store.onTaskCompleted = handler;
+
+		mockFetchWithStream([payload]);
+		store.connect();
+		await new Promise((r) => setTimeout(r, 30));
+		store.disconnect();
+
+		mockFetchWithStream([payload]);
+		store.connect();
+		await new Promise((r) => setTimeout(r, 30));
+
+		expect(handler).toHaveBeenCalledTimes(1);
+		store.disconnect();
+	});
+
+	it('deduplicates the same terminal event between SSE and polling fallback', async () => {
+		const task: TaskUpdate = {
+			task_id: 'op-sse-poll',
+			status: 'Completed',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-123',
+			event_unix_ms: Date.now(),
+		};
+		const encoder = new TextEncoder();
+		const ssePayload = encoder.encode(`data: ${JSON.stringify({ items: [task] })}\n\n`);
+		const handler = vi.fn();
+		const store = new TaskStreamStore();
+		store.onTaskCompleted = handler;
+
+		mockFetchWithStream([ssePayload]);
+		store.connect();
+		await new Promise((r) => setTimeout(r, 30));
+		expect(handler).toHaveBeenCalledTimes(1);
+
+		globalThis.fetch = vi.fn(() =>
+			Promise.resolve({
+				ok: true,
+				status: 200,
+				json: () =>
+					Promise.resolve({
+						items: [
+							{
+								task_id: 'op-sse-poll',
+								status: 'Completed',
+								operation: 'CreateVm',
+								resource_kind: 'vm',
+								resource_id: 'vm-123',
+								finished_unix_ms: Date.now(),
+								error_code: null,
+								error_message: null
+							}
+						]
+					})
+			} as unknown as Response)
+		);
+		store.startPollingFallback(10);
+		await new Promise((r) => setTimeout(r, 35));
+
+		expect(handler).toHaveBeenCalledTimes(1);
+		store.disconnect();
+	});
+
+	it('recognizes polling Succeeded rows with operation mapped to summary', async () => {
+		const handler = vi.fn();
+		const store = new TaskStreamStore();
+		store.onTaskCompleted = handler;
+		globalThis.fetch = vi.fn(() =>
+			Promise.resolve({
+				ok: true,
+				status: 200,
+				json: () =>
+					Promise.resolve({
+						items: [
+							{
+								task_id: 'op-poll-success',
+								status: 'Succeeded',
+								operation: 'DeleteVm',
+								resource_kind: 'vm',
+								resource_id: 'vm-1',
+								finished_unix_ms: 123,
+								error_code: null,
+								error_message: null
+							}
+						]
+					})
+			} as unknown as Response)
+		);
+		store.startPollingFallback(10);
+		await new Promise((r) => setTimeout(r, 30));
+
+		expect(handler).toHaveBeenCalledWith(
+			expect.objectContaining({
+				task_id: 'op-poll-success',
+				status: 'Succeeded',
+				summary: 'DeleteVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				event_unix_ms: 123
+			})
+		);
+		store.disconnect();
+	});
+
 	it('sets error status on 401 and does not reconnect', async () => {
 		mockFetchWithStream([], 401);
 		const store = new TaskStreamStore();

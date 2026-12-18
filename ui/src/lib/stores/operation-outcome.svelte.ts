@@ -1,0 +1,644 @@
+/**
+ * Bounded presentation state for accepted/terminal operation outcomes (#1121).
+ *
+ * Accepted requests, terminal task results and refresh/ambiguity failures are
+ * deliberately separate phases. Module-level state survives client-side route
+ * changes, so a task terminal event can still confirm (or fail) an operation
+ * started on another page.
+ */
+import { toast, type ToastAction } from './toast.svelte';
+import { getTask } from '#lib/bff/tasks.ts';
+import type { TaskListItem } from '#lib/bff/types.ts';
+import {
+	formatAcceptedMessage,
+	formatAcceptedWithoutReferenceMessage,
+	formatAmbiguousMessage,
+	formatRefreshFailureMessage,
+	formatTerminalMessage,
+	inferTargetId,
+	inferTargetKind,
+	isTerminalOutcomeState,
+	normalizeRecordedStatus,
+	operationLink,
+	type NormalizedMutationResponse,
+	type NormalizedRecordedState,
+	type OperationContext,
+	type OperationReference
+} from '#lib/webui/operation-outcome.ts';
+
+export type OperationPhase =
+	| 'submitting'
+	| 'accepted-running'
+	| 'terminal-success'
+	| 'terminal-failure'
+	| 'terminal-cancelled'
+	| 'refresh-unknown'
+	| 'ambiguous'
+	| 'rejected';
+
+export interface OperationOutcomeEntry {
+	/** Internal key (never shown as an operation id). */
+	key: string;
+	/** Real BFF operation/task id, or null when no reference exists. */
+	operationId: string | null;
+	phase: OperationPhase;
+	action: string;
+	actionLabel?: string;
+	targetKind?: string;
+	targetId?: string;
+	targetLabel?: string;
+	message: string;
+	recordedStatus?: string | null;
+	errorCode?: string | null;
+	errorMessage?: string | null;
+	refreshError?: string | null;
+	nextRefreshPath?: string | null;
+	retriedAfter?: string | null;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export interface TerminalTaskLike {
+	task_id: string;
+	status: string;
+	summary?: string;
+	operation?: string;
+	resource_kind?: string;
+	resource_id?: string;
+	error_code?: string | null;
+	error_message?: string | null;
+	finished_unix_ms?: number;
+	event_unix_ms?: number;
+}
+
+const MAX_ENTRIES = 100;
+const MAX_TERMINAL_DEDUP = 1000;
+
+function isTerminalPhase(phase: OperationPhase): boolean {
+	return (
+		phase === 'terminal-success' ||
+		phase === 'terminal-failure' ||
+		phase === 'terminal-cancelled'
+	);
+}
+
+function terminalStateForPhase(phase: OperationPhase): NormalizedRecordedState {
+	if (phase === 'terminal-success') return 'terminal-success';
+	if (phase === 'terminal-cancelled') return 'terminal-cancelled';
+	return 'terminal-failure';
+}
+
+function actionFromContext(ctx: Partial<OperationContext>, fallback?: string | null): string {
+	return ctx.action || fallback || 'Request';
+}
+
+function targetContext(
+	ctx: Partial<OperationContext>,
+	raw?: unknown
+): Pick<OperationContext, 'targetKind' | 'targetId' | 'targetLabel'> {
+	const targetId = ctx.targetId ?? inferTargetId(raw) ?? undefined;
+	const targetKind = ctx.targetKind ?? inferTargetKind(raw);
+	return {
+		targetKind,
+		targetId,
+		targetLabel: ctx.targetLabel
+	};
+}
+
+function toastActionFor(operationId: string): ToastAction {
+	const link = operationLink(operationId);
+	return {
+		label: link.label,
+		href: link.href,
+		ariaLabel: `View operation ${operationId} in task history`
+	};
+}
+
+function reconcileActionFor(ctx: Partial<OperationContext>): ToastAction | undefined {
+	const query = ctx.targetId || ctx.targetLabel;
+	if (!query) return undefined;
+	return {
+		label: 'Inspect tasks',
+		href: `/tasks?query=${encodeURIComponent(query)}`,
+		ariaLabel: `Inspect tasks for ${query} before retrying`
+	};
+}
+
+export class OperationOutcomeStore {
+	entries = $state<OperationOutcomeEntry[]>([]);
+	private requestSeq = 0;
+	private terminalNotified = new Set<string>();
+	private terminalOrder: string[] = [];
+
+	private put(entry: OperationOutcomeEntry): void {
+		const idx = this.entries.findIndex((e) => e.key === entry.key);
+		if (idx >= 0) {
+			this.entries = this.entries.map((e, i) => (i === idx ? entry : e));
+			return;
+		}
+		this.entries = [entry, ...this.entries].slice(0, MAX_ENTRIES);
+	}
+
+	private update(key: string, patch: Partial<OperationOutcomeEntry>): OperationOutcomeEntry | undefined {
+		const existing = this.entries.find((e) => e.key === key);
+		if (!existing) return undefined;
+		const updated = { ...existing, ...patch, updatedAt: Date.now() };
+		this.put(updated);
+		return updated;
+	}
+
+	begin(context: Partial<OperationContext> = {}): string {
+		const key = `request:${++this.requestSeq}`;
+		const now = Date.now();
+		const target = targetContext(context);
+		const merged: OperationContext = {
+			action: actionFromContext(context),
+			actionLabel: context.actionLabel,
+			...target
+		};
+		const label = merged.actionLabel || merged.action;
+		const targetLabel = merged.targetLabel || merged.targetId || merged.targetKind || 'target';
+		this.put({
+			key,
+			operationId: null,
+			phase: 'submitting',
+			action: merged.action,
+			actionLabel: merged.actionLabel,
+			...target,
+			message: `Submitting ${label} for ${targetLabel}…`,
+			createdAt: now,
+			updatedAt: now
+		});
+		return key;
+	}
+
+	byKey(key: string | null | undefined): OperationOutcomeEntry | undefined {
+		if (!key) return undefined;
+		return this.entries.find((e) => e.key === key);
+	}
+
+	byOperationId(operationId: string | null | undefined): OperationOutcomeEntry | undefined {
+		if (!operationId) return undefined;
+		return this.entries.find((e) => e.operationId === operationId);
+	}
+
+	markRejected(
+		key: string,
+		context: Partial<OperationContext>,
+		detail: {
+			message?: string;
+			errorCode?: string | null;
+			errorMessage?: string | null;
+			summary?: string | null;
+			operationId?: string | null;
+			nextRefreshPath?: string | null;
+			retriedAfter?: string | null;
+		} = {}
+	): OperationOutcomeEntry | undefined {
+		const target = targetContext(context);
+		const existing = this.byKey(key);
+		const patch: Partial<OperationOutcomeEntry> = {
+			phase: 'rejected',
+			...target,
+			operationId: detail.operationId ?? existing?.operationId ?? null,
+			errorCode: detail.errorCode ?? null,
+			errorMessage: detail.errorMessage ?? detail.message ?? null,
+			nextRefreshPath: detail.nextRefreshPath ?? existing?.nextRefreshPath ?? null,
+			retriedAfter: detail.retriedAfter ?? existing?.retriedAfter ?? null,
+			message:
+				detail.message ||
+				`Rejected ${context.actionLabel || context.action || 'request'} for ${
+					target.targetLabel || target.targetId || 'target'
+				}.`
+		};
+		return this.update(key, patch);
+	}
+
+	/**
+	 * Record an accepted response carrying a real operation reference. Terminal
+	 * `recorded_status` replay values are authoritative terminal evidence.
+	 */
+	recordAccepted(
+		context: Partial<OperationContext>,
+		normalized: NormalizedMutationResponse,
+		raw?: unknown,
+		requestKey?: string
+	): OperationOutcomeEntry | undefined {
+		if (requestKey) this.update(requestKey, { phase: 'accepted-running' });
+		if (!normalized.operation) return undefined;
+		const operation = normalized.operation;
+		const target = targetContext(context, raw);
+		const now = Date.now();
+		const state = normalized.recordedState ?? 'accepted-running';
+
+		if (isTerminalOutcomeState(state)) {
+			return this.recordTerminalOutcome(
+				operation,
+				state,
+				{
+					action: actionFromContext(context, normalized.summary),
+					actionLabel: context.actionLabel,
+					...target
+				},
+				{
+					recordedStatus: normalized.recordedStatus ?? operation.recordedStatus,
+					errorCode: normalized.errorCode ?? operation.errorCode,
+					errorMessage: normalized.errorMessage ?? operation.errorMessage,
+					requestKey
+				}
+			);
+		}
+
+		// A terminal task event may beat the HTTP response. Never downgrade
+		// authoritative terminal evidence back to accepted-running; enrich the
+		// retained terminal entry with the request context and only clean up the
+		// in-flight request placeholder.
+		const existing = this.byOperationId(operation.operationId);
+		if (existing && isTerminalPhase(existing.phase)) {
+			const mergedContext: Partial<OperationContext> = {
+				action: context.action || existing.action,
+				actionLabel: context.actionLabel ?? existing.actionLabel,
+				targetKind: context.targetKind ?? existing.targetKind,
+				targetId: context.targetId ?? existing.targetId,
+				targetLabel: context.targetLabel ?? existing.targetLabel
+			};
+			const updated = this.update(existing.key, {
+				action: mergedContext.action,
+				actionLabel: mergedContext.actionLabel,
+				targetKind: mergedContext.targetKind,
+				targetId: mergedContext.targetId,
+				targetLabel: mergedContext.targetLabel,
+				message: formatTerminalMessage(mergedContext, operation.operationId, {
+					state: terminalStateForPhase(existing.phase),
+					recordedStatus: existing.recordedStatus,
+					errorCode: existing.errorCode,
+					errorMessage: existing.errorMessage
+				})
+			});
+			if (requestKey) this.removeKey(requestKey);
+			return updated ?? existing;
+		}
+		const message = formatAcceptedMessage(
+			{
+				action: actionFromContext(context, normalized.summary),
+				actionLabel: context.actionLabel,
+				...target,
+				pendingNote: context.pendingNote
+			},
+			operation.operationId
+		);
+		const entry: OperationOutcomeEntry = {
+			key: `op:${operation.operationId}`,
+			operationId: operation.operationId,
+			phase: 'accepted-running',
+			action: actionFromContext(context, normalized.summary),
+			actionLabel: context.actionLabel,
+			...target,
+			message,
+			recordedStatus: normalized.recordedStatus ?? null,
+			errorCode: normalized.errorCode ?? null,
+			errorMessage: normalized.errorMessage ?? null,
+			nextRefreshPath: operation.refreshPath ?? null,
+			retriedAfter: operation.retriedAfter ?? null,
+			createdAt: this.byOperationId(operation.operationId)?.createdAt ?? now,
+			updatedAt: now
+		};
+		if (requestKey) this.removeKey(requestKey);
+		this.put(entry);
+		toast.info(message, {
+			key: entry.key,
+			action: toastActionFor(operation.operationId),
+			duration: 10000
+		});
+		return entry;
+	}
+
+	recordAcceptedWithoutReference(
+		context: Partial<OperationContext>,
+		normalized: NormalizedMutationResponse,
+		raw?: unknown,
+		requestKey?: string
+	): OperationOutcomeEntry | undefined {
+		const target = targetContext(context, raw);
+		const message = formatAcceptedWithoutReferenceMessage({
+			action: actionFromContext(context, normalized.summary),
+			actionLabel: context.actionLabel,
+			...target
+		});
+		const now = Date.now();
+		const key = requestKey ?? `request:${++this.requestSeq}`;
+		const entry: OperationOutcomeEntry = {
+			key,
+			operationId: null,
+			phase: 'ambiguous',
+			action: actionFromContext(context, normalized.summary),
+			actionLabel: context.actionLabel,
+			...target,
+			message,
+			errorCode: normalized.errorCode ?? null,
+			errorMessage: normalized.errorMessage ?? null,
+			createdAt: now,
+			updatedAt: now
+		};
+		this.put(entry);
+		toast.error(message, {
+			key,
+			action: reconcileActionFor(target),
+			duration: 12000
+		});
+		return entry;
+	}
+
+	recordAmbiguous(
+		context: Partial<OperationContext>,
+		reason: string,
+		requestKey?: string,
+		raw?: unknown
+	): OperationOutcomeEntry {
+		const target = targetContext(context, raw);
+		const merged: Partial<OperationContext> = {
+			action: actionFromContext(context),
+			actionLabel: context.actionLabel,
+			...target
+		};
+		const message = formatAmbiguousMessage(merged, reason);
+		const key = requestKey ?? `request:${++this.requestSeq}`;
+		const existing = this.byKey(key);
+		const now = Date.now();
+		const entry: OperationOutcomeEntry = {
+			key,
+			operationId: existing?.operationId ?? null,
+			phase: 'ambiguous',
+			action: merged.action!,
+			actionLabel: context.actionLabel,
+			...target,
+			message,
+			errorCode: existing?.errorCode ?? null,
+			errorMessage: reason,
+			createdAt: existing?.createdAt ?? now,
+			updatedAt: now
+		};
+		this.put(entry);
+		toast.error(message, {
+			key,
+			action: reconcileActionFor(target),
+			duration: 12000
+		});
+		return entry;
+	}
+
+	recordRefreshUnknown(
+		context: Partial<OperationContext>,
+		operationId: string | null,
+		reason: string,
+		requestKey?: string,
+		existingMessage?: string | null
+	): OperationOutcomeEntry {
+		const existing = operationId ? this.byOperationId(operationId) : this.byKey(requestKey);
+		const effectiveContext: Partial<OperationContext> = existing
+			? {
+					action: existing.action,
+					actionLabel: existing.actionLabel,
+					targetKind: existing.targetKind,
+					targetId: existing.targetId,
+					targetLabel: existing.targetLabel
+				}
+			: context;
+		const target = targetContext(effectiveContext);
+		const effectiveOperationId = operationId ?? existing?.operationId ?? null;
+		const message = formatRefreshFailureMessage(
+			{
+				action: actionFromContext(effectiveContext),
+				actionLabel: effectiveContext.actionLabel,
+				...target
+			},
+			effectiveOperationId,
+			reason
+		);
+		const now = Date.now();
+		// A confirmed terminal outcome must not be downgraded by a later
+		// refresh failure. Keep the terminal phase and surface the stale-view
+		// failure as a separate notification.
+		if (existing && isTerminalPhase(existing.phase)) {
+			const updated = this.update(existing.key, { refreshError: reason });
+			toast.error(message, {
+				key: `${existing.key}:refresh`,
+				action: effectiveOperationId
+					? toastActionFor(effectiveOperationId)
+					: reconcileActionFor(target),
+				duration: undefined
+			});
+			return updated ?? existing;
+		}
+		const key =
+			existing?.key ??
+			(operationId ? `op:${operationId}` : (requestKey ?? `request:${++this.requestSeq}`));
+		const entry: OperationOutcomeEntry = {
+			key,
+			operationId: effectiveOperationId,
+			phase: 'refresh-unknown',
+			action: actionFromContext(effectiveContext),
+			actionLabel: effectiveContext.actionLabel,
+			...target,
+			message: existingMessage ? `${message} (${existingMessage})` : message,
+			refreshError: reason,
+			recordedStatus: existing?.recordedStatus ?? null,
+			errorCode: existing?.errorCode ?? null,
+			errorMessage: existing?.errorMessage ?? null,
+			createdAt: existing?.createdAt ?? now,
+			updatedAt: now
+		};
+		this.put(entry);
+		if (requestKey && requestKey !== key) this.removeKey(requestKey);
+		toast.error(message, {
+			key,
+			action: effectiveOperationId
+				? toastActionFor(effectiveOperationId)
+				: reconcileActionFor(target),
+			duration: undefined
+		});
+		return entry;
+	}
+
+	private recordTerminalOutcome(
+		operation: Pick<OperationReference, 'operationId' | 'recordedStatus' | 'refreshPath' | 'retriedAfter' | 'errorCode' | 'errorMessage'>,
+		state: NormalizedRecordedState,
+		context: Partial<OperationContext>,
+		detail: {
+			recordedStatus?: string | null;
+			errorCode?: string | null;
+			errorMessage?: string | null;
+			requestKey?: string;
+		} = {}
+	): OperationOutcomeEntry {
+		const operationId = operation.operationId;
+		const dedupKey = operationId;
+		const key = `op:${operationId}`;
+		const existing = this.byOperationId(operationId);
+		const alreadyNotified = this.terminalNotified.has(dedupKey);
+		if (alreadyNotified && existing && isTerminalPhase(existing.phase)) {
+			if (detail.requestKey && detail.requestKey !== existing.key) {
+				this.removeKey(detail.requestKey);
+			}
+			return existing;
+		}
+		if (!alreadyNotified) this.markTerminalNotified(dedupKey);
+
+		const target = targetContext(context);
+		const recordedStatus = detail.recordedStatus ?? operation.recordedStatus ?? null;
+		const errorCode = detail.errorCode ?? operation.errorCode ?? null;
+		const errorMessage = detail.errorMessage ?? operation.errorMessage ?? null;
+		const phase: OperationPhase =
+			state === 'terminal-success'
+				? 'terminal-success'
+				: state === 'terminal-cancelled'
+					? 'terminal-cancelled'
+					: 'terminal-failure';
+		const message = formatTerminalMessage(
+			{
+				action: actionFromContext(context),
+				actionLabel: context.actionLabel,
+				...target
+			},
+			operationId,
+			{ state, recordedStatus, errorCode, errorMessage }
+		);
+		const now = Date.now();
+		const entry: OperationOutcomeEntry = {
+			key,
+			operationId,
+			phase,
+			action: actionFromContext(context, existing?.action),
+			actionLabel: context.actionLabel ?? existing?.actionLabel,
+			targetKind: target.targetKind ?? existing?.targetKind,
+			targetId: target.targetId ?? existing?.targetId,
+			targetLabel: target.targetLabel ?? existing?.targetLabel,
+			message,
+			recordedStatus,
+			errorCode,
+			errorMessage,
+			refreshError: existing?.refreshError ?? null,
+			nextRefreshPath: operation.refreshPath ?? existing?.nextRefreshPath ?? null,
+			retriedAfter: operation.retriedAfter ?? existing?.retriedAfter ?? null,
+			createdAt: existing?.createdAt ?? now,
+			updatedAt: now
+		};
+		if (detail.requestKey && detail.requestKey !== key) this.removeKey(detail.requestKey);
+		this.put(entry);
+
+		// A terminal notification is delivered once per operation id. If it
+		// was already announced, update the retained entry silently.
+		if (!alreadyNotified) {
+			const action = toastActionFor(operationId);
+			if (phase === 'terminal-success') {
+				toast.success(message, { key, action, duration: 10000 });
+			} else if (phase === 'terminal-failure') {
+				toast.error(message, { key, action, duration: undefined });
+			} else {
+				toast.info(message, { key, action, duration: 10000 });
+			}
+		}
+		return entry;
+	}
+
+	private markTerminalNotified(taskId: string): void {
+		if (this.terminalNotified.has(taskId)) return;
+		this.terminalNotified.add(taskId);
+		this.terminalOrder.push(taskId);
+		if (this.terminalOrder.length > MAX_TERMINAL_DEDUP) {
+			const oldest = this.terminalOrder.shift();
+			if (oldest) this.terminalNotified.delete(oldest);
+		}
+	}
+
+	recordTerminalTask(task: TerminalTaskLike): OperationOutcomeEntry | null {
+		const state = normalizeRecordedStatus(task.status);
+		if (!isTerminalOutcomeState(state)) return null;
+		const operationId = task.task_id?.trim();
+		if (!operationId) return null;
+		const existing = this.byOperationId(operationId);
+		const context: Partial<OperationContext> = existing
+			? {
+					action: existing.action,
+					actionLabel: existing.actionLabel,
+					targetKind: existing.targetKind,
+					targetId: existing.targetId,
+					targetLabel: existing.targetLabel
+				}
+			: {
+					action: task.summary || task.operation || 'Operation',
+					targetKind: task.resource_kind,
+					targetId: task.resource_id,
+					targetLabel: task.resource_id
+				};
+		if (!existing && this.terminalNotified.has(operationId)) return null;
+		return this.recordTerminalOutcome(
+			{ operationId, recordedStatus: task.status },
+			state,
+			context,
+			{
+				recordedStatus: task.status,
+				errorCode: task.error_code ?? null,
+				errorMessage: task.error_message ?? null
+			}
+		);
+	}
+
+	async reconcile(operationId: string, token?: string): Promise<OperationOutcomeEntry | null> {
+		const res = await getTask({ task_id: operationId }, token);
+		const detail = res?.detail as TaskListItem | undefined;
+		if (!detail) return null;
+		const terminal = this.recordTerminalTask({
+			task_id: detail.task_id,
+			status: detail.status,
+			operation: detail.operation,
+			resource_kind: detail.resource_kind,
+			resource_id: detail.resource_id,
+			error_code: detail.error_code,
+			error_message: detail.error_message,
+			finished_unix_ms: detail.finished_unix_ms
+		});
+		if (terminal) return terminal;
+		const existing = this.byOperationId(operationId);
+		if (!existing) return null;
+		if (isTerminalPhase(existing.phase)) return existing;
+		const state = normalizeRecordedStatus(detail.status);
+		if (!isTerminalOutcomeState(state) && state !== 'accepted-running') {
+			return this.update(existing.key, { recordedStatus: detail.status }) ?? existing;
+		}
+		const updated = this.update(existing.key, {
+			phase: 'accepted-running',
+			recordedStatus: detail.status,
+			message: formatAcceptedMessage(
+				{
+					action: existing.action,
+					actionLabel: existing.actionLabel,
+					targetKind: existing.targetKind,
+					targetId: existing.targetId,
+					targetLabel: existing.targetLabel
+				},
+				operationId
+			)
+		});
+		return updated ?? existing;
+	}
+
+	private removeKey(key: string): void {
+		if (!key) return;
+		this.entries = this.entries.filter((e) => e.key !== key);
+	}
+
+	discard(key: string | null | undefined): void {
+		if (!key) return;
+		this.removeKey(key);
+	}
+
+	clear(): void {
+		this.entries = [];
+		this.terminalNotified.clear();
+		this.terminalOrder = [];
+		this.requestSeq = 0;
+	}
+}
+
+export const operationOutcomes = new OperationOutcomeStore();

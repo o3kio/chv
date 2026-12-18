@@ -13,18 +13,51 @@ vi.mock('$app/navigation', () => ({
 }));
 
 import { liveState } from './live-state.svelte';
-import { mutateWithRefresh } from './mutation.svelte';
+import { mutateWithRefresh, isMutationOutcomeError } from './mutation.svelte';
+import { operationOutcomes } from './operation-outcome.svelte';
 import { toast } from './toast.svelte';
 
+class FakeBffError extends Error {
+	status: number;
+	code: string;
+	constructor(message: string, status: number, code: string) {
+		super(message);
+		this.name = 'BFFError';
+		this.status = status;
+		this.code = code;
+	}
+}
+
+const createContext = {
+	action: 'CreateVm',
+	actionLabel: 'Create VM',
+	targetKind: 'vm',
+	targetLabel: 'web-1',
+	pendingNote: 'The guest is not running until the operation completes.',
+	expectOperationReference: true
+};
+
+const deleteContext = {
+	action: 'DeleteVm',
+	actionLabel: 'Delete VM',
+	targetKind: 'vm',
+	targetId: 'vm-1',
+	targetLabel: 'web-1',
+	pendingNote: 'The instance remains until the deletion operation completes.',
+	expectOperationReference: true
+};
+
 describe('mutateWithRefresh', () => {
+	let refreshSpy: ReturnType<typeof vi.spyOn>;
+
 	beforeEach(() => {
 		vi.restoreAllMocks();
+		operationOutcomes.clear();
+		toast.clear();
+		refreshSpy = vi.spyOn(liveState, 'invalidateAndRefresh').mockResolvedValue(undefined);
 	});
 
 	it('forwards patterns, sidebar, detailId, delayMs to liveState.invalidateAndRefresh on success', async () => {
-		const refreshSpy = vi
-			.spyOn(liveState, 'invalidateAndRefresh')
-			.mockResolvedValue(undefined);
 		const mutator = vi.fn().mockResolvedValue({ id: 'vm-1' });
 
 		const result = await mutateWithRefresh(mutator, {
@@ -46,20 +79,12 @@ describe('mutateWithRefresh', () => {
 	});
 
 	it('defaults sidebar to true when not provided', async () => {
-		const refreshSpy = vi
-			.spyOn(liveState, 'invalidateAndRefresh')
-			.mockResolvedValue(undefined);
 		const mutator = vi.fn().mockResolvedValue('ok');
-
 		await mutateWithRefresh(mutator, { patterns: ['vms:'] });
-
-		expect(refreshSpy).toHaveBeenCalledWith(
-			expect.objectContaining({ sidebar: true })
-		);
+		expect(refreshSpy).toHaveBeenCalledWith(expect.objectContaining({ sidebar: true }));
 	});
 
-	it('shows success toast when successMessage is a string', async () => {
-		vi.spyOn(liveState, 'invalidateAndRefresh').mockResolvedValue(undefined);
+	it('shows success toast for a synchronous response after refresh succeeds', async () => {
 		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
 		const mutator = vi.fn().mockResolvedValue({ id: 'vm-1' });
 
@@ -69,8 +94,7 @@ describe('mutateWithRefresh', () => {
 		expect(successSpy).toHaveBeenCalledWith('VM created');
 	});
 
-	it('invokes successMessage callback with the mutator result and toasts the returned string', async () => {
-		vi.spyOn(liveState, 'invalidateAndRefresh').mockResolvedValue(undefined);
+	it('invokes successMessage callback with the synchronous result', async () => {
 		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
 		const mutator = vi.fn().mockResolvedValue({ id: 'vm-42', name: 'web-1' });
 		const successMessage = vi.fn(
@@ -79,39 +103,457 @@ describe('mutateWithRefresh', () => {
 
 		await mutateWithRefresh(mutator, { successMessage });
 
-		expect(successMessage).toHaveBeenCalledTimes(1);
 		expect(successMessage).toHaveBeenCalledWith({ id: 'vm-42', name: 'web-1' });
 		expect(successSpy).toHaveBeenCalledWith('Created web-1 (vm-42)');
 	});
 
-	it('does not show a toast when successMessage is omitted', async () => {
-		vi.spyOn(liveState, 'invalidateAndRefresh').mockResolvedValue(undefined);
-		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
-		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
-		const mutator = vi.fn().mockResolvedValue('ok');
-
-		await mutateWithRefresh(mutator);
-
-		expect(successSpy).not.toHaveBeenCalled();
-		expect(errorSpy).not.toHaveBeenCalled();
-	});
-
 	it('does not call invalidateAndRefresh when skipRefresh is true', async () => {
-		const refreshSpy = vi
-			.spyOn(liveState, 'invalidateAndRefresh')
-			.mockResolvedValue(undefined);
 		const mutator = vi.fn().mockResolvedValue('ok');
-
 		const result = await mutateWithRefresh(mutator, { skipRefresh: true });
-
 		expect(result).toBe('ok');
 		expect(refreshSpy).not.toHaveBeenCalled();
 	});
 
-	it('shows error toast and re-throws when the mutator rejects', async () => {
-		const refreshSpy = vi
-			.spyOn(liveState, 'invalidateAndRefresh')
-			.mockResolvedValue(undefined);
+	it('reports an accepted create with operation reference and never emits completed success', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-create-1',
+			vm_id: 'vm-1',
+			summary: "Creating VM 'web-1'",
+			next_refresh_path: '/api/v1/tasks/op-create-1'
+		});
+
+		const result = await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			successMessage: 'VM created successfully',
+			operation: createContext
+		});
+
+		expect(result).toMatchObject({ task_id: 'op-create-1' });
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(infoSpy).toHaveBeenCalledTimes(1);
+		const [message, options] = infoSpy.mock.calls[0] as any[];
+		expect(message).toContain('Create VM accepted');
+		expect(message).toContain('web-1');
+		expect(message).toContain('op-create-1');
+		expect(message).toContain('not running');
+		expect(options.key).toBe('op:op-create-1');
+		expect(options.action.href).toBe('/tasks?query=op-create-1');
+		expect(operationOutcomes.byOperationId('op-create-1')?.phase).toBe('accepted-running');
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('normalizes legacy create operation_id responses into the same operation reference', async () => {
+		const mutator = vi.fn().mockResolvedValue({
+			vm_id: 'vm-1',
+			operation_id: 'op-legacy-1',
+			status: 'Accepted'
+		});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+
+		await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			successMessage: 'VM created successfully',
+			operation: createContext
+		});
+
+		expect(operationOutcomes.byOperationId('op-legacy-1')?.phase).toBe('accepted-running');
+		expect(successSpy).not.toHaveBeenCalled();
+	});
+
+	it('never says deleted for an accepted delete and retains target/task context', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-del-1',
+			vm_id: 'vm-1',
+			summary: "Deleting VM 'web-1'",
+			next_refresh_path: '/api/v1/tasks/op-del-1'
+		});
+
+		await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			successMessage: 'Instance web-1 deleted',
+			operation: deleteContext
+		});
+
+		expect(successSpy).not.toHaveBeenCalled();
+		const [message] = infoSpy.mock.calls[0] as any[];
+		expect(message).toContain('Delete VM accepted');
+		expect(message).toContain('web-1');
+		expect(message).toContain('op-del-1');
+		expect(message.toLowerCase()).not.toContain('deleted');
+		const entry = operationOutcomes.byOperationId('op-del-1');
+		expect(entry).toMatchObject({
+			phase: 'accepted-running',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			operationId: 'op-del-1'
+		});
+	});
+
+	it('rejects an accepted:false response without success or refresh', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: false,
+			error_code: 'VM_BUSY',
+			error_message: 'VM is busy',
+			vm_id: 'vm-1'
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				successMessage: 'VM started successfully',
+				operation: createContext
+			})
+		).rejects.toMatchObject({ outcomePhase: 'rejected' });
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledWith('VM is busy');
+		expect(refreshSpy).not.toHaveBeenCalled();
+		const entry = operationOutcomes.byKey('request:1');
+		expect(entry).toMatchObject({
+			phase: 'rejected',
+			errorCode: 'VM_BUSY',
+			errorMessage: 'VM is busy',
+			targetLabel: 'web-1'
+		});
+	});
+
+	it('reports HTTP rejection truthfully and preserves recorded context', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const rejection = new FakeBffError('quota exceeded', 409, 'QUOTA_EXCEEDED');
+		const mutator = vi.fn().mockRejectedValue(rejection);
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				successMessage: 'VM created successfully',
+				errorMessage: 'Failed to create VM',
+				operation: createContext
+			})
+		).rejects.toBe(rejection);
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledWith('Failed to create VM');
+		expect(refreshSpy).not.toHaveBeenCalled();
+		const entry = operationOutcomes.byKey('request:1');
+		expect(entry).toMatchObject({
+			phase: 'rejected',
+			errorCode: 'QUOTA_EXCEEDED',
+			errorMessage: 'quota exceeded',
+			targetLabel: 'web-1'
+		});
+	});
+
+	it('treats timeout/network ambiguity as unknown, retains request context and never offers success', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const timeout = new FakeBffError('Request timed out', 0, 'TIMEOUT');
+		const mutator = vi.fn().mockRejectedValue(timeout);
+
+		let caught: unknown;
+		try {
+			await mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				successMessage: 'VM created successfully',
+				operation: createContext
+			});
+		} catch (err) {
+			caught = err;
+		}
+
+		expect(isMutationOutcomeError(caught)).toBe(true);
+		expect((caught as any).outcomePhase).toBe('ambiguous');
+		expect(successSpy).not.toHaveBeenCalled();
+		const [message, options] = errorSpy.mock.calls[0] as any[];
+		expect(message).toContain('Request outcome unknown');
+		expect(message).toContain('web-1');
+		expect(message).toContain('reconcile before retrying');
+		expect(options.action.href).toContain('/tasks?query=');
+		const entry = operationOutcomes.byKey('request:1');
+		expect(entry).toMatchObject({
+			phase: 'ambiguous',
+			operationId: null,
+			targetLabel: 'web-1',
+			action: 'CreateVm'
+		});
+		expect(refreshSpy).not.toHaveBeenCalled();
+	});
+
+	it('treats a missing task reference as ambiguous without inventing an operation id', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			vm_id: 'vm-1',
+			summary: "Creating VM 'web-1'"
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				successMessage: 'VM created successfully',
+				operation: createContext
+			})
+		).rejects.toMatchObject({ outcomePhase: 'ambiguous' });
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		const entry = operationOutcomes.byOperationId(null as any) ?? operationOutcomes.entries[0];
+		expect(entry.phase).toBe('ambiguous');
+		expect(entry.operationId).toBeNull();
+		expect(entry.targetId).toBe('vm-1');
+		expect(entry.targetLabel).toBe('web-1');
+	});
+
+	it('retains an operation reference included with an explicit accepted:false rejection', async () => {
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: false,
+			task_id: 'op-rejected-1',
+			vm_id: 'vm-1',
+			error_code: 'CONFLICT',
+			error_message: 'operation already rejected'
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				operation: createContext
+			})
+		).rejects.toMatchObject({
+			outcomePhase: 'rejected',
+			operationId: 'op-rejected-1',
+			code: 'CONFLICT'
+		});
+
+		expect(operationOutcomes.byOperationId('op-rejected-1')).toMatchObject({
+			phase: 'rejected',
+			operationId: 'op-rejected-1',
+			errorCode: 'CONFLICT',
+			errorMessage: 'operation already rejected',
+			targetLabel: 'web-1'
+		});
+	});
+
+	it('does not include raw accepted-without-reference summaries that claim deletion', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			snapshot_id: 'snap-1',
+			summary: 'Snapshot snap-1 deleted'
+		});
+
+		await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			allowMissingOperationReference: true,
+			operation: {
+				action: 'DeleteSnapshot',
+				actionLabel: 'Delete snapshot',
+				targetKind: 'snapshot',
+				targetId: 'snap-1',
+				targetLabel: 'vm-1/snap-1'
+			}
+		});
+
+		expect(successSpy).not.toHaveBeenCalled();
+		const [message] = errorSpy.mock.calls[0] as any[];
+		expect(message).toContain('no operation reference was returned');
+		expect(message).toContain('vm-1/snap-1');
+		expect(message.toLowerCase()).not.toContain('deleted');
+	});
+
+	it('handles an explicitly allowed no-task-id contract as accepted-without-reference, not success', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			summary: "Creating network 'net'"
+		});
+
+		const result = await mutateWithRefresh(mutator, {
+			patterns: ['networks:'],
+			successMessage: 'Network created successfully',
+			allowMissingOperationReference: true,
+			operation: {
+				action: 'CreateNetwork',
+				actionLabel: 'Create network',
+				targetKind: 'network',
+				targetLabel: 'net'
+			}
+		});
+
+		expect(result).toMatchObject({ network_id: 'net-1' });
+		expect(successSpy).not.toHaveBeenCalled();
+		const [message] = errorSpy.mock.calls[0] as any[];
+		expect(message).toContain('no operation reference was returned');
+		expect(message).toContain('net');
+		const entry = operationOutcomes.entries[0];
+		expect(entry.phase).toBe('ambiguous');
+		expect(entry.operationId).toBeNull();
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('reports refresh failure after an accepted operation as refresh-unknown while retaining operation context', async () => {
+		refreshSpy.mockRejectedValue(new Error('inventory unavailable'));
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-start-1',
+			vm_id: 'vm-1',
+			summary: "Starting VM 'web-1'"
+		});
+
+		const result = await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			successMessage: 'VM started successfully',
+			operation: {
+				action: 'StartVm',
+				actionLabel: 'Start VM',
+				targetKind: 'vm',
+				targetLabel: 'web-1',
+				expectOperationReference: true
+			}
+		});
+
+		expect(result).toMatchObject({ task_id: 'op-start-1' });
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		const [message, options] = errorSpy.mock.calls[0] as any[];
+		expect(message).toContain('State refresh failed after operation op-start-1');
+		expect(message).toContain('inventory unavailable');
+		expect(message).toContain('reconcile before retrying');
+		expect(options.action.href).toBe('/tasks?query=op-start-1');
+		const entry = operationOutcomes.byOperationId('op-start-1');
+		expect(entry).toMatchObject({
+			phase: 'refresh-unknown',
+			operationId: 'op-start-1',
+			targetLabel: 'web-1',
+			refreshError: 'inventory unavailable'
+		});
+	});
+
+	it('suppresses synchronous success toast and reports refresh-unknown when refresh fails', async () => {
+		refreshSpy.mockRejectedValue(new Error('refresh exploded'));
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({ id: 'vm-1' });
+
+		const result = await mutateWithRefresh(mutator, {
+			successMessage: 'Quota updated successfully',
+			operation: { action: 'UpdateQuota', targetLabel: 'quota-1' }
+		});
+
+		expect(result).toEqual({ id: 'vm-1' });
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		expect(errorSpy.mock.calls[0]?.[0]).toContain('State refresh failed');
+		expect(operationOutcomes.entries[0]).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'refresh exploded'
+		});
+	});
+
+	it('confirms terminal success only from recorded terminal evidence', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-del-done',
+			vm_id: 'vm-1',
+			recorded_status: 'Succeeded',
+			summary: "Deleting VM 'web-1'"
+		});
+
+		await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			successMessage: 'Instance web-1 deleted',
+			operation: deleteContext
+		});
+
+		expect(successSpy).toHaveBeenCalledTimes(1);
+		const [message] = successSpy.mock.calls[0] as any[];
+		expect(message).toContain('Completed');
+		expect(message).toContain('op-del-done');
+		expect(message).toContain('web-1');
+		expect(operationOutcomes.byOperationId('op-del-done')?.phase).toBe('terminal-success');
+	});
+
+	it('surfaces an already-terminal recorded cancellation as a terminal-cancelled outcome', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-del-cancelled',
+			vm_id: 'vm-1',
+			recorded_status: 'Cancelled',
+			summary: "Deleting VM 'web-1'"
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				operation: deleteContext
+			})
+		).rejects.toMatchObject({
+			outcomePhase: 'terminal-cancelled',
+			operationId: 'op-del-cancelled'
+		});
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(infoSpy).toHaveBeenCalledWith(
+			expect.stringContaining('Cancelled: Delete VM for web-1'),
+			expect.objectContaining({ action: expect.objectContaining({ href: '/tasks?query=op-del-cancelled' }) })
+		);
+		expect(operationOutcomes.byOperationId('op-del-cancelled')?.phase).toBe('terminal-cancelled');
+	});
+
+	it('surfaces already-terminal recorded failure with code/message and does not resolve as success', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-del-failed',
+			vm_id: 'vm-1',
+			recorded_status: 'Failed',
+			error_code: 'DELETE_FAILED',
+			error_message: 'disk busy'
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				operation: deleteContext
+			})
+		).rejects.toMatchObject({ outcomePhase: 'terminal-failure' });
+
+		expect(successSpy).not.toHaveBeenCalled();
+		const [message] = errorSpy.mock.calls[0] as any[];
+		expect(message).toContain('Failed');
+		expect(message).toContain('DELETE_FAILED');
+		expect(message).toContain('disk busy');
+		expect(message).toContain('web-1');
+		expect(operationOutcomes.byOperationId('op-del-failed')).toMatchObject({
+			phase: 'terminal-failure',
+			errorCode: 'DELETE_FAILED',
+			errorMessage: 'disk busy'
+		});
+	});
+
+	it('shows error toast and re-throws when the mutator rejects with a definite HTTP error', async () => {
 		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
 		const boom = new Error('boom');
 		const mutator = vi.fn().mockRejectedValue(boom);
@@ -120,7 +562,6 @@ describe('mutateWithRefresh', () => {
 
 		expect(errorSpy).toHaveBeenCalledTimes(1);
 		expect(errorSpy).toHaveBeenCalledWith('boom');
-		// Refresh must not run on the failure path.
 		expect(refreshSpy).not.toHaveBeenCalled();
 	});
 
@@ -133,22 +574,5 @@ describe('mutateWithRefresh', () => {
 		).rejects.toThrow('low-level detail');
 
 		expect(errorSpy).toHaveBeenCalledWith('Could not start VM');
-	});
-
-	it('returns the mutator result and warns when invalidateAndRefresh throws (refresh failure is non-fatal)', async () => {
-		const refreshErr = new Error('refresh exploded');
-		vi.spyOn(liveState, 'invalidateAndRefresh').mockRejectedValue(refreshErr);
-		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
-		const mutator = vi.fn().mockResolvedValue({ id: 'vm-1' });
-
-		const result = await mutateWithRefresh(mutator);
-
-		expect(result).toEqual({ id: 'vm-1' });
-		// Refresh failure must NOT surface as a user-facing error.
-		expect(errorSpy).not.toHaveBeenCalled();
-		expect(warnSpy).toHaveBeenCalledTimes(1);
-		expect(warnSpy.mock.calls[0]?.[0]).toContain('[mutateWithRefresh]');
-		expect(warnSpy.mock.calls[0]?.[1]).toBe(refreshErr);
 	});
 });

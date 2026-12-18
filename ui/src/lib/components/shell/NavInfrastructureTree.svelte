@@ -107,7 +107,9 @@
 			{emptyKind}
 			error={liveState.inventoryError}
 			normalizedQuery={tree.normalizedQuery}
-			onRetry={() => liveState.fetchInventory()}
+			onRetry={() => {
+				void liveState.fetchInventory().catch(() => {});
+			}}
 		/>
 
 		{#if emptyKind === null && tree.hasInventory}

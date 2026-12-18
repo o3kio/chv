@@ -6,24 +6,34 @@ import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
 import type { NodeListItem, VmListItem } from '#lib/bff/types.ts';
 import { taskStream, type TaskUpdate } from './task-stream.svelte';
+import { operationOutcomes } from './operation-outcome.svelte';
+import { toast } from './toast.svelte';
 
 export interface InvalidateOpts {
 	patterns?: string[];
 	sidebar?: boolean;
 	detailId?: string;
 	delayMs?: number;
+	/** Optional reporter for the delayed refresh pass (e.g. operation context). */
+	onDeferredRefreshError?: (error: unknown) => void;
 }
 
 class LiveState {
 	private readonly taskPatternMap: Record<string, string> = {
 		CreateVm: 'vms:',
 		StartVm: 'vms:',
+		StopVm: 'vms:',
+		ForceStopVm: 'vms:',
+		RebootVm: 'vms:',
 		ShutdownVm: 'vms:',
 		PoweroffVm: 'vms:',
 		RestartVm: 'vms:',
 		DeleteVm: 'vms:',
+		ResizeVm: 'vms:',
 		MigrateVm: 'vms:',
 		SnapshotVm: 'vms:',
+		CreateSnapshot: 'vms:',
+		DeleteSnapshot: 'vms:',
 		RestoreSnapshot: 'vms:',
 		CreateNode: 'nodes:',
 		DeleteNode: 'nodes:',
@@ -39,6 +49,10 @@ class LiveState {
 	};
 
 	private handleTaskCompleted(task: TaskUpdate) {
+		// Terminal evidence flows through the outcome store first so the
+		// operation reference retains its target across route changes and
+		// duplicate SSE/poll/reconnect events are ignored there too.
+		operationOutcomes.recordTerminalTask(task);
 		const pattern = this.taskPatternMap[task.summary];
 		if (!pattern) return;
 		this.invalidateAndRefresh({
@@ -46,6 +60,18 @@ class LiveState {
 			sidebar: true,
 			detailId: task.resource_id,
 		}).catch((err) => {
+			const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
+			operationOutcomes.recordRefreshUnknown(
+				{
+					action: task.summary,
+					actionLabel: task.summary,
+					targetKind: task.resource_kind,
+					targetId: task.resource_id,
+					targetLabel: task.resource_id
+				},
+				task.task_id,
+				message
+			);
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('[liveState] invalidateAndRefresh failed for completed task:', err);
@@ -147,12 +173,16 @@ class LiveState {
 			this.inventoryLoaded = true;
 			this.inventoryError = null;
 		} catch (err) {
+			// Preserve the last known inventory rather than pretending it is
+			// empty, and propagate the failure so refresh callers can report
+			// refresh-unknown instead of swallowing it.
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to load inventory:', err);
 			// Keep the last successfully loaded inventory visible during a
 			// failed refresh (#1120); surface the error separately.
 			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
+			throw err;
 		} finally {
 			this.inventoryLoading = false;
 		}
@@ -209,7 +239,9 @@ class LiveState {
 	startInventoryPolling(intervalMs = 10_000) {
 		this.stopInventoryPolling();
 		this.inventoryPollId = setInterval(() => {
-			this.fetchInventory();
+			this.fetchInventory().catch(() => {
+				// Polling failures are logged by fetchInventory; the next tick retries.
+			});
 		}, intervalMs);
 	}
 
@@ -257,6 +289,15 @@ class LiveState {
 				}
 				tasks.push(refreshAll());
 				Promise.all(tasks).catch((err) => {
+					if (opts.onDeferredRefreshError) {
+						opts.onDeferredRefreshError(err);
+					} else {
+						const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
+						toast.error(
+							`State refresh failed: ${message}. Displayed data may be stale; reconcile before retrying.`,
+							{ action: { label: 'Inspect tasks', href: '/tasks', ariaLabel: 'Inspect task history before retrying' }, duration: undefined }
+						);
+					}
 					// TODO: integrate structured logger instead of console
 					// eslint-disable-next-line no-console
 					console.warn('[liveState] deferred invalidateAndRefresh failed:', err);

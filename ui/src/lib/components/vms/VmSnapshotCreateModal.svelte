@@ -31,8 +31,16 @@
 				() => createSnapshot({ vm_id: vmId, name: createName.trim() }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: 'Snapshot creation accepted',
-					errorMessage: 'Snapshot creation failed'
+					errorMessage: 'Snapshot creation failed',
+					operation: {
+						action: 'CreateSnapshot',
+						actionLabel: 'Create snapshot',
+						targetKind: 'vm',
+						targetId: vmId,
+						targetLabel: `${vmId} (${createName.trim()})`,
+						pendingNote: 'The snapshot is not available until the operation completes.',
+						expectOperationReference: true
+					}
 				}
 			);
 			open = false;
