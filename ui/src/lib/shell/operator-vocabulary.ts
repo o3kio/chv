@@ -230,7 +230,10 @@ export function searchSynonymKeys(query: string): VocabularyKey[] {
 			if (normalized.length < 2) return false;
 			if (queryTokens.length === 0) return false;
 			const candidateTokens = searchTokens(candidate);
-			return queryTokens.some((token) => candidateTokens.includes(token));
+			// Every token in a multi-word query must appear in the same
+			// glossary candidate; otherwise a shared word like "machine"
+			// would expand "virtual machine" to Hosts as well as Instances.
+			return queryTokens.every((token) => candidateTokens.includes(token));
 		});
 
 		if (matched) {

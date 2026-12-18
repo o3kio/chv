@@ -22,6 +22,13 @@ describe('operator vocabulary', () => {
 		expect(searchSynonymKeys('incident')).toEqual(['alert']);
 	});
 
+	it('requires all tokens of a multi-word query to match one glossary term', () => {
+		expect(searchSynonymKeys('virtual machine')).toEqual(['instance']);
+		expect(searchSynonymKeys('block device')).toEqual(['volume']);
+		expect(searchSynonymKeys('machine image')).toEqual([]);
+		expect(searchSynonymKeys('virtual image')).toEqual([]);
+	});
+
 	it('does not describe volumes as a storage pool catalog', () => {
 		expect(OPERATOR_VOCABULARY.volume.searchSynonyms).not.toContain('pool');
 		expect(OPERATOR_VOCABULARY.volume.searchSynonyms).not.toContain('pools');
@@ -62,6 +69,13 @@ describe('search vocabulary behavior', () => {
 		buildSearchIndex({});
 		expect(search('log').map((result) => result.item.name)).toEqual(['Events']);
 		expect(search('incident').map((result) => result.item.name)).toEqual(['Alerts']);
+	});
+
+	it('keeps multi-word synonym searches scoped to the matching page', () => {
+		buildSearchIndex({});
+		expect(search('virtual machine').map((result) => result.item.name)).toEqual(['Instances']);
+		expect(search('block device').map((result) => result.item.name)).toEqual(['Volumes']);
+		expect(search('machine image')).toEqual([]);
 	});
 
 	it('indexes the Quotas page under Settings', () => {

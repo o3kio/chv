@@ -134,12 +134,15 @@ Shows cloud/cluster inventory and datacenter scope (`/clusters` route). Copy use
 List columns:
 - host name
 - cloud
-- state / readiness (includes maintenance state)
+- status (observed host state)
 - CPU capacity
 - Memory capacity
 - Storage capacity
 - hypervisor capability
 - version
+
+List filters include state/readiness and a separate Maintenance filter; the
+status cell shows only the observed host state, not a merged maintenance state.
 
 Host detail:
 - Summary / operational detail (placement, capacity, maintenance state)
