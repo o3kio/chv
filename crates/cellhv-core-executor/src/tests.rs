@@ -2,8 +2,9 @@ use super::*;
 use cellhv_core_operations::{AuthorityActor, MutationCommand, OperationService, SubmitMutation};
 use cellhv_core_store::CoreStore;
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, IdempotencyKey, ObservedPowerState, Operation, OperationRequestMetadata,
-    RequestedPowerState, ResourceVersion, VmDefinition, VolumeId,
+    BootSpec, ComputeSpec, IdempotencyKey, ObservedPowerState, Operation, OperationKind,
+    OperationRequestMetadata, OperationStatus, RequestedPowerState, ResourceVersion, VmDefinition,
+    VolumeId,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -73,6 +74,61 @@ fn submit_start(vm: &str, op: &str) -> SubmitMutation {
         },
         command: MutationCommand::StartVm {
             vm_id: VmId::new(vm).unwrap(),
+        },
+    }
+}
+
+fn submit_start_version(vm: &str, op: &str, expected_version: u64) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(expected_version).unwrap()),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::StartVm {
+            vm_id: VmId::new(vm).unwrap(),
+        },
+    }
+}
+fn submit_update(
+    vm: &str,
+    op: &str,
+    expected_version: u64,
+    vcpus: u32,
+    memory_bytes: u64,
+) -> SubmitMutation {
+    let expected = ResourceVersion::new(expected_version).unwrap();
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(expected),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::UpdateVm {
+            definition: VmDefinition {
+                id: VmId::new(vm).unwrap(),
+                name: vm.into(),
+                boot: BootSpec::new("/kernel").unwrap(),
+                compute: ComputeSpec::new(vcpus, memory_bytes).unwrap(),
+                storage: vec![],
+                networks: vec![],
+                requested_power_state: RequestedPowerState::Stopped,
+                observed_power_state: ObservedPowerState::Unknown,
+                resource_version: expected.next().unwrap(),
+                cloud_init_userdata: None,
+                hypervisor_tuning: None,
+                vsock: None,
+            },
         },
     }
 }
@@ -892,6 +948,227 @@ async fn resource_exhausted_runtime_outcome_is_persisted_as_resource_exhausted()
             .and_then(|error| error.get("code"))
             .and_then(serde_json::Value::as_str),
         Some("RUNTIME_UNAVAILABLE")
+    );
+    stop(f).await;
+}
+
+/// #Row7: an update whose post-side-effect outcome is ambiguous must never be
+/// marked terminally Failed (a retry could reissue the VMM resize). The
+/// operation is abandoned -> InspectRequired and the VM is failure-quarantined
+/// so a same-VM successor cannot slip past the in-doubt state.
+#[tokio::test]
+async fn ambiguous_update_vm_is_inspect_required_and_quarantines_vm() {
+    struct AmbiguousUpdate {
+        calls: std::sync::Mutex<Vec<OperationKind>>,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for AmbiguousUpdate {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.lock().unwrap().push(entry.operation.kind);
+            if entry.operation.kind == OperationKind::UpdateVm {
+                Err(RuntimeFailure::Ambiguous)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let f = fixture();
+    f.authority.submit(submit("a", "create-a")).await.unwrap();
+    f.authority
+        .submit(submit_update("a", "update-a", 1, 4, 4096))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_start_version("a", "start-a", 2))
+        .await
+        .unwrap();
+    let runtime = Arc::new(AmbiguousUpdate {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 4).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 3);
+
+    let update_id = OperationId::new("update-a").unwrap();
+    let successor_id = OperationId::new("start-a").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let observed = loop {
+        let scan = executor.scan_ready().await.unwrap();
+        if scan.inspect_required.contains(&update_id) && scan.quarantined.contains(&successor_id) {
+            break scan;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ambiguous update was not marked InspectRequired and quarantined: {scan:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(observed.inspect_required.contains(&update_id));
+    assert!(observed.quarantined.contains(&successor_id));
+
+    let entry = f.authority.operation(update_id.clone()).await.unwrap();
+    assert_eq!(
+        entry.operation.status,
+        OperationStatus::Running,
+        "ambiguous execution must stay non-terminal for inspection"
+    );
+    assert!(
+        entry.recovery_assessment.is_some(),
+        "abandonment must record the restart-interruption marker"
+    );
+    let calls = runtime.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![OperationKind::CreateVm, OperationKind::UpdateVm],
+        "the quarantined successor must never reach the runtime"
+    );
+
+    let report = executor.shutdown().await.unwrap();
+    assert!(report.failures.iter().any(|failure| {
+        failure.code == ExecutionFailureCode::RuntimeAmbiguous
+            && failure.operation_id.as_ref() == Some(&update_id)
+    }));
+    assert!(
+        report.failures.iter().all(
+            |failure| failure.code != ExecutionFailureCode::FinishAmbiguous
+                || failure.operation_id.as_ref() != Some(&update_id)
+        ),
+        "ambiguity is recorded as RuntimeAmbiguous, not a terminal failure"
+    );
+    stop(f).await;
+}
+
+/// #Row7: a preflight refusal is a decided terminal `Unsupported` outcome; it
+/// does not quarantine the VM and the queued same-VM successor still executes.
+#[tokio::test]
+async fn unsupported_update_vm_is_terminal_and_does_not_quarantine() {
+    struct RejectUpdate {
+        calls: std::sync::Mutex<Vec<OperationKind>>,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for RejectUpdate {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.lock().unwrap().push(entry.operation.kind);
+            if entry.operation.kind == OperationKind::UpdateVm {
+                Err(RuntimeFailure::Unsupported)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let f = fixture();
+    f.authority.submit(submit("a", "create-a")).await.unwrap();
+    f.authority
+        .submit(submit_update("a", "update-a", 1, 4, 4096))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_start_version("a", "start-a", 2))
+        .await
+        .unwrap();
+    let runtime = Arc::new(RejectUpdate {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 4).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 3);
+    let report = executor.shutdown().await.unwrap();
+    assert!(
+        report.failures.is_empty(),
+        "terminal Unsupported is a decided outcome, not an ambiguous failure: {:?}",
+        report.failures
+    );
+    assert_eq!(
+        f.authority
+            .operation(OperationId::new("update-a").unwrap())
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Unsupported
+    );
+    assert_eq!(
+        f.authority
+            .operation(OperationId::new("start-a").unwrap())
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Succeeded
+    );
+    assert_eq!(
+        runtime.calls.lock().unwrap().as_slice(),
+        &[
+            OperationKind::CreateVm,
+            OperationKind::UpdateVm,
+            OperationKind::StartVm
+        ]
+    );
+    stop(f).await;
+}
+
+/// #Row7: a running `UpdateVm` interrupted by an agent restart must be
+/// classified `InspectRequired` and never blindly re-executed. A live resize
+/// cannot be safely retried without first proving whether the VMM effect
+/// landed.
+#[tokio::test]
+async fn restart_interrupted_update_vm_is_inspect_required_and_not_reexecuted() {
+    let f = fixture();
+    f.authority.submit(submit("a", "create-a")).await.unwrap();
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    executor.scan_ready().await.unwrap();
+    executor.shutdown().await.unwrap();
+    assert_eq!(runtime.calls.load(Ordering::SeqCst), 1);
+
+    f.authority
+        .submit(submit_update("a", "update-a", 1, 4, 4096))
+        .await
+        .unwrap();
+    let update_id = OperationId::new("update-a").unwrap();
+    f.execution
+        .claim_attempt(
+            update_id.clone(),
+            AttemptToken::new("interrupted-attempt").unwrap(),
+        )
+        .await
+        .unwrap();
+    f.execution.classify_restart_interrupted().await.unwrap();
+
+    let restarted_runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let restarted =
+        JournalExecutor::start(f.execution.clone(), restarted_runtime.clone(), 1, 2).unwrap();
+    let scan = restarted.scan_ready().await.unwrap();
+    assert_eq!(scan.inspect_required, vec![update_id.clone()]);
+    assert!(scan.scheduled.is_empty());
+    restarted.shutdown().await.unwrap();
+    assert_eq!(
+        restarted_runtime.calls.load(Ordering::SeqCst),
+        0,
+        "a restart-interrupted UpdateVm must never reach the runtime"
+    );
+    assert_eq!(
+        f.authority
+            .operation(update_id)
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Running
     );
     stop(f).await;
 }

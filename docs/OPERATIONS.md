@@ -647,7 +647,15 @@ artifact (`{volume_id}-{snapshot_name}.img`), never the live carrier.
 
 - **`local`** (including the legacy `local-file`/`localdisk` class aliases):
   snapshot, restore, and delete all work detached. The artifact is a sibling
-  of the carrier in the stord runtime dir.
+  of the carrier in the stord runtime dir. The runtime filesystem must support
+  `user.*` extended attributes: every published local snapshot carries a
+  per-creation identity token in `user.chv.snapshot.identity`, and a
+  filesystem without that support fails snapshot publication with a typed
+  `SNAPSHOT_UNSUPPORTED_BACKEND` refusal (Core deletion fails closed when the
+  token is missing). Verified Core deletion moves the entry through the
+  service-private `.chv-snapshot-quarantine/` directory; a pending delete
+  replay sweeps a matching-identity orphan left by a crash between quarantine
+  and unlink, while mismatched entries are retained for operator inspection.
 - **A non-`local` class the backend knows (for example `nfs` on the local file
   backend, whose class registry still holds the value recorded when it was
   last served on this node)**: a detached snapshot-family request is refused

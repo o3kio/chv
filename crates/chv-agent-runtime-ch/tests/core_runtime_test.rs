@@ -16,8 +16,8 @@ use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{
     BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
-    OperationKind, OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion,
-    StorageAttachmentRef, VmDefinition, VmId, VolumeId,
+    OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
+    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
@@ -2497,17 +2497,11 @@ async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
 }
 
 #[tokio::test]
-async fn update_and_network_and_snapshot_are_unsupported() {
+async fn network_and_snapshot_are_unsupported() {
     let h = harness(None);
     let vm_id = "vm-f";
     let vm = VmId::new(vm_id).expect("vm id");
     let cases: Vec<(OperationKind, MutationCommand)> = vec![
-        (
-            OperationKind::UpdateVm,
-            MutationCommand::UpdateVm {
-                definition: definition(vm_id, 0, 0),
-            },
-        ),
         (
             OperationKind::AttachNetwork,
             MutationCommand::AttachNetwork {
@@ -2545,6 +2539,145 @@ async fn update_and_network_and_snapshot_are_unsupported() {
             "{kind:?} must be Unsupported, got {result:?}"
         );
     }
+}
+
+fn update_definition(vm_id: &str, vcpus: u32, memory_bytes: u64) -> VmDefinition {
+    let mut def = definition(vm_id, 0, 0);
+    def.compute = ComputeSpec::new(vcpus, memory_bytes).expect("compute");
+    def.resource_version = ResourceVersion::new(2).expect("version");
+    def
+}
+
+#[tokio::test]
+async fn update_vm_stopped_persists_target_compute() {
+    let h = harness(None);
+    let vm_id = "vm-update-stopped";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-stopped",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(result.is_ok(), "stopped update must converge: {result:?}");
+    assert_eq!(
+        *h.adapter.update_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), 4, 4096)]
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!((config.cpus, config.memory_bytes), (4, 4096));
+}
+
+#[tokio::test]
+async fn update_vm_running_already_converged_has_no_restart_side_effect() {
+    let h = harness(None);
+    let vm_id = "vm-update-converged";
+    h.adapter.seed_vm(vm_id, "Running");
+    // seed_vm records 1 vCPU / 1024 bytes; target the same compute.
+    let definition = update_definition(vm_id, 1, 1024);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-converged",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "converged running update must succeed: {result:?}"
+    );
+    assert_eq!(
+        *h.adapter.update_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), 1, 1024)]
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_vm_running_changed_is_typed_unsupported_without_mutation() {
+    let h = harness(None);
+    let vm_id = "vm-update-running";
+    h.adapter.seed_vm(vm_id, "Running");
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-running",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Unsupported)),
+        "running live change must be a typed Unsupported refusal, got {result:?}"
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!(
+        (config.cpus, config.memory_bytes),
+        (1, 1024),
+        "refusal must happen before any config mutation"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_vm_ambiguous_outcome_is_mapped_to_ambiguous_not_internal() {
+    let h = harness(None);
+    let vm_id = "vm-update-ambiguous";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    h.adapter
+        .fail_next_update_compute_with(ChvError::OutcomeUnknown {
+            operation: "vm.update-compute".to_string(),
+            reason: "connection lost after config rename".to_string(),
+        });
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-ambiguous",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "post-effect uncertainty must not become a terminal failure class: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn update_vm_unimplemented_adapter_is_terminal_unsupported() {
+    let h = harness(None);
+    let vm_id = "vm-update-unimplemented";
+    h.adapter.seed_vm(vm_id, "Running");
+    h.adapter
+        .fail_next_update_compute_with(ChvError::Unimplemented {
+            reason: "adapter does not support update".to_string(),
+        });
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-unimplemented",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Unsupported)),
+        "deterministic adapter refusal must be Unsupported, got {result:?}"
+    );
 }
 
 #[tokio::test]
@@ -5515,4 +5648,288 @@ async fn delete_volume_refuses_mismatched_subject_and_provenance() {
         h.controller.destroy_calls.lock().unwrap().is_empty(),
         "no invalid delete may reach the storage seam"
     );
+}
+
+fn delete_snapshot_command(volume_id: &str, snapshot_name: &str) -> MutationCommand {
+    MutationCommand::DeleteVolumeSnapshot {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        snapshot_name: snapshot_name.to_string(),
+        // G is the Core dispatch/journal generation. E is the caller-observed
+        // destructive precondition. They are deliberately different here.
+        source_generation: ResourceVersion::new(7).expect("dispatch generation"),
+        expected_generation: ResourceVersion::new(3).expect("observed generation"),
+        backend_class: "local".to_string(),
+        volume_spec_json: br#"{}"#.to_vec(),
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    }
+}
+
+fn snapshot_delete_metadata(legacy_generation: u64) -> Option<OperationRequestMetadata> {
+    Some(OperationRequestMetadata {
+        requested_by: "u-operator".to_string(),
+        external_operation_id: "op-delete-snapshot-runtime".to_string(),
+        request_unix_ms: 1,
+        legacy_generation: Some(legacy_generation),
+    })
+}
+
+async fn execute_delete_snapshot_with_metadata(
+    h: &Harness,
+    volume_id: &str,
+    request: serde_json::Value,
+    metadata: Option<OperationRequestMetadata>,
+) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+    let mut entry = volume_entry(
+        OperationKind::DeleteVolumeSnapshot,
+        volume_id,
+        "op-delete-snapshot-runtime",
+        request,
+    );
+    entry.request_metadata = metadata;
+    h.runtime.execute(entry).await
+}
+
+/// The runtime must compare the node-observed generation with E while G stays
+/// bound to the journal metadata. Substituting one for the other would refuse
+/// every auto-generation Core dispatch or destroy the wrong observation fence.
+#[tokio::test]
+async fn delete_volume_snapshot_executes_with_distinct_dispatch_and_observed_generations() {
+    let h = harness(None);
+    let volume_id = "vol-delete-snapshot-local";
+    let result = execute_delete_snapshot_with_metadata(
+        &h,
+        volume_id,
+        envelope(delete_snapshot_command(volume_id, "snap-1")),
+        snapshot_delete_metadata(7),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "detached, generation-clean snapshot delete must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.controller
+            .delete_snapshot_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [(volume_id.to_string(), "snap-1".to_string())]
+    );
+    assert_eq!(
+        calls(&h.controller),
+        vec![format!("delete_snapshot:{volume_id}:snap-1")],
+        "the only storage side effect is the named snapshot delete"
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_snapshot_refuses_generation_and_journal_mismatches_before_side_effects() {
+    for (label, observed, metadata) in [
+        (
+            "observed generation mismatch",
+            Some(4),
+            snapshot_delete_metadata(7),
+        ),
+        ("unobserved generation", None, snapshot_delete_metadata(7)),
+        ("zero observation", Some(0), snapshot_delete_metadata(7)),
+        ("missing dispatch metadata", Some(3), None),
+        (
+            "dispatch metadata names another generation",
+            Some(3),
+            snapshot_delete_metadata(6),
+        ),
+    ] {
+        let h = harness_with(|rt| {
+            rt.with_volume_generation(Arc::new(StaticVolumeGeneration(observed)))
+        });
+        let result = execute_delete_snapshot_with_metadata(
+            &h,
+            "vol-delete-snapshot-generation",
+            envelope(delete_snapshot_command(
+                "vol-delete-snapshot-generation",
+                "snap-1",
+            )),
+            metadata,
+        )
+        .await;
+        let expected = if label == "observed generation mismatch"
+            || label == "unobserved generation"
+            || label == "zero observation"
+        {
+            matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch))
+        } else {
+            matches!(result, Err(RuntimeFailure::InvalidRequest))
+        };
+        assert!(expected, "{label}: unexpected result {result:?}");
+        assert!(
+            h.controller
+                .delete_snapshot_calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{label}: no snapshot side effect may run"
+        );
+        assert!(calls(&h.controller).is_empty(), "{label}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn delete_volume_snapshot_refuses_any_attachment_and_in_memory_ownership() {
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
+    });
+    let result = execute_delete_snapshot_with_metadata(
+        &h,
+        "vol-delete-snapshot-attached",
+        envelope(delete_snapshot_command(
+            "vol-delete-snapshot-attached",
+            "snap-1",
+        )),
+        snapshot_delete_metadata(7),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "a stopped-VM attachment must refuse snapshot deletion: {result:?}"
+    );
+    assert!(h
+        .controller
+        .delete_snapshot_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    let h = harness(None);
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            "vm-snapshot-owner",
+            "op-create-snapshot-owner",
+            envelope(MutationCommand::CreateVm {
+                definition: definition("vm-snapshot-owner", 1, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+    let result = execute_delete_snapshot_with_metadata(
+        &h,
+        "vol-0",
+        envelope(delete_snapshot_command("vol-0", "snap-1")),
+        snapshot_delete_metadata(7),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "in-memory VM ownership must refuse snapshot deletion: {result:?}"
+    );
+    assert!(h
+        .controller
+        .delete_snapshot_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_snapshot_refuses_invalid_subject_and_provenance() {
+    let h = harness(None);
+    let result = h
+        .runtime
+        .execute({
+            let mut entry = volume_entry(
+                OperationKind::DeleteVolumeSnapshot,
+                "vol-journal-subject",
+                "op-delete-snapshot-runtime",
+                envelope(delete_snapshot_command("vol-command-target", "snap-1")),
+            );
+            entry.request_metadata = snapshot_delete_metadata(7);
+            entry
+        })
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "journal subject and command volume must match: {result:?}"
+    );
+
+    let mut invalid_commands = Vec::new();
+    let mut command = delete_snapshot_command("vol-bad-owner", "snap-1");
+    if let MutationCommand::DeleteVolumeSnapshot { owner_id, .. } = &mut command {
+        *owner_id = String::new();
+    }
+    invalid_commands.push(("empty owner", command));
+
+    let mut command = delete_snapshot_command("vol-bad-kind", "snap-1");
+    if let MutationCommand::DeleteVolumeSnapshot { volume_kind, .. } = &mut command {
+        *volume_kind = "root".to_string();
+    }
+    invalid_commands.push(("non-data volume kind", command));
+
+    let mut command = delete_snapshot_command("vol-bad-backend", "snap-1");
+    if let MutationCommand::DeleteVolumeSnapshot { backend_class, .. } = &mut command {
+        *backend_class = "nfs".to_string();
+    }
+    invalid_commands.push(("unsupported backend", command));
+
+    let mut command = delete_snapshot_command("vol-bad-spec", "snap-1");
+    if let MutationCommand::DeleteVolumeSnapshot {
+        volume_spec_json, ..
+    } = &mut command
+    {
+        *volume_spec_json = br#"{"nfs":{"mount_path":"/mnt/shared"}}"#.to_vec();
+    }
+    invalid_commands.push(("NFS provenance", command));
+
+    invalid_commands.push((
+        "unsafe snapshot name",
+        delete_snapshot_command("vol-bad-snapshot", "../snap-1"),
+    ));
+
+    for (label, command) in invalid_commands {
+        let volume_id = match &command {
+            MutationCommand::DeleteVolumeSnapshot { volume_id, .. } => {
+                volume_id.as_str().to_string()
+            }
+            _ => unreachable!("test only constructs DeleteVolumeSnapshot"),
+        };
+        let result = execute_delete_snapshot_with_metadata(
+            &h,
+            &volume_id,
+            envelope(command),
+            snapshot_delete_metadata(7),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{label}: unexpected result {result:?}"
+        );
+    }
+
+    // Zero generations cannot be constructed as ResourceVersion values, so
+    // mutate the canonical envelope exactly as a corrupted journal would.
+    for field in ["source_generation", "expected_generation"] {
+        let mut request = envelope(delete_snapshot_command("vol-zero-generation", "snap-1"));
+        request["command"][field] = serde_json::json!(0);
+        let result = execute_delete_snapshot_with_metadata(
+            &h,
+            "vol-zero-generation",
+            request,
+            snapshot_delete_metadata(7),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{field}=0: unexpected result {result:?}"
+        );
+    }
+
+    assert!(
+        h.controller
+            .delete_snapshot_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "no invalid snapshot delete may reach the storage seam"
+    );
+    assert!(calls(&h.controller).is_empty());
 }

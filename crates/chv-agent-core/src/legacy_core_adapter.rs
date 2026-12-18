@@ -134,6 +134,22 @@ pub enum LegacyVolumeMutation {
         owner_id: String,
         volume_kind: String,
     },
+    /// Core-managed deletion of one named snapshot of a detached standalone
+    /// volume. The operation subject is the owning volume; the snapshot name
+    /// remains the canonical correlation payload.
+    ///
+    /// `expected_generation` is the caller-observed volume generation. It is
+    /// deliberately NOT the dispatch generation in
+    /// `meta.desired_state_version`: the command carries both independently.
+    DeleteSnapshot {
+        volume_id: String,
+        snapshot_name: String,
+        expected_generation: u64,
+        backend_class: String,
+        volume_spec_json: Vec<u8>,
+        owner_id: String,
+        volume_kind: String,
+    },
 }
 
 /// Translate a legacy request without executing or persisting it.
@@ -226,6 +242,24 @@ pub fn adapt_legacy_vm_mutation(
         }
     };
 
+    build_vm_intent(
+        meta,
+        node_id,
+        vm_id,
+        command,
+        expected_core_version,
+        desired_generation,
+    )
+}
+
+fn build_vm_intent(
+    meta: &LegacyRequestMeta,
+    node_id: &str,
+    vm_id: VmId,
+    command: MutationCommand,
+    expected_core_version: ResourceVersion,
+    desired_generation: u64,
+) -> Result<LegacyMutationIntent, ChvError> {
     let submission = SubmitMutation {
         operation_id: legacy_operation_id(node_id, &vm_id, &meta.operation_id)?,
         idempotency_scope: format!(
@@ -259,6 +293,132 @@ pub fn adapt_legacy_vm_mutation(
         },
         submission,
     })
+}
+
+/// Translate a legacy `ApplyVmDesiredState` update (generation >= 2) into a
+/// Core compute-only `UpdateVm`.
+///
+/// The target definition is built from the **current** Core definition with
+/// only `compute` replaced from the legacy spec. Every other modeled field
+/// (identity, name, boot, attachment topology, cloud-init, tuning, vsock,
+/// requested power state) must agree with the current definition; a
+/// disagreement is refused rather than silently ignored or allowed to mutate
+/// an immutable field. The target version is `expected_core_version + 1`,
+/// which keeps an idempotent replay of the same task byte-identical even
+/// after the first acceptance advanced the live VM row.
+pub fn adapt_legacy_vm_update(
+    meta: &LegacyRequestMeta,
+    node_id: &str,
+    vm_id: &str,
+    spec: VmSpec,
+    current: &VmDefinition,
+    expected_core_version: ResourceVersion,
+) -> Result<LegacyMutationIntent, ChvError> {
+    require_non_empty("node_id", node_id)?;
+    require_non_empty("target_node_id", &meta.target_node_id)?;
+    if meta.target_node_id != node_id {
+        return invalid("target_node_id", "must match request node_id");
+    }
+    require_non_empty("operation_id", &meta.operation_id)?;
+    let desired_generation = parse_generation(&meta.desired_state_version)?;
+    let vm_id = VmId::new(vm_id)?;
+    if current.id != vm_id {
+        return invalid("vm_id", "must match the current Core VM id");
+    }
+    let converted = convert_create_spec(vm_id.as_str(), spec)?;
+    reject_immutable_update_changes(current, &converted)?;
+    let mut definition = current.clone();
+    definition.compute = converted.compute;
+    definition.resource_version = expected_core_version.next()?;
+    definition.validate()?;
+    build_vm_intent(
+        meta,
+        node_id,
+        vm_id,
+        MutationCommand::UpdateVm { definition },
+        expected_core_version,
+        desired_generation,
+    )
+}
+
+/// Translate a legacy direct `ResizeVm` RPC into the same compute-only Core
+/// `UpdateVm` contract. Absent fields keep the current compute value.
+pub fn adapt_legacy_vm_resize(
+    meta: &LegacyRequestMeta,
+    node_id: &str,
+    vm_id: &str,
+    desired_vcpus: Option<u32>,
+    desired_memory_bytes: Option<u64>,
+    current: &VmDefinition,
+    expected_core_version: ResourceVersion,
+) -> Result<LegacyMutationIntent, ChvError> {
+    require_non_empty("node_id", node_id)?;
+    require_non_empty("target_node_id", &meta.target_node_id)?;
+    if meta.target_node_id != node_id {
+        return invalid("target_node_id", "must match request node_id");
+    }
+    require_non_empty("operation_id", &meta.operation_id)?;
+    let desired_generation = parse_generation(&meta.desired_state_version)?;
+    let vm_id = VmId::new(vm_id)?;
+    if current.id != vm_id {
+        return invalid("vm_id", "must match the current Core VM id");
+    }
+    let compute = ComputeSpec::new(
+        desired_vcpus.unwrap_or(current.compute.vcpus),
+        desired_memory_bytes.unwrap_or(current.compute.memory_bytes),
+    )?;
+    let mut definition = current.clone();
+    definition.compute = compute;
+    definition.resource_version = expected_core_version.next()?;
+    definition.validate()?;
+    build_vm_intent(
+        meta,
+        node_id,
+        vm_id,
+        MutationCommand::UpdateVm { definition },
+        expected_core_version,
+        desired_generation,
+    )
+}
+
+fn reject_immutable_update_changes(
+    current: &VmDefinition,
+    converted: &VmDefinition,
+) -> Result<(), ChvError> {
+    let reject = |field: &str| {
+        invalid::<()>(
+            field,
+            "UpdateVm is compute-only; this field is immutable and must use its own operation",
+        )
+    };
+    if converted.id != current.id {
+        return reject("id").map(|_| ());
+    }
+    if converted.name != current.name {
+        return reject("name").map(|_| ());
+    }
+    if converted.boot != current.boot {
+        return reject("boot").map(|_| ());
+    }
+    if converted.storage != current.storage {
+        return reject("storage").map(|_| ());
+    }
+    if converted.networks != current.networks {
+        return reject("networks").map(|_| ());
+    }
+    if converted.requested_power_state != current.requested_power_state {
+        return reject("requested_power_state").map(|_| ());
+    }
+    if converted.cloud_init_userdata != current.cloud_init_userdata {
+        return reject("cloud_init_userdata").map(|_| ());
+    }
+    if converted.hypervisor_tuning != current.hypervisor_tuning {
+        return reject("hypervisor_tuning").map(|_| ());
+    }
+    if converted.vsock != current.vsock {
+        return reject("vsock").map(|_| ());
+    }
+    Ok(())
 }
 
 /// Translate a legacy volume snapshot/clone request into a Core
@@ -399,6 +559,74 @@ pub fn adapt_legacy_volume_mutation(
                     nfs_fsid,
                     image_type,
                     migratable,
+                    owner_id,
+                    volume_kind,
+                },
+            )
+        }
+        LegacyVolumeMutation::DeleteSnapshot {
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            require_non_empty("snapshot_name", &snapshot_name)?;
+            cellhv_core_types::require_safe_id(&snapshot_name, "snapshot_name")?;
+            if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=")
+            {
+                return invalid(
+                    "snapshot_name",
+                    "must be canonical (no surrounding whitespace and no 'snapshot_name=' prefix)",
+                );
+            }
+            let expected_generation = ResourceVersion::new(expected_generation)?;
+            if expected_generation.get() == 0 {
+                return invalid("expected_generation", "must be greater than zero");
+            }
+            let backend_class = if backend_class.is_empty() {
+                "local".to_owned()
+            } else {
+                backend_class
+            };
+            if !matches!(backend_class.as_str(), "local" | "local-file" | "localdisk") {
+                return invalid(
+                    "backend_class",
+                    "core-managed snapshot deletion supports only the local carrier family",
+                );
+            }
+            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if volume_kind != "data" {
+                return invalid(
+                    "volume_kind",
+                    "must be 'data' for core-managed snapshot deletion",
+                );
+            }
+            // Parse the durable provenance before journaling. Local carriers
+            // may carry a top-level image_type hint but never an nfs block.
+            let (nfs_mount_path, nfs_fsid, _, _) =
+                parse_delete_volume_spec(&backend_class, &volume_spec_json)?;
+            if nfs_mount_path.is_some() || nfs_fsid.is_some() {
+                return invalid(
+                    "volume_spec_json",
+                    "local snapshot deletion must not carry an nfs export identity",
+                );
+            }
+            (
+                volume_id.clone(),
+                MutationCommand::DeleteVolumeSnapshot {
+                    volume_id,
+                    snapshot_name,
+                    // G: auto-reserved dispatch generation from the meta.
+                    source_generation,
+                    // E: caller-observed destructive precondition.
+                    expected_generation,
+                    backend_class,
+                    volume_spec_json,
                     owner_id,
                     volume_kind,
                 },
@@ -1924,6 +2152,149 @@ mod tests {
     }
 
     #[test]
+    fn delete_snapshot_keeps_observed_generation_distinct_from_dispatch_generation() {
+        let mut meta = meta();
+        meta.desired_state_version = "11".into();
+        let intent = adapt_legacy_volume_mutation(
+            &meta,
+            "node-a",
+            LegacyVolumeMutation::DeleteSnapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+                expected_generation: 7,
+                backend_class: "local".into(),
+                volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("core-managed snapshot delete must translate");
+
+        let volume_id = cellhv_core_types::VolumeId::new("vol-a").unwrap();
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::DeleteVolumeSnapshot {
+                volume_id: volume_id.clone(),
+                snapshot_name: "snap-1".into(),
+                source_generation: version(11),
+                expected_generation: version(7),
+                backend_class: "local".into(),
+                volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+            "G must remain the dispatch/journal generation while E remains the destructive precondition"
+        );
+        assert_eq!(
+            intent.submission.command.subject(),
+            cellhv_core_types::OperationSubject::Volume(volume_id)
+        );
+        assert_eq!(
+            intent.submission.metadata.legacy_generation,
+            Some(11),
+            "executor-side dispatch correlation remains bound to G"
+        );
+
+        let again = adapt_legacy_volume_mutation(
+            &meta,
+            "node-a",
+            LegacyVolumeMutation::DeleteSnapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+                expected_generation: 7,
+                backend_class: "local".into(),
+                volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(intent, again, "retry must adapt byte-identically");
+    }
+
+    #[test]
+    fn delete_snapshot_rejects_nonlocal_or_malformed_durable_identity() {
+        let valid = || LegacyVolumeMutation::DeleteSnapshot {
+            volume_id: "vol-a".into(),
+            snapshot_name: "snap-1".into(),
+            expected_generation: 7,
+            backend_class: "local".into(),
+            volume_spec_json: Vec::new(),
+            owner_id: "u-operator".into(),
+            volume_kind: "data".into(),
+        };
+        let nfs_spec = || {
+            br#"{"nfs":{"mount_path":"/mnt/shared","fsid":"0x1","image_type":"raw","migratable":false}}"#
+                .to_vec()
+        };
+        let cases: Vec<(&str, LegacyVolumeMutation)> = vec![
+            ("zero observed generation", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot {
+                    expected_generation,
+                    ..
+                } = &mut mutation
+                {
+                    *expected_generation = 0;
+                }
+                mutation
+            }),
+            ("empty snapshot name", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot { snapshot_name, .. } = &mut mutation {
+                    *snapshot_name = String::new();
+                }
+                mutation
+            }),
+            ("prefixed correlation snapshot name", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot { snapshot_name, .. } = &mut mutation {
+                    *snapshot_name = "snapshot_name=snap-1".into();
+                }
+                mutation
+            }),
+            ("non-local backend", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot {
+                    backend_class,
+                    volume_spec_json,
+                    ..
+                } = &mut mutation
+                {
+                    *backend_class = "nfs".into();
+                    *volume_spec_json = nfs_spec();
+                }
+                mutation
+            }),
+            ("local carrier with nfs identity", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot {
+                    volume_spec_json, ..
+                } = &mut mutation
+                {
+                    *volume_spec_json = nfs_spec();
+                }
+                mutation
+            }),
+            ("non-data volume kind", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot { volume_kind, .. } = &mut mutation {
+                    *volume_kind = "root".into();
+                }
+                mutation
+            }),
+        ];
+
+        for (label, mutation) in cases {
+            let error = adapt_legacy_volume_mutation(&meta(), "node-a", mutation).expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label}: expected InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn delete_lvm_and_nfs_volume_carries_class_specific_identity() {
         let lvm_intent = adapt_legacy_volume_mutation(
             &meta(),
@@ -2538,6 +2909,129 @@ mod tests {
             "the create definition must carry the declared non-nfs image type"
         );
     }
+    fn current_definition() -> VmDefinition {
+        let create_meta = LegacyRequestMeta {
+            desired_state_version: "1".to_owned(),
+            ..meta()
+        };
+        let intent = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-a".into(),
+                spec: Box::new(minimal_spec()),
+            },
+            version(1),
+        )
+        .unwrap();
+        let MutationCommand::CreateVm { definition } = intent.submission.command else {
+            panic!("expected create command")
+        };
+        definition
+    }
+
+    #[test]
+    fn update_constructs_compute_only_target_with_stable_version() {
+        let current = current_definition();
+        let mut spec = minimal_spec();
+        spec.cpus = 4;
+        spec.memory_bytes = 4096;
+        let first = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-a",
+            spec.clone(),
+            &current,
+            version(1),
+        )
+        .unwrap();
+        let MutationCommand::UpdateVm { definition } = &first.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.vcpus, 4);
+        assert_eq!(definition.compute.memory_bytes, 4096);
+        assert_eq!(definition.resource_version, version(2));
+        assert_eq!(
+            definition.observed_power_state,
+            current.observed_power_state
+        );
+        assert_eq!(
+            definition.requested_power_state,
+            current.requested_power_state
+        );
+
+        // A replay after acceptance advanced the live row to version 2 still
+        // produces the exact same journal command/version/identity.
+        let replayed_current = definition.clone();
+        let replayed = adapt_legacy_vm_update(
+            &meta(),
+            "node-a",
+            "vm-a",
+            spec,
+            &replayed_current,
+            version(1),
+        )
+        .unwrap();
+        assert_eq!(first, replayed);
+    }
+
+    #[test]
+    fn update_rejects_immutable_field_changes() {
+        let current = current_definition();
+        type SpecMutation = Box<dyn Fn(&mut VmSpec)>;
+        let cases: Vec<(&str, SpecMutation)> = vec![
+            ("name", Box::new(|s| s.name = "changed".into())),
+            ("boot", Box::new(|s| s.kernel_path = "/other-kernel".into())),
+            (
+                "requested_power_state",
+                Box::new(|s| s.desired_state = "Running".into()),
+            ),
+            (
+                "cloud_init_userdata",
+                Box::new(|s| s.cloud_init_userdata = Some("#cloud-config".into())),
+            ),
+            (
+                "boot.firmware",
+                Box::new(|s| s.firmware_path = Some("/other-firmware".into())),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut spec = minimal_spec();
+            mutate(&mut spec);
+            let error =
+                adapt_legacy_vm_update(&meta(), "node-a", "vm-a", spec, &current, version(1))
+                    .expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be rejected as InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_resize_uses_current_compute_when_field_absent() {
+        let current = current_definition();
+        let intent = adapt_legacy_vm_resize(
+            &meta(),
+            "node-a",
+            "vm-a",
+            Some(3),
+            None,
+            &current,
+            version(1),
+        )
+        .unwrap();
+        let MutationCommand::UpdateVm { definition } = intent.submission.command else {
+            panic!("expected update command")
+        };
+        assert_eq!(definition.compute.vcpus, 3);
+        assert_eq!(
+            definition.compute.memory_bytes,
+            current.compute.memory_bytes
+        );
+        assert_eq!(definition.resource_version, version(2));
+    }
+
     #[test]
     fn create_volume_carrier_adapts_only_qualified_local_data_volumes() {
         let mut create_meta = meta();

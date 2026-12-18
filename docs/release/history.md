@@ -7,17 +7,30 @@
 > or qualification truth. The machine-readable source is
 > [`status.yaml`](status.yaml), rendered and checked into the status consumer
 > docs; the current evidence narrative is
-> [`current-status.md`](current-status.md).
+> [`current-status.md`](current-status.md). On a frozen `release/0.4` checkout,
+> those files are intentionally tag-tree snapshots and are not retargeted after
+> publication; use the
+> [current status on `main`](https://github.com/o3kio/chv/blob/main/docs/release/current-status.md)
+> for the current cross-RC publication and qualification state.
 
 ## Support-matrix record
 
 - The current artifact-specific matrix is the
-  [v0.4.0-rc.18 support matrix](v0.4.0-rc.18-support-matrix.md) (published
-  2026-12-12). It covers the `v0.4.0-rc.18` artifact only and is **not a
-  qualification**.
-- There is **no `v0.4.0-rc.19` or `v0.4.0-rc.20` support matrix**. `v0.4.0-rc.19`
-  is the latest published candidate and is superseded as the stable base;
-  `v0.4.0-rc.20` has not been cut.
+  [v0.4.0-rc.22 support matrix](v0.4.0-rc.22-support-matrix.md). It covers
+  the tagged `v0.4.0-rc.22` artifact only and is **not a qualification**:
+  publication and artifact verification succeeded, but exact-tag real-KVM
+  failed overall (3/6 scenarios passed), fresh-host was withheld, and no
+  Stage C window opened.
+- The [v0.4.0-rc.21 support matrix](v0.4.0-rc.21-support-matrix.md) is now a
+  historical record for the blocked rc.21 artifact.
+- There is **no `v0.4.0-rc.19` or `v0.4.0-rc.20` support matrix**. `v0.4.0-rc.20`
+  is published but blocked and unqualified: its Core-managed agent cannot
+  start after per-node credential enrollment, so its tag cannot supply
+  exact-tag evidence. `v0.4.0-rc.21` is the published successor, but its tag
+  omits #1096/#1095 and retains the same blocker; exact-tag KVM failed 6/6.
+  `v0.4.0-rc.22` is the corrected published candidate carrying those fixes;
+  artifact verification succeeded, but its exact-tag real-KVM lane failed and
+  the candidate is non-qualifying.
 - The historical [v0.4.0-rc.8 support matrix](v0.4.0-rc.8-support-matrix.md)
   remains the record for the rc.8 artifact.
 - Stable `v0.4.0` is not tagged, and no current candidate is qualified.
@@ -27,7 +40,7 @@
 The full per-candidate Stage C record (moved out of the current-status
 at-a-glance table so current state and history stay separate):
 
-rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: opened 2026-12-14T15:54:49Z; **invalidated 2026-12-14** by the first Phase 1 product merge (recorded 2026-12-15), before any completed window. A new 21–30 day window must open on the rc.20 line.
+rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: opened 2026-12-14T15:54:49Z; **invalidated 2026-12-14** by the first Phase 1 product merge (recorded 2026-12-15), before any completed window. rc.20: published 2026-12-17 but **blocked and unqualified** by the Core-managed agent startup defect after per-node credential enrollment; its tag is immutable and was never moved, and no Stage C window opened on it. rc.21: published 2026-12-17 as the successor but **blocked and unqualified** because its tag omits #1096/#1095 and retains the #1054 startup blocker; exact-tag real-KVM **failed 6/6**, fresh-host was **not run**, and **Stage C is not open**. No window may open on rc.21. rc.22: published `2026-12-17T16:57:58Z` as the corrected candidate carrying #1096/#1095 and the #1098 harness fix; artifact verification succeeded, but exact-tag real-KVM run 50099726769 **failed overall (3/6 passed)** with m4.5/m4.6/m4.7 failed, fresh-host was **withheld**, and **Stage C is not open**. No window may open on rc.22. A successor carrying the corrected qualification harness must pass both exact-tag lanes; only then may a new 21–30 day window open from a clean install of that published successor.
 
 ## Per-RC qualification history
 
@@ -38,12 +51,25 @@ The full real-KVM lane (m4.3–m4.8) is green on **run 41938443045** (`e82d49a1`
 
 **Primary sources:** [nightly note](../evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §4–§5; [fresh-host report](../evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); Stage A run 42055268623.
 
+**rc.22 exact-tag outcome (2026-12-17):** run
+[50099726769](https://github.com/o3kio/chv/actions/runs/50099726769) on the
+immutable tag commit `a353b5ea` completed `failure`. m4.3 (492 s), m4.4
+(493 s), and m4.8 (881 s) passed; m4.5 Leg G (1065 s), m4.6 N9 (283 s), and
+m4.7 F2/F5 (913 s) failed. All six scenarios reached their `TenantReady`
+gates, but those gates do not override scenario failures. The failures exposed
+the create-time VMM/LV ordering hazard and superseded #1057 recovery
+expectations in the qualification harness; F2 also requires explicit
+`InspectRequired` resolution before a retry. The corrected harness belongs on
+`main` and requires a successor RC; it cannot rewrite rc.22 history. See the
+[exact-tag evidence](../evidence/production-readiness/v0.4.0-rc22/real-kvm-full-lane.md)
+for failure details, warnings, and verified artifact digests.
+
 **Pending:** Prompt 06 (reference deployment / field qualification) will add the
 first field-evidence tier and is not pre-claimed here. The artifact support
 matrix is
-[`v0.4.0-rc.18-support-matrix.md`](v0.4.0-rc.18-support-matrix.md);
-it governs the rc.18 artifact only (there is no rc.19 or rc.20 matrix, and it is
-not a qualification), and the historical
+[`v0.4.0-rc.22-support-matrix.md`](v0.4.0-rc.22-support-matrix.md);
+it governs the rc.22 artifact only (there is no rc.19 or rc.20 matrix, and it
+is not a qualification), and the historical
 [rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the record for
 the rc.8 artifact. `v0.4.0-rc.18` is a pre-release, not a stable support
 announcement. **rc.8 is no longer the

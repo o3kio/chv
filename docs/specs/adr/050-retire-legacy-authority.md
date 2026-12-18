@@ -65,9 +65,10 @@ unit evidence is not transferred to an older candidate.
 | Legacy code removal / `AgentAuthorityMode` collapse | Not attempted in #1050. `AgentAuthorityMode::Legacy` and `Reconciler::new_legacy` remain selectable. | **NO-GO** |
 | Core-managed standalone volume create | Row 1 local-only qualification (2026-12-18): Core-managed create works for backend class `local` raw `data` volumes with no NFS export linkage through the Core-journaled `CreateVolume` operation. Non-local classes remain refused on core-managed nodes and legacy-only. | Closed for local class only; blocking gap for non-local classes |
 | Core-managed volume delete | Implemented by #1080 (`6b1b66b0`): journaled `DeleteVolume`, orchestrator dispatch, executor/reclaim path, and tests. Delete-only; legacy parity remains incomplete while standalone create is open. | Closed for delete |
-| Volume restore / delete-snapshot, VM restore-snapshot | `restore_volume`, `delete_volume_snapshot`, and `restore_snapshot` are `unimplemented` in core-managed mode; BFF/CP reject the still-unsupported volume restore/delete-snapshot surfaces on core-managed nodes. | Blocking gap / disposition required |
+| Core-managed standalone volume snapshot delete | Implemented by #1103: journaled `DeleteVolumeSnapshot` (additive migration `0009_delete_volume_snapshot_operation.sql`), accept-time snapshot existence probe, generation/replay/authority fences, executor/stord operation-scoped deletion for detached standalone `data` volumes on the local carrier family. Legacy direct-stord behavior is preserved; non-local classes fail closed. | Closed for local carrier family; non-local classes refused |
+| Volume restore and VM restore-snapshot | `restore_volume` and `restore_snapshot` are `unimplemented` in core-managed mode; BFF/CP reject the still-unsupported volume restore surface on core-managed nodes. | Blocking gap / disposition required |
 | Live migration and CP re-homing | Core-managed `migrate_vm` returns `unimplemented`; the E09 two-node lab ran with `authority_mode = "legacy"` (recorded as a lane deviation). In core-managed mode the observe-only reconciler blocks drain and alerts (`drain_blocked`); no CP-driven re-home path is implemented. | Blocking gap |
-| Core executor operation coverage | Executor supports create/delete/start/stop/reboot VM, attach/detach volume, snapshot/clone/delete volume, and snapshot VM. `UpdateVm`, `AttachNetwork`, and `DetachNetwork` still return `Unsupported`. | Blocking gap / disposition required |
+| Core executor operation coverage | Executor supports create/delete/start/stop/reboot VM, attach/detach volume, snapshot/clone/delete volume, standalone volume snapshot delete (detached local-carrier `data` volumes only; non-local classes refused), snapshot VM, and compute-only `UpdateVm` (stopped/non-running next-boot config persistence; running live compute changes rejected typed before side effects, no live-resize capability claimed). `AttachNetwork` and `DetachNetwork` still return `Unsupported`. | Blocking gap / disposition required (network attach/detach) |
 | Legacy gRPC-only mutation surfaces | Fail closed as `unimplemented` in core-managed mode (see the parity checklist inventory). Removal requires replacing, explicitly removing from the supported product surface, or documenting as intentionally unsupported before deleting the handlers. | Blocking gap / disposition required |
 | Legacy copy replay / CP supervised copy lane | `legacy_copy_replay.rs`, the `legacy_copy_replay_v1` inventory capability, and the CP `SupervisedLegacyCopy` lane remain part of copy-operation dispatch. Snapshot/clone RPCs route to Core in core-managed mode, but the replay/observation compatibility lane is not replaced by a Core-native path. | Blocking gap |
 | NodeCache migration/cutover | `cellhv-nodecache-migration` plus the checksum-bound `StartupTransaction` import/cutover remain the supported path for existing legacy nodes. Some cache fields fail closed as unsupported; no automatic adoption or data deletion. | Retained compatibility path |
@@ -128,11 +129,12 @@ feature-by-mode contract.
 
 The known baseline gaps that block this ADR are:
 
-1. standalone volume create on core-managed nodes for non-local classes
-   (local class has a Core-managed path; `lvm`/`ceph`/`iscsi`/`nfs` remain
-   legacy-only);
-2. volume restore/delete-snapshot and VM restore-snapshot (replace or
-   explicitly remove from the supported surface);
+1. standalone volume create and standalone volume snapshot delete on
+   core-managed nodes for non-local classes (local classes have Core-managed
+   paths; `lvm`/`ceph`/`iscsi`/`nfs` remain legacy-only and refused by the
+   Core snapshot-delete path);
+2. volume restore and VM restore-snapshot (replace or explicitly remove from
+   the supported surface);
 3. Core-managed live migration and control-plane-driven re-homing/drain parity;
 4. executor `UpdateVm`, `AttachNetwork`, and `DetachNetwork` (implement or
    explicitly scope out for the supported lifecycle);

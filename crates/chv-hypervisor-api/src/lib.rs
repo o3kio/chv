@@ -12,6 +12,32 @@ pub struct VmInfo {
     pub state: String,
     pub cpus: u32,
     pub memory_bytes: u64,
+    /// Configured maximum vCPUs (`config.cpus.max_vcpus`). A live vCPU
+    /// increase cannot exceed this reservation.
+    #[serde(default)]
+    pub max_cpus: u32,
+    /// Configured memory hotplug method (for example `Acpi`), when the VMM
+    /// advertises one. Absent means no hotplug configuration is proven.
+    #[serde(default)]
+    pub memory_hotplug_method: Option<String>,
+    /// Configured memory hotplug capacity in bytes, when present.
+    #[serde(default)]
+    pub memory_hotplug_size: u64,
+}
+
+/// Result of a compute-only VM definition update at the adapter seam.
+///
+/// The process adapter owns the per-VM lifecycle lock across inspection,
+/// persisted-config rewrite, and any VMM operation, so the Core runtime only
+/// needs the outcome classification for logging/observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputeUpdateOutcome {
+    /// The VM was not running; the target compute was persisted atomically
+    /// for the next boot/respawn. No live VMM resize was issued.
+    PersistedForNextBoot,
+    /// The running VM already matched the target compute; the persisted
+    /// next-boot config was verified/converged without a VMM side effect.
+    AlreadyConverged,
 }
 
 /// What a start/reboot observed about guest execution (#1032).
@@ -379,6 +405,31 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         memory_bytes: Option<u64>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
+
+    /// Apply a compute-only desired-definition update (vCPUs and memory).
+    ///
+    /// This is the Core `UpdateVm` seam: adapters that implement it own the
+    /// per-VM lifecycle lock across inspection, persisted next-boot config
+    /// convergence, and any VMM side effect. A running VM whose observed
+    /// compute already matches the target converges without a VMM call; a
+    /// running VM that needs a live change must be refused before any side
+    /// effect unless the adapter genuinely supports and preflights it. A
+    /// non-running VM persists the target config atomically for the next
+    /// boot/respawn.
+    ///
+    /// The default is a typed refusal so adapters that have not implemented
+    /// compute updates fail closed rather than silently reporting success.
+    async fn update_vm_compute(
+        &self,
+        _vm_id: &str,
+        _cpus: u32,
+        _memory_bytes: u64,
+        _operation_id: Option<&str>,
+    ) -> Result<ComputeUpdateOutcome, ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "compute update is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
 
     async fn add_disk(
         &self,

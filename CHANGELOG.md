@@ -7,25 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-- **Agent startup orphan reclamation race.** Adoption now opens each tracked
-  VM's `console.log` synchronously before `adopt_running_vms` returns. A
-  deferred async open could bump an adopted runtime directory's mtime past the
-  startup timestamp and make the projection-less orphan pass skip it as a
-  post-start create. This also removes the intermittent CI failure in
-  `core_managed_dead_adopted_pid_is_released_and_reclaimed`.
-- **Core-managed agent startup after per-node credential enrollment
-  (#1054 follow-up).** Enrollment records the node-local
-  `node_credential_path` in `cache.json`. The Core startup importer mirrors
-  the cache with `deny_unknown_fields`, so a cache written by a
-  post-enrollment agent was rejected with
-  `Migration(Malformed("unknown field node_credential_path"))` before the
-  node could report observed state. The importer now accepts and validates
-  the path while continuing to keep the credential itself outside Core. This
-  is a release blocker for the immutable `v0.4.0-rc.20` tag and is backported
-  to `release/0.4` for `v0.4.0-rc.21`.
-
 ### Added
+- **E07 portable NFS export registry/resolver (#1099).** `main` now has the
+  admin-owned canonical `(server, export_path)` registry and optional
+  `volumes.export_ref` placement/cleanup resolution, with audit-coupled
+  registry mutations. This post-cut work is **not in `v0.4.0-rc.22`**.
+  `export_ref` proves canonical identity linkage only, not dataset/fsid
+  lineage; the cross-host/different-mount-path runtime lane remains unrun.
+- **Core-managed standalone volume snapshot delete (#1103).** Detached,
+  lease-clean standalone `data` volumes on the local carrier family can delete
+  named snapshots through a Core-journaled `DeleteVolumeSnapshot` operation
+  (additive migration `0009_delete_volume_snapshot_operation.sql`). Accept
+  resolves explicit `legacy`/`core-managed` authority from the durable volume
+  row, requires a positive caller-observed `expected_generation`, proves the
+  named snapshot exists through the read-only `StatVolumeSnapshot` RPC, and
+  refuses non-local classes, attached volumes, live leases, export provenance,
+  and missing/unknown authority before journaling. Replays converge on the
+  journaled operation (terminal non-success is not converted to success). The
+  agent adapter/runtime and stord execute an operation-scoped delete with
+  durable pending/committed deletion records and quarantine/identity checks so
+  a lost unlink response can be reconciled without reporting success for a new
+  operation; the path never closes the volume, releases its lease, or destroys
+  its carrier. Legacy direct-stord deletion keeps its NULL-generation and
+  synchronous submit-ack behavior. **Scope is the local carrier family only;
+  non-local classes remain refused on core-managed nodes and legacy-only.**
 - **Core-managed standalone volume create — row 1, local-only qualification.**
   Standalone `CreateVolume` on a core-managed node is now routed through a
   Core-journaled operation instead of the legacy direct-stord path, qualified
@@ -48,7 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   terminal ack; `GetOperationStatus` maps the new operation to a volume subject;
   projection records the observed volume generation and clears any cached
   handle without touching the VM axis. Core store adds additive migration
-  `0009_create_volume_operation.sql` (no standalone Core volume table — the
+  `0010_create_volume_operation.sql` (no standalone Core volume table — the
   journaled operation is the Core authority record; CP rows remain cluster
   metadata/intent and agent cache is node observation). The Core runtime
   re-validates command/subject/provenance/class/size/NFS/image constraints and
@@ -78,13 +83,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/OPERATIONS.md`, `docs/specs/ops/chvctl-cli-spec.md`, and
   `docs/release/current-status.md`.
 
+### Fixed
+- **Qualification recovery expectations after rc.22 (#1100).** The `main`
+  harness now settles/reaps the m4.5 Leg G create-time VMM and proves LV OFD
+  lock availability before out-of-band seeding; tests #1057 automatic
+  destination cleanup and durable source `FAILED` rehydration in m4.6 N9 and
+  m4.7 F5; resolves m4.7 F2's durable `InspectRequired` operation before a
+  retry; and waits deterministically for receiver listeners. This is
+  qualification tooling only. rc.22 remains non-qualifying and a successor RC
+  is required.
+
+## [0.4.0-rc.22] - 2026-12-17
+
+> **Post-publication qualification result:** exact-tag run
+> [50099726769](https://github.com/o3kio/chv/actions/runs/50099726769)
+> completed `failure`: m4.3, m4.4, and m4.8 passed; m4.5, m4.6, and m4.7
+> failed. rc.22 is therefore **non-qualifying**, fresh-host was withheld, and
+> no Stage C window may open on it. The statement below that a window must
+> open from a clean rc.22 install is superseded: qualification-harness
+> corrections require a successor RC and cannot rewrite this immutable tag's
+> result.
+>
+> Corrective blocker backport on the frozen `release/0.4` branch.
+> `v0.4.0-rc.21` is published but **blocked and unqualified**: its tag contains
+> only the changelog text and the m4.3 VMM-wait harness change, not the
+> Core-migration or credential-provisioning fixes that its changelog claims.
+> The rc.21 tag is immutable and is not moved. **Window restart: yes** — a new
+> 21–30 day Stage C window must open from a clean install of rc.22.
+
+### Fixed
+- **Core-managed agent startup after per-node credential enrollment
+  (#1054 follow-up, #1096).** Enrollment records the node-local
+  `node_credential_path` in `cache.json`. The Core startup importer mirrors
+  the cache with `deny_unknown_fields`, so a cache written by a
+  post-enrollment agent was rejected with
+  `Migration(Malformed("unknown field node_credential_path"))` before the
+  node could report observed state. The importer now accepts and validates
+  the path while continuing to keep the credential itself outside Core. This
+  is the code fix that the rc.21 tag was supposed to carry and did not.
+
+### Release engineering
+- **Qualification harness provisions credential encryption (#1095).** `deploy.sh`
+  now generates a per-deployment root-only `0600` 64-hex key, writes
+  `[secrets] credential_encryption_file` into the control-plane config, and
+  fails closed unless the control plane logs the dedicated key-file source.
+  Without it, enrollment fails closed because #1054 requires encrypted
+  per-node credential storage; the rc.21 exact-tag lane failed every scenario
+  at enrollment for this reason. This is lane tooling only, with no product
+  behavior or qualification-claim change.
+- **m4.3 second-start VMM assertion waits for execution (#1098).** Carried
+  forward from rc.21: the Leg A second-start check now waits for the fresh
+  persisted CH pid, a live process, and exactly one cloud-hypervisor before
+  asserting, instead of treating desired `power_state=Running` as execution.
+
+## [0.4.0-rc.21] - 2026-12-17
+
+> **Correction recorded with rc.22:** the immutable rc.21 tag does not contain
+> the #1096 Core-migration fix or the #1095 credential-provisioning harness
+> change described below; only the #1098 m4.3 harness change is present. rc.21
+> therefore has the same #1054 startup blocker as rc.20 and is not a viable
+> stable base. The text below is preserved as the original, incorrect rc.21
+> release record.
+>
+> Blocker backport on the frozen `release/0.4` branch. `v0.4.0-rc.20` remains
+> published but is **not qualified and is not the stable base**: its
+> Core-managed agent cannot start after per-node credential enrollment. The
+> rc.20 tag is immutable and is not moved. **Window restart: yes** — a new
+> 21–30 day Stage C window must open from a clean install of rc.21.
+
+### Fixed
+- **Agent startup orphan reclamation race.** Adoption now opens each tracked
+  VM's `console.log` synchronously before `adopt_running_vms` returns. A
+  deferred async open could bump an adopted runtime directory's mtime past the
+  startup timestamp and make the projection-less orphan pass skip it as a
+  post-start create. This also removes the intermittent CI failure in
+  `core_managed_dead_adopted_pid_is_released_and_reclaimed`.
+- **Core-managed agent startup after per-node credential enrollment
+  (#1054 follow-up).** Enrollment records the node-local
+  `node_credential_path` in `cache.json`. The Core startup importer mirrors
+  the cache with `deny_unknown_fields`, so a cache written by a
+  post-enrollment agent was rejected with
+  `Migration(Malformed("unknown field node_credential_path"))` before the
+  node could report observed state. The importer now accepts and validates
+  the path while continuing to keep the credential itself outside Core.
+
+### Release engineering
+- **Qualification harness provisions credential encryption.** `deploy.sh`
+  now generates a per-deployment root-only `0600` 64-hex key, writes
+  `[secrets] credential_encryption_file` into the control-plane config, and
+  fails closed unless the control plane logs the dedicated key-file source.
+  This matches the installer/postinst contract after #1054 made enrollment
+  require encrypted per-node credential storage; it does not change product
+  behavior or qualification claims.
+- **m4.3 second-start VMM assertion waits for execution.** The Leg A
+  second-start check polled desired `power_state=Running` and immediately
+  counted cloud-hypervisor processes. Because the desired-state flip is
+  acceptance rather than execution, a healthy asynchronous spawn could be
+  reported as a failure. The harness now waits for the fresh persisted CH
+  pid, a live process, and exactly one cloud-hypervisor before asserting.
 ## [0.4.0-rc.20] - 2026-12-17
 
-> Pre-cut cumulative release-prep record from `v0.4.0-rc.19`;
-> `v0.4.0-rc.20` is not cut or tagged, and `v0.4.0-rc.19` remains the latest
-> published candidate. No qualification is claimed. Exact-tag lane results and
-> the artifact-specific support matrix are release evidence, not claims
-> inherited from earlier candidates.
+> Published 2026-12-17 as a GitHub pre-release from the signed
+> `v0.4.0-rc.20` tag at `6ed50f1b35a6a5fddb30ee2acc4fc59774239491` on
+> `release/0.4` (tag object `275e30f88bc4a9eb52e8fb61aa74729457cb5ac8`).
+> `releases/latest` remains `v0.3.0`. The candidate is **blocked and not
+> qualified**: after per-node credential enrollment, its Core-managed agent
+> rejects the node-local `node_credential_path` while importing `cache.json`
+> and exits before reporting observed state. Its tag is immutable and is not
+> moved; `v0.4.0-rc.21` is the successor. Exact-tag lane results and the
+> artifact-specific support matrix are release evidence, not claims inherited
+> from earlier candidates.
 
 ### Security
 - **Per-node control-plane → agent credentials (#1054).** Enrollment and

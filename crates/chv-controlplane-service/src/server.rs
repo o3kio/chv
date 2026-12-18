@@ -1614,6 +1614,17 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    /// Snapshot existence probing is an agent-side relay; the control plane
+    /// does not serve it to nodes.
+    async fn stat_volume_snapshot(
+        &self,
+        _request: Request<proto::StatVolumeSnapshotRequest>,
+    ) -> Result<Response<proto::StatVolumeSnapshotResponse>, Status> {
+        Err(Status::unimplemented(
+            "stat_volume_snapshot is served by the node agent",
+        ))
+    }
+
     /// #990: the read-only artifact probe is an agent-side relay. The
     /// control plane does not serve it to nodes.
     async fn probe_volume_artifact(

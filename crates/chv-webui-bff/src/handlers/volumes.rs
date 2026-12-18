@@ -984,10 +984,30 @@ pub async fn delete_volume_snapshot(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing snapshot_name".into()))?
         .to_string();
+    // Core-managed destructive snapshot deletion is fenced on the
+    // caller-observed volume generation. Explicit legacy callers predate this
+    // field, so absence is represented by 0 and the lifecycle ignores it for
+    // the historical direct-stord path; the Core accept path rejects zero.
+    // Malformed values are still a caller error rather than silently becoming
+    // "no fence".
+    let expected_generation = match payload.get("expected_generation") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            BffError::BadRequest(
+                "expected_generation must be an unsigned integer when supplied".into(),
+            )
+        })?,
+    };
 
     let response = state
         .mutations
-        .delete_volume_snapshot_with_audit(volume_id, snapshot_name, claims.sub, ticket.as_ref())
+        .delete_volume_snapshot_with_audit(
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            claims.sub,
+            ticket.as_ref(),
+        )
         .await?;
 
     state.cache.invalidate("volumes:").await;

@@ -53,9 +53,9 @@
 #      N1 (no TLS config ⇒ refused) this proves there is no plaintext
 #      migration path.
 #   N9 interrupted transfer + deterministic recovery: SIGKILL DST during
-#      BULK_COPY → task Failed; restart DST; re-trigger → the receiver
-#      REFUSES to truncate the partial receiving volume (create_new,
-#      documented operator step: remove it); remove + re-trigger →
+#      BULK_COPY → task Failed; restart DST → #1057 recovery destroys the
+#      stord-created Receiving partial and clears its journal before the
+#      listener returns; a fresh retry (no operator deletion) →
 #      COMPLETED + digest match.
 #
 # Non-claims (recorded in the evidence doc):
@@ -699,13 +699,18 @@ assert_file_contains "SRC logged migration mTLS enabled (credentials validated a
 # SRC must NOT open an inbound listener.
 assert_file_contains "SRC is source-only (receiver listener not configured)" \
     "$SRC_LOG" "storage migration receiver listener not configured"
-assert_file_contains "DST logged the receiver listener bound (mTLS, client auth required)" \
-    "$DST_LOG" "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)"
+# The UDS can be connectable just before the receiver has bound/logged its
+# TCP listener. Wait on the daemon's own evidence instead of racing a
+# single-file check (rc.22 m4.6 listener assertion).
+wait_for "DST logged the receiver listener bound (mTLS, client auth required)" 20 \
+    grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)" "$DST_LOG" \
+    || qual_die "DST receiver listener did not bind — log: $(tail -20 "$DST_LOG" 2>/dev/null)"
 # Positive proof the receiver is in token-required mode, not the insecure
 # bypass: without this line every migration below would be testing an
 # unauthenticated path.
-assert_file_contains "DST requires control-plane migration authorizations (not the insecure bypass)" \
-    "$DST_LOG" "storage migration authorizations enabled"
+wait_for "DST requires control-plane migration authorizations (not the insecure bypass)" 20 \
+    grep -qF "storage migration authorizations enabled" "$DST_LOG" \
+    || qual_die "DST receiver did not enable migration authorizations — log: $(tail -20 "$DST_LOG" 2>/dev/null)"
 tcp_port_open "$DST_PORT" \
     && qual_pass "DST receiver TCP listener accepts connections on ${DST_PORT}" \
     || qual_error "DST receiver TCP listener not reachable on ${DST_PORT}"
@@ -1158,9 +1163,12 @@ kill "$N8_LISTENER_PID" 2>/dev/null || true
 # ===========================================================================
 # Leg N9 — interrupted transfer + deterministic recovery
 # ===========================================================================
-qual_info "--- Leg N9: SIGKILL DST during BULK_COPY → task Failed → restart → create_new refusal → remove partial → retry → COMPLETED"
+qual_info "--- Leg N9: SIGKILL DST during BULK_COPY → task Failed → restart (#1057 recovers partial) → retry → COMPLETED"
 
 VOL9_ID="m46vol9"
+N9_DST_JOURNAL="${DST_DIR}/migrations/destination-${VOL9_ID}.json"
+N9_DST_PARTIAL="${DST_DIR}/${VOL9_ID}.img"
+N9_RECOVERY_PRECONDITION=false
 HANDLE9="$(open_volume "$SRC_SOCK" "$VOL9_ID" "vol9.img" "$VOL_SIZE_BYTES" "$SEED_FILE")" \
     || qual_die "aborting (Leg N9)"
 qual_pass "OpenVolume on SRC: ${VOL9_ID} (handle ${HANDLE9})"
@@ -1184,6 +1192,17 @@ while :; do
     sleep 0.2
 done
 if [ "$N9_PHASE" = "BULK_COPY" ]; then
+    # Prove the recovery assertion is non-vacuous: the destination must have
+    # durably recorded Receiving and materialized its stord-created partial
+    # before the kill. Without this precondition, "absent after restart"
+    # could also mean "never created".
+    if [ -f "$N9_DST_JOURNAL" ] && [ -s "$N9_DST_JOURNAL" ] \
+        && [ -f "$N9_DST_PARTIAL" ]; then
+        N9_RECOVERY_PRECONDITION=true
+        qual_pass "N9: destination journal and receiving partial exist before the kill"
+    else
+        qual_error "N9: BULK_COPY observed without both destination recovery inputs (journal=${N9_DST_JOURNAL}, partial=${N9_DST_PARTIAL})"
+    fi
     kill -9 "$DST_PID" 2>/dev/null || true
     # A SIGKILLed stord leaves its UDS socket file behind — `test -S` would
     # then pass vacuously for the restart below. Remove it so the restart
@@ -1211,38 +1230,35 @@ N9_DST_LOG="${DST_DIR}/stord-restart.log"
 DST_PID="$(start_scenario_stord "${DST_DIR}/stord.toml" "$N9_DST_LOG")"
 wait_for "N9: DST restarted (UDS up)" 20 test -S "$DST_SOCK" \
     || qual_die "N9: DST did not restart — log: $(tail -20 "$N9_DST_LOG" 2>/dev/null)"
-assert_file_contains "N9: restarted DST re-bound the receiver listener" \
-    "$N9_DST_LOG" "storage migration receiver listening on 127.0.0.1:${DST_PORT}"
+# The UDS is bound before the migration TCP listener (chv-stord binds the
+# socket, then starts the receiver). Poll the daemon's own listener evidence
+# on the restart path too; an immediate assertion races startup.
+wait_for "N9: restarted DST re-bound the receiver listener" 20 \
+    grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)" "$N9_DST_LOG" \
+    || qual_die "N9: restarted DST receiver listener did not bind — log: $(tail -20 "$N9_DST_LOG" 2>/dev/null)"
 
-# First retry hits the create_new refusal: the partial receiving volume
-# exists and the receiver REFUSES to truncate it (documented operator step:
-# remove the partial volume; there is no in-place resume).
-#
-# The receiver rejects before readiness, and the source surfaces that
-# destination error synchronously — so the expected shape is EITHER a
-# migration_id whose task then FAILs (older behavior) OR a direct rejection
-# with no task. Both prove the same contract; assert the refusal text.
-N9B_RESP="$(trigger_migration_raw "$SRC_SOCK" "$VOL9_ID" "$HANDLE9" "https://127.0.0.1:${DST_PORT}")"
-N9B_MID="$(printf '%s' "$N9B_RESP" | jq -r '.migrationId // empty' 2>/dev/null)"
-if [ -n "$N9B_MID" ]; then
-    wait_for "N9: retry FAILED — receiver refuses to truncate the partial receiving volume" \
-        "$RPC_TIMEOUT" phase_is "$SRC_SOCK" "$N9B_MID" "FAILED" \
-        || qual_error "N9: retry against the partial volume never failed"
-    N9B_ERR="$(migration_field "$SRC_SOCK" "$N9B_MID" errorMessage)"
+# #1057: destination recovery runs before the receiver listener is bound, so
+# the successful listener wait above also means the stord-created Receiving
+# partial and its journal record have been resolved. Do NOT expect the old
+# create_new/refusing-to-truncate behavior and do NOT delete a retry-created
+# artifact: a stale journal is exactly what made the old harness fail here.
+if [ "$N9_RECOVERY_PRECONDITION" = true ]; then
+    wait_for "N9: restart recovery cleared the destination journal" \
+        20 test ! -e "$N9_DST_JOURNAL" \
+        || qual_die "N9: destination journal still unresolved after restart: ${N9_DST_JOURNAL}"
+    assert_file_contains "N9: restarted DST destroyed its interrupted receiving volume" \
+        "$N9_DST_LOG" "restart recovery: destroyed interrupted destination volume and cleared journal record"
+    if [ ! -e "$N9_DST_PARTIAL" ]; then
+        qual_pass "N9: restart recovery removed the stord-created partial receiving volume"
+    else
+        qual_error "N9: partial receiving volume survived #1057 restart recovery: ${N9_DST_PARTIAL}"
+    fi
 else
-    N9B_ERR="$N9B_RESP"
-    qual_pass "N9: retry refused synchronously (no migration task created)"
+    qual_error "N9: cannot prove #1057 cleanup — the destination journal and receiving partial were not both observed before the kill"
 fi
-assert_contains "N9: refusal names the existing receiving volume (create_new semantics)" \
-    "$N9B_ERR" "refusing to truncate"
-[ -z "$N9B_MID" ] \
-    || record_migration_error "leg-N9 retry against the partial receiving volume" "$SRC_SOCK" "$N9B_MID"
-assert_file_exists "N9: partial receiving volume still on disk (not clobbered)" "${DST_DIR}/${VOL9_ID}.img"
 
-# Deterministic recovery: remove the partial volume, re-trigger (a THIRD
-# migration_id), run the full protocol to COMPLETED, verify the digest.
-rm -f "${DST_DIR}/${VOL9_ID}.img"
-qual_pass "partial receiving volume removed (the documented operator recovery step)"
+# Deterministic recovery: re-trigger once (a NEW migration_id) against the
+# clean destination, run the full protocol to COMPLETED, verify the digest.
 MID9C="$(trigger_migration "$SRC_SOCK" "$VOL9_ID" "$HANDLE9" "https://127.0.0.1:${DST_PORT}")" \
     || qual_die "aborting (Leg N9 final retry)"
 wait_for "N9: post-recovery migration reached PAUSED_FINAL_SYNC" "$RPC_TIMEOUT" \

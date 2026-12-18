@@ -4,8 +4,8 @@ This is the canonical path from a fresh Ubuntu 24.04 amd64 host to a working
 CHV deployment: Web UI, enrolled node, default network, and a test VM — one
 command, about 10–15 minutes. Tier: `[QUALIFIED — KVM-VERIFIED]` for the
 `scripts/install.sh` path on Ubuntu 24.04 amd64 (the path is qualified; the
-current candidate is not qualified — it is superseded as the stable base and
-its Stage C window is invalidated; see [current release status](../release/current-status.md)). For
+current candidate is not qualified and its Stage C window is not open; see
+[current release status](../release/current-status.md)). For
 the no-nginx lab variant, read the
 [comparison](#choosing-installsh-vs-quick-installsh) at the end.
 
@@ -93,7 +93,7 @@ is not a blocker. It cannot remove a different process or bridge that owns
 ## 4. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.22 bash -s
 ```
 
 - **Use `bash`, not `sh`.** The installer sets `set -o pipefail`, which dash
@@ -293,7 +293,7 @@ installs remain plaintext on rerun. See
 The quick path is a single command too:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.19
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.22
 ```
 
 It is unpinned-safe only after `0.4.0` is stable; today the unpinned form

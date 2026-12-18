@@ -56,10 +56,16 @@ executor's single full-side-effect effector: for an acquired `CreateVm` it is
 responsible for the entire VM bring-up that the legacy reconcile path
 (`prepare_vm_resources`) used to do — stord volume open/attach, nwd
 topology/NIC setup, the VM runtime directory, and the Cloud Hypervisor
-create. Start/stop/reboot/delete go straight to the adapter; `UpdateVm` stays
-`Unsupported` (fail-closed). Attach/detach are supported (M3): the runtime
-opens under the lease, hot-plugs/removes the device, and persists the disk for
-the next respawn.
+create. Start/stop/reboot/delete go straight to the adapter. `UpdateVm` is a
+compute-only update: stopped/non-running VMs atomically persist verified
+next-boot compute config; running VMs already at target converge without a VMM
+side effect; running VMs needing a live compute change fail typed `Unsupported`
+before any config write or VMM call, with no implicit restart. Post-side-effect
+uncertainty (`OutcomeUnknown`/`Timeout`) maps to `RuntimeFailure::Ambiguous`,
+which leaves the operation non-terminal for inspection/quarantine instead of
+terminal `Failed` or automatic retry. Attach/detach are supported (M3): the
+runtime opens under the lease, hot-plugs/removes the device, and persists the
+disk for the next respawn.
 
 - **Request envelope.** The journaled `operation.request` is the canonical
   envelope `{"command": {...}, "expected_vm_version": N}`. The effector
@@ -138,8 +144,11 @@ derived from Core execution** — never an independent authority.
   `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
   disk/attachment axis changes (E07); `CreateVolume` records the observed
   volume generation and removes any cached handle without projecting onto the
-  VM axis; `UpdateVm`/network attach/detach remain
-  no-ops because the executor fails them closed as `Unsupported`. Projection is **best-effort**:
+  VM axis; `UpdateVm` projects compute into the existing VmSpec fragment and
+  generation while preserving per-disk attachment generations and never
+  regressing the observed generation; network attach/detach remain no-ops
+  because the executor fails them closed as `Unsupported`. Projection is
+  **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
   projection actually mutated it (a no-op arm or a skipped projection leaves no
@@ -164,10 +173,14 @@ derived from Core execution** — never an independent authority.
   `new_observe_only` via an exhaustive `AgentAuthorityMode` match, so a future
   mode variant is a compile error rather than a silent fallback to mutation.
   *(Historical note: the enumeration below is dated 2026-10-08 and predates
-  later Core routing. As of 2026-12-16, `AttachVolume`/`DetachVolume`,
-  `snapshot_volume`/`clone_volume`/`snapshot_vm`, and standalone
-  `delete_volume` (#1080) are also core-routed; the current parity-gap
-  inventory is [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
+  later Core routing. As of 2026-12-18, `AttachVolume`/`DetachVolume`,
+  `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone
+  `delete_volume` (#1080), standalone data-volume snapshot delete
+  `delete_volume_snapshot` (#1103, local carrier family only; non-local
+  classes refused), and compute-only `UpdateVm` via `resize_vm` and
+  `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
+  parity-gap inventory is
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
   Completing the enforcement, every legacy
   `agent_server` gRPC handler that would otherwise write a fragment or drive a
   provider (CH/stord/nwd) side effect FAILS CLOSED in core-managed mode with
@@ -192,10 +205,12 @@ derived from Core execution** — never an independent authority.
   operator node-state transitions (`pause/resume_node_scheduling`,
   `drain_node`, `enter/exit_maintenance`) remain available because they manage
   node-level operational state, not VM/volume/network lifecycle — they do not
-  drive any provider side effect. Consequences (honest): snapshot/restore,
-  migration, live device hot-plug, and storage snapshot/clone are NOT available
-  in core-managed until Core M1+ models them; a call fails loudly
-  (`unimplemented`) instead of running behind the single authority.
+  drive any provider side effect. Consequences at the 2026-10-08 baseline
+  (historical; see the dated notes below for surfaces Core-routed since):
+  snapshot/restore, migration, live device hot-plug, and storage
+  snapshot/clone were NOT available in core-managed until Core modeled them;
+  an unimplemented call fails loudly (`unimplemented`) instead of running
+  behind the single authority.
   *(Dated note, 2026-10-08 — #355 PR 1, the one exception to the enumeration
   above: the network firewall-policy carrier `apply_network_policy` is a live
   nwd-side-effect handler that is deliberately ACCEPTED in core-managed mode,
@@ -209,12 +224,21 @@ derived from Core execution** — never an independent authority.
   *(Dated note, 2026-12-16 — #1080: standalone `delete_volume` is core-routed
   in core-managed mode as a volume-subject Core operation (`delete_volume`,
   additive migration 0008) with provenance/path/attachment/lease fail-closed
-  checks; standalone create remains refused. See
+  checks; standalone create remained refused at that baseline (later
+  superseded for backend class `local` by the 2026-12-18 Row 1 note below).
+  See
   [`docs/design/issue-522-volume-delete-api.md`](../design/issue-522-volume-delete-api.md)
   §5.1.1.)*
+  *(Dated note, 2026-12-18 — Row 7: `resize_vm` and `apply_vm_desired_state`
+  generations ≥ 2 are core-routed as compute-only `UpdateVm`. Stopped/non-running
+  updates persist next-boot config; running VMs already at target converge;
+  running live compute changes are refused typed before side effects and live
+  resize is not advertised. The older 28-mutator enumeration above is kept as
+  historical context; those two surfaces are no longer in the current
+  fail-closed set.)*
   *(Dated note, 2026-12-18 — Row 1 local-only qualification: standalone
   `create_volume` is core-routed in core-managed mode as a volume-subject Core
-  operation (`CreateVolume`, additive migration `0009_create_volume_operation`)
+  operation (`CreateVolume`, additive migration `0010_create_volume_operation`)
   for backend class `local` raw `data` volumes with no NFS export linkage. The
   adapter/runtime reject non-local classes, qcow2, NFS fields, unsafe
   IDs/owner, non-`data` kind, and zero/oversized sizes before journaling or

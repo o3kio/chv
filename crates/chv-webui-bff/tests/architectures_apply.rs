@@ -137,6 +137,7 @@ impl MutationService for NoopMutations {
         &self,
         _volume_id: String,
         _snapshot_name: String,
+        _expected_generation: u64,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
         unreachable!("delete_volume_snapshot not used")

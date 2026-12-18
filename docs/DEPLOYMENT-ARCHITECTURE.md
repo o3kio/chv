@@ -576,12 +576,12 @@ is not supported.
 | Volvisor | [DESIGN-ONLY] | ADR-028 selects Volvisor as the future storage authority; runtime integration is pending. The qualified storage path remains `chv-stord`. | [ADR-028](specs/adr/028-volvisor-storage-orchestration.md) |
 | Hardware minimums | [UNSUPPORTED/ABSENT] | **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md)'s "Minimum 4 cores, 8 GB RAM, 50 GB disk" is an unevidenced recommendation. ADR-011's "approximately 20 nodes" is a design target, not a qualified scale claim. | This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011 |
 
-**Current release status** (generated from [`status.yaml`](release/status.yaml)): **No current candidate is qualified.** The latest published candidate is `v0.4.0-rc.19` (published 2026-12-14); it is not qualified, superseded as the stable base, Stage C invalidated. The current support matrix is [**v0.4.0-rc.18**](release/v0.4.0-rc.18-support-matrix.md) (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. It is not a qualification. Stable target `v0.4.0` is not tagged; `v0.4.0-rc.20` is not cut. The Stage C window for `v0.4.0-rc.19` is **invalidated**. The first Phase 1 product merge invalidated the window before completion (recorded 2026-12-15). See [release status](release/current-status.md), [release history](release/history.md), and [`status.yaml`](release/status.yaml).
+**Current release status** (generated from [`status.yaml`](release/status.yaml)): **No current candidate is qualified.** The latest published candidate is `v0.4.0-rc.22` (published 2026-12-17); it is not qualified, Stage C not open. The current support matrix is [**v0.4.0-rc.22**](release/v0.4.0-rc.22-support-matrix.md) (2026-12-17). It describes the rc.22 artifact only: the corrective candidate carrying #1096/#1095 whose exact-tag real-KVM lane failed. rc.22 cannot supply qualification or open Stage C. rc.20 and rc.21 are blocked and cannot supply exact-tag evidence. It is not a qualification. Stable target `v0.4.0` is not tagged; `v0.4.0-rc.23` is not cut. The Stage C window for `v0.4.0-rc.22` is **not-open**. The exact-tag real-KVM lane failed, so no Stage C window may open on this artifact. The schema-required `opened_at` and `ended_on` fields are explicitly `PENDING`, not window-opening facts. See [release status](release/current-status.md), [release history](release/history.md), and [`status.yaml`](release/status.yaml).
 <!-- END GENERATED: deployment-supported-envelope -->
 
 Prompt 06 (reference deployment / field qualification) remains pending and
 adds no claimed tier. **Per-RC history** (the previous qualification/lane
-narrative and support-matrix facts for rc.1–rc.19) lives in
+narrative and support-matrix facts for rc.1–rc.22) lives in
 [`release/history.md`](release/history.md); it is historical, not a current
 capability claim.
 
@@ -608,7 +608,7 @@ Nothing here is a surprise; each item is disclosed in the milestone that
 found it.
 
 <!-- BEGIN GENERATED: deployment-current-status -->
-**Current release boundary** (generated from [`status.yaml`](release/status.yaml)): **No current candidate is qualified.** The latest published candidate is `v0.4.0-rc.19` (published 2026-12-14); it is not qualified, superseded as the stable base, Stage C invalidated. The current support matrix is [**v0.4.0-rc.18**](release/v0.4.0-rc.18-support-matrix.md) (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. It is not a qualification. Stable target `v0.4.0` is not tagged; `v0.4.0-rc.20` is not cut. The Stage C window for `v0.4.0-rc.19` is **invalidated**. The first Phase 1 product merge invalidated the window before completion (recorded 2026-12-15). See [release status](release/current-status.md), [release history](release/history.md), and [`status.yaml`](release/status.yaml).
+**Current release boundary** (generated from [`status.yaml`](release/status.yaml)): **No current candidate is qualified.** The latest published candidate is `v0.4.0-rc.22` (published 2026-12-17); it is not qualified, Stage C not open. The current support matrix is [**v0.4.0-rc.22**](release/v0.4.0-rc.22-support-matrix.md) (2026-12-17). It describes the rc.22 artifact only: the corrective candidate carrying #1096/#1095 whose exact-tag real-KVM lane failed. rc.22 cannot supply qualification or open Stage C. rc.20 and rc.21 are blocked and cannot supply exact-tag evidence. It is not a qualification. Stable target `v0.4.0` is not tagged; `v0.4.0-rc.23` is not cut. The Stage C window for `v0.4.0-rc.22` is **not-open**. The exact-tag real-KVM lane failed, so no Stage C window may open on this artifact. The schema-required `opened_at` and `ended_on` fields are explicitly `PENDING`, not window-opening facts. See [release status](release/current-status.md), [release history](release/history.md), and [`status.yaml`](release/status.yaml).
 <!-- END GENERATED: deployment-current-status -->
 
 **Infrastructure-provability boundaries:**
@@ -852,7 +852,7 @@ found it.
   delete-path kill-refusal (#351, #415), and the chvctl↔BFF contract drift
   (#372, #519–#521) are fixed on `main`. The pre-fix data caveats above
   remain.
-- **Installer, restart, and rc.9–rc.19 release lineage** — moved to
+- **Installer, restart, and rc.9–rc.22 release lineage** — moved to
   [release/history.md](release/history.md) as historical detail; current
   release and capability truth is in `release/status.yaml` and the generated
   boundary above.
@@ -913,7 +913,7 @@ deploy them; do not file evidence against them.
 | [evidence/](evidence/) (frozen prompt-04 milestones) | Proof | Every [QUALIFIED — KVM-VERIFIED] label here cites a milestone doc. |
 | [release/status.yaml](release/status.yaml) | Current release facts and per-capability tiers | Machine-readable source; generated blocks in this document (§7, §9), [README](../README.md), and [release/current-status.md](release/current-status.md) are checked by [scripts/check-release-status.py](../scripts/check-release-status.py). |
 | [release/current-status.md](release/current-status.md) + [release/history.md](release/history.md) | Release evidence narrative and per-RC history | Current status narrative and generated at-a-glance/install blocks; history is the moved §7/§9 rc record and support-matrix lineage. |
-| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The [v0.4.0-rc.18 support matrix](release/v0.4.0-rc.18-support-matrix.md) governs the rc.18 artifact only (no rc.19/rc.20 matrix exists; it is not a qualification); the historical [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md) and [release notes](release/v0.4.0-rc.8-release-notes.md) remain the record for rc.8. |
+| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The [v0.4.0-rc.22 support matrix](release/v0.4.0-rc.22-support-matrix.md) governs the rc.22 artifact only and is not a qualification. The [v0.4.0-rc.21 support matrix](release/v0.4.0-rc.21-support-matrix.md) is the historical blocked-rc.21 record. The [v0.4.0-rc.18 support matrix](release/v0.4.0-rc.18-support-matrix.md), the historical [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md), and [release notes](release/v0.4.0-rc.8-release-notes.md) remain historical records. |
 
 ---
 

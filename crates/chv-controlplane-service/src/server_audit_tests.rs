@@ -2616,6 +2616,21 @@ async fn snapshot_state(
     .expect("read volume desired state")
 }
 
+/// A node whose inventory explicitly selects the historical direct-stord
+/// authority. Snapshot delete no longer treats missing inventory as legacy.
+async fn seed_legacy_authority_node(db: &TestDb, node_id: &str) {
+    seed_node(db, node_id, None).await;
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ($1, 'x86_64', 1, 1024, 'legacy')",
+    )
+    .bind(node_id)
+    .execute(&db.pool)
+    .await
+    .expect("seed legacy inventory");
+}
+
 /// A node whose inventory reports `core-managed` authority — the #378
 /// accept-time rejection this test pins (mirrors
 /// `tests::seed_node_with_authority_mode`).
@@ -2676,6 +2691,11 @@ async fn call_snapshot_rpc(
                         node_id: "node-a".into(),
                         volume_id: "vol-a".into(),
                         snapshot_name: "snap-1".into(),
+                        expected_generation: 1,
+                        backend_class: String::new(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: String::new(),
+                        volume_kind: String::new(),
                     },
                     "node-a",
                     &operation,
@@ -3341,7 +3361,7 @@ async fn server_audit_volume_snapshot_family_adopts_outbox_per_rpc() {
         SnapshotRpc::Delete,
     ] {
         let db = TestDb::new().await;
-        seed_node(&db, "node-a", None).await;
+        seed_legacy_authority_node(&db, "node-a").await;
         // No pre-existing marker: the apply below proves the intent write
         // (and the per-volume single-owner rule is satisfied).
         let op = format!("op-{rpc:?}");
@@ -3433,7 +3453,7 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
         SnapshotRpc::Delete,
     ] {
         let db = TestDb::new().await;
-        seed_node(&db, "node-a", None).await;
+        seed_legacy_authority_node(&db, "node-a").await;
         // A `Deleting` tombstone blocks the patch at the SQL level; the
         // generation guard would allow the write, so this exercises the
         // tombstone arm (and its in-transaction check) specifically.
@@ -3690,7 +3710,7 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
         SnapshotRpc::Delete,
     ] {
         let db = TestDb::new().await;
-        seed_node(&db, "node-a", None).await;
+        seed_legacy_authority_node(&db, "node-a").await;
         seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
         let service = lifecycle_impl(&db);
 
@@ -3736,6 +3756,11 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
                         node_id: "node-a".into(),
                         volume_id: "vol-a".into(),
                         snapshot_name: "snap-1".into(),
+                        expected_generation: 1,
+                        backend_class: String::new(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: String::new(),
+                        volume_kind: String::new(),
                     },
                     Some(&coupling),
                 )
@@ -3998,8 +4023,8 @@ async fn seed_adopted_lifecycle_rpc_fixture(db: &TestDb, rpc: AdoptedLifecycleRp
             seed_vm(&db.pool, "vm-a", "node-a").await;
             sqlx::query(
                 "INSERT INTO vm_desired_state \
-                 (vm_id, desired_generation, cpu_count, memory_bytes) \
-                 VALUES ('vm-a', 1, 1, 1024)",
+                 (vm_id, desired_generation, desired_power_state, cpu_count, memory_bytes) \
+                 VALUES ('vm-a', 1, 'Stopped', 1, 1024)",
             )
             .execute(&db.pool)
             .await
@@ -4538,6 +4563,102 @@ async fn assert_adopted_lifecycle_rpc_state(
         }
         _ => {}
     }
+}
+
+/// Row 7: compute resize is refused before journaling an operation or
+/// mutating desired state while the VM is not proven stopped.
+#[tokio::test]
+async fn adopted_resize_vm_refuses_non_stopped_or_unknown_power_state_before_journaling() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_vm(&db.pool, "vm-a", "node-a").await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, cpu_count, memory_bytes) \
+         VALUES ('vm-a', 1, 'Running', 1, 1024)",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed vm desired state");
+    let service = lifecycle_impl(&db);
+    let request = || proto::ResizeVmRequest {
+        meta: Some(node_transition_meta("node-a", "op-resize-refused")),
+        node_id: "node-a".into(),
+        vm_id: "vm-a".into(),
+        desired_vcpus: Some(4),
+        desired_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+    };
+    let assert_refused = || async {
+        let before: (i64, Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, desired_power_state, cpu_count, memory_bytes \
+             FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read desired state before refusal");
+        let err = service
+            .resize_vm(request(), None)
+            .await
+            .expect_err("non-stopped or unknown power state must be refused");
+        assert!(
+            matches!(
+                err,
+                ControlPlaneServiceError::FailedPrecondition(ref message)
+                    if message.contains("must be stopped before resize")
+            ),
+            "unexpected error: {err:?}"
+        );
+        let operation_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE resource_id = 'vm-a' AND operation_type = 'ResizeVm'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("count resize operations");
+        assert_eq!(operation_count, 0);
+        let after: (i64, Option<String>, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, desired_power_state, cpu_count, memory_bytes \
+             FROM vm_desired_state WHERE vm_id = 'vm-a'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("read desired state after refusal");
+        assert_eq!(after, before, "refusal must not mutate desired state");
+    };
+
+    // Desired Running with no observation.
+    assert_refused().await;
+
+    // Desired Stopped but observed Running.
+    sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = 'vm-a'")
+        .execute(&db.pool)
+        .await
+        .expect("set desired stopped");
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
+         VALUES ('vm-a', 1, 'Running')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed observed running");
+    assert_refused().await;
+
+    // Unrecognized observed state fails closed.
+    sqlx::query("UPDATE vm_observed_state SET runtime_status = 'Exploded' WHERE vm_id = 'vm-a'")
+        .execute(&db.pool)
+        .await
+        .expect("set unknown observed");
+    assert_refused().await;
+
+    // Missing desired power state fails closed even with observed Stopped.
+    sqlx::query("UPDATE vm_observed_state SET runtime_status = 'Stopped' WHERE vm_id = 'vm-a'")
+        .execute(&db.pool)
+        .await
+        .expect("set observed stopped");
+    sqlx::query("UPDATE vm_desired_state SET desired_power_state = NULL WHERE vm_id = 'vm-a'")
+        .execute(&db.pool)
+        .await
+        .expect("clear desired power state");
+    assert_refused().await;
 }
 
 #[tokio::test]

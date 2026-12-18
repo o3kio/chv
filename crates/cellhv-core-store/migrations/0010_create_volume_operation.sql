@@ -1,24 +1,25 @@
--- Migration 0009: core-managed standalone volume create operation.
+-- Migration 0010: core-managed standalone volume create operation.
 --
 -- Extends the journal kind and volume-subject CHECKs with `create_volume`
 -- while preserving every existing row (including VM and volume subjects from
--- prior migrations), acceptance rowid order, and all five indexes created by
--- 0007/0008. No execution is enabled by this migration alone; the runtime and
+-- prior migrations, including `delete_volume_snapshot` from 0009),
+-- acceptance rowid order, and all five indexes created by 0007/0008/0009.
+-- No execution is enabled by this migration alone; the runtime and
 -- BFF/CP gates change in code.
 --
--- Rollback is roll-forward only. The pre-0009 binary cannot read this schema
+-- Rollback is roll-forward only. The pre-0010 binary cannot read this schema
 -- (earlier migrations are immutable), so a binary rollback requires restoring
--- a pre-0009 database backup. A volume create leaves a newly provisioned
+-- a pre-0010 database backup. A volume create leaves a newly provisioned
 -- backing artifact, so rollback must also account for already-created storage
 -- rather than assuming rows alone describe live data.
 
-CREATE TABLE operations_0009 (
+CREATE TABLE operations_0010 (
     operation_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(operation_id)) > 0),
     kind TEXT NOT NULL CHECK (kind IN (
         'create_vm', 'update_vm', 'delete_vm', 'start_vm', 'stop_vm',
         'reboot_vm', 'attach_volume', 'detach_volume', 'attach_network',
         'detach_network', 'snapshot_volume', 'clone_volume', 'delete_volume',
-        'create_volume', 'snapshot_vm'
+        'create_volume', 'delete_volume_snapshot', 'snapshot_vm'
     )),
     vm_id TEXT REFERENCES vms(vm_id) ON DELETE RESTRICT,
     volume_id TEXT CHECK (volume_id IS NULL OR length(trim(volume_id)) > 0),
@@ -59,7 +60,10 @@ CREATE TABLE operations_0009 (
             AND volume_id IS NULL
         )
         OR (
-            kind IN ('snapshot_volume', 'clone_volume', 'delete_volume', 'create_volume')
+            kind IN (
+                'snapshot_volume', 'clone_volume', 'delete_volume',
+                'delete_volume_snapshot', 'create_volume'
+            )
             AND volume_id IS NOT NULL
             AND vm_id IS NULL
         )
@@ -67,7 +71,7 @@ CREATE TABLE operations_0009 (
     CHECK (retry_count <= max_retries)
 ) STRICT;
 
-INSERT INTO operations_0009 (
+INSERT INTO operations_0010 (
     operation_id, kind, vm_id, volume_id, request_fingerprint, request_json,
     result_json, error_json, status, retry_count, max_retries, accepted_at,
     completed_at, active_attempt_token, completed_attempt_token, requested_by,
@@ -83,7 +87,7 @@ ORDER BY rowid;
 
 DROP TABLE operations;
 
-ALTER TABLE operations_0009 RENAME TO operations;
+ALTER TABLE operations_0010 RENAME TO operations;
 
 CREATE INDEX operations_vm_id_idx ON operations(vm_id);
 CREATE INDEX operations_volume_id_idx ON operations(volume_id);

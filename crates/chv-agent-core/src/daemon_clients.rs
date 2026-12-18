@@ -11,8 +11,9 @@ use chv_stord_api::chv_stord_api::{
     CreateVolumeRequest, DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest,
     DevicePolicy, GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
     PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest,
-    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest, StatVolumeRequest,
-    TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
+    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest,
+    StatSnapshotRequest, StatVolumeRequest, TriggerDiskMigrationRequest, VolumeHealthRequest,
+    VolumeLeaseGrant,
 };
 use std::path::Path;
 use std::time::Duration;
@@ -134,10 +135,6 @@ fn map_prepare_result(
             resource: format!("stord {operation}"),
             id: volume_id.to_string(),
         }),
-        ErrorCode::CONFLICT => Err(ChvError::Conflict {
-            resource: format!("stord {operation}"),
-            id: volume_id.to_string(),
-        }),
         ErrorCode::FAILED_PRECONDITION => Err(ChvError::Precondition {
             code: format!("stord_{operation}"),
             reason,
@@ -148,6 +145,10 @@ fn map_prepare_result(
         // artifact). Preserve that identity instead of stamping every miss
         // as a missing volume (#980 review).
         ErrorCode::NOT_FOUND => Err(stord_not_found_error(&result.human_summary, volume_id)),
+        // Snapshot stat uses a conflict observation for an ambiguous
+        // resolution (multiple matching sessions or a non-regular artifact).
+        // Preserve the class so the Core runtime refuses before deleting.
+        ErrorCode::CONFLICT => Err(stord_conflict_error(&result.human_summary, volume_id)),
         // stord validates the artifact name (single safe path component)
         // before any backend effect; surface that as a caller error rather
         // than a transport/backend outage.
@@ -196,6 +197,32 @@ fn stord_not_found_error(human_summary: &str, volume_id: &str) -> ChvError {
     // Not the summary shape stord emits today: name the source rather than
     // fabricate a missing volume.
     ChvError::NotFound {
+        resource: "stord".to_string(),
+        id: if human_summary.is_empty() {
+            volume_id.to_string()
+        } else {
+            human_summary.to_string()
+        },
+    }
+}
+
+/// Rebuild stord's in-band `CONFLICT` as a typed [`ChvError::Conflict`].
+///
+/// The snapshot-stat path uses this for an ambiguous resolution (multiple
+/// matching sessions) or an unsafe artifact type. The display shape mirrors
+/// `ChvError::Conflict` (`conflict: {resource} {id}`); an unrecognized shape
+/// names stord rather than inventing a conflicting object identity.
+fn stord_conflict_error(human_summary: &str, volume_id: &str) -> ChvError {
+    let detail = human_summary.strip_prefix("conflict: ");
+    if let Some((resource, id)) = detail.and_then(|detail| detail.split_once(' ')) {
+        if !resource.is_empty() && !id.trim().is_empty() {
+            return ChvError::Conflict {
+                resource: resource.to_string(),
+                id: id.to_string(),
+            };
+        }
+    }
+    ChvError::Conflict {
         resource: "stord".to_string(),
         id: if human_summary.is_empty() {
             volume_id.to_string()
@@ -286,6 +313,8 @@ enum StordMethod {
     SetDevicePolicy,
     /// #990: read-only carrier stat; no copy.
     StatVolume,
+    /// Read-only snapshot existence proof; no copy.
+    StatSnapshot,
 }
 
 impl StordMethod {
@@ -314,6 +343,8 @@ impl StordMethod {
             | Self::SetDevicePolicy => false,
             // #990: read-only stat; short administrative bound.
             Self::StatVolume => false,
+            // Read-only snapshot existence proof; short administrative bound.
+            Self::StatSnapshot => false,
         }
     }
 }
@@ -1177,6 +1208,10 @@ impl StordClient {
             }),
             volume_id: volume_id.to_string(),
             snapshot_name: snapshot_name.to_string(),
+            // Legacy wire behavior is unchanged: idempotent, session-based.
+            require_detached: false,
+            require_exists: false,
+            expected_generation: 0,
         };
         let span =
             tracing::info_span!("delete_snapshot", operation_id = operation_id.unwrap_or(""));
@@ -1191,6 +1226,104 @@ impl StordClient {
                 reason: e.to_string(),
             })?;
         map_prepare_result(&result, "delete_snapshot", volume_id)
+    }
+
+    /// Core-managed destructive delete with an atomic detached fence and
+    /// operation-scoped idempotency. The legacy [`Self::delete_snapshot`]
+    /// remains the non-Core path.
+    pub async fn delete_snapshot_core(
+        &mut self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        expected_generation: u64,
+    ) -> Result<(), ChvError> {
+        if operation_id.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "operation_id".to_string(),
+                reason: "Core snapshot deletion requires an operation id".to_string(),
+            });
+        }
+        if expected_generation == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot deletion requires a positive expected_generation"
+                    .to_string(),
+            });
+        }
+        let req = DeleteSnapshotRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.to_string(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            require_detached: true,
+            require_exists: true,
+            expected_generation,
+        };
+        let span = tracing::info_span!("delete_snapshot_core", operation_id);
+        let result = self
+            .client_for(StordMethod::DeleteSnapshot)
+            .delete_snapshot(with_operation_id(req, Some(operation_id)))
+            .instrument(span)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?;
+        map_prepare_result(&result, "delete_snapshot", volume_id)
+    }
+
+    /// Read-only snapshot existence proof used by Core-managed deletion.
+    ///
+    /// `require_detached` is the Core safety contract: stord refuses to
+    /// resolve through any open session instead of letting a caller delete
+    /// through an attached volume's handle. A missing artifact is a
+    /// successful observation (`Ok(false)`); an ambiguous or unsupported
+    /// resolution stays a typed error and is never flattened to absence.
+    pub async fn stat_snapshot(
+        &mut self,
+        volume_id: &str,
+        snapshot_name: &str,
+        require_detached: bool,
+        operation_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        let req = StatSnapshotRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.unwrap_or("").to_string(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            require_detached,
+        };
+        let span = tracing::info_span!("stat_snapshot", operation_id = operation_id.unwrap_or(""));
+        let response = self
+            .client_for(StordMethod::StatSnapshot)
+            .stat_snapshot(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map(tonic::Response::into_inner)
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?;
+        let Some(result) = response.result.as_ref() else {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: "stat_snapshot returned no result meta".to_string(),
+            });
+        };
+        map_prepare_result(result, "stat_snapshot", volume_id)?;
+        Ok(response.exists)
     }
 
     /// Trigger disk pre-copy migration for a volume to a remote stord peer.
@@ -2838,6 +2971,12 @@ mod tests {
                     human_summary,
                 }));
             }
+            Err(Status::unimplemented(""))
+        }
+        async fn stat_snapshot(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatSnapshotRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatSnapshotResponse>, Status> {
             Err(Status::unimplemented(""))
         }
         async fn set_device_policy(

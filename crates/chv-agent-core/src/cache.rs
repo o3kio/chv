@@ -732,6 +732,45 @@ pub struct NodeCache {
     pub connectivity_state: ConnectivityState,
 }
 
+fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value {
+    let vm_id = def.id.as_str();
+    let desired_state = match def.requested_power_state {
+        cellhv_core_types::RequestedPowerState::Running => "Running",
+        cellhv_core_types::RequestedPowerState::Stopped => "Stopped",
+    };
+    // The projected legacy spec mirrors every Core-modeled field so a
+    // rebuild → re-import round trip is lossless. `to_value` on this plain
+    // struct is infallible (primitive/String fields only).
+    let hypervisor_overrides = def
+        .hypervisor_tuning
+        .as_ref()
+        .map(serde_json::to_value)
+        .and_then(Result::ok);
+    serde_json::json!({
+        "name": def.name.clone(),
+        "cpus": def.compute.vcpus,
+        "memory_bytes": def.compute.memory_bytes,
+        "kernel_path": def.boot.kernel.clone(),
+        "firmware_path": def.boot.firmware.clone(),
+        "disk_seed_path": def.boot.initial_disk.clone(),
+        "disks": def.storage.iter().map(storage_disk_json).collect::<Vec<_>>(),
+        "nics": def.networks.iter().map(|network| {
+            let addressing = network.addressing.as_ref();
+            serde_json::json!({
+                "network_id": network.network_ref.clone(),
+                "mac_address": network.mac_address.clone().unwrap_or_else(|| projected_mac(vm_id, &network.network_ref, &network.attachment_id)),
+                "ip_address": addressing.map(|a| a.ip_address.clone()).unwrap_or_default(),
+                "tap_name": "",
+                "cidr": addressing.map(|a| a.cidr.clone()).unwrap_or_else(|| chv_hypervisor_api::resources::DEFAULT_NIC_CIDR.to_string()),
+                "gateway": addressing.map(|a| a.gateway.clone()).unwrap_or_default(),
+            })
+        }).collect::<Vec<_>>(),
+        "desired_state": desired_state,
+        "cloud_init_userdata": def.cloud_init_userdata.clone(),
+        "hypervisor_overrides": hypervisor_overrides,
+    })
+}
+
 impl NodeCache {
     pub fn new(node_id: impl Into<String>) -> Self {
         Self {
@@ -1855,41 +1894,7 @@ impl NodeCache {
         updated_by: String,
     ) {
         let vm_id = def.id.as_str();
-        let desired_state = match def.requested_power_state {
-            cellhv_core_types::RequestedPowerState::Running => "Running",
-            cellhv_core_types::RequestedPowerState::Stopped => "Stopped",
-        };
-        // The projected legacy spec mirrors every Core-modeled field so a
-        // rebuild → re-import round trip is lossless. `to_value` on this
-        // plain struct is infallible (primitive/String fields only).
-        let hypervisor_overrides = def
-            .hypervisor_tuning
-            .as_ref()
-            .map(serde_json::to_value)
-            .and_then(Result::ok);
-        let spec = serde_json::json!({
-            "name": def.name.clone(),
-            "cpus": def.compute.vcpus,
-            "memory_bytes": def.compute.memory_bytes,
-            "kernel_path": def.boot.kernel.clone(),
-            "firmware_path": def.boot.firmware.clone(),
-            "disk_seed_path": def.boot.initial_disk.clone(),
-            "disks": def.storage.iter().map(storage_disk_json).collect::<Vec<_>>(),
-            "nics": def.networks.iter().map(|network| {
-                let addressing = network.addressing.as_ref();
-                serde_json::json!({
-                    "network_id": network.network_ref.clone(),
-                    "mac_address": network.mac_address.clone().unwrap_or_else(|| projected_mac(vm_id, &network.network_ref, &network.attachment_id)),
-                    "ip_address": addressing.map(|a| a.ip_address.clone()).unwrap_or_default(),
-                    "tap_name": "",
-                    "cidr": addressing.map(|a| a.cidr.clone()).unwrap_or_else(|| chv_hypervisor_api::resources::DEFAULT_NIC_CIDR.to_string()),
-                    "gateway": addressing.map(|a| a.gateway.clone()).unwrap_or_default(),
-                })
-            }).collect::<Vec<_>>(),
-            "desired_state": desired_state,
-            "cloud_init_userdata": def.cloud_init_userdata.clone(),
-            "hypervisor_overrides": hypervisor_overrides,
-        });
+        let spec = projected_vm_spec(def);
         self.store_fragment(
             "vm",
             vm_id,
@@ -1922,6 +1927,66 @@ impl NodeCache {
         // the create/projected intent that opened them, so it is the volume's
         // observed generation until a per-volume mutation supersedes it.
         self.observe_vm_attachment_with_generation(vm_id, &volume_ids, &nics, &generation);
+    }
+
+    /// Project a successful compute-only `UpdateVm` into the compatibility VM
+    /// axis while preserving attachment state and never regressing the
+    /// observed generation.
+    ///
+    /// Unlike `project_vm_with_generation` (used for create/rebuild), this
+    /// does not re-freeze per-disk attach generations: the update does not
+    /// change storage/network topology, so the volume attachment generation
+    /// recorded at attach time must survive. Any existing attachment state is
+    /// preserved; absent state is seeded (with unknown attach generations)
+    /// from the updated definition.
+    pub fn project_vm_update_with_generation(
+        &mut self,
+        def: &cellhv_core_types::VmDefinition,
+        generation: String,
+        updated_at: String,
+        updated_by: String,
+    ) -> bool {
+        let vm_id = def.id.as_str();
+        if let Some(current) = self.vm_generations.get(vm_id) {
+            if is_lower_generation(&generation, current) {
+                // A stale completion must be a complete no-op: substituting
+                // the newer generation while still storing the older spec or
+                // attachments would corrupt the converged view and attach
+                // state.
+                return false;
+            }
+        }
+        let spec = projected_vm_spec(def);
+        self.store_fragment(
+            "vm",
+            vm_id,
+            DesiredStateFragment {
+                id: vm_id.to_string(),
+                kind: "vm".to_string(),
+                generation: generation.clone(),
+                spec_json: serde_json::to_vec(&spec).unwrap_or_default(),
+                policy_json: Vec::new(),
+                updated_at,
+                updated_by,
+            },
+        );
+        self.observe_generation("vm", vm_id, generation);
+        let volume_ids = def
+            .storage
+            .iter()
+            .map(|storage| storage.storage_ref.clone())
+            .collect::<Vec<_>>();
+        let nics = def
+            .networks
+            .iter()
+            .map(|network| VmNicAttachment {
+                nic_id: network.attachment_id.clone(),
+                network_id: network.network_ref.clone(),
+                mac_address: network.mac_address.clone().unwrap_or_default(),
+            })
+            .collect::<Vec<_>>();
+        self.observe_vm_attachment(vm_id, &volume_ids, &nics);
+        true
     }
 
     /// Rebuild the compatibility VM axis of the cache from the Core store's
@@ -3893,5 +3958,147 @@ mod tests {
         cache.save(&path).await.unwrap();
         let loaded = NodeCache::load(&path).await.unwrap();
         assert_eq!(loaded.observed_volume_generation("vol-persist"), Some("7"));
+    }
+    #[test]
+    fn update_vm_projection_preserves_attachment_generations_and_monotonic_generation() {
+        let mut cache = NodeCache::new("node-1");
+        let mut original = projected_definition("vm-a");
+        original.storage = vec![cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "vol-0".to_string(),
+            storage_ref: "vol-0".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        }];
+        cache.project_vm_with_generation(
+            &original,
+            "5".to_string(),
+            "t".to_string(),
+            "cp".to_string(),
+        );
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"5".to_string())
+        );
+
+        let mut updated = original.clone();
+        updated.compute = cellhv_core_types::ComputeSpec::new(4, 4096).unwrap();
+        updated.resource_version = cellhv_core_types::ResourceVersion::new(2).unwrap();
+        cache.project_vm_update_with_generation(
+            &updated,
+            "6".to_string(),
+            "t2".to_string(),
+            "cp".to_string(),
+        );
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!((spec.cpus, spec.memory_bytes), (4, 4096));
+        assert_eq!(frag.generation, "6");
+        assert_eq!(cache.get_generation("vm", "vm-a"), Some(&"6".to_string()));
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"5".to_string()),
+            "compute update must preserve the volume attach generation"
+        );
+
+        // An out-of-order older completion with a DIFFERENT spec/attachments
+        // must be a complete no-op, not overwrite the newer payload while
+        // substituting the newer generation.
+        let mut stale = updated.clone();
+        stale.compute = cellhv_core_types::ComputeSpec::new(1, 512).unwrap();
+        stale.resource_version = cellhv_core_types::ResourceVersion::new(1).unwrap();
+        stale.storage.push(cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "vol-stale".to_string(),
+            storage_ref: "vol-stale".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        });
+        stale
+            .networks
+            .push(cellhv_core_types::NetworkAttachmentRef {
+                attachment_id: "nic-stale".to_string(),
+                network_ref: "net-stale".to_string(),
+                mac_address: Some("02:00:00:00:00:99".to_string()),
+                addressing: None,
+                firewall_policy_json: None,
+                l2: None,
+            });
+        assert!(
+            !cache.project_vm_update_with_generation(
+                &stale,
+                "4".to_string(),
+                "t3".to_string(),
+                "cp".to_string(),
+            ),
+            "stale generation projection must report a no-op"
+        );
+        assert_eq!(cache.get_generation("vm", "vm-a"), Some(&"6".to_string()));
+        let stale_frag = cache.get_fragment("vm", "vm-a").unwrap();
+        assert_eq!(stale_frag.generation, "6");
+        let stale_spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&stale_frag.spec_json).unwrap())
+                .unwrap();
+        assert_eq!(
+            (stale_spec.cpus, stale_spec.memory_bytes),
+            (4, 4096),
+            "stale projection must not overwrite the newer compute spec"
+        );
+        let attachment = cache.vm_attachment_state("vm-a").unwrap();
+        assert!(
+            !attachment.volume_ids.iter().any(|id| id == "vol-stale"),
+            "stale projection must not add stale volumes: {:?}",
+            attachment.volume_ids
+        );
+        assert!(
+            !attachment.nics.iter().any(|nic| nic.nic_id == "nic-stale"),
+            "stale projection must not add stale nics: {:?}",
+            attachment.nics
+        );
+        assert_eq!(
+            attachment.volume_generations.get("vol-0"),
+            Some(&"5".to_string())
+        );
+
+        // Rebuild from Core keeps the converged spec/generation and per-disk
+        // attach generation.
+        cache.rebuild_from_core(&[updated.clone()]);
+        let rebuilt_frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let rebuilt_spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&rebuilt_frag.spec_json).unwrap())
+                .unwrap();
+        assert_eq!((rebuilt_spec.cpus, rebuilt_spec.memory_bytes), (4, 4096));
+        assert_eq!(cache.get_generation("vm", "vm-a"), Some(&"6".to_string()));
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"5".to_string())
+        );
     }
 }

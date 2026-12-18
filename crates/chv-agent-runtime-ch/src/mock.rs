@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::adapter::{
-    AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, VmConfig, VmCounters,
-    VmInfo,
+    AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
+    VmConfig, VmCounters, VmInfo,
 };
 
 /// Options passed to one `open_volume` call: the volume id, the backend
@@ -94,6 +94,9 @@ pub struct MockHostResourceController {
     /// `(volume_id, backend_class, locator, options)` passed to
     /// `destroy_volume` (#1080), in call order.
     pub destroy_calls: Arc<Mutex<Vec<RecordedDestroyOptions>>>,
+    /// `(volume_id, snapshot_name)` passed to `delete_volume_snapshot`, in
+    /// call order.
+    pub delete_snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
     /// `(volume_id, backend_class, locator, options, size_bytes, operation_id)`
     /// passed to `provision_volume` (row 1), in call order.
     pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
@@ -116,6 +119,7 @@ impl MockHostResourceController {
             snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             clone_calls: Arc::new(Mutex::new(Vec::new())),
             destroy_calls: Arc::new(Mutex::new(Vec::new())),
+            delete_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             provision_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -361,6 +365,22 @@ impl HostResourceController for MockHostResourceController {
         Ok(())
     }
 
+    async fn delete_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        _operation_id: Option<&str>,
+        _expected_generation: Option<u64>,
+    ) -> Result<(), ChvError> {
+        self.begin_step("delete_snapshot")?;
+        self.record("delete_snapshot", &format!("{volume_id}:{snapshot_name}"));
+        self.delete_snapshot_calls
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), snapshot_name.to_string()));
+        Ok(())
+    }
+
     async fn prepare_volume_clone(
         &self,
         source_volume_id: &str,
@@ -583,6 +603,18 @@ pub struct MockCloudHypervisorAdapter {
     /// `snapshot:<vm>:<destination>`, `resume:<vm>`. Lets E04 tests pin the
     /// pause → consistent snapshot → resume window exactly.
     pub lifecycle_calls: Arc<Mutex<Vec<String>>>,
+    /// Compute-update calls `(vm_id, cpus, memory_bytes)` in call order, so a
+    /// test can assert the runtime reached the adapter seam even when the
+    /// adapter refuses the update before any state change.
+    pub update_calls: Arc<Mutex<Vec<(String, u32, u64)>>>,
+    /// A typed one-shot `update_vm_compute` failure. Consumed on use; lets a
+    /// test inject a post-side-effect ambiguous outcome or a deterministic
+    /// refusal while keeping its stable public failure class.
+    pub next_update_compute_error: Arc<Mutex<Option<ChvError>>>,
+    /// A typed one-shot legacy `resize_vm` failure. Consumed on use; lets a
+    /// test pin that a post-send ambiguous resize keeps its typed outcome
+    /// through the legacy RPC surface.
+    pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -615,6 +647,16 @@ impl MockCloudHypervisorAdapter {
     /// attach path's "cannot determine liveness → fail closed" arm is pinned.
     pub fn fail_next_get_vm_state(&self) {
         *self.fail_get_vm_state.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot typed `update_vm_compute` failure.
+    pub fn fail_next_update_compute_with(&self, error: ChvError) {
+        *self.next_update_compute_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot typed legacy `resize_vm` failure.
+    pub fn fail_next_resize_with(&self, error: ChvError) {
+        *self.next_resize_error.lock().unwrap() = Some(error);
     }
 
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
@@ -817,6 +859,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         memory_bytes: Option<u64>,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if let Some(error) = self.next_resize_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let mut map = self.vms.lock().unwrap();
         let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),
@@ -829,6 +874,55 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             config.memory_bytes = m;
         }
         Ok(())
+    }
+
+    async fn update_vm_compute(
+        &self,
+        vm_id: &str,
+        cpus: u32,
+        memory_bytes: u64,
+        _operation_id: Option<&str>,
+    ) -> Result<ComputeUpdateOutcome, ChvError> {
+        self.update_calls
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), cpus, memory_bytes));
+        if let Some(error) = self.next_update_compute_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut map = self.vms.lock().unwrap();
+        let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: vm_id.to_string(),
+        })?;
+        let state = self
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_else(|| "Running".to_string());
+        match state.as_str() {
+            "Running" | "Paused" | "BreakPoint" => {
+                if config.cpus == cpus && config.memory_bytes == memory_bytes {
+                    Ok(ComputeUpdateOutcome::AlreadyConverged)
+                } else {
+                    Err(ChvError::Unimplemented {
+                        reason: format!(
+                            "live compute update for running vm {vm_id} is unsupported by the mock adapter"
+                        ),
+                    })
+                }
+            }
+            "Stopped" | "Created" | "Shutdown" => {
+                config.cpus = cpus;
+                config.memory_bytes = memory_bytes;
+                Ok(ComputeUpdateOutcome::PersistedForNextBoot)
+            }
+            other => Err(ChvError::Internal {
+                reason: format!("cannot update vm {vm_id} in unknown state {other}"),
+            }),
+        }
     }
 
     async fn add_disk(
@@ -937,6 +1031,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             state,
             cpus: config.cpus,
             memory_bytes: config.memory_bytes,
+            max_cpus: config.cpus,
+            memory_hotplug_method: None,
+            memory_hotplug_size: 0,
         })
     }
 

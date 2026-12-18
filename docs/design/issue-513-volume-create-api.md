@@ -775,7 +775,7 @@ this is not a claim of all-class retirement.
   any artifact unexpectedly left behind is refused as `AlreadyExists` on replay
   rather than promoted to success.
 - **Core journal:** additive migration
-  `0009_create_volume_operation.sql` extends the operation kind/subject CHECK
+  `0010_create_volume_operation.sql` extends the operation kind/subject CHECK
   for `CreateVolume`; no standalone Core volume table is introduced — the
   journaled operation is the Core authority record, CP volume/desired-state
   rows remain cluster metadata/intent, and the agent cache/projection is node

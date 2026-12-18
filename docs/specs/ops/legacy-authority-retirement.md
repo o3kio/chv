@@ -47,15 +47,17 @@ Compatibility-routed to Core in `core-managed` (translate and submit through
 `delete_vm`, `delete_volume`, `create_volume` (standalone local `data`
 volumes only; non-local classes fail closed before journaling),
 `attach_volume`, `detach_volume`, `snapshot_volume`, `clone_volume`,
-`snapshot_vm`, and the create/update half of `apply_vm_desired_state`
-(creation only; generations ≥ 2 are refused).
+`delete_volume_snapshot` (standalone `data` volumes on the local carrier
+family; non-local classes fail closed), `snapshot_vm`, `resize_vm`, and
+`apply_vm_desired_state` (generation 1 creates; generations ≥ 2 are
+compute-only `UpdateVm` desired-definition updates).
 
 Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
 effector still present for `legacy`: `apply_node_desired_state`,
 `apply_volume_desired_state`, `apply_network_desired_state`,
-`resize_vm`, `resize_volume`, `restore_volume`, `delete_volume_snapshot`,
-`pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `remove_device`,
-`add_net`, `resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
+`resize_volume`, `restore_volume`, `pause_vm`,
+`resume_vm`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
+`resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `migrate_vm`, `update_overlay`,
 `send_gratuitous_arp`, and `cancel_migration`.
 
@@ -75,12 +77,14 @@ is the inverse gate: available only in core-managed mode.
 ### Legacy-to-Core compatibility adapter
 
 - `crates/chv-agent-core/src/legacy_core_adapter.rs` — lossless mapping for
-  the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete` for VMs;
-  `AttachVolume`/`DetachVolume`; volume `Create` (local raw `data` only),
-  `Delete`, `Snapshot`, `Clone`; VM `Snapshot`), deterministic namespaced operation IDs/idempotency mapping,
+  the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete`,
+  compute-only `UpdateVm` for VMs; `AttachVolume`/`DetachVolume`; volume
+  `Create` (local raw `data` only), `Delete`, `Snapshot`, `DeleteSnapshot`
+  (standalone local-carrier `data` only), `Clone`; VM `Snapshot`),
+  deterministic namespaced operation IDs/idempotency mapping,
   durable audit metadata, and fail-closed refusal of forced actions and
-  unmapped legacy fields. This module is retained in `core-managed` until the
-  Controller gRPC surface itself is retired or replaced.
+  unmapped or immutable legacy fields. This module is retained in `core-managed`
+  until the Controller gRPC surface itself is retired or replaced.
 
 ### Legacy copy replay and CP copy lane
 
@@ -128,12 +132,14 @@ is the inverse gate: available only in core-managed mode.
 
 - `crates/chv-controlplane-service/src/lifecycle.rs` —
   `ensure_volume_snapshot_family_supported` / `ensure_node_not_core_managed`
-  reject the still-unsupported volume restore (`restore_volume`) and
-  delete-snapshot (`delete_volume_snapshot`) surfaces on core-managed nodes.
-  `clone_volume` does not call this check because E04 routed snapshot-create
-  and clone to the Core execution path. The node-removal stop/force-stop
-  branch uses the reported `authority_mode` to avoid `ForceStopVm` on
-  core-managed nodes.
+  reject the still-unsupported volume restore (`restore_volume`) surface on
+  core-managed nodes. `clone_volume` and snapshot-create do not call this
+  check because E04 routed them to the Core execution path, and
+  `delete_volume_snapshot` resolves explicit authority: exact `core-managed`
+  routes standalone local-carrier `data` deletions through Core (#1103),
+  while exact `legacy` keeps the historic direct-stord path (missing/unknown
+  authority fails closed). The node-removal stop/force-stop branch uses the
+  reported `authority_mode` to avoid `ForceStopVm` on core-managed nodes.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — core-managed
   `ForceStopVm` fast-fail and authority-aware `CreateVolume` dispatch, plus
   the core-managed async execution/observation paths that coexist with legacy
@@ -168,13 +174,13 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 
 | # | Gap / legacy behavior | Core-managed status today | Closure / disposition required | Status |
 |---|---|---|---|---|
-| 1 | Standalone `CreateVolume` (`AgentServer::create_volume`, BFF `/v1/volumes/create`) | Accepted on legacy for all classes. Core-managed create is qualified **only** for backend class `local` raw `data` volumes with no NFS export linkage: BFF/CP authority checks, Core-journaled `CreateVolume` (migration 0009), executor/projection, and stord operation-scoped provision-only path with durable claims and no session/lease. Non-local classes remain refused on core-managed nodes and legacy-only; no claim of all-class retirement is made | Non-local core-managed create still needs either a backend-qualified Core provision/probe implementation or an explicit unsupported disposition/removal before the legacy handler can be deleted | **Open — local-only qualification** |
+| 1 | Standalone `CreateVolume` (`AgentServer::create_volume`, BFF `/v1/volumes/create`) | Accepted on legacy for all classes. Core-managed create is qualified **only** for backend class `local` raw `data` volumes with no NFS export linkage: BFF/CP authority checks, Core-journaled `CreateVolume` (migration `0010_create_volume_operation.sql`), executor/projection, and stord operation-scoped provision-only path with durable claims and no session/lease. Non-local classes remain refused on core-managed nodes and legacy-only; no claim of all-class retirement is made | Non-local core-managed create still needs either a backend-qualified Core provision/probe implementation or an explicit unsupported disposition/removal before the legacy handler can be deleted | **Open — local-only qualification** |
 | 2 | Volume delete | Legacy stord destroy; #1080 added Core `DeleteVolume` with provenance/class/lease/attachment/generation checks, executor reclaim, and tests (`6b1b66b0`) | Retain evidence; no removal blocker remaining for delete itself | **Closed — #1080** |
-| 3 | Volume restore and delete-snapshot (`restore_volume`, `delete_volume_snapshot`) | Legacy effectors; agent returns `unimplemented`, CP reject helper returns `InvalidArgument` on core-managed | Implement Core operations/executor/projection or explicitly retire the supported API and remove handlers/routes | **Open** |
+| 3 | Volume restore (`restore_volume`) | Legacy effector; agent returns `unimplemented`, CP `ensure_volume_snapshot_family_supported` returns `InvalidArgument` on core-managed | Implement Core operation/executor/projection or explicitly retire the supported API and remove handlers/routes | **Open** |
 | 4 | VM snapshot restore (`restore_snapshot`) | Legacy effector; agent returns `unimplemented` in core-managed (`snapshot_vm` itself is routed to Core) | Implement Core restore or explicitly scope out/snapshot-restore-disallow with call-path removal | **Open** |
 | 5 | Live migration (`migrate_vm`/`MigrateVm`) | Core-managed agent returns `unimplemented`; CP migration state machine has no core-managed lane; E09 lane ran legacy (lane deviation); #1050 fence now refuses `migration.live` on legacy | Add Core migration/re-homing commands, executor state machine and CP orchestration; qualify in core-managed and record evidence (no qualification claim now) | **Open** |
 | 6 | Drain semantics / CP-driven re-homing | Legacy reconciler requests migrations and tracks drain; core-managed blocks drain + raises `drain_blocked`, no re-home path implemented | Implement CP-driven re-home/evacuation for core-managed nodes (and its failure/rollback semantics), or record explicit operator procedure and verify no supported deployment relies on auto-evacuation; align docs/tests | **Open** |
-| 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2) | Legacy reconciler/AgentServer updates; core-managed desired-state gen ≥ 2 refused; executor `UpdateVm` returns `Unsupported`; native PATCH journals but executor unsupported | Implement executor `UpdateVm` (including resize semantics) or explicitly scope out and fence/remove the supported resize call paths | **Open** |
+| 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2, direct `resize_vm`) | Implemented: Core `UpdateVm` is a compute-only desired-definition update; legacy desired-state generation ≥ 2 and direct `resize_vm` route to Core; stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge without a VMM side effect; running VMs needing a live compute change are refused typed (`Unsupported`) before any config write/VMM side effect and are never implicitly restarted. Native `PATCH` journals compute-only updates; CP observes `ResizeVm` through `GetOperationStatus` (`CORE_OPERATION_KIND_UPDATE_VM = 6`); NodeCache projection preserves attachment generations and never regresses generation. Live CPU/memory resize is not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`). Evidence: `update_vm_is_compute_only_and_rejects_every_immutable_field`, `update_vm_acceptance_cas_replay_and_topology_preservation`, `update_vm_compute_*`/`legacy_resize_persists_next_boot_compute`, `update_vm_*` runtime tests, `update_vm_projection_preserves_attachment_generations_and_monotonic_generation`, `resize_vm_in_progress_ack_polls_core_update_journal`, `native_update_vm_persists_compute_only_and_rejects_immutable_changes`, `resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance` | Retain evidence; stopped/next-boot compute updates are supported, while running live compute changes remain explicitly rejected typed until create-time hotplug reservation and guest qualification exist | **Closed** |
 | 8 | Network attach/detach and legacy network handlers (`AttachNetwork`/`DetachNetwork`, `add_net`, `remove_device`, `start_network`, `stop_network`, `restart_network`, `apply_network_desired_state`) | Executor returns `Unsupported` for AttachNetwork/DetachNetwork; AgentServer network handlers `unimplemented` in core-managed; legacy reconcile network mutation arms exist. `apply_network_policy` is an explicit core-managed carve-out accepted by #355 M2.2b (pinned by `apply_network_policy_accepted_in_core_managed_mode`) | Implement Core network attachment/operation model or explicitly retire/unsupported-document the affected call paths; confirm no supported network lifecycle depends on them. Retain `apply_network_policy` as shared/core-managed behavior and do not delete it blindly during removal | **Open** |
 | 9 | Other legacy-only AgentServer effectors: `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `resize_disk`, `coredump_vm`, `update_overlay`, `send_gratuitous_arp`, `cancel_migration`, `apply_node_desired_state`, `apply_volume_desired_state` | Fail closed `unimplemented` in core-managed; legacy implementations remain | For each: replace with Core operation/API, or record intentional unsupported disposition and remove the handler/caller before deleting legacy code | **Disposition required** |
 | 10 | Legacy copy replay / supervised copy lane (`legacy_copy_replay.rs`, `legacy_copy_replay_v1`, CP `SupervisedLegacyCopy`, `[orchestrator.legacy_copy]`) | Still used for copy-operation admission/replay/observation; core-managed copy RPCs submit to Core but the legacy replay/capability lane remains | Move copy dispatch/replay/observation to Core-native operation projection/status; then remove legacy replay fence, capability advertisement, CP lane and metrics; keep wire/schema compatibility per ADR-014 | **Open** |
@@ -184,6 +190,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 14 | Authority-mode branching in CP/BFF/agent (`legacy` vs `core-managed` special cases, config enum, inventory mapping) | Code branches exist for accept-time guards and mode reporting | Delete legacy branches with mode collapse; stale `legacy` config must fail closed with migration error; historical rows retained | **Retained — removal after gate** |
 | 15 | Release/rollback/migration gate (mode-matrix exit criteria 5–7) | v0.4.0 deprecation announcement planned/added in this change (see CHANGELOG); no published removal release; compatibility matrix lacks removal-era row; no maintainer removal record | Ship deprecation/migration guidance in released notes; update compatibility/rollback matrix to drop `legacy` rollback target; record maintainer removal decision/date and go/no-go evidence | **Open** |
 | 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | BFF accepts the resize action and control-plane `resize_volume` journals/dispatches `ResizeVolume` with no authority-mode guard; agent `resize_volume` returns `unimplemented` in core-managed (legacy stord + hypervisor disk resize remains legacy-only). Distinct from VM resize row 7 | Add Core-journaled volume-resize story (command/executor/projection plus CP/BFF mode handling and qualification) or explicitly remove the supported resize surface and its handlers/routes; do not leave an accepted-then-unimplemented core-managed path | **Open** |
+| 17 | Standalone volume snapshot delete (`DeleteVolumeSnapshot`) | Core-routed in core-managed mode (#1103, additive migration `0009_delete_volume_snapshot_operation.sql`) for detached, lease-clean standalone `data` volumes on the local carrier family: accept-time existence/ambiguity probe via read-only `StatVolumeSnapshot`, generation fencing/replay, authority/provenance checks, executor runtime, and stord operation-scoped pending/committed deletion records. Legacy direct-stord deletion is preserved; non-local classes, attached volumes, and invalid authority fail closed | Retain evidence; non-local carrier classes remain refused on core-managed nodes and legacy-only, consistent with their unqualified storage-class status | **Closed for local carrier family — #1103** |
 
 ## 3. Exit criteria traceability
 
@@ -196,11 +203,13 @@ map to this checklist as follows:
    until recorded.
 2. No supported deployment depends on legacy mutation/AgentServer-only RPCs —
    blocked by checklist rows 1 (non-local classes remain legacy-only),
-   3–10, 13, and 16.
+   3–6, 8–10, 13, and 16.
 3. Compatibility adapter paths have replacement or documented intentionally
-   unsupported status — blocked by rows 1 (non-local classes), 3–10, and 16.
+   unsupported status — blocked by rows 1 (non-local classes), 3–6, 8–10,
+   and 16.
 4. Remaining Core executor gaps implemented or explicitly out of scope —
-   blocked by rows 7–8 and the standalone volume-resize gap in row 16.
+   blocked by row 8 (network attach/detach), the standalone volume-resize gap
+   in row 16, and the other open lifecycle parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
    release notes for at least one published minor release — #1050 adds the
    unreleased announcement; a released minor still must ship it.
@@ -225,6 +234,13 @@ Changed:
   (`mutate_volume` `action = "resize"` / `resize_volume`), the
   `apply_network_policy` core-managed carve-out, and the remaining open gaps.
 
+Subsequent Row 7 closure (not part of #1050) added compute-only Core
+`UpdateVm` execution, legacy desired-state generation ≥ 2 and direct
+`resize_vm` routing, CP `GetOperationStatus` observation, NodeCache projection,
+and native API/BFF tests. It supports stopped/non-running next-boot compute
+updates and refuses running live compute changes with a typed unsupported
+error; it does not claim live vCPU/memory resize support.
+
 Row 1 update (2026-12-18, local-only qualification):
 
 - standalone `CreateVolume` now has a Core-managed path for backend class
@@ -232,7 +248,7 @@ Row 1 update (2026-12-18, local-only qualification):
   positive size). BFF/CP require explicit `legacy`/`core-managed` authority and
   refuse a replay after a mode change; CP derives provenance from durable rows
   and refuses non-local/qcow2/export facts before dispatch. The Core operation
-  (additive migration `0009_create_volume_operation.sql`) is projected without
+  (additive migration `0010_create_volume_operation.sql`) is projected without
   VM-axis mutation, and stord provisions through a provision-only RPC with a
   durable operation-scoped claim and per-volume mutation gate, leaving no open
   session or lease. Local provisioning uses the canonical `{volume_id}.img`

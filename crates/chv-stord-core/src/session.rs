@@ -20,10 +20,14 @@ pub struct Session {
 pub struct SessionTable {
     inner: Arc<DashMap<(String, String), Session>>,
     /// Serializes volume mutations for the SAME volume across session
-    /// open/close/attach/detach, snapshot/clone/restore, destroy, and the
-    /// operation-scoped Core create/provision path. Weak entries keep the gate
-    /// map bounded across volume churn; unrelated volumes do not block each
-    /// other.
+    /// open/close/attach/detach, snapshot/clone/restore, destroy, the
+    /// operation-scoped Core create/provision path, and Core-managed
+    /// destructive snapshot deletion. Keying the gate by volume keeps one
+    /// volume's potentially long snapshot/clone/restore copy from blocking
+    /// session traffic for unrelated volumes, while still making detached
+    /// preflight plus the destructive side effect one critical section for
+    /// the target volume. Weak entries keep the gate map bounded across
+    /// volume churn; unrelated volumes do not block each other.
     mutation_gates: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -36,14 +40,18 @@ impl SessionTable {
     }
 
     /// Hold across the complete check-and-mutate critical section for
-    /// `volume_id`. This gate is per volume so copy-heavy operations on one
-    /// volume do not stall traffic for other volumes on the node.
+    /// `volume_id`, including session create/remove/retarget and Core-managed
+    /// snapshot publication/deletion or create/provision side effects. Gates
+    /// are per volume so copy-heavy operations on one volume do not stall
+    /// session traffic for other volumes on the node.
     pub async fn mutation_guard(&self, volume_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = match self.mutation_gates.lock() {
                 Ok(gates) => gates,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            // Reclaim entries whose last waiter/guard has dropped. Holding a
+            // Weak here means an idle table stays bounded across volume churn.
             gates.retain(|_, weak| weak.strong_count() > 0);
             if let Some(existing) = gates.get(volume_id).and_then(Weak::upgrade) {
                 existing
