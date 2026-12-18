@@ -11,7 +11,8 @@ use chv_controlplane_store::{
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
+    BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -191,23 +192,51 @@ const VM_LIFECYCLE_OPS: &[&str] = &[
 const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// Operation types whose agent ack reports the EXECUTOR outcome rather than
 /// mere submit acceptance. The core-managed async execution kinds
-/// (`SnapshotVolume`, `CloneVolume`, `DeleteVolume`, `SnapshotVm`), plus
-/// `StopVm` since #1079: an explicit stop is only successful once the VMM has
-/// actually terminated, so the agent returns `in_progress` until the Core
-/// journal reaches a terminal state. `ResizeVm` joins the set because a
-/// generation >= 2 desired-state update routes through the Core `UpdateVm`
-/// executor and waits for its terminal journal state instead of claiming
-/// success at accept time.
+/// (`SnapshotVolume`, `CloneVolume`, `DeleteVolume`, `DeleteVolumeSnapshot`,
+/// `SnapshotVm`), plus `StopVm` since #1079: an explicit stop is only
+/// successful once the VMM has actually terminated, so the agent returns
+/// `in_progress` until the Core journal reaches a terminal state. `ResizeVm`
+/// joins the set because a generation >= 2 desired-state update routes through
+/// the Core `UpdateVm` executor and waits for its terminal journal state
+/// instead of claiming success at accept time.
 ///
 /// This set governs ack handling only. Dispatch-error observation stays
 /// scoped to the core-managed async execution kinds: a StopVm whose RPC failed
 /// before the agent could ack keeps the lifecycle family's bounded retry
 /// semantics (and node-removal escalation), while an accepted stop is
 /// observed through journal replay on re-dispatch.
-fn is_execution_acked_operation(operation_type: &str) -> bool {
+///
+/// `DeleteVolumeSnapshot` is the one type that spans two wire contracts: a
+/// legacy direct-stord accept journals `expected_generation = NULL`, while a
+/// Core-managed accept journals positive E. Ack handling may treat only the
+/// latter as a Core executor result.
+fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
+    if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
+        return false;
+    }
     matches!(
-        operation_type,
-        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm" | "StopVm" | "ResizeVm"
+        row.operation_type.as_str(),
+        "SnapshotVolume"
+            | "CloneVolume"
+            | "DeleteVolume"
+            | "DeleteVolumeSnapshot"
+            | "SnapshotVm"
+            | "StopVm"
+            | "ResizeVm"
+    )
+}
+
+/// Operation rows whose ambiguous dispatch errors must be reconciled against
+/// the agent's durable Core execution journal instead of consuming the
+/// lifecycle family's bounded retry budget. `StopVm` is deliberately absent:
+/// its ambiguous sends retain bounded retry/node-removal semantics.
+fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
+    if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
+        return false;
+    }
+    matches!(
+        row.operation_type.as_str(),
+        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "DeleteVolumeSnapshot" | "SnapshotVm"
     )
 }
 
@@ -287,6 +316,7 @@ fn core_operation_status_identity(
         "SnapshotVolume" => CoreOperationKind::SnapshotVolume,
         "CloneVolume" => CoreOperationKind::CloneVolume,
         "DeleteVolume" => CoreOperationKind::DeleteVolume,
+        "DeleteVolumeSnapshot" => CoreOperationKind::DeleteVolumeSnapshot,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
         "ResizeVm" => CoreOperationKind::UpdateVm,
         _ => return None,
@@ -1096,6 +1126,12 @@ impl LegacyCopyTaskContext {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotDeleteDispatchAuthority {
+    Legacy,
+    CoreManaged,
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -1144,8 +1180,9 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
           AND NOT EXISTS (
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
-                  CASE WHEN o.operation_type IN ('AttachVolume', 'DetachVolume')
-                       THEN o.dispatch_node_id END,
+                  CASE WHEN o.operation_type IN (
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                       ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
                   (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
                   (SELECT node_id FROM networks WHERE network_id = o.resource_id)
@@ -1165,8 +1202,9 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         expected_generation,
         correlation_id,
         COALESCE(
-            CASE WHEN operations.operation_type IN ('AttachVolume', 'DetachVolume')
-                 THEN operations.dispatch_node_id END,
+            CASE WHEN operations.operation_type IN (
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                 ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
             (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
             (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
@@ -1192,8 +1230,9 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
           AND NOT EXISTS (
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
-                  CASE WHEN o.operation_type IN ('AttachVolume', 'DetachVolume')
-                       THEN o.dispatch_node_id END,
+                  CASE WHEN o.operation_type IN (
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                       ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
                   (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
                   (SELECT node_id FROM networks WHERE network_id = o.resource_id)
@@ -1213,8 +1252,9 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         expected_generation,
         correlation_id,
         COALESCE(
-            CASE WHEN operations.operation_type IN ('AttachVolume', 'DetachVolume')
-                 THEN operations.dispatch_node_id END,
+            CASE WHEN operations.operation_type IN (
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                 ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
             (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
             (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
@@ -1706,20 +1746,36 @@ impl Orchestrator {
         // facts) provably never reached the agent. Those keep the generic
         // bounded-retry arm so their typed code and backoff stay visible
         // while the operator fixes the cause.
-        let delete_volume_pre_send_refusal = row.operation_type == "DeleteVolume"
-            && (matches!(
-                e,
-                ChvError::InvalidArgument { .. } | ChvError::LeaseRefused { .. }
-            ) || matches!(
-                e,
-                ChvError::BackendUnavailable { backend, .. } if backend == "nfs"
-            ));
+        let delete_volume_pre_send_refusal = matches!(
+            row.operation_type.as_str(),
+            "DeleteVolume" | "DeleteVolumeSnapshot"
+        ) && (matches!(
+            e,
+            ChvError::InvalidArgument { .. } | ChvError::LeaseRefused { .. }
+        ) || matches!(
+            e,
+            ChvError::BackendUnavailable { backend, .. } if backend == "nfs"
+        ));
+        // A Core-managed snapshot delete has durable E and may have reached
+        // the agent before an ambiguous transport failure, so keep observing
+        // it. Legacy rows journal E = NULL and retain their historical
+        // direct-stord bounded-retry contract; an authority downgrade of a
+        // Core row is a typed pre-send refusal and also stays in that bounded
+        // arm rather than polling a Core execution that never existed.
+        let core_snapshot_delete_observation =
+            row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_some();
+        let existing_core_observation_family = matches!(
+            row.operation_type.as_str(),
+            "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+        );
+        let delete_volume_observation =
+            row.operation_type == "DeleteVolume" && !delete_volume_pre_send_refusal;
+        let snapshot_delete_observation =
+            core_snapshot_delete_observation && !delete_volume_pre_send_refusal;
         if !lane.is_supervised()
-            && !delete_volume_pre_send_refusal
-            && matches!(
-                row.operation_type.as_str(),
-                "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm"
-            )
+            && (existing_core_observation_family
+                || delete_volume_observation
+                || snapshot_delete_observation)
         {
             if let Err(poll_err) = self
                 .poll_core_operation_execution(
@@ -3722,6 +3778,40 @@ impl Orchestrator {
         Ok(mode.as_deref() == Some(AUTHORITY_MODE_CORE_MANAGED))
     }
 
+    /// Resolve snapshot-delete dispatch authority without collapsing every
+    /// non-Core value into the legacy path. Exact `legacy` keeps the
+    /// historical direct-stord route; exact `core-managed` enters the Core
+    /// lane. Missing, `core-native`, and unknown values fail closed.
+    async fn snapshot_delete_dispatch_authority(
+        &self,
+        node_id: &str,
+    ) -> Result<SnapshotDeleteDispatchAuthority, ChvError> {
+        let node_id = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+            reason: format!("invalid node_id {node_id:?}: {e}"),
+        })?;
+        let mode = NodeRepository::new(self.pool.clone())
+            .get_authority_mode(&node_id)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to read authority mode for node {}: {e}",
+                    node_id.as_str()
+                ),
+            })?;
+        match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => Ok(SnapshotDeleteDispatchAuthority::Legacy),
+            Some(AUTHORITY_MODE_CORE_MANAGED) => Ok(SnapshotDeleteDispatchAuthority::CoreManaged),
+            other => Err(ChvError::InvalidArgument {
+                field: "authority_mode".to_string(),
+                reason: format!(
+                    "DeleteVolumeSnapshot on node {node_id} requires an explicit 'legacy' or \
+                     'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                ),
+            }),
+        }
+    }
+
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
@@ -4155,18 +4245,272 @@ impl Orchestrator {
                 Self::send_legacy_copy_rpc(&mut client, row, node_id, &generation).await
             }
             "DeleteVolumeSnapshot" => {
-                let snapshot_name =
-                    snapshot_name_from_correlation(row.correlation_id.as_deref()).unwrap_or("");
-                client
-                    .delete_volume_snapshot(
-                        node_id,
-                        &row.resource_id,
-                        &generation,
-                        snapshot_name,
-                        &row.operation_id,
-                        None,
-                    )
-                    .await
+                let snapshot_name = snapshot_name_from_correlation(row.correlation_id.as_deref())
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "snapshot_name".to_string(),
+                        reason: format!(
+                            "DeleteVolumeSnapshot operation {} has no snapshot_name payload",
+                            row.operation_id
+                        ),
+                    })?;
+                match self.snapshot_delete_dispatch_authority(node_id).await? {
+                    SnapshotDeleteDispatchAuthority::Legacy => {
+                        // Explicit legacy authority is the only route that
+                        // preserves the historical direct-stord contract:
+                        // no Core provenance fields, generation fence, or
+                        // CP lease gate are invented for this path.
+                        //
+                        // A Core accept is durably identifiable by its
+                        // positive caller-observed E (legacy rows journal
+                        // E = NULL). Never let a post-accept authority
+                        // downgrade silently strip the Core generation and
+                        // provenance fences by rerouting that row here.
+                        if row.expected_generation.is_some() {
+                            return Err(ChvError::InvalidArgument {
+                                field: "authority_mode".to_string(),
+                                reason: format!(
+                                    "DeleteVolumeSnapshot operation {} was accepted as \
+                                     Core-managed but node {node_id} is now 'legacy'; \
+                                     refusing to downgrade its dispatch authority",
+                                    row.operation_id
+                                ),
+                            });
+                        }
+                        client
+                            .delete_volume_snapshot(
+                                node_id,
+                                &row.resource_id,
+                                &generation,
+                                0,
+                                snapshot_name,
+                                &row.operation_id,
+                                None,
+                                "",
+                                Vec::new(),
+                                "",
+                                "",
+                            )
+                            .await
+                    }
+                    SnapshotDeleteDispatchAuthority::CoreManaged => {
+                        // The accept path already proved attachment and lease
+                        // cleanliness, but placement and leases can change
+                        // before dispatch. Recheck both immediately before
+                        // the destructive RPC; a failure here is pre-send.
+                        let owner_id = row
+                            .volume_owner_id
+                            .as_deref()
+                            .filter(|owner| chv_common::is_safe_id(owner))
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "owner_id".to_string(),
+                                reason: format!(
+                                    "DeleteVolumeSnapshot operation {} has no safe owner_id \
+                                     provenance; refusing the delete",
+                                    row.operation_id
+                                ),
+                            })?
+                            .to_string();
+                        let volume_kind = row.volume_kind.as_deref().unwrap_or_default();
+                        if volume_kind != "data" {
+                            return Err(ChvError::InvalidArgument {
+                                field: "volume_kind".to_string(),
+                                reason: format!(
+                                    "DeleteVolumeSnapshot operation {} targets volume_kind \
+                                     '{}', but Core-managed deletion is only supported for \
+                                     standalone 'data' volumes",
+                                    row.operation_id, volume_kind
+                                ),
+                            });
+                        }
+                        let backend_class = match row.volume_storage_class.as_deref() {
+                            None | Some("") | Some("local") | Some("local-file")
+                            | Some("localdisk") => {
+                                chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS.to_string()
+                            }
+                            Some(other) => {
+                                return Err(ChvError::InvalidArgument {
+                                    field: "volume_storage_class".to_string(),
+                                    reason: format!(
+                                        "DeleteVolumeSnapshot operation {} targets backend \
+                                         class '{}'; only local carrier volumes are supported",
+                                        row.operation_id, other
+                                    ),
+                                });
+                            }
+                        };
+                        if row
+                            .export_ref
+                            .as_deref()
+                            .is_some_and(|value| !value.is_empty())
+                        {
+                            return Err(ChvError::InvalidArgument {
+                                field: "export_ref".to_string(),
+                                reason: format!(
+                                    "DeleteVolumeSnapshot operation {} carries durable NFS \
+                                     export provenance; Core-managed local deletion refuses it",
+                                    row.operation_id
+                                ),
+                            });
+                        }
+                        let expected_generation = row
+                            .expected_generation
+                            .and_then(|generation| u64::try_from(generation).ok())
+                            .filter(|generation| *generation > 0)
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "expected_generation".to_string(),
+                                reason: format!(
+                                    "DeleteVolumeSnapshot operation {} has no positive \
+                                     expected_generation",
+                                    row.operation_id
+                                ),
+                            })?;
+                        let operation_generation = row
+                            .desired_generation
+                            .filter(|generation| *generation > 0)
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "desired_generation".to_string(),
+                                reason: format!(
+                                    "DeleteVolumeSnapshot operation {} has no positive \
+                                     desired_generation",
+                                    row.operation_id
+                                ),
+                            })?;
+                        let _ = operation_generation;
+
+                        let attachment: Option<Option<String>> = sqlx::query_scalar(
+                            "SELECT attached_vm_id FROM volume_desired_state \
+                             WHERE volume_id = ?",
+                        )
+                        .bind(&row.resource_id)
+                        .fetch_optional(&self.pool)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to recheck attachment state for snapshot delete of {}: {e}",
+                                row.resource_id
+                            ),
+                        })?;
+                        match attachment {
+                            None => {
+                                return Err(ChvError::InvalidArgument {
+                                    field: "volume_desired_state".to_string(),
+                                    reason: format!(
+                                        "DeleteVolumeSnapshot operation {} has no \
+                                         volume_desired_state row; detachment cannot be proven",
+                                        row.operation_id
+                                    ),
+                                });
+                            }
+                            Some(Some(vm_id)) => {
+                                return Err(ChvError::InvalidArgument {
+                                    field: "attached_vm_id".to_string(),
+                                    reason: format!(
+                                        "DeleteVolumeSnapshot operation {} refuses volume {}: \
+                                         it is still attached to VM {vm_id}",
+                                        row.operation_id, row.resource_id
+                                    ),
+                                });
+                            }
+                            Some(None) => {}
+                        }
+
+                        let volume_id = ResourceId::new(row.resource_id.clone()).map_err(|e| {
+                            ChvError::Internal {
+                                reason: format!("invalid volume id {}: {e}", row.resource_id),
+                            }
+                        })?;
+                        let live_lease = VolumeLeaseRepository::new(self.pool.clone())
+                            .get(&volume_id)
+                            .await
+                            .map_err(|e| ChvError::BackendUnavailable {
+                                backend: "controlplane-store".to_string(),
+                                reason: format!(
+                                    "volume lease re-check for snapshot delete of {} failed: {e}",
+                                    row.resource_id
+                                ),
+                            })?;
+                        if let Some(lease) = live_lease {
+                            match destroy_lease_gate(
+                                &row.resource_id,
+                                Some(DestroyLeaseRow::from(&lease)),
+                                now_unix_ms(),
+                            ) {
+                                Ok(DestroyLeaseClearance::Expired) => {
+                                    warn!(
+                                        volume_id = %row.resource_id,
+                                        operation_id = %row.operation_id,
+                                        "live volume lease expired; dispatching the snapshot delete per contract rule 10"
+                                    );
+                                }
+                                Ok(_) => {}
+                                Err(refusal) => {
+                                    warn!(
+                                        volume_id = %row.resource_id,
+                                        operation_id = %row.operation_id,
+                                        code = refusal.code,
+                                        "refusing DeleteVolumeSnapshot dispatch under a live volume lease"
+                                    );
+                                    return Err(ChvError::LeaseRefused {
+                                        code: refusal.code.to_string(),
+                                        volume_id: row.resource_id.clone(),
+                                        message: refusal.message,
+                                    });
+                                }
+                            }
+                        }
+
+                        // Match DeleteVolume's upgrade/backfill discipline:
+                        // the agent equality fence can only use a local
+                        // observation, so give pre-observation volumes the
+                        // caller's E through the side-effect-free RPC. A
+                        // transient failure is safe: the agent fence still
+                        // fails closed and the operation retries.
+                        match client
+                            .observe_volume_generation(
+                                node_id,
+                                &row.resource_id,
+                                expected_generation,
+                                &row.operation_id,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(ChvError::Unimplemented { .. }) => {
+                                debug!(
+                                    volume_id = %row.resource_id,
+                                    operation_id = %row.operation_id,
+                                    "agent does not implement ObserveVolumeGeneration; relying on its existing observation"
+                                );
+                            }
+                            Err(error) => {
+                                warn!(
+                                    volume_id = %row.resource_id,
+                                    operation_id = %row.operation_id,
+                                    error = %error,
+                                    "volume generation backfill failed; the agent snapshot-delete check will fail closed if it has no observation"
+                                );
+                            }
+                        }
+
+                        client
+                            .delete_volume_snapshot(
+                                node_id,
+                                &row.resource_id,
+                                &generation,
+                                expected_generation,
+                                snapshot_name,
+                                &row.operation_id,
+                                None,
+                                &backend_class,
+                                b"{}".to_vec(),
+                                &owner_id,
+                                volume_kind,
+                            )
+                            .await
+                    }
+                }
             }
             // #513 PR 1 (DP2): the standalone volume-create dispatch
             // arm. MUST land before the BFF route (PR 2) — an unknown
@@ -4830,7 +5174,7 @@ impl Orchestrator {
                 // instead of discarding it, so the operator surface keeps the
                 // machine-readable cause.
                 let result_meta = result.result.clone();
-                let async_execution = is_execution_acked_operation(row.operation_type.as_str());
+                let async_execution = is_execution_acked_operation(row);
                 if result_meta.is_none() && (async_execution || lane.is_supervised()) {
                     // #938 review: an empty ack for an execution operation is
                     // not evidence of success. It is a retryable contract
@@ -5083,13 +5427,12 @@ impl Orchestrator {
                 // `Unimplemented` and `StaleGenerationRefused` are handled by
                 // the tick error arm, and a newer accepted intent still wins
                 // via `terminalise_if_superseded` below.
-                if matches!(
-                    row.operation_type.as_str(),
-                    "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm"
-                ) && !matches!(
-                    e,
-                    ChvError::Unimplemented { .. } | ChvError::StaleGenerationRefused { .. }
-                ) {
+                if is_core_execution_observed_operation(row)
+                    && !matches!(
+                        e,
+                        ChvError::Unimplemented { .. } | ChvError::StaleGenerationRefused { .. }
+                    )
+                {
                     if self.terminalise_if_superseded(row).await {
                         return Ok(());
                     }
@@ -11507,6 +11850,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -13161,6 +13505,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -13277,6 +13622,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -13381,6 +13727,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -13469,6 +13816,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -15166,6 +15514,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -15265,6 +15614,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -15437,6 +15787,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -15487,6 +15838,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         }
@@ -15691,6 +16043,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -17211,6 +17564,10 @@ mod tests {
         /// be pinned on both the success and failure arms.
         delete_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DeleteVolumeRequest>>>,
         delete_status: tonic::Status,
+        /// Core-managed snapshot deletion: every request the CP sent, so
+        /// tests can pin the durable E/G and provenance split.
+        delete_snapshot_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::DeleteVolumeSnapshotRequest>>>,
         /// #355 PR 1: every ApplyNetworkPolicy request, answered with
         /// `network_policy_status` (OK by default) so tests can pin the
         /// network_id/policy bytes the CP threaded — and the fan-out
@@ -17282,6 +17639,7 @@ mod tests {
                 create_status: tonic::Status::ok(""),
                 delete_calls: Default::default(),
                 delete_status: tonic::Status::ok(""),
+                delete_snapshot_calls: Default::default(),
                 network_policy_calls: Default::default(),
                 network_policy_status: tonic::Status::ok(""),
                 stop_status: tonic::Status::unimplemented(""),
@@ -17319,6 +17677,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -17421,6 +17780,13 @@ mod tests {
             _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
         ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
+        }
+
+        async fn stat_volume_snapshot(
+            &self,
+            _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
+        ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not exercised by this test"))
         }
 
         /// #947: answer from the programmable status knob, echoing the
@@ -17877,11 +18243,18 @@ mod tests {
                 .as_ref()
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
+            self.delete_snapshot_calls.lock().unwrap().push(inner);
             let Some(ack) = self.ack_override("delete_volume_snapshot") else {
                 return Err(tonic::Status::unimplemented(""));
             };
             if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
                 return Err(stale_generation_refusal_status(&ack.human_summary));
+            }
+            // Test-only post-send loss: the agent applied the delete but the
+            // response never reached the CP. `GetOperationStatus` is then the
+            // authority that reconciles the operation.
+            if ack.status == "__transport_error__" {
+                return Err(tonic::Status::unavailable(ack.human_summary));
             }
             if ack.omit_result {
                 return Ok(tonic::Response::new(proto::AckResponse { result: None }));
@@ -18210,6 +18583,11 @@ mod tests {
         generation: i64,
     ) {
         seed_node(pool, node_id).await;
+        // These are the historical direct-stord snapshot-family tests. The
+        // orchestrator now requires an explicit authority for
+        // DeleteVolumeSnapshot; keep that route intentional rather than
+        // relying on the old non-Core fallback.
+        seed_copy_node(pool, node_id, "legacy", false).await;
         seed_volume(pool, volume_id, node_id).await;
         seed_accepted_op(
             pool,
@@ -18221,8 +18599,8 @@ mod tests {
         )
         .await;
         sqlx::query(
-            "UPDATE operations SET desired_generation = ?, correlation_id = 'snap-family' \
-             WHERE operation_id = ?",
+            "UPDATE operations SET desired_generation = ?, correlation_id = 'snap-family', \
+             expected_generation = NULL WHERE operation_id = ?",
         )
         .bind(generation)
         .bind(op_id)
@@ -18242,6 +18620,62 @@ mod tests {
         .execute(pool)
         .await
         .expect("seed snapshot-family marker");
+    }
+
+    /// Seed the durable shape Core-managed snapshot-delete dispatch needs.
+    /// `expected_generation` (E) and `desired_generation` (G) are deliberately
+    /// independent, and `dispatch_node_id` may differ from the volume's home
+    /// node to pin the durable routing contract.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_core_snapshot_delete_dispatch_op(
+        pool: &StorePool,
+        volume_node_id: &str,
+        dispatch_node_id: &str,
+        volume_id: &str,
+        op_id: &str,
+        expected_generation: i64,
+        desired_generation: i64,
+    ) {
+        seed_copy_node(pool, volume_node_id, "core-managed", false).await;
+        if dispatch_node_id != volume_node_id {
+            seed_copy_node(pool, dispatch_node_id, "core-managed", false).await;
+        }
+        seed_volume(pool, volume_id, volume_node_id).await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'local', volume_kind = 'data', \
+             owner_id = 'owner-core' WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("stamp Core snapshot-delete volume provenance");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES (?, ?, 'Available', NULL)",
+        )
+        .bind(volume_id)
+        .bind(desired_generation)
+        .execute(pool)
+        .await
+        .expect("seed detached volume desired state");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, expected_generation, correlation_id, \
+              dispatch_node_id, requested_at, updated_at) \
+             VALUES (?, ?, 'Volume', ?, 'DeleteVolumeSnapshot', 'Accepted', ?, ?, \
+                     'snap-core', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(op_id)
+        .bind(format!("idem-{op_id}"))
+        .bind(volume_id)
+        .bind(desired_generation)
+        .bind(expected_generation)
+        .bind(dispatch_node_id)
+        .execute(pool)
+        .await
+        .expect("seed Core snapshot-delete operation");
     }
 
     /// #988: the marker pair (`snapshot_op`, `snapshot_name`) as stored.
@@ -18379,6 +18813,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -18485,6 +18920,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -18638,6 +19074,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -18703,6 +19140,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -18951,6 +19389,352 @@ mod tests {
                 "case {suffix}: a terminal delete-snapshot must clear its marker"
             );
         }
+    }
+
+    /// Core snapshot delete must dispatch the auto-reserved journal generation
+    /// (G) while preserving the caller-observed generation (E) and durable
+    /// provenance in their own fields. The durable dispatch target, not the
+    /// volume's home node, receives the mutating RPC.
+    #[tokio::test]
+    async fn core_delete_snapshot_accept_to_dispatch_preserves_e_g_and_provenance() {
+        let pool = create_test_pool().await;
+        let volume_node = "node-core-snap-home";
+        let dispatch_node = "node-core-snap-dispatch";
+        let volume_id = "vol-core-snap-dispatch";
+        let op_id = "op-core-snap-dispatch";
+        seed_core_snapshot_delete_dispatch_op(
+            &pool,
+            volume_node,
+            dispatch_node,
+            volume_id,
+            op_id,
+            3,
+            7,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "delete_volume_snapshot",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "snapshot deleted",
+        );
+        let calls = agent.delete_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, dispatch_node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick dispatches Core snapshot deletion");
+
+        {
+            let captured = calls.lock().unwrap();
+            assert_eq!(captured.len(), 1, "exactly one mutating RPC is sent");
+            let request = &captured[0];
+            let meta = request.meta.as_ref().expect("request meta");
+            assert_eq!(meta.operation_id, op_id);
+            assert_eq!(meta.target_node_id, dispatch_node);
+            assert_eq!(
+                meta.desired_state_version, "7",
+                "G stays the dispatch generation"
+            );
+            assert_eq!(request.node_id, dispatch_node);
+            assert_eq!(request.volume_id, volume_id);
+            assert_eq!(request.snapshot_name, "snap-core");
+            assert_eq!(request.expected_generation, 3, "E stays caller-observed");
+            assert_eq!(request.backend_class, "local");
+            assert_eq!(request.volume_spec_json, b"{}".to_vec());
+            assert_eq!(request.owner_id, "owner-core");
+            assert_eq!(request.volume_kind, "data");
+        }
+
+        let (desired_generation, expected_generation): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, expected_generation FROM operations \
+             WHERE operation_id = ?",
+        )
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read journal generations");
+        assert_eq!(desired_generation, Some(7));
+        assert_eq!(expected_generation, Some(3));
+        let (status, _, _, _, _, _) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// No mutable dispatch may occur when durable placement, provenance, or
+    /// authority fails closed after acceptance.
+    #[tokio::test]
+    async fn core_delete_snapshot_dispatch_refusals_never_reach_the_agent() {
+        for case in [
+            "attached",
+            "missing-owner",
+            "nfs",
+            "core-native",
+            "legacy-downgrade",
+        ] {
+            let pool = create_test_pool().await;
+            let node = format!("node-core-snap-refuse-{case}");
+            let volume_id = format!("vol-core-snap-refuse-{case}");
+            let op_id = format!("op-core-snap-refuse-{case}");
+            seed_core_snapshot_delete_dispatch_op(&pool, &node, &node, &volume_id, &op_id, 2, 5)
+                .await;
+            match case {
+                "attached" => {
+                    seed_vm(&pool, "vm-stopped", &node).await;
+                    sqlx::query(
+                        "UPDATE volume_desired_state SET attached_vm_id = 'vm-stopped' \
+                     WHERE volume_id = ?",
+                    )
+                    .bind(&volume_id)
+                    .execute(&pool)
+                    .await
+                    .expect("attach after accept");
+                }
+                "missing-owner" => {
+                    sqlx::query("UPDATE volumes SET owner_id = NULL WHERE volume_id = ?")
+                        .bind(&volume_id)
+                        .execute(&pool)
+                        .await
+                        .expect("remove durable owner");
+                }
+                "nfs" => {
+                    sqlx::query(
+                        "UPDATE volumes SET storage_class = 'nfs', export_ref = 'export-1' \
+                     WHERE volume_id = ?",
+                    )
+                    .bind(&volume_id)
+                    .execute(&pool)
+                    .await
+                    .expect("switch to NFS provenance");
+                }
+                "core-native" => {
+                    seed_copy_node(&pool, &node, "core-native", false).await;
+                }
+                "legacy-downgrade" => {
+                    // The row has durable Core E/G/provenance. An authority
+                    // downgrade must not strip those fences by rerouting to
+                    // the legacy direct-stord shape.
+                    seed_copy_node(&pool, &node, "legacy", false).await;
+                }
+                _ => unreachable!(),
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "delete_volume_snapshot",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "must not be called",
+            );
+            let calls = agent.delete_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, &node, agent);
+
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("pre-send refusal is handled without a tick error");
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{case}: a refused delete must not issue a mutating RPC"
+            );
+            let (status, _, _, _, _, completed_at) = op_row(&pool, &op_id).await;
+            assert_ne!(status, "Succeeded", "{case}: refusal cannot succeed");
+            assert!(completed_at.is_none(), "{case}: refusal stays non-terminal");
+        }
+    }
+
+    /// The CP's post-send view can be uncertain while the agent's Core journal is
+    /// already terminal. Observation must converge the operation without sending
+    /// a second destructive RPC after that success.
+    #[tokio::test]
+    async fn core_delete_snapshot_response_loss_reconciles_without_redispatch() {
+        let pool = create_test_pool().await;
+        let node = "node-core-snap-loss";
+        let volume_id = "vol-core-snap-loss";
+        let op_id = "op-core-snap-loss";
+        seed_core_snapshot_delete_dispatch_op(&pool, node, node, volume_id, op_id, 4, 9).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.ack_overrides.lock().unwrap().insert(
+            "delete_volume_snapshot".to_string(),
+            MockAck {
+                status: "__transport_error__".to_string(),
+                error_code: String::new(),
+                human_summary: "response lost after the side effect".to_string(),
+                omit_result: false,
+            },
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        let calls = agent.delete_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("dispatch loss is reconciled from the Core journal");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let (status, _, _, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert!(completed_at.is_some());
+
+        orchestrator
+            .tick()
+            .await
+            .expect("a terminal operation is not claimed again");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "terminal replay must not issue another destructive RPC"
+        );
+    }
+
+    /// Explicit legacy authority keeps the historical direct-stord wire shape:
+    /// no Core provenance fields or caller generation are invented.
+    #[tokio::test]
+    async fn legacy_delete_snapshot_dispatch_keeps_its_wire_shape() {
+        let pool = create_test_pool().await;
+        let node = "node-legacy-snap-wire";
+        let volume_id = "vol-legacy-snap-wire";
+        let op_id = "op-legacy-snap-wire";
+        seed_volume_snapshot_family_op(
+            &pool,
+            node,
+            volume_id,
+            op_id,
+            "DeleteVolumeSnapshot",
+            "delete",
+            1,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "delete_volume_snapshot",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "legacy delete accepted",
+        );
+        let calls = agent.delete_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick dispatches the legacy delete");
+
+        let captured = calls.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let request = &captured[0];
+        assert_eq!(request.expected_generation, 0);
+        assert_eq!(request.backend_class, "");
+        assert!(request.volume_spec_json.is_empty());
+        assert_eq!(request.owner_id, "");
+        assert_eq!(request.volume_kind, "");
+        assert_eq!(request.snapshot_name, "snap-family");
+    }
+
+    /// Legacy direct-stord snapshot delete keeps synchronous submit-ack
+    /// semantics. An omitted ResultMeta must not be reclassified as a
+    /// Core-executor contract violation merely because the operation type is
+    /// also used by Core-managed deletion; only a durable positive E selects
+    /// the Core journal/ack model.
+    #[tokio::test]
+    async fn legacy_delete_snapshot_empty_ack_keeps_submit_semantics() {
+        let pool = create_test_pool().await;
+        let node = "node-legacy-snap-empty-ack";
+        let volume_id = "vol-legacy-snap-empty-ack";
+        let op_id = "op-legacy-snap-empty-ack";
+        seed_volume_snapshot_family_op(
+            &pool,
+            node,
+            volume_id,
+            op_id,
+            "DeleteVolumeSnapshot",
+            "delete",
+            1,
+        )
+        .await;
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT expected_generation FROM operations WHERE operation_id = ?"
+            )
+            .bind(op_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read legacy expected_generation"),
+            None,
+            "legacy rows must keep E = NULL"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.ack_overrides.lock().unwrap().insert(
+            "delete_volume_snapshot".to_string(),
+            MockAck {
+                status: chv_common::ACK_STATUS_OK.to_string(),
+                error_code: String::new(),
+                human_summary: "legacy ack without ResultMeta".to_string(),
+                omit_result: true,
+            },
+        );
+        let calls = agent.delete_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick dispatches the legacy delete");
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let (status, _, _, retry_count, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            snapshot_marker(&pool, volume_id).await,
+            (None, None),
+            "the legacy terminal submit ack clears its marker"
+        );
     }
 
     /// #988: an `Unimplemented` delete-snapshot is the §7 fast-fail path —
@@ -21399,6 +22183,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -21526,6 +22311,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };
@@ -21651,6 +22437,7 @@ mod tests {
             create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
+            delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             ..MockLifecycleAgent::default()
         };

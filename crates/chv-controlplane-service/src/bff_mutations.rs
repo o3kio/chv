@@ -835,6 +835,7 @@ impl ControlPlaneMutationService {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: u64,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
@@ -871,6 +872,14 @@ impl ControlPlaneMutationService {
                     node_id: row.node_id.clone(),
                     volume_id: volume_id.clone(),
                     snapshot_name,
+                    expected_generation,
+                    // Durable provenance is resolved by the lifecycle from
+                    // the volume/node rows; caller-supplied values would be
+                    // an authority claim and are deliberately not trusted.
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
                 },
                 coupling.as_ref(),
             )
@@ -1538,21 +1547,35 @@ impl MutationService for ControlPlaneMutationService {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: u64,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
-        self.delete_volume_snapshot_inner(volume_id, snapshot_name, requested_by, None)
-            .await
+        self.delete_volume_snapshot_inner(
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            requested_by,
+            None,
+        )
+        .await
     }
 
     async fn delete_volume_snapshot_with_audit(
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: u64,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
-        self.delete_volume_snapshot_inner(volume_id, snapshot_name, requested_by, audit)
-            .await
+        self.delete_volume_snapshot_inner(
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            requested_by,
+            audit,
+        )
+        .await
     }
 
     async fn clone_volume(

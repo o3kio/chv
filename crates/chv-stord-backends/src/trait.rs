@@ -74,6 +74,14 @@ pub enum WriteCanaryCapability {
     Unavailable { reason: String },
 }
 
+/// Result of observing one named snapshot artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotObservation {
+    pub exists: bool,
+    /// Present iff `exists`, and must change if the artifact is replaced.
+    pub identity: Option<String>,
+}
+
 /// A stat fingerprint of a volume's backing store, sampled by the
 /// migration sender as its write canary (issue #394, Option A).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,6 +286,84 @@ pub trait StorageBackend: Send + Sync + 'static {
         handle: &str,
         snapshot_name: &str,
     ) -> Result<(), ChvError>;
+
+    /// Read-only existence proof for one named snapshot artifact.
+    ///
+    /// `Ok(true)` means exactly one usable artifact exists, `Ok(false)` means
+    /// it is absent, and an error means the observation itself was unsafe or
+    /// unsupported. The default is a typed capability refusal so a backend
+    /// that cannot prove existence can never turn a Core-managed delete into
+    /// a silent success. Backends that implement this must not mutate the
+    /// artifact or its carrier.
+    async fn stat_snapshot(
+        &self,
+        volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+    ) -> Result<bool, ChvError> {
+        Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: self.backend_id().to_string(),
+            reason: "this backend cannot prove snapshot existence".to_string(),
+        })
+    }
+
+    /// Read-only existence proof plus an immutable artifact identity for one
+    /// named snapshot.
+    ///
+    /// `exists == false` must carry no identity. `exists == true` must carry
+    /// an identity string that changes if the artifact is replaced or
+    /// recreated at the same name. Core-managed deletion records this identity
+    /// in its durable pending claim and refuses to replay the destructive
+    /// unlink if the current artifact no longer matches it. The default is a
+    /// typed capability refusal so a backend that cannot prove identity never
+    /// licenses a name-only delete.
+    async fn observe_snapshot(
+        &self,
+        volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+    ) -> Result<SnapshotObservation, ChvError> {
+        Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: self.backend_id().to_string(),
+            reason: "this backend cannot prove snapshot artifact identity".to_string(),
+        })
+    }
+
+    /// Verify the artifact identity immediately before unlinking the named
+    /// snapshot, then remove it. A missing, replaced, or ambiguous artifact
+    /// fails closed without deleting anything. The default refuses because a
+    /// name-only delete cannot honor a Core durable identity claim.
+    async fn delete_snapshot_verified(
+        &self,
+        volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+        _expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: self.backend_id().to_string(),
+            reason: "this backend cannot verify snapshot identity before delete".to_string(),
+        })
+    }
+
+    /// Remove any verified quarantine orphan left by an interrupted delete of
+    /// `volume_id`/`snapshot_name` whose per-creation identity matches
+    /// `expected_identity`. Core pending-replay calls this after observing the
+    /// canonical artifact missing so a crash between quarantine rename and
+    /// unlink does not retain snapshot bytes forever. Default no-op for
+    /// backends that do not use quarantine.
+    async fn cleanup_snapshot_quarantine(
+        &self,
+        _volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+        _expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        Ok(())
+    }
 
     /// #522 (DP3): physically destroy a volume's backing store.
     ///
@@ -525,6 +611,52 @@ impl StorageBackend for Box<dyn StorageBackend> {
     ) -> Result<(), ChvError> {
         (**self)
             .delete_snapshot(volume_id, handle, snapshot_name)
+            .await
+    }
+
+    async fn stat_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<bool, ChvError> {
+        (**self)
+            .stat_snapshot(volume_id, handle, snapshot_name)
+            .await
+    }
+
+    async fn observe_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<SnapshotObservation, ChvError> {
+        (**self)
+            .observe_snapshot(volume_id, handle, snapshot_name)
+            .await
+    }
+
+    async fn delete_snapshot_verified(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        (**self)
+            .delete_snapshot_verified(volume_id, handle, snapshot_name, expected_identity)
+            .await
+    }
+
+    async fn cleanup_snapshot_quarantine(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        (**self)
+            .cleanup_snapshot_quarantine(volume_id, handle, snapshot_name, expected_identity)
             .await
     }
 

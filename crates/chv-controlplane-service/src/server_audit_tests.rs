@@ -2615,6 +2615,21 @@ async fn snapshot_state(
     .expect("read volume desired state")
 }
 
+/// A node whose inventory explicitly selects the historical direct-stord
+/// authority. Snapshot delete no longer treats missing inventory as legacy.
+async fn seed_legacy_authority_node(db: &TestDb, node_id: &str) {
+    seed_node(db, node_id, None).await;
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ($1, 'x86_64', 1, 1024, 'legacy')",
+    )
+    .bind(node_id)
+    .execute(&db.pool)
+    .await
+    .expect("seed legacy inventory");
+}
+
 /// A node whose inventory reports `core-managed` authority — the #378
 /// accept-time rejection this test pins (mirrors
 /// `tests::seed_node_with_authority_mode`).
@@ -2675,6 +2690,11 @@ async fn call_snapshot_rpc(
                         node_id: "node-a".into(),
                         volume_id: "vol-a".into(),
                         snapshot_name: "snap-1".into(),
+                        expected_generation: 1,
+                        backend_class: String::new(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: String::new(),
+                        volume_kind: String::new(),
                     },
                     "node-a",
                     &operation,
@@ -3340,7 +3360,7 @@ async fn server_audit_volume_snapshot_family_adopts_outbox_per_rpc() {
         SnapshotRpc::Delete,
     ] {
         let db = TestDb::new().await;
-        seed_node(&db, "node-a", None).await;
+        seed_legacy_authority_node(&db, "node-a").await;
         // No pre-existing marker: the apply below proves the intent write
         // (and the per-volume single-owner rule is satisfied).
         let op = format!("op-{rpc:?}");
@@ -3432,7 +3452,7 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
         SnapshotRpc::Delete,
     ] {
         let db = TestDb::new().await;
-        seed_node(&db, "node-a", None).await;
+        seed_legacy_authority_node(&db, "node-a").await;
         // A `Deleting` tombstone blocks the patch at the SQL level; the
         // generation guard would allow the write, so this exercises the
         // tombstone arm (and its in-transaction check) specifically.
@@ -3689,7 +3709,7 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
         SnapshotRpc::Delete,
     ] {
         let db = TestDb::new().await;
-        seed_node(&db, "node-a", None).await;
+        seed_legacy_authority_node(&db, "node-a").await;
         seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
         let service = lifecycle_impl(&db);
 
@@ -3735,6 +3755,11 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
                         node_id: "node-a".into(),
                         volume_id: "vol-a".into(),
                         snapshot_name: "snap-1".into(),
+                        expected_generation: 1,
+                        backend_class: String::new(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: String::new(),
+                        volume_kind: String::new(),
                     },
                     Some(&coupling),
                 )

@@ -579,6 +579,49 @@ message DeleteVolumeSnapshotRequest {
   // cleared byte-for-byte; a non-canonical name is rejected as
   // INVALID_ARGUMENT before anything is journaled.
   string snapshot_name = 4;
+  // The caller-observed `volume_desired_state.desired_generation` this
+  // destructive request is fenced on. Required and positive for Core-managed
+  // acceptance, which journals it as `operations.expected_generation`.
+  // Explicit legacy acceptance keeps its historical NULL precondition and
+  // ignores this field (the BFF may leave it zero for a legacy node). This is
+  // intentionally distinct from `meta.desired_state_version`, which carries
+  // the auto-reserved dispatch generation.
+  uint64 expected_generation = 5;
+  // Durable `volumes.storage_class` provenance resolved by the control plane.
+  // Core-managed snapshot deletion is executable only for the local carrier
+  // family; the agent re-validates this field and never trusts caller input.
+  // Empty is the legacy wire shape and is ignored by the legacy handler.
+  string backend_class = 6;
+  // Durable export identity (`{"nfs": {...}}`) resolved by the control plane
+  // from node_nfs_mounts for the volume's node. Core-managed snapshot
+  // deletion currently rejects nfs, so a Core request must carry an empty
+  // block; the field keeps the provenance shape aligned with DeleteVolume.
+  bytes volume_spec_json = 7;
+  // Durable `volumes.owner_id` provenance. Core-managed snapshot deletion
+  // fails closed unless this is a non-empty safe identifier.
+  string owner_id = 8;
+  // Durable `volumes.volume_kind` provenance. Core-managed snapshot deletion
+  // is delete-only for standalone `data` volumes and fails closed otherwise.
+  string volume_kind = 9;
+}
+
+// Read-only, accept-time snapshot existence/ambiguity proof for Core-managed
+// snapshot deletion. The agent forwards to stord's `StatSnapshot` with
+// `require_detached=true`; it creates no session, lease, or artifact and
+// never mutates the volume. A missing snapshot is a successful observation
+// (`exists=false`); an ambiguous session/artifact resolution is a typed
+// error. The control plane uses this to refuse a doomed request before
+// journaling; the executor/stord re-check atomically at delete time.
+message StatVolumeSnapshotRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string snapshot_name = 4;
+}
+
+message StatVolumeSnapshotResponse {
+  ResultMeta result = 1;
+  bool exists = 2;
 }
 
 message CloneVolumeRequest {
@@ -771,6 +814,11 @@ service LifecycleService {
   rpc SnapshotVolume(SnapshotVolumeRequest) returns (AckResponse);
   rpc RestoreVolume(RestoreVolumeRequest) returns (AckResponse);
   rpc DeleteVolumeSnapshot(DeleteVolumeSnapshotRequest) returns (AckResponse);
+  // Read-only accept-time existence/ambiguity proof for Core-managed
+  // snapshot deletion. No session, lease, artifact, cache, or generation is
+  // written; a missing snapshot is a successful `exists=false` observation.
+  rpc StatVolumeSnapshot(StatVolumeSnapshotRequest)
+    returns (StatVolumeSnapshotResponse);
   rpc CloneVolume(CloneVolumeRequest) returns (AckResponse);
   // #990: read-only artifact probe relayed to stord's `StatVolume`. No
   // cache mutation and no generation write; a transport failure is a
@@ -1134,9 +1182,10 @@ message ResolveInspectRequiredOperationRequest {
 //
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
-// `DeleteVolume`/`SnapshotVm` or a legacy desired-state VM update (`ResizeVm`)
-// operation non-terminal indefinitely. `GetOperationStatus` closes that
-// observation gap for exactly these operation kinds.
+// `DeleteVolume`/`DeleteVolumeSnapshot`/`SnapshotVm` or a legacy desired-state
+// VM update (`ResizeVm`) operation non-terminal indefinitely.
+// `GetOperationStatus` closes that observation gap for exactly these operation
+// kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1152,10 +1201,11 @@ enum CoreOperationKind {
   CORE_OPERATION_KIND_CLONE_VOLUME = 2;
   CORE_OPERATION_KIND_SNAPSHOT_VM = 3;
   CORE_OPERATION_KIND_DELETE_VOLUME = 4;
+  CORE_OPERATION_KIND_DELETE_VOLUME_SNAPSHOT = 5;
   // Compute-only desired-definition update (`MutationCommand::UpdateVm`),
   // submitted by the legacy desired-state VM update shim (for example
   // `ResizeVm`) and by the native PATCH endpoint.
-  CORE_OPERATION_KIND_UPDATE_VM = 5;
+  CORE_OPERATION_KIND_UPDATE_VM = 6;
 }
 
 // Journal-derived state of one Core operation.

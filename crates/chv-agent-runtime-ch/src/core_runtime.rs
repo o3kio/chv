@@ -2418,6 +2418,148 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Execute a standalone data-volume snapshot delete.
+    ///
+    /// The caller has already journaled the operation and its durable volume
+    /// kind was checked at CP accept time. The executor still re-checks the
+    /// command/subject boundary and fences execution on this node's
+    /// authoritative volume generation. Destructive work is limited to the
+    /// named snapshot through stord; this path never closes the volume,
+    /// releases its lease, destroys the carrier, or touches a live session.
+    async fn delete_volume_snapshot(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::DeleteVolumeSnapshot {
+            volume_id,
+            snapshot_name,
+            source_generation,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let subject_volume = operation
+            .operation
+            .volume_id()
+            .ok_or(RuntimeFailure::InvalidRequest)?;
+        if subject_volume.as_str() != volume_id.as_str() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        cellhv_core_types::require_safe_id(&snapshot_name, "snapshot_name")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if snapshot_name.trim() != snapshot_name
+            || snapshot_name.starts_with("snapshot_name=")
+            || source_generation.get() == 0
+            || expected_generation.get() == 0
+            || owner_id.is_empty()
+            || volume_kind != "data"
+            || !matches!(backend_class.as_str(), "local" | "local-file" | "localdisk")
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        // G is the auto-reserved dispatch/journal generation. Keep it bound
+        // to the operation row; E is the caller-observed precondition and is
+        // deliberately compared to the node's observation instead.
+        if operation
+            .request_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.legacy_generation)
+            != Some(source_generation.get())
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let spec: serde_json::Value = if volume_spec_json.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_slice(&volume_spec_json).map_err(|_| RuntimeFailure::InvalidRequest)?
+        };
+        if spec.get("nfs").is_some()
+            || spec
+                .as_object()
+                .is_some_and(|object| object.keys().any(|key| key == "nfs_mount_path"))
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        // The destructive precondition is the caller-observed volume
+        // generation E. The dispatch generation G is internal reservation
+        // bookkeeping and must never be compared to the node observation.
+        match self
+            .volume_generation
+            .observed_generation(volume_id.as_str())
+            .await
+        {
+            Some(observed) if observed > 0 && observed == expected_generation.get() => {}
+            Some(observed) => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected_generation.get(),
+                    observed_generation = observed,
+                    operation_id = op_id,
+                    "refusing snapshot delete: node generation does not match the caller-observed generation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+            None => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected_generation.get(),
+                    operation_id = op_id,
+                    "refusing snapshot delete: this node has no authoritative generation observation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+        }
+        // Detachment means no attachment of ANY kind, not merely no running
+        // VM: stopped-VM references, projected disks, unparseable fragments,
+        // and cached handles all fail closed.
+        if let Some(owner) = self.volume_in_use.any_attachment(volume_id.as_str()).await {
+            warn!(
+                volume_id = volume_id.as_str(),
+                owner = %owner,
+                operation_id = op_id,
+                "refusing snapshot delete: durable attachment or cached handle evidence exists"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        let in_memory_attachment = match self.side_effects.lock() {
+            Ok(map) => map.iter().find_map(|(vm_id, effects)| {
+                effects
+                    .volumes
+                    .iter()
+                    .any(|(id, _, _)| id == volume_id.as_str())
+                    .then(|| vm_id.clone())
+            }),
+            Err(_) => Some("<unknown>".to_string()),
+        };
+        if let Some(vm_id) = in_memory_attachment {
+            warn!(
+                volume_id = volume_id.as_str(),
+                vm_id,
+                operation_id = op_id,
+                "refusing snapshot delete: an in-memory VM side-effect entry still owns the volume"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        self.resources
+            .delete_volume_snapshot(
+                volume_id.as_str(),
+                &snapshot_name,
+                Some(op_id),
+                Some(expected_generation.get()),
+            )
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
     /// Execute a VM snapshot (E04).
     ///
     /// A running guest is paused first so the hypervisor snapshot is
@@ -2527,6 +2669,9 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::SnapshotVolume => self.snapshot_volume(&operation, op_id).await,
             OperationKind::CloneVolume => self.clone_volume(&operation, op_id).await,
             OperationKind::DeleteVolume => self.delete_volume(&operation, op_id).await,
+            OperationKind::DeleteVolumeSnapshot => {
+                self.delete_volume_snapshot(&operation, op_id).await
+            }
             OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and

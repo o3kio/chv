@@ -129,6 +129,30 @@ pub enum MutationCommand {
         /// deletion is delete-only for standalone `data` volumes.
         volume_kind: String,
     },
+    /// Delete one named snapshot of a detached standalone volume.
+    ///
+    /// The operation subject is the owning volume. The snapshot name is the
+    /// canonical dispatch payload and the source generation binds the
+    /// request to the volume state the caller observed.
+    DeleteVolumeSnapshot {
+        volume_id: VolumeId,
+        snapshot_name: String,
+        /// Auto-reserved dispatch/journal generation (`meta.desired_state_version`).
+        source_generation: ResourceVersion,
+        /// Caller-observed generation the destructive precondition is fenced on.
+        expected_generation: ResourceVersion,
+        /// Durable `volumes.storage_class` provenance. Core execution is
+        /// deliberately limited to the local carrier family.
+        backend_class: String,
+        /// Durable export identity from the control plane. Local snapshot
+        /// deletion requires this to be empty; it exists so the agent can
+        /// reject a forged/non-local provenance block before journaling.
+        volume_spec_json: Vec<u8>,
+        /// Durable `volumes.owner_id` provenance.
+        owner_id: String,
+        /// Durable `volumes.volume_kind` provenance; Core supports `data` only.
+        volume_kind: String,
+    },
     SnapshotVm {
         vm_id: VmId,
         snapshot_name: String,
@@ -155,7 +179,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
-            Self::SnapshotVolume { volume_id, .. } | Self::DeleteVolume { volume_id, .. } => {
+            Self::SnapshotVolume { volume_id, .. }
+            | Self::DeleteVolume { volume_id, .. }
+            | Self::DeleteVolumeSnapshot { volume_id, .. } => {
                 OperationSubject::Volume(volume_id.clone())
             }
             Self::CloneVolume {
@@ -178,9 +204,10 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. } => Some(vm_id),
-            Self::SnapshotVolume { .. } | Self::CloneVolume { .. } | Self::DeleteVolume { .. } => {
-                None
-            }
+            Self::SnapshotVolume { .. }
+            | Self::CloneVolume { .. }
+            | Self::DeleteVolume { .. }
+            | Self::DeleteVolumeSnapshot { .. } => None,
         }
     }
 
@@ -194,6 +221,9 @@ impl MutationCommand {
                 source_generation, ..
             }
             | Self::DeleteVolume {
+                source_generation, ..
+            }
+            | Self::DeleteVolumeSnapshot {
                 source_generation, ..
             } => Some(*source_generation),
             _ => None,
@@ -224,7 +254,9 @@ impl MutationCommand {
                 OperationSubject::Volume(target_volume_id.clone()),
                 OperationSubject::Volume(source_volume_id.clone()),
             ],
-            Self::SnapshotVolume { volume_id, .. } | Self::DeleteVolume { volume_id, .. } => {
+            Self::SnapshotVolume { volume_id, .. }
+            | Self::DeleteVolume { volume_id, .. }
+            | Self::DeleteVolumeSnapshot { volume_id, .. } => {
                 vec![OperationSubject::Volume(volume_id.clone())]
             }
             Self::AttachVolume { vm_id, attachment } => {
@@ -265,6 +297,7 @@ impl MutationCommand {
             Self::SnapshotVolume { .. } => OperationKind::SnapshotVolume,
             Self::CloneVolume { .. } => OperationKind::CloneVolume,
             Self::DeleteVolume { .. } => OperationKind::DeleteVolume,
+            Self::DeleteVolumeSnapshot { .. } => OperationKind::DeleteVolumeSnapshot,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
         }
     }
@@ -1113,7 +1146,8 @@ impl OperationService {
             }
             MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
-            | MutationCommand::DeleteVolume { .. } => {
+            | MutationCommand::DeleteVolume { .. }
+            | MutationCommand::DeleteVolumeSnapshot { .. } => {
                 // Volume commands are validated and accepted without any
                 // desired VM (see the early subject branch above).
                 Ok(None)
@@ -1166,6 +1200,66 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             if source_generation.get() == 0 {
                 return Err(OperationServiceError::Invalid(
                     "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        MutationCommand::DeleteVolumeSnapshot {
+            volume_id,
+            snapshot_name,
+            source_generation,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            cellhv_core_types::require_safe_id(owner_id, "owner_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            validate_snapshot_name(snapshot_name)?;
+            if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=")
+            {
+                return Err(OperationServiceError::Invalid(
+                    "snapshot_name must be canonical (no surrounding whitespace and no \
+                     'snapshot_name=' prefix)"
+                        .to_owned(),
+                ));
+            }
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if expected_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "expected_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if !DELETE_SNAPSHOT_BACKEND_CLASSES.contains(&backend_class.as_str()) {
+                return Err(OperationServiceError::Invalid(format!(
+                    "backend_class must be one of {}, got '{backend_class}'",
+                    DELETE_SNAPSHOT_BACKEND_CLASSES.join(", ")
+                )));
+            }
+            if volume_kind != "data" {
+                return Err(OperationServiceError::Invalid(format!(
+                    "volume_kind must be 'data' for core-managed delete_volume_snapshot, got '{volume_kind}'"
+                )));
+            }
+            let spec: serde_json::Value = if volume_spec_json.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::from_slice(volume_spec_json).map_err(|error| {
+                    OperationServiceError::Invalid(format!(
+                        "volume_spec_json is not valid JSON: {error}"
+                    ))
+                })?
+            };
+            if spec.get("nfs").is_some() {
+                return Err(OperationServiceError::Invalid(
+                    "local snapshot deletion must not carry an nfs export identity".to_owned(),
                 ));
             }
             Ok(())
@@ -1254,6 +1348,10 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
 }
 
 const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm", "nfs"];
+/// Core-managed detached snapshot deletion is qualified only for the local
+/// carrier family. Non-local deletion remains available only through the
+/// explicitly legacy path, whose behavior is unchanged.
+const DELETE_SNAPSHOT_BACKEND_CLASSES: &[&str] = &["local", "local-file", "localdisk"];
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {

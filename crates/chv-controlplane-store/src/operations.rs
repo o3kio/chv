@@ -334,6 +334,55 @@ WHERE $14 IS NULL
 ON CONFLICT (idempotency_key) DO NOTHING
 "#;
 
+/// Operation INSERT for the Core-managed snapshot-delete accept path.
+///
+/// The generic [`INSERT_OPERATION_SQL`] deliberately has no
+/// `expected_generation` column: only this destructive snapshot path (and the
+/// BFF-direct DeleteVolume tombstone) journals a caller-observed generation.
+/// `$14` is that expected generation and `$15` is the admission node; the
+/// remaining bindings match [`INSERT_OPERATION_SQL`].
+const INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL: &str = r#"
+INSERT INTO operations (
+    operation_id,
+    idempotency_key,
+    resource_kind,
+    resource_id,
+    operation_type,
+    status,
+    requested_by,
+    updated_by,
+    desired_generation,
+    observed_generation,
+    correlation_id,
+    dispatch_node_id,
+    requested_at,
+    updated_at,
+    expected_generation
+)
+SELECT
+    $1,
+    $2,
+    $3,
+    $4,
+    $5,
+    $6,
+    $7,
+    $8,
+    $9,
+    $10,
+    $11,
+    $12,
+    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
+    $14
+WHERE $15 IS NULL
+   OR EXISTS (
+       SELECT 1 FROM nodes
+       WHERE node_id = $15 AND removed_at IS NULL
+   )
+ON CONFLICT (idempotency_key) DO NOTHING
+"#;
+
 const ACCEPT_OPERATION_SQL: &str = r#"
 UPDATE operations
 SET status = 'Accepted',
@@ -1094,6 +1143,106 @@ pub struct ReclaimCloneTargetCandidate {
     pub error_code: Option<String>,
 }
 
+/// The durable identity and journal state needed to replay a Core-managed
+/// snapshot delete before mutable accept-time probes run.
+///
+/// `expected_generation` is the caller-observed volume generation (E), while
+/// `desired_generation` is the auto-reserved dispatch/journal generation (G).
+/// They are deliberately separate fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDeleteReplayRecord {
+    pub operation_id: OperationId,
+    pub idempotency_key: String,
+    pub status: OperationStatus,
+    pub operation_type: String,
+    pub resource_id: Option<ResourceId>,
+    pub desired_generation: Option<Generation>,
+    pub expected_generation: Option<Generation>,
+    pub correlation_id: Option<String>,
+    pub dispatch_node_id: Option<String>,
+    pub error_code: Option<String>,
+}
+
+type SnapshotDeleteReplayRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn replay_generation(
+    value: Option<i64>,
+    operation_id: &str,
+    field: &str,
+) -> Result<Option<Generation>, StoreError> {
+    value
+        .map(|raw| {
+            u64::try_from(raw)
+                .map(Generation::new)
+                .map_err(|_| StoreError::InvalidConfiguration {
+                    reason: format!("operation '{operation_id}' has negative {field} value {raw}"),
+                })
+        })
+        .transpose()
+}
+
+fn snapshot_delete_replay_from_row(
+    row: SnapshotDeleteReplayRow,
+) -> Result<SnapshotDeleteReplayRecord, StoreError> {
+    let (
+        operation_id,
+        idempotency_key,
+        status,
+        operation_type,
+        resource_id,
+        desired_generation,
+        expected_generation,
+        correlation_id,
+        dispatch_node_id,
+        error_code,
+    ) = row;
+    let parsed_operation_id =
+        OperationId::new(operation_id.clone()).map_err(|e| StoreError::InvalidConfiguration {
+            reason: format!("invalid operation id in database: {e}"),
+        })?;
+    let status = status
+        .parse()
+        .map_err(|e: _| StoreError::InvalidConfiguration {
+            reason: format!("invalid operation status in database: {e}"),
+        })?;
+    let resource_id = resource_id.map(ResourceId::new).transpose().map_err(|e| {
+        StoreError::InvalidConfiguration {
+            reason: format!("invalid operation resource id in database: {e}"),
+        }
+    })?;
+    Ok(SnapshotDeleteReplayRecord {
+        operation_id: parsed_operation_id,
+        idempotency_key,
+        status,
+        operation_type,
+        resource_id,
+        desired_generation: replay_generation(
+            desired_generation,
+            &operation_id,
+            "desired_generation",
+        )?,
+        expected_generation: replay_generation(
+            expected_generation,
+            &operation_id,
+            "expected_generation",
+        )?,
+        correlation_id,
+        dispatch_node_id,
+        error_code,
+    })
+}
+
 impl OperationRepository {
     pub fn new(pool: StorePool) -> Self {
         Self { pool }
@@ -1331,6 +1480,360 @@ impl OperationRepository {
             placement,
         )
         .await
+    }
+
+    /// Look up one operation by its exact idempotency key for accept-time
+    /// replay handling. The caller must still validate operation type,
+    /// resource, snapshot name, and expected generation before acting on it.
+    pub async fn find_snapshot_delete_replay_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<SnapshotDeleteReplayRecord>, StoreError> {
+        let row: Option<SnapshotDeleteReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(snapshot_delete_replay_from_row).transpose()
+    }
+
+    /// Find Core snapshot-delete operations by the caller-observed natural
+    /// identity `(volume, snapshot name, expected_generation)`.
+    ///
+    /// This is the replay key for BFF/auto requests that carry no
+    /// `meta.operation_id`: their idempotency key contains an auto-reserved
+    /// generation, so it cannot be reconstructed before the first accept.
+    /// The observed generation is monotonic, so a later genuine delete of the
+    /// same name uses a new E and cannot be confused with this operation.
+    ///
+    /// More than one match is ambiguous and must fail closed; callers receive
+    /// at most two rows so they can detect that case without an unbounded read.
+    pub async fn find_snapshot_delete_replays_by_observation(
+        &self,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: Generation,
+    ) -> Result<Vec<SnapshotDeleteReplayRecord>, StoreError> {
+        let expected = generation_to_i64(expected_generation)?;
+        let prefixed_name = format!("snapshot_name={snapshot_name}");
+        let rows: Vec<SnapshotDeleteReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations \
+             WHERE operation_type = 'DeleteVolumeSnapshot' \
+               AND resource_id = $1 \
+               AND expected_generation = $2 \
+               AND (correlation_id = $3 OR correlation_id = $4) \
+             ORDER BY requested_at ASC, operation_id ASC \
+             LIMIT 2",
+        )
+        .bind(volume_id.as_str())
+        .bind(expected)
+        .bind(snapshot_name)
+        .bind(prefixed_name)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(snapshot_delete_replay_from_row)
+            .collect()
+    }
+
+    /// Read one Core snapshot-delete replay record by its durable operation
+    /// id. Used after the specialized create path discovers that a concurrent
+    /// accept already journaled the same natural-key operation.
+    pub async fn find_snapshot_delete_replay_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<SnapshotDeleteReplayRecord>, StoreError> {
+        let row: Option<SnapshotDeleteReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(snapshot_delete_replay_from_row).transpose()
+    }
+
+    /// Core-managed `DeleteVolumeSnapshot` accept with an auto-reserved
+    /// dispatch generation.
+    ///
+    /// The caller-observed `expected_generation` is validated against the
+    /// volume's durable `volume_desired_state.desired_generation` inside the
+    /// same `BEGIN IMMEDIATE` transaction that reserves the dispatch
+    /// generation and inserts the operation. The two generations are
+    /// intentionally independent: the expected generation is the
+    /// destructive precondition, while the reserved generation is the
+    /// journal/dispatch identity. A replay of the same idempotency key
+    /// returns the original operation and generation only when its recorded
+    /// `expected_generation` matches this request; a different observation is
+    /// a conflict, never a fresh destructive operation.
+    pub async fn create_or_get_auto_generation_for_delete_volume_snapshot(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        volume_id: &ResourceId,
+        expected_generation: Generation,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        if expected_generation.get() == 0 {
+            return Err(StoreError::Conflict {
+                entity: "volume_snapshot_delete",
+                id: volume_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let (idempotency_key, generation) = match key {
+            AutoOperationKey::Fixed(key) => {
+                if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
+                    let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+                    ensure_replay_identity(
+                        &receipt,
+                        &input.operation_type,
+                        input.resource_id.as_ref(),
+                    )?;
+                    ensure_replay_expected_generation(
+                        &receipt,
+                        recorded,
+                        expected_generation,
+                        volume_id,
+                    )?;
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                // A concurrent first accept can journal the same natural
+                // identity `(volume, snapshot, E)` under its own auto-reserved
+                // generation key before this request reaches the write lock.
+                // Detect it before allocating a second generation or inserting
+                // a duplicate row.
+                if let Some((receipt, generation)) = find_snapshot_delete_natural_replay_tx(
+                    &mut tx,
+                    input.resource_id.as_ref(),
+                    input.operation_type.as_str(),
+                    volume_id,
+                    expected_generation,
+                    input.correlation_id.as_deref(),
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (key, generation)
+            }
+            AutoOperationKey::PerGeneration(build) => {
+                if let Some((receipt, generation)) = find_snapshot_delete_natural_replay_tx(
+                    &mut tx,
+                    input.resource_id.as_ref(),
+                    input.operation_type.as_str(),
+                    volume_id,
+                    expected_generation,
+                    input.correlation_id.as_deref(),
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (build(generation), generation)
+            }
+        };
+
+        // The expected-generation check and the operation INSERT share one
+        // write transaction: a concurrent mutation cannot advance the volume
+        // between the caller's observation check and this journal write.
+        validate_delete_snapshot_expected_generation(&mut tx, volume_id, expected_generation)
+            .await?;
+
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(idempotency_key.as_str())
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(generation)?))
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            // Core snapshot delete is volume-local: admission and dispatch
+            // are the same durable node resolved from the volume record.
+            // Persist it so a later volume-row change cannot redirect the
+            // destructive dispatch. The generic legacy path leaves this NULL.
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(generation_to_i64(expected_generation)?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            // A racing replay is impossible under BEGIN IMMEDIATE, but keep
+            // the same defensive re-select as the generic auto path: a
+            // suppressed INSERT here means the node admission guard failed.
+            if let Some(row) = select_operation_by_key(&mut tx, &idempotency_key).await? {
+                let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+                ensure_replay_identity(
+                    &receipt,
+                    &input.operation_type,
+                    input.resource_id.as_ref(),
+                )?;
+                ensure_replay_expected_generation(
+                    &receipt,
+                    recorded,
+                    expected_generation,
+                    volume_id,
+                )?;
+                tx.rollback().await?;
+                return Ok((receipt, generation));
+            }
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+
+        tx.commit().await?;
+        Ok((
+            OperationReceipt {
+                operation_id: input.operation_id.clone(),
+                status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
+                created: true,
+            },
+            generation,
+        ))
+    }
+
+    /// Explicit-generation counterpart of
+    /// [`Self::create_or_get_auto_generation_for_delete_volume_snapshot`].
+    /// `input.desired_generation` is the dispatch generation; the caller's
+    /// observed generation is validated and journaled independently. On a
+    /// replay the requested dispatch generation must also equal the durable
+    /// operation row's generation before the receipt is returned, so a caller
+    /// operation id cannot be reused with a forged `G`.
+    pub async fn create_or_get_for_delete_volume_snapshot(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+        volume_id: &ResourceId,
+        expected_generation: Generation,
+    ) -> Result<OperationReceipt, StoreError> {
+        if expected_generation.get() == 0 {
+            return Err(StoreError::Conflict {
+                entity: "volume_snapshot_delete",
+                id: volume_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        if let Some(row) = select_operation_by_key(&mut tx, &input.idempotency_key).await? {
+            let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+            ensure_replay_identity(&receipt, &input.operation_type, input.resource_id.as_ref())?;
+            ensure_replay_expected_generation(&receipt, recorded, expected_generation, volume_id)?;
+            ensure_replay_desired_generation(
+                &receipt,
+                generation,
+                input.desired_generation,
+                volume_id,
+            )?;
+            tx.rollback().await?;
+            return Ok(receipt);
+        }
+
+        // Same natural-key dedupe as the auto path: a concurrent accept under
+        // a different caller operation id must converge on the one journaled
+        // operation instead of inserting a duplicate observation row.
+        if let Some((receipt, recorded_generation)) = find_snapshot_delete_natural_replay_tx(
+            &mut tx,
+            input.resource_id.as_ref(),
+            input.operation_type.as_str(),
+            volume_id,
+            expected_generation,
+            input.correlation_id.as_deref(),
+        )
+        .await?
+        {
+            ensure_replay_desired_generation(
+                &receipt,
+                recorded_generation,
+                input.desired_generation,
+                volume_id,
+            )?;
+            tx.rollback().await?;
+            return Ok(receipt);
+        }
+
+        validate_delete_snapshot_expected_generation(&mut tx, volume_id, expected_generation)
+            .await?;
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(&input.idempotency_key)
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(
+                input
+                    .desired_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            // Core snapshot delete is volume-local: admission and dispatch
+            // are the same durable node resolved from the volume record.
+            // Persist it so a later volume-row change cannot redirect the
+            // destructive dispatch. The generic legacy path leaves this NULL.
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(generation_to_i64(expected_generation)?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+        tx.commit().await?;
+        Ok(OperationReceipt {
+            operation_id: input.operation_id.clone(),
+            status: input.status,
+            operation_type: input.operation_type.clone(),
+            resource_id: input.resource_id.clone(),
+            created: true,
+        })
     }
 
     async fn create_or_get_auto_generation_inner(
@@ -4818,13 +5321,26 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
 }
 
 /// Look up a recorded operation by idempotency key inside the allocator's
-/// transaction (#972).
+/// transaction (#972). The final column is the caller-observed
+/// `expected_generation` journaled by the snapshot-delete and DeleteVolume
+/// paths (NULL for every other operation).
 async fn select_operation_by_key(
     conn: &mut SqliteConnection,
     idempotency_key: &str,
-) -> Result<Option<(String, String, Option<i64>, String, Option<String>)>, StoreError> {
+) -> Result<
+    Option<(
+        String,
+        String,
+        Option<i64>,
+        String,
+        Option<String>,
+        Option<i64>,
+    )>,
+    StoreError,
+> {
     Ok(sqlx::query_as(
-        "SELECT operation_id, status, desired_generation, operation_type, resource_id \
+        "SELECT operation_id, status, desired_generation, operation_type, resource_id, \
+                expected_generation \
          FROM operations WHERE idempotency_key = $1",
     )
     .bind(idempotency_key)
@@ -4834,9 +5350,16 @@ async fn select_operation_by_key(
 
 /// Description of an already-recorded auto-generation operation.
 fn auto_replay_receipt(
-    row: (String, String, Option<i64>, String, Option<String>),
+    row: (
+        String,
+        String,
+        Option<i64>,
+        String,
+        Option<String>,
+        Option<i64>,
+    ),
 ) -> Result<(OperationReceipt, Generation), StoreError> {
-    let (operation_id, status, desired_generation, operation_type, resource_id) = row;
+    let (operation_id, status, desired_generation, operation_type, resource_id, _) = row;
     let generation = desired_generation.ok_or_else(|| StoreError::InvalidConfiguration {
         reason: format!(
             "auto-generation replay for operation '{operation_id}' has no recorded generation"
@@ -4867,6 +5390,246 @@ fn auto_replay_receipt(
         },
         Generation::new(generation),
     ))
+}
+
+/// Auto-generation replay plus the recorded caller-observed generation.
+fn auto_replay_receipt_with_expected(
+    row: (
+        String,
+        String,
+        Option<i64>,
+        String,
+        Option<String>,
+        Option<i64>,
+    ),
+) -> Result<(OperationReceipt, Generation, Option<i64>), StoreError> {
+    let recorded_expected = row.5;
+    let (receipt, generation) = auto_replay_receipt(row)?;
+    Ok((receipt, generation, recorded_expected))
+}
+
+/// A caller-supplied `meta.operation_id` is a type-agnostic idempotency key,
+/// so a replay must still prove it names the same RPC on the same resource.
+fn ensure_replay_identity(
+    receipt: &OperationReceipt,
+    expected_operation_type: &str,
+    expected_resource_id: Option<&ResourceId>,
+) -> Result<(), StoreError> {
+    let recorded_resource = receipt.resource_id.as_ref();
+    if receipt.operation_type != expected_operation_type
+        || recorded_resource != expected_resource_id
+    {
+        return Err(StoreError::Conflict {
+            entity: "operation",
+            id: receipt.operation_id.to_string(),
+            reason: format!(
+                "already exists for {} on resource {}, not this {} on resource {}",
+                receipt.operation_type,
+                recorded_resource
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>"),
+                expected_operation_type,
+                expected_resource_id
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>"),
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// A snapshot-delete replay is only the same request when the caller-observed
+/// generation matches. An old row with NULL expected_generation cannot prove
+/// the caller's observation and must not be replayed as a destructive no-op.
+fn ensure_replay_expected_generation(
+    receipt: &OperationReceipt,
+    recorded: Option<i64>,
+    expected: Generation,
+    volume_id: &ResourceId,
+) -> Result<(), StoreError> {
+    let expected_i64 = generation_to_i64(expected)?;
+    if recorded == Some(expected_i64) {
+        return Ok(());
+    }
+    Err(StoreError::Conflict {
+        entity: "volume_snapshot_delete",
+        id: volume_id.to_string(),
+        reason: format!(
+            "operation {} was journaled with expected_generation {:?}, not {}; \
+             a replay must repeat the original observed generation",
+            receipt.operation_id, recorded, expected_i64
+        ),
+    })
+}
+
+/// The auto-reserved dispatch generation is also part of a snapshot-delete
+/// replay's identity. A caller-supplied operation id fixes the idempotency
+/// key, so without this check a retry could rewrite the accepted operation's
+/// marker with a different G (or terminalize it when the VDS generation guard
+/// rejects the replay) while the journal still records the original G.
+fn ensure_replay_desired_generation(
+    receipt: &OperationReceipt,
+    recorded: Generation,
+    requested: Option<Generation>,
+    volume_id: &ResourceId,
+) -> Result<(), StoreError> {
+    if recorded.get() > 0 && requested == Some(recorded) {
+        return Ok(());
+    }
+    Err(StoreError::Conflict {
+        entity: "volume_snapshot_delete",
+        id: volume_id.to_string(),
+        reason: format!(
+            "operation {} was journaled with desired_generation {}, not {:?}; \
+             a replay must repeat the original dispatch generation",
+            receipt.operation_id, recorded, requested
+        ),
+    })
+}
+
+/// Find at most two existing Core snapshot-delete rows for the caller-observed
+/// natural identity under the caller's write transaction.
+///
+/// The query runs before a new operation INSERT so concurrent accepts cannot
+/// allocate distinct auto generations and journal duplicate rows for the same
+/// `(volume, snapshot, E)` observation. A duplicate match is a fail-closed
+/// conflict rather than an arbitrary choice.
+async fn find_snapshot_delete_natural_replay_tx(
+    conn: &mut SqliteConnection,
+    resource_id: Option<&ResourceId>,
+    operation_type: &str,
+    volume_id: &ResourceId,
+    expected_generation: Generation,
+    correlation_id: Option<&str>,
+) -> Result<Option<(OperationReceipt, Generation)>, StoreError> {
+    if operation_type != "DeleteVolumeSnapshot" {
+        return Ok(None);
+    }
+    let Some(resource_id) = resource_id else {
+        return Ok(None);
+    };
+    if resource_id != volume_id {
+        return Err(StoreError::Conflict {
+            entity: "volume_snapshot_delete",
+            id: volume_id.to_string(),
+            reason: format!("operation subject {resource_id} does not match volume {volume_id}"),
+        });
+    }
+    let Some(snapshot_name) = snapshot_name_from_correlation(correlation_id) else {
+        return Ok(None);
+    };
+    let expected = generation_to_i64(expected_generation)?;
+    let prefixed_name = format!("snapshot_name={snapshot_name}");
+    let rows: Vec<SnapshotDeleteReplayRow> = sqlx::query_as(
+        "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                desired_generation, expected_generation, correlation_id, \
+                dispatch_node_id, error_code \
+         FROM operations \
+         WHERE operation_type = 'DeleteVolumeSnapshot' \
+           AND resource_id = $1 \
+           AND expected_generation = $2 \
+           AND (correlation_id = $3 OR correlation_id = $4) \
+         ORDER BY requested_at ASC, operation_id ASC \
+         LIMIT 2",
+    )
+    .bind(volume_id.as_str())
+    .bind(expected)
+    .bind(snapshot_name)
+    .bind(prefixed_name)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut matches = rows
+        .into_iter()
+        .map(snapshot_delete_replay_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    match matches.len() {
+        0 => Ok(None),
+        1 => {
+            let Some(record) = matches.pop() else {
+                return Ok(None);
+            };
+            let generation = record
+                .desired_generation
+                .filter(|generation| generation.get() > 0)
+                .ok_or_else(|| StoreError::Conflict {
+                    entity: "volume_snapshot_delete",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} has no positive durable desired_generation; replay \
+                         authority cannot be proven",
+                        record.operation_id
+                    ),
+                })?;
+            let expected_i64 = generation_to_i64(expected_generation)?;
+            if record.expected_generation.map(Generation::get) != Some(expected_i64 as u64) {
+                return Err(StoreError::Conflict {
+                    entity: "volume_snapshot_delete",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} was journaled with expected_generation {:?}, not {}",
+                        record.operation_id, record.expected_generation, expected_i64
+                    ),
+                });
+            }
+            Ok(Some((
+                OperationReceipt {
+                    operation_id: record.operation_id,
+                    status: record.status,
+                    operation_type: record.operation_type,
+                    resource_id: record.resource_id,
+                    created: false,
+                },
+                generation,
+            )))
+        }
+        _ => Err(StoreError::Conflict {
+            entity: "volume_snapshot_delete",
+            id: volume_id.to_string(),
+            reason: format!(
+                "multiple DeleteVolumeSnapshot operations for volume {volume_id} and \
+                 snapshot '{snapshot_name}' were journaled with expected_generation \
+                 {expected}; refusing an ambiguous replay"
+            ),
+        }),
+    }
+}
+
+/// Validate the caller's observation against the durable volume generation
+/// under the caller's `BEGIN IMMEDIATE` transaction.
+async fn validate_delete_snapshot_expected_generation(
+    conn: &mut SqliteConnection,
+    volume_id: &ResourceId,
+    expected: Generation,
+) -> Result<(), StoreError> {
+    if expected.get() == 0 {
+        return Err(StoreError::Conflict {
+            entity: "volume_snapshot_delete",
+            id: volume_id.to_string(),
+            reason: "expected_generation must be greater than zero".to_string(),
+        });
+    }
+    let expected_i64 = generation_to_i64(expected)?;
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = $1",
+    )
+    .bind(volume_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    match current {
+        Some(current) if current > 0 && current == expected_i64 => Ok(()),
+        Some(current) => Err(StoreError::Conflict {
+            entity: "volume_snapshot_delete",
+            id: volume_id.to_string(),
+            reason: format!(
+                "expected_generation {} does not match the current volume generation {}",
+                expected_i64, current
+            ),
+        }),
+        None => Err(StoreError::NotFound {
+            entity: "volume_desired_state",
+            id: volume_id.to_string(),
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -5861,6 +6624,366 @@ mod tests {
         assert_eq!(
             attachment_rows, 0,
             "the tombstone must remove per-source attachment evidence"
+        );
+    }
+
+    fn snapshot_delete_operation_input(
+        operation_id: &str,
+        idempotency_key: &str,
+        desired_generation: u64,
+    ) -> OperationCreateInput {
+        OperationCreateInput {
+            operation_id: OperationId::new(operation_id).expect("operation id"),
+            idempotency_key: idempotency_key.to_string(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new("vol-snapshot-g-replay").unwrap()),
+            operation_type: "DeleteVolumeSnapshot".to_string(),
+            status: OperationStatus::Pending,
+            requested_by: Some("tester".into()),
+            updated_by: None,
+            desired_generation: Some(Generation::new(desired_generation)),
+            observed_generation: None,
+            correlation_id: Some("snap-1".into()),
+            requested_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// The lifecycle layer rejects a forged explicit replay G before probing or
+    /// marker writes. The store must enforce the same identity at the journal
+    /// boundary so a future caller cannot reintroduce the marker/operation
+    /// split by reaching the specialized create path directly.
+    #[tokio::test]
+    async fn snapshot_delete_replay_rejects_mismatched_explicit_generation_in_store() {
+        let pool = create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-snapshot-g', 'node-snapshot-g', 'node')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed node");
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES ('vol-snapshot-g-replay', 'node-snapshot-g', 'vol', 1024)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state (volume_id, desired_generation) \
+             VALUES ('vol-snapshot-g-replay', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed generation");
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-snapshot-g-replay").unwrap();
+        let key = "request:op-snapshot-g-replay";
+
+        let created = repo
+            .create_or_get_for_delete_volume_snapshot(
+                &snapshot_delete_operation_input("op-snapshot-g-replay", key, 5),
+                "node-snapshot-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("initial explicit-G snapshot delete");
+        assert!(created.created);
+
+        for forged_generation in [4, 6] {
+            let result = repo
+                .create_or_get_for_delete_volume_snapshot(
+                    &snapshot_delete_operation_input(
+                        "op-snapshot-g-forged",
+                        key,
+                        forged_generation,
+                    ),
+                    "node-snapshot-g",
+                    &volume_id,
+                    Generation::new(1),
+                )
+                .await;
+            let error = match result {
+                Ok(_) => panic!("a replay with a different explicit G must conflict"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, StoreError::Conflict { ref reason, .. }
+                    if reason.contains("desired_generation")),
+                "unexpected replay error for G={forged_generation}: {error:?}"
+            );
+        }
+
+        let replay = repo
+            .create_or_get_for_delete_volume_snapshot(
+                &snapshot_delete_operation_input("op-snapshot-g-second", key, 5),
+                "node-snapshot-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("the original explicit G remains an idempotent replay");
+        assert!(!replay.created);
+        assert_eq!(replay.operation_id.as_str(), "op-snapshot-g-replay");
+
+        let row: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT operation_id, desired_generation, expected_generation, status \
+             FROM operations WHERE idempotency_key = ?",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .expect("read journaled operation");
+        assert_eq!(
+            row,
+            (
+                "op-snapshot-g-replay".to_string(),
+                Some(5),
+                Some(1),
+                "Pending".to_string()
+            )
+        );
+        let operation_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(operation_count, 1);
+    }
+
+    async fn seed_snapshot_delete_natural_key_case(
+        pool: &StorePool,
+        volume_id: &str,
+        node_id: &str,
+    ) {
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ($1, $1, 'node')")
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("seed node");
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES ($1, $2, 'vol', 1024)",
+        )
+        .bind(volume_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state (volume_id, desired_generation) \
+             VALUES ($1, 1)",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed generation");
+    }
+
+    fn auto_snapshot_delete_input(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> AutoOperationCreateInput {
+        AutoOperationCreateInput {
+            operation_id: OperationId::new(operation_id).expect("operation id"),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new(volume_id).expect("volume id")),
+            operation_type: "DeleteVolumeSnapshot".to_string(),
+            status: OperationStatus::Pending,
+            requested_by: Some("tester".into()),
+            updated_by: None,
+            observed_generation: None,
+            correlation_id: Some(snapshot_name.to_string()),
+            requested_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_snapshot_delete_duplicate_natural_key_converges_without_second_row() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(&pool, "vol-natural-auto", "node-natural-auto").await;
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-natural-auto").unwrap();
+        let key = || {
+            AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!(
+                    "DeleteVolumeSnapshot:node-natural-auto:vol-natural-auto:{generation}:snapshot_name=snap-1"
+                )
+            }))
+        };
+
+        let (first_receipt, first_generation) = repo
+            .create_or_get_auto_generation_for_delete_volume_snapshot(
+                &auto_snapshot_delete_input(
+                    "DeleteVolumeSnapshot-first",
+                    "vol-natural-auto",
+                    "snap-1",
+                ),
+                key(),
+                "node-natural-auto",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("first auto snapshot delete");
+        assert!(first_receipt.created);
+
+        let (second_receipt, second_generation) = repo
+            .create_or_get_auto_generation_for_delete_volume_snapshot(
+                &auto_snapshot_delete_input(
+                    "DeleteVolumeSnapshot-second",
+                    "vol-natural-auto",
+                    "snap-1",
+                ),
+                key(),
+                "node-natural-auto",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("concurrent natural-key replay converges");
+        assert!(!second_receipt.created);
+        assert_eq!(second_receipt.operation_id, first_receipt.operation_id);
+        assert_eq!(second_generation, first_generation);
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1, "duplicate natural accepts must journal one row");
+
+        let replay = repo
+            .find_snapshot_delete_replay_by_operation_id(&first_receipt.operation_id)
+            .await
+            .expect("read replay by operation id")
+            .expect("journaled replay row");
+        assert_eq!(replay.expected_generation, Some(Generation::new(1)));
+        assert_eq!(replay.desired_generation, Some(first_generation));
+        assert_eq!(replay.correlation_id.as_deref(), Some("snap-1"));
+    }
+
+    #[tokio::test]
+    async fn explicit_snapshot_delete_duplicate_natural_key_converges_or_conflicts_on_generation() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(&pool, "vol-snapshot-g-replay", "node-snapshot-g")
+            .await;
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-snapshot-g-replay").unwrap();
+
+        let first = repo
+            .create_or_get_for_delete_volume_snapshot(
+                &snapshot_delete_operation_input("op-natural-first", "request:op-natural-first", 5),
+                "node-snapshot-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("initial explicit snapshot delete");
+        assert!(first.created);
+
+        let converged = repo
+            .create_or_get_for_delete_volume_snapshot(
+                &snapshot_delete_operation_input(
+                    "op-natural-second",
+                    "request:op-natural-second",
+                    5,
+                ),
+                "node-snapshot-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+            .expect("different explicit key with same natural identity converges");
+        assert!(!converged.created);
+        assert_eq!(converged.operation_id.as_str(), "op-natural-first");
+
+        let conflict = match repo
+            .create_or_get_for_delete_volume_snapshot(
+                &snapshot_delete_operation_input(
+                    "op-natural-forged-g",
+                    "request:op-natural-forged-g",
+                    6,
+                ),
+                "node-snapshot-g",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+        {
+            Ok(_) => panic!("different requested dispatch generation must conflict"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(conflict, StoreError::Conflict { ref reason, .. }
+                if reason.contains("desired_generation")),
+            "unexpected conflict: {conflict:?}"
+        );
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .expect("count operations");
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_delete_natural_key_duplicate_journal_rows_fail_closed() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(
+            &pool,
+            "vol-natural-ambiguous",
+            "node-natural-ambiguous",
+        )
+        .await;
+        for (operation_id, idempotency_key, requested_at) in [
+            ("op-ambiguous-a", "key-ambiguous-a", 1_700_000_000_000_i64),
+            ("op-ambiguous-b", "key-ambiguous-b", 1_700_000_000_001_i64),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_by, desired_generation,
+                    expected_generation, correlation_id, dispatch_node_id,
+                    requested_at, updated_at)
+                   VALUES ($1, $2, 'volume', 'vol-natural-ambiguous',
+                           'DeleteVolumeSnapshot', 'Pending', 'tester', 5,
+                           1, 'snap-1', 'node-natural-ambiguous',
+                           strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
+                           strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'))"#,
+            )
+            .bind(operation_id)
+            .bind(idempotency_key)
+            .bind(requested_at)
+            .execute(&pool)
+            .await
+            .expect("seed duplicate journal row");
+        }
+
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-natural-ambiguous").unwrap();
+        let mut input =
+            snapshot_delete_operation_input("op-ambiguous-third", "request:op-ambiguous-third", 5);
+        input.resource_id = Some(volume_id.clone());
+        let conflict = match repo
+            .create_or_get_for_delete_volume_snapshot(
+                &input,
+                "node-natural-ambiguous",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+        {
+            Ok(receipt) => panic!(
+                "duplicate natural-key rows must conflict, got operation {}",
+                receipt.operation_id
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(conflict, StoreError::Conflict { ref reason, .. }
+                if reason.contains("multiple DeleteVolumeSnapshot")),
+            "duplicate natural-key rows must fail closed: {conflict:?}"
         );
     }
 
