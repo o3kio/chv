@@ -167,8 +167,8 @@
 
 <style>
 	.filter-bar {
-		background: white;
-		border-bottom: 1px solid var(--chv-color-neutral-200);
+		background: var(--content-surface);
+		border-bottom: 1px solid var(--content-border);
 	}
 
 	.filter-toggle {
@@ -196,8 +196,8 @@
 		min-width: 1.25rem;
 		height: 1.25rem;
 		padding: 0 0.375rem;
-		background: var(--color-primary);
-		color: white;
+		background: var(--action-primary-bg);
+		color: var(--action-primary-text);
 		font-size: var(--chv-text-xs);
 		font-weight: 600;
 		border-radius: 9999px;
@@ -307,11 +307,11 @@
 	.filter-select,
 	.filter-input {
 		padding: 0.5rem 0.75rem;
-		border: 1px solid var(--chv-color-neutral-200);
+		border: 1px solid var(--content-control-border);
 		border-radius: var(--radius-sm);
 		font-size: var(--chv-text-sm);
-		background: white;
-		color: var(--chv-color-neutral-700);
+		background: var(--content-surface);
+		color: var(--content-text);
 		transition: border-color var(--duration-fast);
 	}
 

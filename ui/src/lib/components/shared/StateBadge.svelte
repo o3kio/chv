@@ -12,7 +12,7 @@
       case 'running':
       case 'active':
       case 'succeeded':
-        return 'bg-success/15 text-success-dark border-success/20 glow-success';
+        return 'state-badge--healthy';
       case 'degraded':
       case 'warning':
       case 'starting':
@@ -20,14 +20,14 @@
       case 'importing':
       case 'provisioning':
       case 'prepared':
-        return 'bg-warning/15 text-warning-dark border-warning/20 glow-warning';
+        return 'state-badge--warning';
       case 'error':
       case 'failed':
       case 'missing_prerequisites':
       case 'drift_detected':
-        return 'bg-danger/15 text-danger-dark border-danger/20 glow-danger';
+        return 'state-badge--failed';
       default:
-        return 'bg-slate-100 text-slate-600 border-slate-200';
+        return 'state-badge--neutral';
     }
   });
 
@@ -44,20 +44,25 @@
     transition: all 0.3s ease;
   }
   
-  .text-success-dark { color: var(--color-success-dark); }
-  .text-warning-dark { color: var(--color-warning-dark); }
-  .text-danger-dark { color: var(--color-danger-dark); }
-  
-  .glow-success { box-shadow: 0 0 10px var(--color-success-glow); }
-  .glow-warning { box-shadow: 0 0 10px var(--color-warning-glow); }
-  .glow-danger { box-shadow: 0 0 10px var(--color-danger-glow); }
-
-  .bg-success\/15 { background-color: var(--color-success-light); }
-  .bg-warning\/15 { background-color: var(--color-warning-light); }
-  .bg-danger\/15 { background-color: var(--color-danger-light); }
-
-  .border-success\/20 { border-color: var(--color-success-glow); }
-  .border-warning\/20 { border-color: var(--color-warning-glow); }
-  .border-danger\/20 { border-color: var(--color-danger-glow); }
+  .state-badge--healthy {
+    background-color: var(--status-healthy-bg);
+    color: var(--status-healthy-text);
+    border-color: var(--status-healthy-border);
+  }
+  .state-badge--warning {
+    background-color: var(--status-warning-bg);
+    color: var(--status-warning-text);
+    border-color: var(--status-warning-border);
+  }
+  .state-badge--failed {
+    background-color: var(--status-failed-bg);
+    color: var(--status-failed-text);
+    border-color: var(--status-failed-border);
+  }
+  .state-badge--neutral {
+    background-color: var(--status-unknown-bg);
+    color: var(--status-unknown-text);
+    border-color: var(--status-unknown-border);
+  }
 </style>
 

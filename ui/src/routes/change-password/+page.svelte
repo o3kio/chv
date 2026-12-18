@@ -34,7 +34,7 @@
 		min-height: 100vh;
 		display: grid;
 		place-items: center;
-		background-color: var(--bg-base);
+		background-color: var(--content-bg);
 		background-image:
 			radial-gradient(var(--dot-grid) 1px, transparent 0),
 			radial-gradient(var(--dot-grid) 1px, transparent 0);
@@ -48,8 +48,8 @@
 	.login-card {
 		width: 100%;
 		max-width: 400px;
-		background: var(--bg-surface);
-		border: 1px solid var(--border-strong);
+		background: var(--content-surface);
+		border: 1px solid var(--content-border);
 		border-radius: var(--radius-sm);
 		box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
 		overflow: hidden;
@@ -57,8 +57,8 @@
 
 	.login-header {
 		padding: 2rem;
-		background: var(--bg-surface-muted);
-		border-bottom: 1px solid var(--border-subtle);
+		background: var(--content-surface-muted);
+		border-bottom: 1px solid var(--content-border);
 	}
 
 	.brand {
@@ -73,8 +73,8 @@
 		height: 3rem;
 		display: grid;
 		place-items: center;
-		background: var(--color-primary);
-		color: #ffffff;
+		background: var(--action-primary-bg);
+		color: var(--action-primary-text);
 		font-size: 1rem;
 		font-weight: 800;
 		border-radius: var(--radius-sm);
@@ -89,14 +89,14 @@
 	.brand-text .title {
 		font-size: 1.1rem;
 		font-weight: 700;
-		color: var(--chv-color-neutral-900);
+		color: var(--content-text);
 	}
 
 	.brand-text .subtitle {
 		font-size: 0.65rem;
 		text-transform: uppercase;
 		font-weight: 600;
-		color: var(--chv-color-neutral-400);
+		color: var(--content-subtle);
 		letter-spacing: 0.05em;
 	}
 
@@ -104,7 +104,7 @@
 		font-size: 0.75rem;
 		text-transform: uppercase;
 		font-weight: 700;
-		color: var(--chv-color-neutral-500);
+		color: var(--content-muted);
 		letter-spacing: 0.1em;
 		margin: 0;
 	}

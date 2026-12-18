@@ -4,17 +4,17 @@
   --font-sans: Roboto, system-ui, sans-serif;
   --font-mono: Roboto Mono, ui-monospace, SFMono-Regular, monospace;
 
-  --color-chrome: var(--bg-surface-muted, #f5f5f5);
-  --color-line: var(--border-subtle, #d0d0d0);
-  --color-ink: var(--shell-text, #1a1a1a);
-  --color-muted: var(--shell-text-muted, #666666);
-  --color-light: var(--shell-text-secondary, #999999);
+  --color-chrome: var(--content-surface-muted, #f1ede4);
+  --color-line: var(--content-border, #e0ddd5);
+  --color-ink: var(--content-text, #161616);
+  --color-muted: var(--content-muted, #5f5c52);
+  --color-light: var(--content-subtle, #67645a);
   --color-primary: var(--color-primary, #8f5a2a);
   --color-success: var(--color-success, #3f6b45);
-  --color-warning: var(--color-warning, #9a6a1f);
+  --color-warning: var(--color-warning, #7f5614);
   --color-danger: var(--color-danger, #9b4338);
-  --color-hover: var(--shell-accent-soft, #e8f4fc);
-  --color-selected: var(--color-primary-light, #cce5f9);
+  --color-hover: var(--content-hover, #f5efe6);
+  --color-selected: var(--content-selected, #f5eadc);
 }
 
 /*
@@ -47,7 +47,7 @@
   --bg-surface-muted: #f1ede4;
   
   --color-primary: #8f5a2a;     /* Rust Brown */
-  --color-primary-hover: #9f6837;
+  --color-primary-hover: #7d4d22;
   --color-primary-active: #76471f;
   --color-primary-light: #f5eadc;
   --color-primary-dark: #5e3513;
@@ -62,10 +62,12 @@
   --color-success-dark: #27462d;
   --color-success-glow: rgba(63, 107, 69, 0.12);
 
-  --color-warning: #9a6a1f;
+  /* #9a6a1f fails 4.5:1 as text on --bg-surface-muted; #7f5614 keeps the
+     warm amber identity while clearing AA on all content surfaces. */
+  --color-warning: #7f5614;
   --color-warning-light: #f8efd9;
   --color-warning-dark: #744d0f;
-  --color-warning-glow: rgba(154, 106, 31, 0.12);
+  --color-warning-glow: rgba(127, 86, 20, 0.12);
 
   --color-danger: #9b4338;
   --color-danger-light: #faece8;
@@ -80,7 +82,7 @@
   --color-primary-rgb: 143, 90, 42;
   --color-accent-rgb: 154, 106, 31;
   --color-success-rgb: 63, 107, 69;
-  --color-warning-rgb: 154, 106, 31;
+  --color-warning-rgb: 127, 86, 20;
   --color-danger-rgb: 155, 67, 56;
   --color-info-rgb: 73, 98, 125;
   
@@ -88,20 +90,109 @@
   --chv-color-neutral-50: #f4f1ea;
   --chv-color-neutral-100: #e0ddd5;
   --chv-color-neutral-200: #c7c4bc;
-  --chv-color-neutral-300: #aead9f;
-  --chv-color-neutral-400: #8d8d81;
-  --chv-color-neutral-500: #6f6f61;
-  --chv-color-neutral-600: #525252;
+  --chv-color-neutral-300: #8a877b;
+  --chv-color-neutral-400: #67645a;
+  --chv-color-neutral-500: #5f5c52;
+  --chv-color-neutral-600: #4a473f;
   --chv-color-neutral-700: #393939;
   --chv-color-neutral-800: #262626;
   --chv-color-neutral-900: #161616;
 
   /* Component token aliases (names consumed by components, mapped to the
      themed tokens above; resolved per active theme) */
-  --color-ink: var(--chv-color-neutral-900);
-  --color-muted: var(--chv-color-neutral-500);
-  --color-line: var(--border-subtle);
-  --color-border: var(--border-subtle);
+  --color-ink: var(--content-text);
+  --color-muted: var(--content-muted);
+  --color-line: var(--content-border);
+  --color-border: var(--content-border);
+
+  /* ==========================================================================
+     Semantic surface roles (light theme)
+     Components consume roles, never raw palette numbers, so dark mode can
+     never invert a foreground into a background or vice versa.
+     ========================================================================== */
+  --content-bg: var(--bg-base);
+  --content-surface: var(--bg-surface);
+  --content-surface-muted: var(--bg-surface-muted);
+  --content-hover: #f5efe6;
+  --content-selected: #f5eadc;
+  --content-text: #161616;
+  --content-muted: #5f5c52;
+  --content-subtle: #67645a;
+  --content-placeholder: #67645a;
+  --content-border: #e0ddd5;
+  --content-control-border: #8a877b;
+  --content-control-border-hover: #6f6b61;
+  --content-focus: #8f5a2a;
+  --content-disabled-bg: #efebe3;
+  --content-disabled-text: #67645a;
+
+  /* Action roles: text/background pairs are AA-tested per theme. */
+  --action-primary-bg: #8f5a2a;
+  --action-primary-text: #fffaf3;
+  --action-primary-bg-hover: #7d4d22;
+  --action-primary-bg-active: #76471f;
+  --action-secondary-bg: #ffffff;
+  --action-secondary-text: #161616;
+  --action-secondary-border: #8a877b;
+  --action-secondary-bg-hover: #f5efe6;
+  --action-secondary-border-hover: #6f6b61;
+  --action-ghost-text: #5f5c52;
+  --action-ghost-bg-hover: #f5efe6;
+  --action-ghost-text-hover: #161616;
+  --action-danger-bg: #9b4338;
+  --action-danger-text: #fffaf3;
+  --action-danger-bg-hover: #83372d;
+  --action-danger-bg-active: #6e2d25;
+  --action-success-bg: #3f6b45;
+  --action-success-text: #fffaf3;
+  --action-success-bg-hover: #335a39;
+  --action-warning-bg: #7f5614;
+  --action-warning-text: #fffaf3;
+  --action-warning-bg-hover: #6b4710;
+
+  /* Chart roles: axis/legend text is AA; grid lines are decorative only. */
+  --chart-axis-text: #5f5c52;
+  --chart-legend-text: #5f5c52;
+  --chart-grid: #dcd7cc;
+  --chart-tooltip-bg: #2d2926;
+  --chart-tooltip-text: #fffaf3;
+  --chart-tooltip-border: #4a433b;
+  --chart-series-primary: #8f5a2a;
+  --chart-series-fill: rgba(143, 90, 42, 0.14);
+  --chart-series-secondary: #49627d;
+  --chart-series-success: #3f6b45;
+  --chart-series-warning: #7f5614;
+  --chart-series-danger: #9b4338;
+
+  /* Sidebar is a permanently dark surface in both themes. These roles are
+     explicit and are never derived from the inverted content neutral scale. */
+  --sidebar-bg: #2d2926;
+  --sidebar-surface: #37312c;
+  --sidebar-hover: #3f3832;
+  --sidebar-border: #4a433b;
+  --sidebar-control-border: #948675;
+  --sidebar-control-border-hover: #b5a998;
+  --sidebar-text: #e2dbcf;
+  --sidebar-text-muted: #b5a998;
+  --sidebar-text-strong: #fffaf3;
+  --sidebar-text-active: #fffaf3;
+  --sidebar-selected-bg: #b87941;
+  --sidebar-selected-text: #1a140f;
+  --sidebar-selected-indicator: #fffaf3;
+  --sidebar-focus: #fffaf3;
+  --sidebar-success-text: #8ed495;
+  --sidebar-warning-text: #f0c674;
+  --sidebar-danger-text: #f6b0a6;
+  --sidebar-info-text: #a9c9e6;
+  --sidebar-status-online: #8ed495;
+  --sidebar-status-offline: #b5a998;
+  --sidebar-status-error: #f09488;
+
+  --color-sidebar-bg: var(--sidebar-bg);
+  --color-sidebar-dark: #161410;
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-text: var(--sidebar-text);
+  --color-sidebar-text-active: var(--sidebar-text-active);
   
   /* Typography */
   /* The CHV design tokens are prefixed `--chv-` where their names would
@@ -145,7 +236,7 @@
   --radius-md: 6px;
   --radius-full: 9999px;
   --border-subtle: #e0ddd5;
-  --border-strong: #8d8d8d;
+  --border-strong: #8a877b;
   --dot-grid: rgba(0, 0, 0, 0.05);
 
   /* Motion */
@@ -157,16 +248,16 @@
   --sidebar-width: 248px;
   --inspector-width: 320px;
   --header-height: 40px;
-  --shell-bg: var(--bg-base);
-  --shell-surface: var(--bg-surface);
-  --shell-surface-muted: var(--bg-surface-muted);
-  --shell-line: var(--border-subtle);
-  --shell-line-strong: var(--border-strong);
-  --shell-text: var(--chv-color-neutral-900);
-  --shell-text-secondary: var(--chv-color-neutral-600);
-  --shell-text-muted: var(--chv-color-neutral-500);
+  --shell-bg: var(--content-bg);
+  --shell-surface: var(--content-surface);
+  --shell-surface-muted: var(--content-surface-muted);
+  --shell-line: var(--content-border);
+  --shell-line-strong: var(--content-control-border);
+  --shell-text: var(--content-text);
+  --shell-text-secondary: var(--content-muted);
+  --shell-text-muted: var(--content-muted);
   --shell-accent: var(--color-primary);
-  --shell-accent-soft: var(--color-primary-light);
+  --shell-accent-soft: var(--content-selected);
 
   /* Status badges (light theme; dark overrides in [data-theme="dark"]) */
   --status-healthy-bg: #edf4ee;
@@ -204,10 +295,13 @@
   --color-warning-dark: #e0b050;
   --color-warning-glow: rgba(196, 146, 46, 0.15);
 
-  --color-danger: #c46054;
+  /* Dark danger is used by text utilities as well as dots/bars. #e07a70
+     clears AA as text on every dark content surface; solid danger action
+     buttons use the darker --action-danger-bg token with near-black text. */
+  --color-danger: #e07a70;
   --color-danger-light: #2d1a17;
   --color-danger-dark: #e07a70;
-  --color-danger-glow: rgba(196, 96, 84, 0.15);
+  --color-danger-glow: rgba(224, 122, 112, 0.15);
 
   --color-info: #6a8cad;
   --color-info-light: #1a2230;
@@ -216,7 +310,7 @@
   --color-accent-rgb: 196, 146, 46;
   --color-success-rgb: 90, 158, 98;
   --color-warning-rgb: 196, 146, 46;
-  --color-danger-rgb: 196, 96, 84;
+  --color-danger-rgb: 224, 122, 112;
   --color-info-rgb: 106, 140, 173;
   --color-info-glow: rgba(106, 140, 173, 0.15);
 
@@ -242,30 +336,108 @@
   --chv-color-neutral-50: #1a1816;
   --chv-color-neutral-100: #222019;
   --chv-color-neutral-200: #2e2b24;
-  --chv-color-neutral-300: #3d3930;
-  --chv-color-neutral-400: #6b6050;
-  --chv-color-neutral-500: #9a8e7c;
-  --chv-color-neutral-600: #b5a998;
-  --chv-color-neutral-700: #d0c8ba;
+  --chv-color-neutral-300: #8a7d6b;
+  --chv-color-neutral-400: #a89c8a;
+  --chv-color-neutral-500: #b5a998;
+  --chv-color-neutral-600: #c9c0b2;
+  --chv-color-neutral-700: #d8d0c2;
   --chv-color-neutral-800: #e8e2d8;
   --chv-color-neutral-900: #f5f2ec;
 
-  --color-sidebar-bg: #1e1c18;
-  --color-sidebar-dark: #161410;
-  --color-sidebar-border: #2e2b24;
-  --color-sidebar-text: #9a8e7c;
-  --color-sidebar-text-active: #f5f2ec;
+  /* Semantic content roles (dark) */
+  --content-bg: var(--bg-base);
+  --content-surface: var(--bg-surface);
+  --content-surface-muted: var(--bg-surface-muted);
+  --content-hover: #2d2a25;
+  --content-selected: #2d2318;
+  --content-text: #f5f2ec;
+  --content-muted: #b5a998;
+  --content-subtle: #a89c8a;
+  --content-placeholder: #a89c8a;
+  --content-border: #3a352d;
+  --content-control-border: #8a7d6b;
+  --content-control-border-hover: #a89c8a;
+  --content-focus: #c4854e;
+  --content-disabled-bg: #222019;
+  --content-disabled-text: #a89c8a;
 
-  --shell-bg: #1a1816;
-  --shell-surface: rgba(30, 28, 24, 0.96);
-  --shell-surface-muted: rgba(26, 24, 20, 0.96);
-  --shell-line: rgba(180, 160, 130, 0.12);
-  --shell-line-strong: rgba(180, 160, 130, 0.22);
-  --shell-text: #f0ebe3;
-  --shell-text-secondary: #b5a998;
-  --shell-text-muted: #7c7065;
-  --shell-accent: #c4854e;
-  --shell-accent-soft: #2d2318;
+  /* Action roles (dark) */
+  --action-primary-bg: #c4854e;
+  --action-primary-text: #1a140f;
+  --action-primary-bg-hover: #d49560;
+  --action-primary-bg-active: #b07540;
+  --action-secondary-bg: #24221e;
+  --action-secondary-text: #f5f2ec;
+  --action-secondary-border: #8a7d6b;
+  --action-secondary-bg-hover: #2d2a25;
+  --action-secondary-border-hover: #a89c8a;
+  --action-ghost-text: #b5a998;
+  --action-ghost-bg-hover: #2d2a25;
+  --action-ghost-text-hover: #f5f2ec;
+  --action-danger-bg: #c46054;
+  --action-danger-text: #1a0d0a;
+  --action-danger-bg-hover: #d47568;
+  --action-danger-bg-active: #e07a70;
+  --action-success-bg: #5a9e62;
+  --action-success-text: #0f1a11;
+  --action-success-bg-hover: #6fb277;
+  --action-warning-bg: #c4922e;
+  --action-warning-text: #1a140f;
+  --action-warning-bg-hover: #d4a342;
+
+  /* Chart roles (dark) */
+  --chart-axis-text: #b5a998;
+  --chart-legend-text: #b5a998;
+  --chart-grid: #3a352d;
+  --chart-tooltip-bg: #161410;
+  --chart-tooltip-text: #f5f2ec;
+  --chart-tooltip-border: #5a5146;
+  --chart-series-primary: #c4854e;
+  --chart-series-fill: rgba(196, 133, 78, 0.16);
+  --chart-series-secondary: #6a8cad;
+  --chart-series-success: #5a9e62;
+  --chart-series-warning: #c4922e;
+  --chart-series-danger: #e07a70;
+
+  /* Sidebar roles (dark) */
+  --sidebar-bg: #1e1c18;
+  --sidebar-surface: #302c26;
+  --sidebar-hover: #35302a;
+  --sidebar-border: #34302a;
+  --sidebar-control-border: #948675;
+  --sidebar-control-border-hover: #b5a998;
+  --sidebar-text: #d8d0c2;
+  --sidebar-text-muted: #b5a998;
+  --sidebar-text-strong: #fffaf3;
+  --sidebar-text-active: #fffaf3;
+  --sidebar-selected-bg: #b87941;
+  --sidebar-selected-text: #1a140f;
+  --sidebar-selected-indicator: #fffaf3;
+  --sidebar-focus: #fffaf3;
+  --sidebar-success-text: #8ed495;
+  --sidebar-warning-text: #f0c674;
+  --sidebar-danger-text: #f6b0a6;
+  --sidebar-info-text: #a9c9e6;
+  --sidebar-status-online: #8ed495;
+  --sidebar-status-offline: #b5a998;
+  --sidebar-status-error: #f09488;
+
+  --color-sidebar-bg: var(--sidebar-bg);
+  --color-sidebar-dark: #161410;
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-text: var(--sidebar-text);
+  --color-sidebar-text-active: var(--sidebar-text-active);
+
+  --shell-bg: var(--content-bg);
+  --shell-surface: var(--content-surface);
+  --shell-surface-muted: var(--content-surface-muted);
+  --shell-line: var(--content-border);
+  --shell-line-strong: var(--content-control-border);
+  --shell-text: var(--content-text);
+  --shell-text-secondary: var(--content-muted);
+  --shell-text-muted: var(--content-muted);
+  --shell-accent: var(--color-primary);
+  --shell-accent-soft: var(--content-selected);
 
   --status-healthy-bg: #1a2e1c;
   --status-healthy-border: rgba(90, 158, 98, 0.18);
@@ -282,6 +454,80 @@
   --status-unknown-bg: #2e2b24;
   --status-unknown-border: rgba(154, 142, 124, 0.18);
   --status-unknown-text: #b5a998;
+}
+
+/* ==========================================================================
+   Sidebar primitives
+   The sidebar is dark in both themes, so focus rings and selected states use
+   sidebar roles rather than content roles.
+   ========================================================================== */
+
+.shell-sidebar {
+  --focus-outline-color: var(--sidebar-focus);
+  color: var(--sidebar-text);
+}
+
+.sidebar-section-label {
+  margin: 0 0 0.25rem;
+  padding-left: 0.5rem;
+  font-size: 10px;
+  line-height: 1.25;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--sidebar-text-muted);
+}
+
+.sidebar-nav-link {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-height: 2rem;
+  padding: 0.35rem 0.5rem;
+  border-left: 2px solid transparent;
+  border-radius: var(--radius-xs);
+  color: var(--sidebar-text);
+  font-size: var(--chv-text-sm);
+  line-height: 1.25;
+  text-decoration: none;
+  transition:
+    background-color 120ms ease-in-out,
+    color 120ms ease-in-out;
+}
+
+.sidebar-nav-link:hover {
+  background: var(--sidebar-hover);
+  color: var(--sidebar-text-strong);
+}
+
+.sidebar-nav-link[aria-current="page"],
+.sidebar-nav-link.is-active {
+  background: var(--sidebar-selected-bg);
+  color: var(--sidebar-selected-text);
+  border-left-color: var(--sidebar-selected-indicator);
+  font-weight: 600;
+}
+
+.sidebar-icon-button {
+  display: grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--sidebar-control-border);
+  background: var(--sidebar-surface);
+  color: var(--sidebar-text);
+  cursor: pointer;
+  transition:
+    background-color 120ms ease-in-out,
+    border-color 120ms ease-in-out,
+    color 120ms ease-in-out;
+}
+
+.sidebar-icon-button:hover {
+  background: var(--sidebar-hover);
+  border-color: var(--sidebar-control-border-hover);
+  color: var(--sidebar-text-strong);
 }
 
 /* ==========================================================================
@@ -337,7 +583,7 @@ select:focus {
 
 /* Visible focus for keyboard navigation */
 :focus-visible {
-  outline: 2px solid var(--color-primary);
+  outline: 2px solid var(--focus-outline-color, var(--content-focus));
   outline-offset: 2px;
 }
 
@@ -348,8 +594,8 @@ select:focus {
 
 /* Selection color */
 ::selection {
-  background: rgba(143, 90, 42, 0.2);
-  color: var(--chv-color-neutral-900);
+  background: var(--content-selected);
+  color: var(--content-text);
 }
 
 /* Reduced motion */
@@ -386,10 +632,10 @@ select:focus {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--chv-color-neutral-400);
+  background: var(--content-control-border);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--chv-color-neutral-500);
+  background: var(--content-control-border-hover);
 }

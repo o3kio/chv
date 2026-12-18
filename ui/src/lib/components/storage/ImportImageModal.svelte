@@ -162,20 +162,20 @@
 					type="file" 
 					accept=".qcow2,.img,.raw"
 					onchange={handleFileChange}
-					class="w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-accent/10 file:text-accent hover:file:bg-accent/20 cursor-pointer"
+					class="w-full text-sm text-(--content-muted) file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-accent/10 file:text-accent hover:file:bg-accent/20 cursor-pointer"
 				/>
 			</FormField>
 		{/if}
 
 		<div class="grid grid-cols-2 gap-4">
 			<FormField label="OS Family">
-				<select bind:value={osFamily} class="w-full border border-line rounded-sm px-3 py-2 text-sm">
+				<select bind:value={osFamily} class="w-full border border-(--content-control-border) bg-(--content-surface) text-(--content-text) rounded-sm px-3 py-2 text-sm">
 					<option value="linux">Linux</option>
 				</select>
 			</FormField>
 
 			<FormField label="Architecture">
-				<select bind:value={architecture} class="w-full border border-line rounded-sm px-3 py-2 text-sm">
+				<select bind:value={architecture} class="w-full border border-(--content-control-border) bg-(--content-surface) text-(--content-text) rounded-sm px-3 py-2 text-sm">
 					<option value="x86_64">x86_64</option>
 					<option value="aarch64">aarch64</option>
 				</select>
@@ -199,9 +199,9 @@
 
 <style>
 	.error-banner {
-		background: #fff0f0;
-		border: 1px solid #e60000;
-		color: #e60000;
+		background: var(--status-failed-bg);
+		border: 1px solid var(--status-failed-text);
+		color: var(--status-failed-text);
 		padding: 12px;
 		border-radius: 4px;
 	}

@@ -49,37 +49,37 @@
       icon: Play,
       variant: 'success' as const,
       defaultConfirmText: 'Start',
-      buttonClass: 'bg-success text-white hover:bg-success/90'
+      buttonClass: 'bg-(--action-success-bg) text-(--action-success-text) border border-transparent hover:bg-(--action-success-bg-hover)'
     },
     stop: {
       icon: Square,
       variant: 'warning' as const,
       defaultConfirmText: 'Stop',
-      buttonClass: 'bg-warning text-white hover:bg-warning/90'
+      buttonClass: 'bg-(--action-warning-bg) text-(--action-warning-text) border border-transparent hover:bg-(--action-warning-bg-hover)'
     },
     restart: {
       icon: RotateCcw,
       variant: 'warning' as const,
       defaultConfirmText: 'Restart',
-      buttonClass: 'bg-warning text-white hover:bg-warning/90'
+      buttonClass: 'bg-(--action-warning-bg) text-(--action-warning-text) border border-transparent hover:bg-(--action-warning-bg-hover)'
     },
     delete: {
       icon: Trash2,
       variant: 'danger' as const,
       defaultConfirmText: 'Delete',
-      buttonClass: 'bg-danger text-white hover:bg-danger/90'
+      buttonClass: 'bg-(--action-danger-bg) text-(--action-danger-text) border border-transparent hover:bg-(--action-danger-bg-hover)'
     },
     restore: {
       icon: RotateCcw,
       variant: 'info' as const,
       defaultConfirmText: 'Restore',
-      buttonClass: 'bg-primary text-white hover:bg-primary/90'
+      buttonClass: 'bg-(--action-primary-bg) text-(--action-primary-text) border border-transparent hover:bg-(--action-primary-bg-hover)'
     },
     generic: {
       icon: Info,
       variant: 'default' as const,
       defaultConfirmText: 'Confirm',
-      buttonClass: 'bg-primary text-white hover:bg-primary/90'
+      buttonClass: 'bg-(--action-primary-bg) text-(--action-primary-text) border border-transparent hover:bg-(--action-primary-bg-hover)'
     }
   };
 
@@ -150,7 +150,7 @@
         </p>
         <div class="max-h-32 overflow-y-auto space-y-1">
           {#each items as item}
-            <div class="flex items-center gap-2 text-sm text-ink py-1 px-2 bg-white rounded-sm border border-line">
+            <div class="flex items-center gap-2 text-sm text-(--content-text) py-1 px-2 bg-(--content-surface) rounded-sm border border-(--content-border)">
               <config.icon size={14} class="text-muted" />
               <span class="truncate">{item}</span>
             </div>
@@ -184,7 +184,7 @@
           type="text"
           bind:value={typedConfirmation}
           placeholder={`Type "${typeConfirmationText}" to confirm`}
-          class="w-full px-3 py-2 text-sm border border-line rounded-sm focus:outline-hidden focus:ring-2 focus:ring-primary/30 focus:border-primary"
+          class="w-full px-3 py-2 text-sm border border-(--content-control-border) rounded-sm bg-(--content-surface) text-(--content-text) focus:outline-hidden focus:ring-2 focus:ring-(--content-focus) focus:border-(--content-focus)"
         />
       </div>
     {/if}
@@ -194,7 +194,7 @@
     <button
       type="button"
       onclick={handleCancel}
-      class="px-4 py-2 rounded-sm border border-line text-ink bg-white hover:bg-chrome transition-colors text-sm font-medium"
+      class="px-4 py-2 rounded-sm border border-(--content-control-border) text-(--content-text) bg-(--content-surface) hover:bg-(--content-hover) transition-colors text-sm font-medium"
     >
       {cancelText}
     </button>
@@ -203,7 +203,7 @@
       type="button"
       onclick={handleConfirm}
       disabled={!canConfirm}
-      class="px-4 py-2 rounded-sm font-medium transition-all text-sm focus:outline-hidden focus:ring-2 focus:ring-offset-1 disabled:opacity-50 disabled:cursor-not-allowed {config.buttonClass}"
+      class="px-4 py-2 rounded-sm font-medium transition-all text-sm focus:outline-hidden focus:ring-2 focus:ring-offset-1 disabled:bg-(--content-disabled-bg) disabled:text-(--content-disabled-text) disabled:border-(--content-border) disabled:cursor-not-allowed {config.buttonClass}"
     >
       {finalConfirmText}
     </button>

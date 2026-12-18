@@ -15,6 +15,7 @@
     LineController,
     BarController
   } from 'chart.js';
+  import { buildChartOptions, resolveChartData } from './chart-theme.ts';
 
   // Register Chart.js components
   ChartJS.register(
@@ -42,6 +43,18 @@
 
   let canvas: HTMLCanvasElement;
   let chart: Chart | null = null;
+  let themeObserver: MutationObserver | null = null;
+
+  function resolvedOptions() {
+    return buildChartOptions(options as Record<string, unknown>) as ChartOptions;
+  }
+
+  function refreshTheme() {
+    if (!chart) return;
+    chart.data = resolveChartData(data as never) as ChartData;
+    chart.options = resolvedOptions();
+    chart.update('none');
+  }
 
   onMount(() => {
     if (!canvas) return;
@@ -51,86 +64,31 @@
 
     chart = new ChartJS(ctx, {
       type,
-      data,
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {
-          legend: {
-            display: true,
-            position: 'top',
-            labels: {
-              usePointStyle: true,
-              padding: 15,
-              font: {
-                size: 12,
-                family: 'system-ui, -apple-system, sans-serif'
-              }
-            }
-          },
-          tooltip: {
-            mode: 'index',
-            intersect: false,
-            backgroundColor: 'rgba(15, 23, 42, 0.9)',
-            titleFont: {
-              size: 13,
-              family: 'system-ui, -apple-system, sans-serif'
-            },
-            bodyFont: {
-              size: 12,
-              family: 'system-ui, -apple-system, sans-serif'
-            },
-            padding: 12,
-            cornerRadius: 8,
-            displayColors: true
-          }
-        },
-        scales: {
-          x: {
-            grid: {
-              display: false
-            },
-            ticks: {
-              font: {
-                size: 11,
-                family: 'system-ui, -apple-system, sans-serif'
-              },
-              color: '#64748b'
-            }
-          },
-          y: {
-            grid: {
-              color: '#f1f5f9',
-              drawBorder: false
-            },
-            ticks: {
-              font: {
-                size: 11,
-                family: 'system-ui, -apple-system, sans-serif'
-              },
-              color: '#64748b'
-            }
-          }
-        },
-        interaction: {
-          mode: 'nearest',
-          axis: 'x',
-          intersect: false
-        },
-        ...options
-      } as any
+      data: resolveChartData(data as never) as ChartData,
+      options: resolvedOptions()
+    });
+
+    themeObserver = new MutationObserver(() => refreshTheme());
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme']
     });
   });
 
   // Update chart when data changes
   $effect(() => {
+    const nextData = data;
+    const nextOptions = options;
     if (chart) {
-      chart.data = data;
+      chart.data = resolveChartData(nextData as never) as ChartData;
+      chart.options = buildChartOptions(nextOptions as Record<string, unknown>) as ChartOptions;
       chart.update('active');
     }
   });
 
   onDestroy(() => {
+    themeObserver?.disconnect();
+    themeObserver = null;
     if (chart) {
       chart.destroy();
       chart = null;
@@ -139,7 +97,7 @@
 </script>
 
 <div class="chart-container" style="height: {height}px;">
-  <canvas bind:this={canvas}></canvas>
+  <canvas bind:this={canvas} aria-label="Chart"></canvas>
 </div>
 
 <style>

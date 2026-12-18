@@ -234,7 +234,7 @@
       aria-modal="true"
       tabindex="-1"
       aria-label="Quick actions"
-      class="w-full max-w-xl mx-4 bg-white rounded-lg shadow-2xl overflow-hidden transition-all duration-150"
+      class="w-full max-w-xl mx-4 bg-(--content-surface) rounded-lg shadow-2xl overflow-hidden transition-all duration-150"
       class:scale-95={!isVisible || isClosing}
       class:scale-100={isVisible && !isClosing}
       class:opacity-0={!isVisible || isClosing}
@@ -242,8 +242,8 @@
       onclick={(e) => e.stopPropagation()}
     >
       <!-- Header -->
-      <div class="flex items-center gap-3 px-4 py-3 border-b border-gray-200">
-        <Zap size={20} class="text-amber-500" />
+      <div class="flex items-center gap-3 px-4 py-3 border-b border-(--content-border)">
+        <Zap size={20} class="text-(--color-warning)" />
         <input
           bind:this={inputRef}
           type="text"
@@ -251,20 +251,20 @@
           oninput={handleInput}
           onkeydown={handleKeyDown}
           placeholder="What would you like to do?"
-          class="flex-1 bg-transparent text-base outline-hidden placeholder:text-gray-400"
+          class="flex-1 bg-transparent text-base outline-hidden placeholder:text-(--content-subtle)"
           aria-label="Quick action search"
         />
         {#if query}
           <button
             type="button"
             onclick={() => { query = ''; inputRef?.focus(); }}
-            class="p-1 rounded-sm hover:bg-gray-100 text-gray-400 hover:text-gray-600"
+            class="p-1 rounded-sm hover:bg-(--content-hover) text-(--content-subtle) hover:text-(--content-muted)"
             aria-label="Clear search"
           >
             <X size={16} />
           </button>
         {/if}
-        <kbd class="hidden sm:inline-flex items-center gap-1 px-2 py-1 text-xs font-mono bg-gray-100 text-gray-500 rounded-sm border border-gray-200">
+        <kbd class="hidden sm:inline-flex items-center gap-1 px-2 py-1 text-xs font-mono bg-(--content-hover) text-(--content-muted) rounded-sm border border-(--content-border)">
           ESC
         </kbd>
       </div>

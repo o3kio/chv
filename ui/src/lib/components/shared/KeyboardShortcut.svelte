@@ -52,22 +52,22 @@
   };
   
   const variantClasses = {
-    default: 'bg-white border-gray-200 text-gray-700',
-    muted: 'bg-gray-100 border-gray-200 text-gray-500',
-    primary: 'bg-blue-50 border-blue-200 text-blue-700'
+    default: 'bg-(--content-surface) border-(--content-border) text-(--content-text)',
+    muted: 'bg-(--content-hover) border-(--content-border) text-(--content-muted)',
+    primary: 'bg-(--status-degraded-bg) border-(--status-degraded-border) text-(--status-degraded-text)'
   };
   
   const keyVariantClasses = {
-    default: 'bg-gray-50',
-    muted: 'bg-white',
-    primary: 'bg-white'
+    default: 'bg-(--content-surface-muted)',
+    muted: 'bg-(--content-surface)',
+    primary: 'bg-(--content-surface)'
   };
 </script>
 
 <span class="inline-flex items-center font-mono font-medium rounded-sm border {sizeClasses[size]} {variantClasses[variant]}">
   {#each keys as key, i}
     {#if i > 0}
-      <span class="text-gray-400">+</span>
+      <span class="text-(--content-subtle)">+</span>
     {/if}
     <kbd class="inline-flex items-center justify-center min-w-[1.2em] {keyVariantClasses[variant]}">
       {formatKey(key)}

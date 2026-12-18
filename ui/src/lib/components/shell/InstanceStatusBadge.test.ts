@@ -38,4 +38,12 @@ describe('InstanceStatusBadge', () => {
 		expect(screen.queryByText('RUNNING')).toBeNull();
 		expect(screen.getByLabelText('Status: RUNNING')).toBeTruthy();
 	});
+
+	it('pairs the textual status with a shape and icon so color is not the only cue', () => {
+		const { container } = render(InstanceStatusBadge, { props: { status: 'error' } });
+		expect(screen.getByText('ERROR')).toBeTruthy();
+		const shape = container.querySelector('.status-shape');
+		expect(shape).toBeTruthy();
+		expect(shape?.querySelector('svg')).toBeTruthy();
+	});
 });

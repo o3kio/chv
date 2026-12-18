@@ -64,8 +64,8 @@
 
 <style>
 	.compact-metric-card {
-		background: var(--bg-surface);
-		border: 1px solid var(--border-subtle);
+		background: var(--content-surface);
+		border: 1px solid var(--content-border);
 		border-radius: var(--radius-xs);
 		padding: 0.5rem 0.75rem;
 		display: flex;
@@ -84,7 +84,7 @@
 		font-size: 10px;
 		font-weight: 700;
 		text-transform: uppercase;
-		color: var(--chv-color-neutral-500);
+		color: var(--content-muted);
 		letter-spacing: 0.05em;
 	}
 
@@ -114,13 +114,13 @@
 	.value {
 		font-size: var(--chv-text-lg);
 		font-weight: 700;
-		color: var(--chv-color-neutral-900);
+		color: var(--content-text);
 		line-height: 1;
 	}
 
 	.unit {
 		font-size: 10px;
-		color: var(--chv-color-neutral-400);
+		color: var(--content-subtle);
 		font-weight: 500;
 	}
 

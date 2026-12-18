@@ -21,15 +21,15 @@
 </script>
 
 {#if flatActions.length === 0}
-  <div class="px-4 py-8 text-center text-gray-500">
+  <div class="px-4 py-8 text-center text-(--content-muted)">
     <p>No actions found for "{query}"</p>
-    <p class="text-sm mt-1 text-gray-400">Try a different search term</p>
+    <p class="text-sm mt-1 text-(--content-subtle)">Try a different search term</p>
   </div>
 {:else}
   {@const sections = Array.from(groupedActions.entries())}
   {#each sections as [section, actions], sectionIndex}
     <div class="py-1">
-      <div class="px-4 py-1.5 text-xs font-semibold text-gray-500 uppercase tracking-wider bg-gray-50">
+      <div class="px-4 py-1.5 text-xs font-semibold text-(--content-muted) uppercase tracking-wider bg-(--content-surface-muted)">
         {section}
       </div>
       {#each actions as action, actionIndex}
@@ -40,19 +40,19 @@
           data-index={globalIndex}
           role="option"
           aria-selected={selectedIndex === globalIndex}
-          class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-gray-100 transition-colors"
-          class:bg-blue-50={selectedIndex === globalIndex}
+          class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
+          class:bg-[var(--content-selected)]={selectedIndex === globalIndex}
           onclick={() => selectAction(action)}
         >
-          <Icon size={18} class="text-gray-500 shrink-0" />
+          <Icon size={18} class="text-(--content-muted) shrink-0" />
           <div class="flex-1 min-w-0">
-            <div class="text-sm font-medium text-gray-900">{action.title}</div>
-            <div class="text-xs text-gray-500">{action.description}</div>
+            <div class="text-sm font-medium text-(--content-text)">{action.title}</div>
+            <div class="text-xs text-(--content-muted)">{action.description}</div>
           </div>
           {#if action.shortcut}
             <div class="hidden sm:flex items-center gap-1">
               {#each action.shortcut as key}
-                <kbd class="px-1.5 py-0.5 text-xs font-mono bg-gray-100 text-gray-600 rounded-sm border border-gray-200">
+                <kbd class="px-1.5 py-0.5 text-xs font-mono bg-(--content-hover) text-(--content-muted) rounded-sm border border-(--content-border)">
                   {key.toUpperCase()}
                 </kbd>
               {/each}

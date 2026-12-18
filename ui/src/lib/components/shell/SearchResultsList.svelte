@@ -49,11 +49,11 @@
 	function getIconColor(type: SearchItemType): string {
 		switch (type) {
 			case 'vm':
-				return 'text-blue-500';
+				return 'text-(--color-info)';
 			case 'image':
-				return 'text-purple-500';
+				return 'text-(--color-primary)';
 			case 'network':
-				return 'text-green-500';
+				return 'text-(--color-success)';
 			case 'page':
 			default:
 				return 'text-(--shell-text-secondary)';
@@ -71,7 +71,7 @@
 		{#each groupedEntries as [type, typeResults]}
 			<div class="py-2">
 				<div
-					class="px-4 py-1.5 text-xs font-semibold text-(--shell-text-secondary) uppercase tracking-wider bg-(--bg-surface-muted)"
+					class="px-4 py-1.5 text-xs font-semibold text-(--shell-text-secondary) uppercase tracking-wider bg-(--content-surface-muted)"
 				>
 					{typeLabels[type]}
 				</div>
@@ -84,8 +84,8 @@
 						data-index={globalIndex}
 						role="option"
 						aria-selected={selectedIndex === globalIndex}
-						class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--bg-surface-muted) transition-colors"
-						class:bg-[var(--color-primary-light)]={selectedIndex === globalIndex}
+						class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
+						class:bg-[var(--content-selected)]={selectedIndex === globalIndex}
 						onclick={() => onSelect(result.item)}
 					>
 						<Icon size={18} class={getIconColor(type)} />
@@ -129,8 +129,8 @@
 				data-index={i}
 				role="option"
 				aria-selected={selectedIndex === i}
-				class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--bg-surface-muted) transition-colors"
-				class:bg-[var(--color-primary-light)]={selectedIndex === i}
+				class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
+				class:bg-[var(--content-selected)]={selectedIndex === i}
 				onclick={() => onSelect(item)}
 			>
 				<Clock size={18} class="text-(--shell-text-muted)" />
@@ -152,17 +152,17 @@
 		<p class="text-sm text-(--shell-text-secondary) mb-3">Type to search or try:</p>
 		<div class="flex flex-wrap gap-2">
 			<kbd
-				class="px-2 py-1 text-xs bg-(--bg-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--border-subtle)"
+				class="px-2 py-1 text-xs bg-(--content-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--content-border)"
 			>
 				vm-
 			</kbd>
 			<kbd
-				class="px-2 py-1 text-xs bg-(--bg-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--border-subtle)"
+				class="px-2 py-1 text-xs bg-(--content-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--content-border)"
 			>
 				image-
 			</kbd>
 			<kbd
-				class="px-2 py-1 text-xs bg-(--bg-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--border-subtle)"
+				class="px-2 py-1 text-xs bg-(--content-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--content-border)"
 			>
 				network-
 			</kbd>
