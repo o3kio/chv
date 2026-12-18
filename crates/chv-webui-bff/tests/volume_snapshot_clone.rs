@@ -132,10 +132,14 @@ impl MutationService for RecordingMutations {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: Option<u64>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        let generation = expected_generation
+            .map(|g| g.to_string())
+            .unwrap_or_else(|| "none".to_string());
         self.record(format!(
-            "restore_volume_snapshot:{volume_id}:{snapshot_name}"
+            "restore_volume_snapshot:{volume_id}:{snapshot_name}:{generation}"
         ));
         Ok(volume_response(&volume_id))
     }
@@ -394,6 +398,65 @@ async fn volume_delete_snapshot_rejects_malformed_expected_generation() {
 
         let (status, response) =
             post_with_token(state, "/v1/volumes/delete-snapshot", &token, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{malformed}: malformed generation must be a caller error: {response}"
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("expected_generation"),
+            "{malformed}: rejection must name the field: {response}"
+        );
+        assert!(
+            mutations.calls().is_empty(),
+            "{malformed}: malformed generation must not reach the mutation service"
+        );
+    }
+}
+
+#[tokio::test]
+async fn volume_restore_snapshot_expected_generation_is_optional_for_legacy_http() {
+    // Legacy HTTP predates the Core generation fence. Absence, explicit
+    // null, and zero remain legacy-compatible (None/Some(0) reach the
+    // mutation layer, which forwards zero to the legacy wire); a positive
+    // value is carried verbatim.
+    for (suffix, generation_json, expected) in [
+        ("absent", "", "none"),
+        ("null", r#","expected_generation":null"#, "none"),
+        ("zero", r#","expected_generation":0"#, "0"),
+        ("positive", r#","expected_generation":7"#, "7"),
+    ] {
+        let mutations = Arc::new(RecordingMutations::default());
+        let state = build_state(mutations.clone()).await;
+        let (_vol_id, token) = seed_volume(&state).await;
+        let body = format!(r#"{{"volume_id":"vol-t1","snapshot_name":"snap-1"{generation_json}}}"#);
+
+        let (status, response) =
+            post_with_token(state, "/v1/volumes/restore-snapshot", &token, &body).await;
+        assert_eq!(status, StatusCode::OK, "{suffix}: {response}");
+        assert_eq!(
+            mutations.calls(),
+            vec![format!("restore_volume_snapshot:vol-t1:snap-1:{expected}")],
+            "{suffix}: the mutation service must receive the parsed generation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn volume_restore_snapshot_rejects_malformed_expected_generation() {
+    for malformed in [r#""7""#, "-1", "1.5", "true", "{}", "18446744073709551616"] {
+        let mutations = Arc::new(RecordingMutations::default());
+        let state = build_state(mutations.clone()).await;
+        let (_vol_id, token) = seed_volume(&state).await;
+        let body = format!(
+            r#"{{"volume_id":"vol-t1","snapshot_name":"snap-1","expected_generation":{malformed}}}"#
+        );
+
+        let (status, response) =
+            post_with_token(state, "/v1/volumes/restore-snapshot", &token, &body).await;
         assert_eq!(
             status,
             StatusCode::BAD_REQUEST,

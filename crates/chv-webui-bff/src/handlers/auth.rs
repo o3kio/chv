@@ -564,6 +564,7 @@ mod tests {
             &self,
             _volume_id: String,
             _snapshot_name: String,
+            _expected_generation: Option<u64>,
             _requested_by: String,
         ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
             unreachable!("restore_volume_snapshot not used in auth tests")

@@ -5934,6 +5934,352 @@ async fn delete_volume_snapshot_refuses_invalid_subject_and_provenance() {
     assert!(calls(&h.controller).is_empty());
 }
 
+fn restore_volume_command(volume_id: &str, snapshot_name: &str) -> MutationCommand {
+    MutationCommand::RestoreVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        snapshot_name: snapshot_name.to_string(),
+        // G is the Core dispatch/journal generation; E is the caller-observed
+        // generation compared against this node's authority.
+        source_generation: ResourceVersion::new(7).expect("dispatch generation"),
+        expected_generation: ResourceVersion::new(3).expect("observed generation"),
+        backend_class: "local".to_string(),
+        volume_spec_json: br#"{"image_type":"raw","migratable":true}"#.to_vec(),
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    }
+}
+
+fn restore_metadata(legacy_generation: u64) -> Option<OperationRequestMetadata> {
+    Some(OperationRequestMetadata {
+        requested_by: "u-operator".to_string(),
+        external_operation_id: "op-restore-runtime".to_string(),
+        request_unix_ms: 1,
+        legacy_generation: Some(legacy_generation),
+    })
+}
+
+async fn execute_restore_with_metadata(
+    h: &Harness,
+    volume_id: &str,
+    request: serde_json::Value,
+    metadata: Option<OperationRequestMetadata>,
+) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+    let mut entry = volume_entry(
+        OperationKind::RestoreVolume,
+        volume_id,
+        "op-restore-runtime",
+        request,
+    );
+    entry.request_metadata = metadata;
+    h.runtime.execute(entry).await
+}
+
+#[tokio::test]
+async fn restore_volume_executes_with_distinct_dispatch_and_observed_generations() {
+    let h = harness(None);
+    let volume_id = "vol-restore-local";
+    let result = execute_restore_with_metadata(
+        &h,
+        volume_id,
+        envelope(restore_volume_command(volume_id, "snap-1")),
+        restore_metadata(7),
+    )
+    .await;
+    assert!(
+        result.is_ok(),
+        "detached, generation-clean volume restore must succeed: {result:?}"
+    );
+    assert_eq!(result.unwrap(), None, "no VM desired state is projected");
+    assert_eq!(
+        h.controller
+            .restore_snapshot_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [(volume_id.to_string(), "snap-1".to_string())]
+    );
+    assert_eq!(
+        calls(&h.controller),
+        vec![format!("restore_snapshot:{volume_id}:snap-1")],
+        "the only storage side effect is the named snapshot restore"
+    );
+}
+
+#[tokio::test]
+async fn restore_volume_refuses_generation_and_journal_mismatches_before_side_effects() {
+    for (label, observed, metadata) in [
+        ("observed generation mismatch", Some(4), restore_metadata(7)),
+        ("unobserved generation", None, restore_metadata(7)),
+        ("zero observation", Some(0), restore_metadata(7)),
+        ("missing dispatch metadata", Some(3), None),
+        (
+            "dispatch metadata names another generation",
+            Some(3),
+            restore_metadata(6),
+        ),
+    ] {
+        let h = harness_with(|rt| {
+            rt.with_volume_generation(Arc::new(StaticVolumeGeneration(observed)))
+        });
+        let result = execute_restore_with_metadata(
+            &h,
+            "vol-restore-generation",
+            envelope(restore_volume_command("vol-restore-generation", "snap-1")),
+            metadata,
+        )
+        .await;
+        let expected = if matches!(observed, Some(4) | Some(0) | None) {
+            matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch))
+        } else {
+            matches!(result, Err(RuntimeFailure::InvalidRequest))
+        };
+        assert!(expected, "{label}: unexpected result {result:?}");
+        assert!(
+            h.controller
+                .restore_snapshot_calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{label}: no restore side effect may run"
+        );
+        assert!(calls(&h.controller).is_empty(), "{label}: {result:?}");
+    }
+}
+
+#[tokio::test]
+async fn restore_volume_refuses_any_attachment_in_memory_ownership_and_live_session() {
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
+    });
+    let result = execute_restore_with_metadata(
+        &h,
+        "vol-restore-attached",
+        envelope(restore_volume_command("vol-restore-attached", "snap-1")),
+        restore_metadata(7),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "a stopped-VM attachment must refuse restore: {result:?}"
+    );
+    assert!(h
+        .controller
+        .restore_snapshot_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    let h = harness(None);
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            "vm-restore-owner",
+            "op-create-restore-owner",
+            envelope(MutationCommand::CreateVm {
+                definition: definition("vm-restore-owner", 1, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+    let result = execute_restore_with_metadata(
+        &h,
+        "vol-0",
+        envelope(restore_volume_command("vol-0", "snap-1")),
+        restore_metadata(7),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "in-memory VM ownership must refuse restore: {result:?}"
+    );
+    assert!(h
+        .controller
+        .restore_snapshot_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    let h = harness(None);
+    h.controller
+        .add_volume_session("vol-restore-session", "vm-live", "handle-live");
+    let result = execute_restore_with_metadata(
+        &h,
+        "vol-restore-session",
+        envelope(restore_volume_command("vol-restore-session", "snap-1")),
+        restore_metadata(7),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "stord's surviving-session refusal must map to VolumeInUse: {result:?}"
+    );
+    assert_eq!(
+        h.controller
+            .restore_snapshot_calls
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [("vol-restore-session".to_string(), "snap-1".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn restore_volume_refuses_invalid_subject_provenance_and_generations() {
+    let h = harness(None);
+    let mut entry = volume_entry(
+        OperationKind::RestoreVolume,
+        "vol-journal-subject",
+        "op-restore-runtime",
+        envelope(restore_volume_command("vol-command-target", "snap-1")),
+    );
+    entry.request_metadata = restore_metadata(7);
+    let result = h.runtime.execute(entry).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "journal subject and command volume must match: {result:?}"
+    );
+
+    let mut invalid_commands = Vec::new();
+    let mut command = restore_volume_command("vol-bad-owner", "snap-1");
+    if let MutationCommand::RestoreVolume { owner_id, .. } = &mut command {
+        *owner_id = String::new();
+    }
+    invalid_commands.push(("empty owner", command));
+
+    let mut command = restore_volume_command("vol-bad-owner-path", "snap-1");
+    if let MutationCommand::RestoreVolume { owner_id, .. } = &mut command {
+        *owner_id = "../operator".to_string();
+    }
+    invalid_commands.push(("path-like owner", command));
+
+    let mut command = restore_volume_command("vol-bad-kind", "snap-1");
+    if let MutationCommand::RestoreVolume { volume_kind, .. } = &mut command {
+        *volume_kind = "root".to_string();
+    }
+    invalid_commands.push(("non-data volume kind", command));
+
+    let mut command = restore_volume_command("vol-bad-class", "snap-1");
+    if let MutationCommand::RestoreVolume { backend_class, .. } = &mut command {
+        *backend_class = "nfs".to_string();
+    }
+    invalid_commands.push(("unsupported backend", command));
+
+    let mut command = restore_volume_command("vol-bad-unknown-class", "snap-1");
+    if let MutationCommand::RestoreVolume { backend_class, .. } = &mut command {
+        *backend_class = "bogus".to_string();
+    }
+    invalid_commands.push(("unknown backend", command));
+
+    let mut command = restore_volume_command("vol-bad-spec", "snap-1");
+    if let MutationCommand::RestoreVolume {
+        volume_spec_json, ..
+    } = &mut command
+    {
+        *volume_spec_json = br#"{"nfs":{"mount_path":"/mnt/shared"}}"#.to_vec();
+    }
+    invalid_commands.push(("NFS provenance", command));
+
+    let mut command = restore_volume_command("vol-bad-unknown-spec", "snap-1");
+    if let MutationCommand::RestoreVolume {
+        volume_spec_json, ..
+    } = &mut command
+    {
+        *volume_spec_json = br#"{"size_bytes":4096}"#.to_vec();
+    }
+    invalid_commands.push(("unknown spec key", command));
+
+    let mut command = restore_volume_command("vol-bad-qcow2", "snap-1");
+    if let MutationCommand::RestoreVolume {
+        volume_spec_json, ..
+    } = &mut command
+    {
+        *volume_spec_json = br#"{"image_type":"qcow2"}"#.to_vec();
+    }
+    invalid_commands.push(("qcow2 provenance", command));
+
+    let mut command = restore_volume_command("vol-bad-migratable", "snap-1");
+    if let MutationCommand::RestoreVolume {
+        volume_spec_json, ..
+    } = &mut command
+    {
+        *volume_spec_json = br#"{"migratable":"yes"}"#.to_vec();
+    }
+    invalid_commands.push(("non-bool migratable", command));
+
+    invalid_commands.push((
+        "unsafe snapshot name",
+        restore_volume_command("vol-bad-snapshot", "../snap-1"),
+    ));
+    invalid_commands.push((
+        "whitespace snapshot name",
+        restore_volume_command("vol-bad-snapshot-ws", " snap-1"),
+    ));
+    invalid_commands.push((
+        "prefixed snapshot name",
+        restore_volume_command("vol-bad-snapshot-prefix", "snapshot_name=snap-1"),
+    ));
+
+    for (label, command) in invalid_commands {
+        let volume_id = match &command {
+            MutationCommand::RestoreVolume { volume_id, .. } => volume_id.as_str().to_string(),
+            _ => unreachable!("test only constructs RestoreVolume"),
+        };
+        let result =
+            execute_restore_with_metadata(&h, &volume_id, envelope(command), restore_metadata(7))
+                .await;
+        let expected = if label == "unsupported backend" {
+            RuntimeFailure::Unsupported
+        } else {
+            RuntimeFailure::InvalidRequest
+        };
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label}: expected {expected:?}, got {result:?}"
+        );
+    }
+
+    for field in ["source_generation", "expected_generation"] {
+        let mut request = envelope(restore_volume_command("vol-zero-generation", "snap-1"));
+        request["command"][field] = serde_json::json!(0);
+        let result =
+            execute_restore_with_metadata(&h, "vol-zero-generation", request, restore_metadata(7))
+                .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{field}=0: unexpected result {result:?}"
+        );
+    }
+
+    assert!(
+        h.controller
+            .restore_snapshot_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "no invalid restore may reach the storage seam"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn restore_volume_maps_backend_failure_without_projection() {
+    let h = harness(None);
+    *h.controller.fail_next.lock().unwrap() = Some("restore_snapshot:1".to_string());
+    let volume_id = "vol-restore-fail";
+    let result = execute_restore_with_metadata(
+        &h,
+        volume_id,
+        envelope(restore_volume_command(volume_id, "snap-1")),
+        restore_metadata(7),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "injected backend failure must surface as Internal, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
 fn resize_volume_command(volume_id: &str) -> MutationCommand {
     MutationCommand::ResizeVolume {
         volume_id: VolumeId::new(volume_id).expect("volume id"),

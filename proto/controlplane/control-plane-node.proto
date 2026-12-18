@@ -594,6 +594,21 @@ message RestoreVolumeRequest {
   // cleared byte-for-byte; a non-canonical name is rejected as
   // INVALID_ARGUMENT before anything is journaled.
   string snapshot_name = 4;
+  // Row 3: Core-managed standalone volume restore. Additive; legacy
+  // (non-core-managed) handlers ignore these fields. `expected_generation`
+  // is the caller-observed pre-restore generation and must be positive for
+  // Core-managed requests; `backend_class`, `owner_id`, `volume_kind`, and
+  // `volume_spec_json` are durable CP row provenance and are never
+  // caller-trusted. `volume_spec_json` carries the remaining durable row
+  // facts (`image_type`, `migratable`) so the Core adapter/runtime can
+  // revalidate local/raw qualification. Core-managed restore is qualified
+  // for detached local raw standalone `data` volumes with no NFS/export
+  // linkage only; all other classes/kinds/attachments remain legacy-only.
+  uint64 expected_generation = 5;
+  string backend_class = 6;
+  bytes volume_spec_json = 7;
+  string owner_id = 8;
+  string volume_kind = 9;
 }
 
 message DeleteVolumeSnapshotRequest {
@@ -1208,7 +1223,7 @@ message ResolveInspectRequiredOperationRequest {
 //
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
-// `CreateVolume`/`ResizeVolume`/`DeleteVolume`/`DeleteVolumeSnapshot`/
+// `CreateVolume`/`ResizeVolume`/`RestoreVolume`/`DeleteVolume`/`DeleteVolumeSnapshot`/
 // `SnapshotVm`, or a legacy desired-state VM update (`ResizeVm`) operation
 // non-terminal indefinitely. `GetOperationStatus` closes that observation gap
 // for exactly these operation kinds.
@@ -1239,6 +1254,12 @@ enum CoreOperationKind {
   // (`MutationCommand::ResizeVolume`), qualified only under the
   // local-detached-raw-growth conditions.
   CORE_OPERATION_KIND_RESIZE_VOLUME = 8;
+  // Standalone detached local raw volume restore
+  // (`MutationCommand::RestoreVolume`), qualified only for local raw
+  // standalone `data` volumes with no NFS/export linkage, safe owner/IDs,
+  // canonical snapshot name, positive caller-observed generation, proven
+  // snapshot identity, and no attachments or live leases.
+  CORE_OPERATION_KIND_RESTORE_VOLUME = 9;
 }
 
 // Journal-derived state of one Core operation.

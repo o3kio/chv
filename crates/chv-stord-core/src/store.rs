@@ -34,6 +34,31 @@ pub struct SnapshotDeleteClaim {
 /// without bound.
 const SNAPSHOT_DELETE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Result of atomically claiming an operation-scoped snapshot restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotRestoreBegin {
+    /// First attempt: the caller must perform and then commit the restore.
+    Started,
+    /// A prior attempt wrote a pending claim but did not commit. The caller
+    /// must re-prove the same snapshot identity before retrying; missing or
+    /// changed snapshot identity fails closed rather than infer success.
+    Pending,
+    /// The same operation already committed; replay is a success.
+    Committed,
+}
+
+/// Durable replay evidence for an operation-scoped snapshot restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRestoreClaim {
+    pub state: SnapshotRestoreBegin,
+    pub expected_generation: u64,
+    pub snapshot_identity: String,
+}
+
+/// Committed restore claims are idempotent replay evidence for a bounded
+/// window; pending claims are unresolved crash evidence and are never pruned.
+const SNAPSHOT_RESTORE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 /// Operation-scoped volume mutation kinds stored in the durable claim table.
 pub const VOLUME_MUTATION_CREATE: &str = "create";
 /// Row 16: operation-scoped Core-managed standalone resize claim kind.
@@ -153,6 +178,72 @@ impl SessionStore {
                         .unwrap_or_else(|| format!("column {column} still absent after ALTER"));
                     return Err(ChvError::Internal {
                         reason: format!("sqlite snapshot_deletions upgrade failed: {detail}"),
+                    });
+                }
+            }
+        }
+        // Row 3: Core-managed snapshot restore overwrites the volume carrier.
+        // Keep an operation-scoped record across the filesystem side effect so
+        // a replay can distinguish a committed restore from a pending/ambiguous
+        // attempt and is bound to the snapshot's per-creation identity.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS snapshot_restores (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                volume_id TEXT NOT NULL,
+                snapshot_name TEXT NOT NULL,
+                expected_generation INTEGER NOT NULL,
+                snapshot_identity TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                created_unix_ms INTEGER NOT NULL,
+                updated_unix_ms INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite snapshot_restores init failed: {}", e),
+        })?;
+        for (column, ddl) in [
+            (
+                "expected_generation",
+                "ALTER TABLE snapshot_restores ADD COLUMN expected_generation INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "snapshot_identity",
+                "ALTER TABLE snapshot_restores ADD COLUMN snapshot_identity TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            let has_column = conn
+                .prepare("PRAGMA table_info(snapshot_restores)")
+                .and_then(|mut stmt| {
+                    let names = stmt
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(names.iter().any(|name| name == column))
+                })
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot_restores schema introspection failed: {e}"),
+                })?;
+            if !has_column {
+                let alter_error = conn.execute(ddl, []).err();
+                let upgraded = conn
+                    .prepare("PRAGMA table_info(snapshot_restores)")
+                    .and_then(|mut stmt| {
+                        let names = stmt
+                            .query_map([], |row| row.get::<_, String>(1))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(names.iter().any(|name| name == column))
+                    })
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "sqlite snapshot_restores schema introspection failed: {e}"
+                        ),
+                    })?;
+                if !upgraded {
+                    let detail = alter_error
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| format!("column {column} still absent after ALTER"));
+                    return Err(ChvError::Internal {
+                        reason: format!("sqlite snapshot_restores upgrade failed: {detail}"),
                     });
                 }
             }
@@ -571,6 +662,274 @@ impl SessionStore {
                     })?;
                 return Err(ChvError::Conflict {
                     resource: "snapshot delete operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot transition to committed from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Atomically claim an operation-scoped snapshot restore.
+    ///
+    /// A committed row for the same operation is idempotent success. A
+    /// mismatched reuse of an operation id, including a different expected
+    /// generation or snapshot identity, is a conflict. A missing row is
+    /// inserted as `pending`; the caller performs the verified restore and
+    /// then calls [`Self::commit_snapshot_restore`].
+    pub async fn begin_snapshot_restore(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+        snapshot_identity: &str,
+    ) -> Result<SnapshotRestoreBegin, ChvError> {
+        if expected_generation == 0 || snapshot_identity.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "snapshot_restore".to_string(),
+                reason: "Core snapshot restore requires a positive expected_generation and non-empty artifact identity"
+                    .to_string(),
+            });
+        }
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        let snapshot_identity = snapshot_identity.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let tx = conn.unchecked_transaction().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot restore begin failed: {e}"),
+            })?;
+            let existing: Option<(String, String, i64, String, String)> = tx
+                .query_row(
+                    "SELECT volume_id, snapshot_name, expected_generation, snapshot_identity, \
+                            state FROM snapshot_restores WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot restore lookup failed: {e}"),
+                })?;
+            let outcome = match existing {
+                Some((
+                    existing_volume,
+                    existing_snapshot,
+                    existing_generation,
+                    existing_identity,
+                    state,
+                )) => {
+                    if existing_volume != volume_id || existing_snapshot != snapshot_name {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot restore operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_snapshot}, \
+                                 not {volume_id}/{snapshot_name}"
+                            ),
+                        });
+                    }
+                    if existing_generation != expected_generation as i64 {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot restore operation".to_string(),
+                            id: format!(
+                                "{operation_id} was claimed with expected_generation \
+                                 {existing_generation}, not {expected_generation}"
+                            ),
+                        });
+                    }
+                    if existing_identity != snapshot_identity {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot".to_string(),
+                            id: format!(
+                                "{volume_id}/{snapshot_name} artifact identity changed since the \
+                                 pending restore claim"
+                            ),
+                        });
+                    }
+                    if state == "committed" {
+                        SnapshotRestoreBegin::Committed
+                    } else {
+                        SnapshotRestoreBegin::Pending
+                    }
+                }
+                None => {
+                    let now = chv_common::now_unix_ms();
+                    tx.execute(
+                        "DELETE FROM snapshot_restores \
+                         WHERE state = 'committed' AND updated_unix_ms < ?1",
+                        params![now.saturating_sub(SNAPSHOT_RESTORE_RETENTION_MS)],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot restore prune failed: {e}"),
+                    })?;
+                    tx.execute(
+                        "INSERT INTO snapshot_restores \
+                         (operation_id, volume_id, snapshot_name, expected_generation, \
+                          snapshot_identity, state, created_unix_ms, updated_unix_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
+                        params![
+                            operation_id,
+                            volume_id,
+                            snapshot_name,
+                            expected_generation as i64,
+                            snapshot_identity,
+                            now
+                        ],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot restore insert failed: {e}"),
+                    })?;
+                    SnapshotRestoreBegin::Started
+                }
+            };
+            tx.commit().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot restore begin commit failed: {e}"),
+            })?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Read an existing operation-scoped restore claim without creating one.
+    ///
+    /// This is the replay fast path: a committed same-operation retry returns
+    /// success before the handler consults mutable session or snapshot state.
+    /// `None` means no claim exists. A claim that names a different
+    /// volume/snapshot/generation is a conflict, never a reason to mutate.
+    pub async fn probe_snapshot_restore(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<Option<SnapshotRestoreClaim>, ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let existing: Option<(String, String, i64, String, String)> = conn
+                .query_row(
+                    "SELECT volume_id, snapshot_name, expected_generation, snapshot_identity, \
+                            state FROM snapshot_restores WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot restore probe failed: {e}"),
+                })?;
+            match existing {
+                Some((
+                    existing_volume,
+                    existing_snapshot,
+                    existing_generation,
+                    snapshot_identity,
+                    state,
+                )) => {
+                    if existing_volume != volume_id || existing_snapshot != snapshot_name {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot restore operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_snapshot}, \
+                                 not {volume_id}/{snapshot_name}"
+                            ),
+                        });
+                    }
+                    if expected_generation == 0
+                        || existing_generation != expected_generation as i64
+                    {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot restore operation".to_string(),
+                            id: format!(
+                                "{operation_id} was claimed with expected_generation \
+                                 {existing_generation}, not {expected_generation}"
+                            ),
+                        });
+                    }
+                    Ok(Some(SnapshotRestoreClaim {
+                        state: if state == "committed" {
+                            SnapshotRestoreBegin::Committed
+                        } else {
+                            SnapshotRestoreBegin::Pending
+                        },
+                        expected_generation: u64::try_from(existing_generation).map_err(|_| {
+                            ChvError::Internal {
+                                reason: format!(
+                                    "snapshot restore operation {operation_id} has negative \
+                                     expected_generation {existing_generation}"
+                                ),
+                            }
+                        })?,
+                        snapshot_identity,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Record the committed side effect for an operation-scoped restore.
+    pub async fn commit_snapshot_restore(&self, operation_id: &str) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE snapshot_restores SET state = 'committed', updated_unix_ms = ?2 \
+                     WHERE operation_id = ?1 AND state = 'pending'",
+                    params![operation_id, now],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot restore commit failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM snapshot_restores WHERE operation_id = ?1",
+                        params![operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot restore commit recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "snapshot restore operation".to_string(),
                     id: format!(
                         "{operation_id} cannot transition to committed from state {}",
                         state.as_deref().unwrap_or("<missing>")
@@ -1158,6 +1517,226 @@ mod tests {
                 .await
                 .unwrap(),
             SnapshotDeleteBegin::Started
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_claim_lifecycle_binding_and_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(&dir.path().join("stord.db")).unwrap();
+        assert_eq!(
+            store
+                .probe_snapshot_restore("op-restore", "vol-1", "snap-a", 3)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-1", "snap-a", 3, "v1:identity-a")
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Started
+        );
+        assert_eq!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-1", "snap-a", 3, "v1:identity-a")
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Pending,
+            "a retry before commit observes Pending"
+        );
+        let claim = store
+            .probe_snapshot_restore("op-restore", "vol-1", "snap-a", 3)
+            .await
+            .unwrap()
+            .expect("pending claim is visible");
+        assert_eq!(claim.state, SnapshotRestoreBegin::Pending);
+        assert_eq!(claim.expected_generation, 3);
+        assert_eq!(claim.snapshot_identity, "v1:identity-a");
+
+        assert!(matches!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-2", "snap-a", 3, "v1:identity-a")
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-1", "snap-b", 3, "v1:identity-a")
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-1", "snap-a", 4, "v1:identity-a")
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-1", "snap-a", 3, "v1:identity-b")
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .probe_snapshot_restore("op-restore", "vol-1", "snap-a", 4)
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+
+        store.commit_snapshot_restore("op-restore").await.unwrap();
+        let committed = store
+            .probe_snapshot_restore("op-restore", "vol-1", "snap-a", 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.state, SnapshotRestoreBegin::Committed);
+        assert_eq!(
+            store
+                .begin_snapshot_restore("op-restore", "vol-1", "snap-a", 3, "v1:identity-a")
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Committed
+        );
+
+        assert!(matches!(
+            store.commit_snapshot_restore("op-restore").await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.commit_snapshot_restore("op-missing").await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_snapshot_restore("op-zero", "vol-1", "snap-a", 0, "v1:identity-a")
+                .await,
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_snapshot_restore("op-empty-identity", "vol-1", "snap-a", 3, "")
+                .await,
+            Err(ChvError::InvalidArgument { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_begin_prunes_only_expired_committed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(&dir.path().join("stord.db")).unwrap();
+        store
+            .begin_snapshot_restore("op-old-committed", "vol-1", "snap-a", 3, "identity-a")
+            .await
+            .unwrap();
+        store
+            .commit_snapshot_restore("op-old-committed")
+            .await
+            .unwrap();
+        store
+            .begin_snapshot_restore("op-old-pending", "vol-1", "snap-b", 3, "identity-b")
+            .await
+            .unwrap();
+
+        let cutoff = chv_common::now_unix_ms() - SNAPSHOT_RESTORE_RETENTION_MS - 1_000;
+        {
+            let conn = store.conn.lock().await;
+            conn.execute(
+                "UPDATE snapshot_restores SET updated_unix_ms = ?1 \
+                 WHERE operation_id IN ('op-old-committed', 'op-old-pending')",
+                params![cutoff],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .begin_snapshot_restore("op-new", "vol-1", "snap-c", 3, "identity-c")
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Started
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_restore("op-old-committed", "vol-1", "snap-a", 3)
+                .await
+                .unwrap(),
+            None,
+            "expired committed restore claims are pruned"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_restore("op-old-pending", "vol-1", "snap-b", 3)
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(SnapshotRestoreBegin::Pending),
+            "pending restore claims are never pruned because they are unresolved crash evidence"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_restore_store_upgrades_pre_identity_schema_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old-stord.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "CREATE TABLE snapshot_restores (
+                    operation_id TEXT PRIMARY KEY NOT NULL,
+                    volume_id TEXT NOT NULL,
+                    snapshot_name TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                    created_unix_ms INTEGER NOT NULL,
+                    updated_unix_ms INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshot_restores \
+                 (operation_id, volume_id, snapshot_name, state, created_unix_ms, updated_unix_ms) \
+                 VALUES ('op-legacy', 'vol-1', 'snap-a', 'pending', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::new(&db).unwrap();
+        let probe = store
+            .probe_snapshot_restore("op-legacy", "vol-1", "snap-a", 3)
+            .await;
+        assert!(
+            matches!(probe, Err(ChvError::Conflict { .. })),
+            "legacy row with default generation must not authorize restore replay: {probe:?}"
+        );
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE snapshot_restores SET expected_generation = 3 \
+                 WHERE operation_id = 'op-legacy'",
+                [],
+            )
+            .unwrap();
+        }
+        let begin = store
+            .begin_snapshot_restore("op-legacy", "vol-1", "snap-a", 3, "v1:fresh-identity")
+            .await;
+        match begin {
+            Err(ChvError::Conflict { ref id, .. }) => assert!(
+                id.contains("artifact identity changed"),
+                "the empty-identity row must be rejected by the identity fence: {id}"
+            ),
+            other => panic!("legacy row with empty identity must not authorize restore: {other:?}"),
+        }
+        assert_eq!(
+            store
+                .begin_snapshot_restore("op-new", "vol-1", "snap-b", 3, "v1:fresh-identity")
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Started
         );
     }
 

@@ -163,6 +163,7 @@ impl MutationService for RecordingMutations {
         &self,
         _volume_id: String,
         _snapshot_name: String,
+        _expected_generation: Option<u64>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
         unreachable!("no volume snapshots in these tests")

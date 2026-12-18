@@ -288,6 +288,7 @@ pub trait MutationService: Send + Sync {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: Option<u64>,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
 
@@ -296,10 +297,11 @@ pub trait MutationService: Send + Sync {
         &self,
         volume_id: String,
         snapshot_name: String,
+        expected_generation: Option<u64>,
         requested_by: String,
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
-        self.restore_volume_snapshot(volume_id, snapshot_name, requested_by)
+        self.restore_volume_snapshot(volume_id, snapshot_name, expected_generation, requested_by)
             .await
     }
 

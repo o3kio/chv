@@ -150,6 +150,21 @@ pub enum LegacyVolumeMutation {
         owner_id: String,
         volume_kind: String,
     },
+    /// Row 3: Core-managed restore of one named snapshot onto a detached
+    /// standalone raw data volume. Only the local backend class, `data` kind,
+    /// raw/absent image type, and canonical snapshot name are qualified;
+    /// NFS/export fields and unknown spec fields are refused before journaling.
+    Restore {
+        volume_id: String,
+        snapshot_name: String,
+        /// Caller-observed pre-restore generation, distinct from
+        /// `meta.desired_state_version` (the dispatch target generation).
+        expected_generation: u64,
+        backend_class: String,
+        volume_spec_json: Vec<u8>,
+        owner_id: String,
+        volume_kind: String,
+    },
     /// Row 16: detached standalone data-volume resize. Only the local class,
     /// raw image format, and growth-only sizes are qualified; NFS/export
     /// fields and unknown spec fields are refused before any journal row.
@@ -522,6 +537,71 @@ pub fn adapt_legacy_volume_mutation(
                     migratable: spec.migratable,
                     nfs_mount_path: None,
                     nfs_fsid: None,
+                    owner_id,
+                    volume_kind,
+                },
+            )
+        }
+        LegacyVolumeMutation::Restore {
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            require_non_empty("snapshot_name", &snapshot_name)?;
+            cellhv_core_types::require_safe_id(&snapshot_name, "snapshot_name")?;
+            if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=")
+            {
+                return invalid(
+                    "snapshot_name",
+                    "must be canonical (no surrounding whitespace and no 'snapshot_name=' prefix)",
+                );
+            }
+            if expected_generation == 0 {
+                return invalid("expected_generation", "must be greater than zero");
+            }
+            let expected_generation = ResourceVersion::new(expected_generation)?;
+            let backend_class = if backend_class.is_empty() {
+                "local".to_owned()
+            } else {
+                backend_class
+            };
+            if !chv_hypervisor_api::resources::is_known_backend_class(&backend_class) {
+                return invalid(
+                    "backend_class",
+                    "must be one of local, iscsi, ceph, lvm, nfs",
+                );
+            }
+            if backend_class != "local" {
+                return invalid(
+                    "backend_class",
+                    &format!(
+                        "core-managed restore_volume only qualifies backend class local, got '{backend_class}'"
+                    ),
+                );
+            }
+            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if volume_kind != "data" {
+                return invalid(
+                    "volume_kind",
+                    "must be 'data' for core-managed restore_volume",
+                );
+            }
+            parse_restore_volume_spec(&volume_spec_json)?;
+            (
+                volume_id.clone(),
+                MutationCommand::RestoreVolume {
+                    volume_id,
+                    snapshot_name,
+                    source_generation,
+                    expected_generation,
+                    backend_class,
+                    volume_spec_json,
                     owner_id,
                     volume_kind,
                 },
@@ -1178,6 +1258,65 @@ fn parse_create_volume_spec(spec_json: &[u8]) -> Result<ParsedCreateVolumeSpec, 
         image_type,
         migratable,
     })
+}
+
+/// Parse the restore carrier's `volume_spec_json`: only durable row facts
+/// `image_type` and `migratable` are accepted. NFS/export or unrecognized
+/// fields are refused rather than silently dropped. Only raw (or absent,
+/// defaulting to raw) is qualified for local detached restore.
+fn parse_restore_volume_spec(spec_json: &[u8]) -> Result<(), ChvError> {
+    if spec_json.is_empty() {
+        return Ok(());
+    }
+    let spec: serde_json::Value =
+        serde_json::from_slice(spec_json).map_err(|error| ChvError::InvalidArgument {
+            field: "volume_spec_json".to_owned(),
+            reason: format!("is not valid JSON: {error}"),
+        })?;
+    let object = spec.as_object().ok_or_else(|| ChvError::InvalidArgument {
+        field: "volume_spec_json".to_owned(),
+        reason: "must be a JSON object".to_owned(),
+    })?;
+    for key in object.keys() {
+        if key == "nfs"
+            || key.contains("nfs")
+            || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+        {
+            return invalid(key, "local volume restore must not carry nfs export fields");
+        }
+        if !matches!(key.as_str(), "image_type" | "migratable") {
+            return invalid(
+                key,
+                &format!(
+                    "local volume restore does not accept spec field '{key}' (only image_type and migratable)"
+                ),
+            );
+        }
+    }
+    match object.get("image_type") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::String(raw)) => {
+            let normalized = chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_owned(),
+                    reason,
+                })?;
+            if normalized != "raw" {
+                return invalid(
+                    "image_type",
+                    &format!(
+                        "core-managed restore_volume only qualifies image_type raw, got '{normalized}'"
+                    ),
+                );
+            }
+        }
+        Some(_) => return invalid("image_type", "must be a string"),
+    }
+    match object.get("migratable") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(_)) => {}
+        Some(_) => return invalid("migratable", "must be a boolean"),
+    }
+    Ok(())
 }
 
 /// Parsed durable row facts for a Core-managed resize carrier.
@@ -3326,6 +3465,187 @@ mod tests {
         for (label, volume_id, spec, owner, kind) in cases {
             let error = adapt(volume_id, &spec, owner, kind)
                 .expect_err(&format!("{label} must be refused before journaling"));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    fn adapt_restore(
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+        backend_class: &str,
+        spec: &[u8],
+        owner: &str,
+        kind: &str,
+    ) -> Result<LegacyMutationIntent, ChvError> {
+        let meta = meta();
+        adapt_legacy_volume_mutation(
+            &meta,
+            "node-a",
+            LegacyVolumeMutation::Restore {
+                volume_id: volume_id.into(),
+                snapshot_name: snapshot_name.into(),
+                expected_generation,
+                backend_class: backend_class.into(),
+                volume_spec_json: spec.to_vec(),
+                owner_id: owner.into(),
+                volume_kind: kind.into(),
+            },
+        )
+    }
+
+    #[test]
+    fn restore_volume_carrier_adapts_only_qualified_local_raw_detached_restore() {
+        let result = adapt_restore(
+            "vol-core-restore",
+            "snap-1",
+            4,
+            "local",
+            br#"{"image_type":"raw","migratable":true}"#,
+            "u-operator",
+            "data",
+        )
+        .expect("qualified local raw restore must adapt");
+        assert_eq!(result.external_operation_id, "op-42");
+        let expected_operation_id = legacy_volume_operation_id(
+            "node-a",
+            &cellhv_core_types::VolumeId::new("vol-core-restore").unwrap(),
+            "op-42",
+        )
+        .unwrap();
+        assert_eq!(result.submission.operation_id, expected_operation_id);
+        assert_eq!(result.version.desired_generation, 7);
+        let MutationCommand::RestoreVolume {
+            volume_id,
+            snapshot_name,
+            source_generation,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } = result.submission.command.clone()
+        else {
+            panic!("expected RestoreVolume");
+        };
+        assert_eq!(volume_id.as_str(), "vol-core-restore");
+        assert_eq!(snapshot_name, "snap-1");
+        assert_eq!(source_generation, version(7));
+        assert_eq!(expected_generation, version(4));
+        assert_eq!(backend_class, "local");
+        assert_eq!(
+            volume_spec_json,
+            br#"{"image_type":"raw","migratable":true}"#.to_vec()
+        );
+        assert_eq!(owner_id, "u-operator");
+        assert_eq!(volume_kind, "data");
+
+        // Absent class/spec default to local/empty raw; null image and an
+        // absent migratable are accepted.
+        let bare = adapt_restore(
+            "vol-core-bare",
+            "snap-bare",
+            1,
+            "",
+            br#"{"image_type":null}"#,
+            "u-operator",
+            "data",
+        )
+        .expect("bare local restore spec must adapt");
+        let MutationCommand::RestoreVolume {
+            backend_class,
+            snapshot_name,
+            ..
+        } = bare.submission.command
+        else {
+            panic!("expected RestoreVolume");
+        };
+        assert_eq!(backend_class, "local");
+        assert_eq!(snapshot_name, "snap-bare");
+        let empty_spec = adapt_restore(
+            "vol-core-empty",
+            "snap-empty",
+            1,
+            "local",
+            &[],
+            "u-operator",
+            "data",
+        )
+        .expect("an absent spec is raw");
+        assert!(matches!(
+            empty_spec.submission.command,
+            MutationCommand::RestoreVolume { .. }
+        ));
+
+        let again = adapt_restore(
+            "vol-core-restore",
+            "snap-1",
+            4,
+            "local",
+            br#"{"image_type":"raw","migratable":true}"#,
+            "u-operator",
+            "data",
+        )
+        .unwrap();
+        assert_eq!(result, again, "retry must adapt byte-identically");
+    }
+
+    #[test]
+    fn restore_volume_carrier_refuses_unqualified_requests_pre_journal() {
+        type RestoreCase<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            u64,
+            &'a str,
+            Vec<u8>,
+            &'a str,
+            &'a str,
+        );
+        let cases: Vec<RestoreCase<'_>> = vec![
+            ("unsafe volume id", "../vol", "snap-1", 1, "local", Vec::new(), "u-operator", "data"),
+            ("unsafe snapshot path", "vol-bad", "../snap", 1, "local", Vec::new(), "u-operator", "data"),
+            ("empty snapshot", "vol-bad", "", 1, "local", Vec::new(), "u-operator", "data"),
+            ("whitespace snapshot", "vol-bad", " snap-1 ", 1, "local", Vec::new(), "u-operator", "data"),
+            ("prefixed snapshot", "vol-bad", "snapshot_name=snap-1", 1, "local", Vec::new(), "u-operator", "data"),
+            ("zero expected generation", "vol-bad", "snap-1", 0, "local", Vec::new(), "u-operator", "data"),
+            ("empty owner", "vol-bad", "snap-1", 1, "local", Vec::new(), "", "data"),
+            ("path owner", "vol-bad", "snap-1", 1, "local", Vec::new(), "../owner", "data"),
+            ("non-data kind", "vol-bad", "snap-1", 1, "local", Vec::new(), "u-operator", "root"),
+            ("unknown class", "vol-bad", "snap-1", 1, "bogus", Vec::new(), "u-operator", "data"),
+            ("lvm class", "vol-bad", "snap-1", 1, "lvm", Vec::new(), "u-operator", "data"),
+            ("ceph class", "vol-bad", "snap-1", 1, "ceph", Vec::new(), "u-operator", "data"),
+            ("nfs class", "vol-bad", "snap-1", 1, "nfs", Vec::new(), "u-operator", "data"),
+            ("nfs block", "vol-bad", "snap-1", 1, "local", br#"{"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#.to_vec(), "u-operator", "data"),
+            ("nfs key", "vol-bad", "snap-1", 1, "local", br#"{"image_type":"raw","nfs_fsid":"0x1"}"#.to_vec(), "u-operator", "data"),
+            ("export_ref", "vol-bad", "snap-1", 1, "local", br#"{"export_ref":"exp-1"}"#.to_vec(), "u-operator", "data"),
+            ("mount_path", "vol-bad", "snap-1", 1, "local", br#"{"mount_path":"/mnt/x"}"#.to_vec(), "u-operator", "data"),
+            ("unknown field", "vol-bad", "snap-1", 1, "local", br#"{"image_type":"raw","unexpected":true}"#.to_vec(), "u-operator", "data"),
+            ("size field", "vol-bad", "snap-1", 1, "local", br#"{"size_bytes":4096}"#.to_vec(), "u-operator", "data"),
+            ("qcow2", "vol-bad", "snap-1", 1, "local", br#"{"image_type":"qcow2"}"#.to_vec(), "u-operator", "data"),
+            ("qcow2 nullable", "vol-bad", "snap-1", 1, "local", br#"{"image_type":"qcow2","migratable":false}"#.to_vec(), "u-operator", "data"),
+            ("unknown image", "vol-bad", "snap-1", 1, "local", br#"{"image_type":"vmdk"}"#.to_vec(), "u-operator", "data"),
+            ("non-string image", "vol-bad", "snap-1", 1, "local", br#"{"image_type":1}"#.to_vec(), "u-operator", "data"),
+            ("migratable non-bool", "vol-bad", "snap-1", 1, "local", br#"{"migratable":"yes"}"#.to_vec(), "u-operator", "data"),
+            ("non-object spec", "vol-bad", "snap-1", 1, "local", b"[]".to_vec(), "u-operator", "data"),
+            ("invalid json", "vol-bad", "snap-1", 1, "local", b"{".to_vec(), "u-operator", "data"),
+        ];
+        for (label, volume_id, snapshot_name, expected_generation, class, spec, owner, kind) in
+            cases
+        {
+            let error = adapt_restore(
+                volume_id,
+                snapshot_name,
+                expected_generation,
+                class,
+                &spec,
+                owner,
+                kind,
+            )
+            .expect_err(&format!("{label} must be refused before journaling"));
             assert!(
                 matches!(error, ChvError::InvalidArgument { .. }),
                 "{label} must be InvalidArgument, got {error:?}"

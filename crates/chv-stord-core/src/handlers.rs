@@ -365,6 +365,211 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         out
     }
 
+    fn is_core_restore_request(req: &proto::RestoreSnapshotRequest) -> bool {
+        req.require_detached || req.require_exists || req.expected_generation != 0
+    }
+
+    /// Row 3 Core-managed operation-scoped restore body (caller holds the
+    /// per-volume mutation gate). Qualified only for detached local volumes
+    /// with a proven snapshot artifact identity and positive caller
+    /// generation; legacy restore callers never enter this path.
+    async fn restore_snapshot_core_locked(
+        &self,
+        req: &proto::RestoreSnapshotRequest,
+    ) -> Result<Response<proto::Result>, Status> {
+        if let Err(e) = Self::validate_snapshot_or_clone_name(&req.volume_id, "volume_id") {
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if let Err(e) = Self::validate_snapshot_or_clone_name(&req.snapshot_name, "snapshot_name") {
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if !req.require_detached {
+            let e = ChvError::InvalidArgument {
+                field: "require_detached".to_string(),
+                reason: "Core snapshot restore requires require_detached=true".to_string(),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if !req.require_exists {
+            let e = ChvError::InvalidArgument {
+                field: "require_exists".to_string(),
+                reason: "Core snapshot restore requires require_exists=true".to_string(),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if req.expected_generation == 0 {
+            let e = ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot restore requires a positive expected_generation".to_string(),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        let operation_id = match req
+            .meta
+            .as_ref()
+            .map(|meta| meta.operation_id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => {
+                let e = ChvError::InvalidArgument {
+                    field: "meta.operation_id".to_string(),
+                    reason: "Core snapshot restore requires a non-empty operation_id for durable idempotency"
+                        .to_string(),
+                };
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        };
+        let store = self.store.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "Core snapshot restore requires durable stord operation storage",
+            )
+        })?;
+
+        // Replay must not depend on mutable attach state. A committed
+        // same-operation retry is already authoritative success even if the
+        // volume or snapshot has since changed.
+        let prior = match store
+            .probe_snapshot_restore(
+                &operation_id,
+                &req.volume_id,
+                &req.snapshot_name,
+                req.expected_generation,
+            )
+            .await
+        {
+            Ok(claim) => claim,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        let prior_pending_identity = prior
+            .as_ref()
+            .filter(|claim| claim.state == crate::store::SnapshotRestoreBegin::Pending)
+            .map(|claim| claim.snapshot_identity.clone());
+        if prior
+            .as_ref()
+            .is_some_and(|claim| claim.state == crate::store::SnapshotRestoreBegin::Committed)
+        {
+            return Ok(Response::new(Self::ok_result()));
+        }
+
+        let sessions: Vec<_> = self
+            .sessions
+            .list()
+            .into_iter()
+            .filter(|s| s.volume_id == req.volume_id)
+            .collect();
+        if !sessions.is_empty() {
+            let e = ChvError::VolumeInUse {
+                volume_id: req.volume_id.clone(),
+                reason: format!(
+                    "{} open stord session(s) remain; Core snapshot restore requires a detached volume",
+                    sessions.len()
+                ),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+
+        let (volume_id, handle) = match self.detached_local_volume_handle(&req.volume_id).await {
+            Some(handle) => (req.volume_id.clone(), handle),
+            None => {
+                let e = self
+                    .sessionless_snapshot_refusal(&req.volume_id, "restore_snapshot")
+                    .await;
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        };
+
+        let observation = match self
+            .backend
+            .observe_snapshot(&volume_id, &handle, &req.snapshot_name)
+            .await
+        {
+            Ok(observation) => observation,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        if !observation.exists {
+            let e = if prior_pending_identity.is_some() {
+                // A pending restore claim named an artifact that has since
+                // disappeared. Never infer success: the volume may or may not
+                // have been overwritten, so this needs operator reconciliation.
+                ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{}/{} is missing while restore operation {operation_id} is pending",
+                        req.volume_id, req.snapshot_name
+                    ),
+                }
+            } else {
+                ChvError::NotFound {
+                    resource: "snapshot".to_string(),
+                    id: format!("{}/{}", req.volume_id, req.snapshot_name),
+                }
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        let snapshot_identity = match observation.identity.filter(|id| !id.is_empty()) {
+            Some(identity) => identity,
+            None => {
+                let e = ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{}/{} exists but its artifact identity could not be proven",
+                        req.volume_id, req.snapshot_name
+                    ),
+                };
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        };
+        if let Some(expected_pending_identity) = prior_pending_identity.as_deref() {
+            if expected_pending_identity != snapshot_identity {
+                let e = ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{}/{} artifact identity changed since the pending restore claim",
+                        req.volume_id, req.snapshot_name
+                    ),
+                };
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        }
+
+        let begin = match store
+            .begin_snapshot_restore(
+                &operation_id,
+                &volume_id,
+                &req.snapshot_name,
+                req.expected_generation,
+                &snapshot_identity,
+            )
+            .await
+        {
+            Ok(begin) => begin,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        if begin == crate::store::SnapshotRestoreBegin::Committed {
+            return Ok(Response::new(Self::ok_result()));
+        }
+
+        if let Err(e) = self
+            .backend
+            .restore_snapshot_verified(&volume_id, &handle, &req.snapshot_name, &snapshot_identity)
+            .await
+        {
+            // Keep the pending row: the backend may have published the
+            // restored carrier before a transport/IO error surfaced. Replay
+            // re-proves the same snapshot identity and retries idempotently.
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if let Err(e) = store.commit_snapshot_restore(&operation_id).await {
+            // The carrier is already restored. Keeping the pending row makes
+            // replay re-verify the same snapshot identity instead of treating
+            // this uncommitted success as a fresh operation.
+            return Ok(Response::new(e.to_proto_result()));
+        }
+
+        Ok(Response::new(Self::ok_result()))
+    }
+
     fn is_core_resize_request(req: &proto::ResizeVolumeRequest) -> bool {
         req.backend.is_some()
             || req.expected_old_size_bytes != 0
@@ -2315,6 +2520,14 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // volume. Other volumes keep progressing while a large restore copy
         // runs.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
+
+        // Row 3: Core-managed operation-scoped restore. Legacy callers leave
+        // all additive fences false/zero and keep the session-first path below
+        // byte-for-byte.
+        if Self::is_core_restore_request(&req) {
+            return self.restore_snapshot_core_locked(&req).await;
+        }
+
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
 
@@ -3892,6 +4105,9 @@ mod tests {
             }),
             volume_id: volume_id.to_string(),
             snapshot_name: snapshot_name.to_string(),
+            require_detached: false,
+            require_exists: false,
+            expected_generation: 0,
         }
     }
 
@@ -3938,6 +4154,74 @@ mod tests {
             std::io::Error::last_os_error()
         );
         identity
+    }
+
+    fn rewrite_snapshot_artifact(path: &std::path::Path, bytes: &[u8], identity: &str) {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let mut file = std::fs::File::create(path).expect("rewrite test snapshot");
+        file.write_all(bytes).expect("write test snapshot");
+        let value = identity.as_bytes();
+        // SAFETY: live descriptor plus valid name/value buffers for this call.
+        let rc = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"user.chv.snapshot.identity".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "attach snapshot identity xattr: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    const CORE_SNAPSHOT_RESTORE_GENERATION: u64 = 7;
+
+    fn core_restore_snapshot_request_with_generation(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> proto::RestoreSnapshotRequest {
+        proto::RestoreSnapshotRequest {
+            meta: Some(proto::Meta {
+                operation_id: operation_id.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            require_detached: true,
+            require_exists: true,
+            expected_generation,
+        }
+    }
+
+    fn core_restore_snapshot_request(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> proto::RestoreSnapshotRequest {
+        core_restore_snapshot_request_with_generation(
+            operation_id,
+            volume_id,
+            snapshot_name,
+            CORE_SNAPSHOT_RESTORE_GENERATION,
+        )
+    }
+
+    async fn call_restore_snapshot(
+        svc: &StorageServiceImpl<LocalFileBackend>,
+        request: proto::RestoreSnapshotRequest,
+    ) -> proto::Result {
+        proto::storage_service_server::StorageService::restore_snapshot(svc, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
     }
 
     fn core_delete_snapshot_request_with_generation(
@@ -5026,6 +5310,354 @@ mod tests {
             "prepare_snapshot must proceed after the gate is released: {status} {code} {summary}"
         );
         assert!(dir.path().join("vol-prep-gate-snap1.img").exists());
+    }
+
+    #[tokio::test]
+    async fn core_restore_qualified_detached_local_succeeds_and_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-core.img");
+        let snap = dir.path().join("vol-core-snap1.img");
+        std::fs::write(&carrier, b"live-content").unwrap();
+        let identity = write_snapshot_artifact(&snap, b"snapshot-content");
+        let request = core_restore_snapshot_request("op-core-restore", "vol-core", "snap1");
+
+        let first = call_restore_snapshot(&svc, request.clone()).await;
+        let (status, code, summary) = result_fields(&first);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "core restore must succeed: {status} {code} {summary}"
+        );
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"snapshot-content");
+        assert!(snap.exists(), "restore must keep the snapshot artifact");
+        assert!(
+            !carrier.with_extension("img.restore-tmp").exists(),
+            "successful core restore must remove its restore temp"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_restore(
+                    "op-core-restore",
+                    "vol-core",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                )
+                .await
+                .unwrap()
+                .map(|claim| (claim.state, claim.snapshot_identity)),
+            Some((
+                crate::store::SnapshotRestoreBegin::Committed,
+                identity.clone()
+            ))
+        );
+
+        // Model a committed same-operation retry after the volume has since
+        // been modified and reopened. The durable committed claim, not mutable
+        // attach/carrier state, is authoritative for the replay.
+        std::fs::write(&carrier, b"mutated-after-restore").unwrap();
+        svc.sessions().upsert(Session {
+            volume_id: "vol-core".to_string(),
+            vm_id: Some("vm-after-restore".to_string()),
+            attachment_handle: "local-vol-core-vol-core.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+        let replay = call_restore_snapshot(&svc, request).await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "committed replay must not consult open session or carrier state: \
+             {status} {code} {summary}"
+        );
+        assert_eq!(
+            std::fs::read(&carrier).unwrap(),
+            b"mutated-after-restore",
+            "committed replay must not perform a second restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_restore_refuses_unqualified_fences_sessions_and_non_local_without_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-core.img");
+        let snap = dir.path().join("vol-core-snap1.img");
+        std::fs::write(&carrier, b"live-content").unwrap();
+        write_snapshot_artifact(&snap, b"snapshot-content");
+
+        let mut no_detached = core_restore_snapshot_request("op-no-detached", "vol-core", "snap1");
+        no_detached.require_detached = false;
+        let mut no_exists = core_restore_snapshot_request("op-no-exists", "vol-core", "snap1");
+        no_exists.require_exists = false;
+        let zero_generation =
+            core_restore_snapshot_request_with_generation("op-zero-gen", "vol-core", "snap1", 0);
+        let unsafe_volume = core_restore_snapshot_request("op-unsafe-vol", "../vol-core", "snap1");
+        let unsafe_snapshot = core_restore_snapshot_request("op-unsafe-snap", "vol-core", "a/b");
+        let empty_snapshot = core_restore_snapshot_request("op-empty-snap", "vol-core", "");
+
+        let cases = [
+            ("require_detached=false", no_detached, "op-no-detached"),
+            ("require_exists=false", no_exists, "op-no-exists"),
+            ("expected_generation=0", zero_generation, "op-zero-gen"),
+            ("unsafe volume_id", unsafe_volume, "op-unsafe-vol"),
+            ("unsafe snapshot_name", unsafe_snapshot, "op-unsafe-snap"),
+            ("empty snapshot_name", empty_snapshot, "op-empty-snap"),
+        ];
+        for (label, request, operation_id) in cases {
+            let result = call_restore_snapshot(&svc, request).await;
+            let (status, code, summary) = result_fields(&result);
+            assert!(
+                !status.eq_ignore_ascii_case("ok"),
+                "{label} must be refused: {status} {code} {summary}"
+            );
+            assert_eq!(code, "INVALID_ARGUMENT", "{label}: {summary}");
+            assert_eq!(
+                store
+                    .probe_snapshot_restore(
+                        operation_id,
+                        "vol-core",
+                        "snap1",
+                        CORE_SNAPSHOT_RESTORE_GENERATION,
+                    )
+                    .await
+                    .unwrap(),
+                None,
+                "{label} must not write a restore claim"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&carrier).unwrap(),
+            b"live-content",
+            "refused fences must not touch the carrier"
+        );
+
+        // An open session means attached: Core restore refuses before writing
+        // any claim or copying bytes.
+        svc.sessions().upsert(Session {
+            volume_id: "vol-core".to_string(),
+            vm_id: Some("vm-1".to_string()),
+            attachment_handle: "local-vol-core-vol-core.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+        let attached = call_restore_snapshot(
+            &svc,
+            core_restore_snapshot_request("op-attached", "vol-core", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&attached);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "VOLUME_IN_USE", "{summary}");
+        assert_eq!(
+            store
+                .probe_snapshot_restore(
+                    "op-attached",
+                    "vol-core",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"live-content");
+
+        // A non-local recorded class must not resolve to the local carrier.
+        let nfs_carrier = dir.path().join("vol-net.img");
+        let nfs_snap = dir.path().join("vol-net-snap1.img");
+        std::fs::write(&nfs_carrier, b"live-nfs").unwrap();
+        write_snapshot_artifact(&nfs_snap, b"snapshot-nfs");
+        svc.backend.note_volume_class("vol-net", "nfs").await;
+        let non_local = call_restore_snapshot(
+            &svc,
+            core_restore_snapshot_request("op-non-local", "vol-net", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&non_local);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "SNAPSHOT_UNSUPPORTED_BACKEND", "{summary}");
+        assert_eq!(
+            store
+                .probe_snapshot_restore(
+                    "op-non-local",
+                    "vol-net",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(std::fs::read(&nfs_carrier).unwrap(), b"live-nfs");
+    }
+
+    #[tokio::test]
+    async fn core_restore_pending_replay_missing_or_changed_identity_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-pending.img");
+        let snap = dir.path().join("vol-pending-snap1.img");
+        std::fs::write(&carrier, b"live-content").unwrap();
+        let original_identity = write_snapshot_artifact(&snap, b"snapshot-content");
+
+        // Model a crash after the pending claim but before commit.
+        assert_eq!(
+            store
+                .begin_snapshot_restore(
+                    "op-pending",
+                    "vol-pending",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                    &original_identity,
+                )
+                .await
+                .unwrap(),
+            crate::store::SnapshotRestoreBegin::Started
+        );
+        let request = core_restore_snapshot_request("op-pending", "vol-pending", "snap1");
+
+        // The snapshot now carries a different identity: fail closed, never
+        // infer success from the pending claim.
+        rewrite_snapshot_artifact(&snap, b"snapshot-content", "v1:replacement");
+        let changed = call_restore_snapshot(&svc, request.clone()).await;
+        let (status, code, summary) = result_fields(&changed);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(
+            std::fs::read(&carrier).unwrap(),
+            b"live-content",
+            "identity change must not touch the carrier"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_restore(
+                    "op-pending",
+                    "vol-pending",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                )
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(crate::store::SnapshotRestoreBegin::Pending)
+        );
+
+        // Missing snapshot while pending is also a conflict, not success.
+        std::fs::remove_file(&snap).unwrap();
+        let missing = call_restore_snapshot(&svc, request.clone()).await;
+        let (status, code, summary) = result_fields(&missing);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"live-content");
+
+        // Restoring the exact originally claimed identity allows the pending
+        // operation to resume and commit.
+        rewrite_snapshot_artifact(&snap, b"snapshot-content", &original_identity);
+        let resumed = call_restore_snapshot(&svc, request).await;
+        let (status, code, summary) = result_fields(&resumed);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"snapshot-content");
+        assert_eq!(
+            store
+                .probe_snapshot_restore(
+                    "op-pending",
+                    "vol-pending",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                )
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(crate::store::SnapshotRestoreBegin::Committed)
+        );
+    }
+
+    #[tokio::test]
+    async fn core_restore_rejects_missing_or_symlinked_snapshot_and_generation_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-hazard.img");
+        let snap = dir.path().join("vol-hazard-snap1.img");
+        std::fs::write(&carrier, b"live-content").unwrap();
+
+        // Snapshot exists but has no identity token.
+        std::fs::write(&snap, b"snapshot-content").unwrap();
+        let no_identity = call_restore_snapshot(
+            &svc,
+            core_restore_snapshot_request("op-no-identity", "vol-hazard", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&no_identity);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"live-content");
+
+        // A symlink at the canonical snapshot name is refused rather than
+        // followed, and a symlink cannot smuggle in a valid-looking artifact.
+        let real_source = dir.path().join("real-snapshot.img");
+        let identity = write_snapshot_artifact(&real_source, b"snapshots");
+        std::fs::remove_file(&snap).unwrap();
+        std::os::unix::fs::symlink(&real_source, &snap).unwrap();
+        let symlinked = call_restore_snapshot(
+            &svc,
+            core_restore_snapshot_request("op-symlink-snap", "vol-hazard", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&symlinked);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"live-content");
+        assert_eq!(
+            store
+                .probe_snapshot_restore(
+                    "op-symlink-snap",
+                    "vol-hazard",
+                    "snap1",
+                    CORE_SNAPSHOT_RESTORE_GENERATION,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Replace the symlink with a genuine token-bearing snapshot and commit
+        // one operation, then replay the same operation id at a different
+        // generation: it must be a conflict, never a second restore.
+        std::fs::remove_file(&snap).unwrap();
+        rewrite_snapshot_artifact(&snap, b"snapshot-content", &identity);
+        let first = call_restore_snapshot(
+            &svc,
+            core_restore_snapshot_request("op-gen", "vol-hazard", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&first);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"snapshot-content");
+        std::fs::write(&carrier, b"later-live").unwrap();
+        let mismatch = call_restore_snapshot(
+            &svc,
+            core_restore_snapshot_request_with_generation(
+                "op-gen",
+                "vol-hazard",
+                "snap1",
+                CORE_SNAPSHOT_RESTORE_GENERATION + 1,
+            ),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&mismatch);
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"later-live");
     }
 
     /// #1003: a backend that does not serve a detached local carrier (a

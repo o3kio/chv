@@ -477,11 +477,15 @@ tick. Every other operation (including administrative RPCs) keeps the fixed
 
 A claimed copy is offloaded only when its target node has
 `node_inventory.authority_mode = 'legacy'` **and** advertises
-`legacy_copy_replay_v1`. The capability lookup is one batch query per claim;
-a lookup failure fails closed to the historical inline dispatch. Core-managed
-`SnapshotVolume`/`CloneVolume` keep the journal path, and core-managed
-`RestoreVolume` keeps its terminal `UNIMPLEMENTED` refusal. `SnapshotVm`,
-`DeleteVolumeSnapshot`, and administrative RPCs are never offloaded.
+`legacy_copy_replay_v1`. The lookup is one batch query per claim; a lookup
+failure fails closed to the historical inline dispatch. Core-managed
+`SnapshotVolume`/`CloneVolume` keep the journal path, and Core-managed
+`RestoreVolume` rows (durable positive `expected_generation`) join the Core
+ack/observation/status path and are never offloaded to the legacy copy lane,
+even if the node later downgrades to `legacy`. Legacy `RestoreVolume` rows
+(durable NULL `expected_generation`) remain eligible only on an explicit
+legacy node with the copy capability. `SnapshotVm`, `DeleteVolumeSnapshot`,
+and administrative RPCs are never offloaded.
 
 ### Queue, concurrency, and deadlines
 
@@ -510,10 +514,12 @@ ceiling, never the base.
 `in_progress`, a missing `ResultMeta`, and a timeout or transport loss after
 the RPC was sent mean the copy may still be running. The operation stays
 non-terminal: the orchestrator schedules a replay-marked re-dispatch, keeps
-`retry_count` unchanged, and retains the snapshot marker. A `RestoreVolume`
-therefore never exhausts the dispatch retry budget through observation. The
-agent's `legacy_copy_replay_v1` fence answers the replay with `in_progress`
-or the cached terminal ack instead of starting a second copy.
+`retry_count` unchanged, and retains the snapshot marker. A legacy copy-lane
+`RestoreVolume` therefore never exhausts the dispatch retry budget through
+observation. The agent's `legacy_copy_replay_v1` fence answers the replay with
+`in_progress` or the cached terminal ack instead of starting a second copy.
+Core-managed restore uses the Core journal/observation path and never uses
+this legacy copy replay.
 
 A pre-send failure (resolve, connect, or dispatch-attempt record) never
 started a copy and uses the ordinary bounded retry policy, which may end in

@@ -299,16 +299,20 @@ that must first be made truthful — or deleted.
   during an LVM qual run still respawns local via the generated config.
   Any #379 enablement that flips the qual topology to LVM must wire
   `deploy.sh` in the same change (§5 DP7).
-- **#378 (open, accept-time rejection landed via #495):** snapshot/
-  clone/restore dispatch fails closed on core-managed nodes, and the
-  lifecycle now rejects at accept time via
+- **#378 / row 3 (updated 2026-12-18):** snapshot-create and clone route to
+  the Core path, standalone snapshot delete is Core-routed for detached
+  local-carrier `data` volumes (#1103), and standalone restore resolves
+  explicit authority and routes detached local raw `data` volumes through the
+  Core path (row 3, status **Open — local detached raw qualification**;
+  non-local classes, qcow2/unknown images, and attached volumes remain
+  refused on core-managed nodes and legacy-only). Missing/NULL/`core-native`/
+  unknown restore authority fails closed before journaling; the old blanket
   `ensure_volume_snapshot_family_supported`/`ensure_node_not_core_managed`
-  (`crates/chv-controlplane-service/src/lifecycle.rs:363-393`). This is
-  the natural shape for a storage-class capability check ("node does
-  not offer class X") — same repository, same accept-time discipline.
-  Core itself does not model volume ops; `StorageAttachmentRef` gaining
-  a class field (A7) is additive and does not unlock execution by
-  itself.
+  restore refusal was removed. Accept-time storage-class capability checks
+  remain the natural shape for a node "does not offer class X" refusal — same
+  repository, same accept-time discipline — while Core now models the
+  qualified volume operations directly and `StorageAttachmentRef` class facts
+  (A7) remain additive.
 - **#372 (queued after #379):** the chvctl↔BFF contract drift already
   includes a storage-surface casualty: `chvctl storage create` POSTs
   `/v1/storage/pools` with field `backend`

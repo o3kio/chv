@@ -315,6 +315,30 @@ pub trait StorageBackend: Send + Sync + 'static {
         snapshot_name: &str,
     ) -> Result<(), ChvError>;
 
+    /// Verify the snapshot artifact's per-creation identity immediately before
+    /// restoring it, then atomically publish the restored volume carrier.
+    ///
+    /// Implementations MUST open the canonical snapshot without following a
+    /// final-component symlink, prove it is a regular file, and confirm its
+    /// identity equals `expected_identity` (missing/empty/changed fails closed
+    /// without touching the volume). The copy must be cancellation-safe and
+    /// publish via a temp file and atomic rename, leaving the live volume
+    /// unchanged on any failure or cancellation. The default refuses because a
+    /// name-only restore cannot honor a Core durable identity claim.
+    async fn restore_snapshot_verified(
+        &self,
+        volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+        _expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: self.backend_id().to_string(),
+            reason: "this backend cannot verify snapshot identity before restore".to_string(),
+        })
+    }
+
     async fn delete_snapshot(
         &self,
         volume_id: &str,
@@ -692,6 +716,18 @@ impl StorageBackend for Box<dyn StorageBackend> {
     ) -> Result<(), ChvError> {
         (**self)
             .restore_snapshot(volume_id, handle, snapshot_name)
+            .await
+    }
+
+    async fn restore_snapshot_verified(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        (**self)
+            .restore_snapshot_verified(volume_id, handle, snapshot_name, expected_identity)
             .await
     }
 

@@ -144,8 +144,10 @@ derived from Core execution** — never an independent authority.
   `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
   disk/attachment axis changes (E07); `CreateVolume` records the observed
   volume generation and removes any cached handle without projecting onto the
-  VM axis; `ResizeVolume` records the observed volume generation while
-  preserving any cached handle/fragment and never projects onto the VM axis;
+  VM axis; `RestoreVolume` records the observed volume generation and never
+  projects onto the VM axis; `ResizeVolume` records the observed volume
+  generation while preserving any cached handle/fragment and never projects
+  onto the VM axis;
   `UpdateVm` projects compute into the existing VmSpec fragment and generation
   while preserving per-disk attachment generations and never regressing the
   observed generation; network attach/detach remain no-ops because the executor
@@ -178,7 +180,9 @@ derived from Core execution** — never an independent authority.
   `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone `delete_volume`
   (#1080), standalone data-volume snapshot delete `delete_volume_snapshot`
   (#1103, local carrier family only; non-local classes refused), local-qualified
-  standalone `create_volume` (row 1), detached local raw growth-only
+  standalone `create_volume` (row 1), detached local raw `restore_volume`
+  (row 3; non-local classes, qcow2/unknown images, attached volumes, and
+  live/ambiguous leases refused), detached local raw growth-only
   `resize_volume` (row 16; non-local classes, qcow2/unknown images, and attached
   volumes refused), and compute-only `UpdateVm` via `resize_vm` and
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current

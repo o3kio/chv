@@ -1084,7 +1084,7 @@ async fn copy_file_cancellation_safe(
     temp: &Path,
     dest: &Path,
 ) -> Result<(), ChvError> {
-    let mut source_file = tokio::fs::File::open(source)
+    let source_file = tokio::fs::File::open(source)
         .await
         .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to open copy source", &e))?;
     let source_permissions = source_file
@@ -1092,14 +1092,29 @@ async fn copy_file_cancellation_safe(
         .await
         .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to read source metadata", &e))?
         .permissions();
+    copy_file_cancellation_safe_with_source(ctx, source_file, source_permissions, temp, dest, false)
+        .await
+}
 
+async fn copy_file_cancellation_safe_with_source(
+    ctx: CopyContext<'_>,
+    mut source_file: tokio::fs::File,
+    source_permissions: std::fs::Permissions,
+    temp: &Path,
+    dest: &Path,
+    nofollow_temp: bool,
+) -> Result<(), ChvError> {
     // Create the guard and the temp synchronously in this poll; see the
-    // function docs for why no await may separate them.
+    // function docs for why no await may separate them. The Core verified
+    // restore path additionally sets O_NOFOLLOW so a symlink planted at the
+    // temp name is refused instead of followed.
     let mut temp_guard = CopyTempGuard::new(temp.to_path_buf());
-    let std_temp = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    if nofollow_temp {
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let std_temp = options
         .open(temp)
         .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to create copy temporary", &e))?;
     let mut temp_file = tokio::fs::File::from_std(std_temp);
@@ -3100,6 +3115,161 @@ impl StorageBackend for LocalFileBackend {
             snapshot_name,
             path = %path.display(),
             "restored local snapshot"
+        );
+        Ok(())
+    }
+
+    async fn restore_snapshot_verified(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        let prefix = format!("local-{}-", volume_id);
+        if !handle.starts_with(&prefix) {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("handle {} does not belong to this backend", handle),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        Self::require_safe_name(snapshot_name, "snapshot_name")?;
+        if expected_identity.is_empty() {
+            return Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: format!("{volume_id}/{snapshot_name}"),
+            });
+        }
+
+        let locator_str = handle.strip_prefix(&prefix).unwrap_or(handle);
+        let path = std::path::Path::new(locator_str);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.runtime_dir.join(path)
+        };
+
+        // The live carrier must already exist as a regular file. Refuse a
+        // symlink or non-regular object at the destination path rather than
+        // silently replacing it.
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(ChvError::Conflict {
+                    resource: "volume carrier".to_string(),
+                    id: path.to_string_lossy().into_owned(),
+                })
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ChvError::NotFound {
+                    resource: "volume carrier".to_string(),
+                    id: path.to_string_lossy().into_owned(),
+                })
+            }
+            Err(error) => {
+                return Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to stat volume carrier {}: {error}", path.display()),
+                })
+            }
+        }
+
+        let snap = local_snapshot_path(&self.runtime_dir, volume_id, snapshot_name);
+        let snap_for_open = snap.clone();
+        let volume_id_owned = volume_id.to_string();
+        let snapshot_name_owned = snapshot_name.to_string();
+        let expected_identity_owned = expected_identity.to_string();
+        // Open the canonical snapshot without following a final-component
+        // symlink and prove its identity on the same descriptor the copy will
+        // read, so a replacement published after verification cannot change
+        // the bytes that are restored.
+        let (source_file, source_permissions) = tokio::task::spawn_blocking(move || {
+            let file = match open_local_snapshot(&snap_for_open) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ChvError::NotFound {
+                        resource: "snapshot".to_string(),
+                        id: format!("{volume_id_owned}/{snapshot_name_owned}"),
+                    })
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: format!("{volume_id_owned}/{snapshot_name_owned}"),
+                    })
+                }
+                Err(error) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to open snapshot {}: {error}",
+                            snap_for_open.display()
+                        ),
+                    })
+                }
+            };
+            let metadata = file.metadata().map_err(|error| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!(
+                    "failed to stat snapshot {}: {error}",
+                    snap_for_open.display()
+                ),
+            })?;
+            if !metadata.file_type().is_file() {
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!("{volume_id_owned}/{snapshot_name_owned}"),
+                });
+            }
+            let current_identity = read_snapshot_identity_fd(file.as_raw_fd()).map_err(|error| {
+                snapshot_identity_error(
+                    &volume_id_owned,
+                    "failed to read snapshot identity",
+                    &snap_for_open,
+                    &error,
+                )
+            })?;
+            if current_identity.is_none() || current_identity.as_deref() != Some(expected_identity_owned.as_str()) {
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{volume_id_owned}/{snapshot_name_owned} artifact identity changed before restore"
+                    ),
+                });
+            }
+            let permissions = metadata.permissions();
+            Ok((file, permissions))
+        })
+        .await
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {error}"),
+        })??;
+
+        let restore_tmp = path.with_extension("img.restore-tmp");
+        let class = self.volume_class(volume_id).await;
+        let ctx = CopyContext::new(CopyOp::Restore, volume_id, &class);
+        if let Err(error) = copy_file_cancellation_safe_with_source(
+            ctx,
+            tokio::fs::File::from_std(source_file),
+            source_permissions,
+            &restore_tmp,
+            &path,
+            true,
+        )
+        .await
+        {
+            self.record_capacity_refusal(ctx.volume_id, ctx.class, &error)
+                .await;
+            return Err(error);
+        }
+
+        info!(
+            volume_id,
+            snapshot_name,
+            path = %path.display(),
+            "restored verified local snapshot"
         );
         Ok(())
     }
@@ -5531,6 +5701,131 @@ mod tests {
             vec!["vol-1-snap1.img".to_string(), "vol.img".to_string()],
             "restore must leave only the live volume and the snapshot source"
         );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_verified_publishes_identity_checked_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let live = dir.path().join("vol-1.img");
+        std::fs::write(&live, b"stale-live-content").unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+        let identity = write_token_snapshot(&snap, b"verified-snapshot-content");
+        std::fs::set_permissions(&snap, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        backend
+            .restore_snapshot_verified("vol-1", "local-vol-1-vol-1.img", "snap1", &identity)
+            .await
+            .expect("matching identity must restore the snapshot");
+
+        assert_eq!(std::fs::read(&live).unwrap(), b"verified-snapshot-content");
+        let published = std::fs::metadata(&live).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(published, 0o640);
+        assert!(
+            !live.with_extension("img.restore-tmp").exists(),
+            "successful verified restore must remove its temp"
+        );
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"verified-snapshot-content",
+            "verified restore must keep the snapshot source"
+        );
+        let file = open_local_snapshot(&snap).unwrap();
+        assert_eq!(
+            read_snapshot_identity_fd(file.as_raw_fd()).unwrap(),
+            Some(identity),
+            "restoring must not alter or consume the snapshot identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_verified_fails_closed_on_identity_and_hazards() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let live = dir.path().join("vol-1.img");
+        let snap = dir.path().join("vol-1-snap1.img");
+        let handle = "local-vol-1-vol-1.img";
+
+        std::fs::write(&live, b"live-before").unwrap();
+        let identity = write_token_snapshot(&snap, b"snapshot-good");
+
+        // Wrong or empty expected identity refuses without touching live.
+        for wrong in ["v1:wrong-identity", ""] {
+            let result = backend
+                .restore_snapshot_verified("vol-1", handle, "snap1", wrong)
+                .await;
+            assert!(
+                matches!(result, Err(ChvError::Conflict { .. })),
+                "wrong identity {wrong:?} must conflict: {result:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&live).unwrap(), b"live-before");
+
+        // Snapshot with no identity token refuses (recreate the inode so no
+        // stale xattr survives truncation).
+        std::fs::remove_file(&snap).unwrap();
+        std::fs::write(&snap, b"snapshot-unidentified").unwrap();
+        let missing_identity = backend
+            .restore_snapshot_verified("vol-1", handle, "snap1", &identity)
+            .await;
+        assert!(
+            matches!(missing_identity, Err(ChvError::Conflict { .. })),
+            "snapshot without identity must conflict: {missing_identity:?}"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"live-before");
+
+        // A symlink planted at the snapshot name is refused, even if it points
+        // at a token-bearing artifact.
+        std::fs::remove_file(&snap).unwrap();
+        let real = dir.path().join("real-snapshot.img");
+        let real_identity = write_token_snapshot(&real, b"snapshot-from-symlink");
+        std::os::unix::fs::symlink(&real, &snap).unwrap();
+        let symlink_snapshot = backend
+            .restore_snapshot_verified("vol-1", handle, "snap1", &real_identity)
+            .await;
+        assert!(
+            matches!(symlink_snapshot, Err(ChvError::Conflict { .. })),
+            "symlink snapshot must conflict: {symlink_snapshot:?}"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"live-before");
+
+        // Restore a real token snapshot, then prove a symlink at the live
+        // carrier path is refused rather than replaced through the link.
+        std::fs::remove_file(&snap).unwrap();
+        std::fs::write(&snap, b"snapshot-good").unwrap();
+        let good_identity = write_token_snapshot(&snap, b"snapshot-good");
+        let diverted = dir.path().join("diverted.img");
+        std::fs::write(&diverted, b"diverted-sentinel").unwrap();
+        std::fs::remove_file(&live).unwrap();
+        std::os::unix::fs::symlink(&diverted, &live).unwrap();
+        let symlink_live = backend
+            .restore_snapshot_verified("vol-1", handle, "snap1", &good_identity)
+            .await;
+        assert!(
+            matches!(symlink_live, Err(ChvError::Conflict { .. })),
+            "symlink carrier must conflict: {symlink_live:?}"
+        );
+        assert_eq!(std::fs::read(&diverted).unwrap(), b"diverted-sentinel");
+        std::fs::remove_file(&live).unwrap();
+        std::fs::write(&live, b"live-before").unwrap();
+
+        // A symlink planted at the restore temp name is never followed: the
+        // redirected sentinel must stay untouched and the carrier unchanged.
+        let temp_target = dir.path().join("temp-sentinel");
+        std::fs::write(&temp_target, b"temp-sentinel").unwrap();
+        let restore_tmp = live.with_extension("img.restore-tmp");
+        std::os::unix::fs::symlink(&temp_target, &restore_tmp).unwrap();
+        let symlink_temp = backend
+            .restore_snapshot_verified("vol-1", handle, "snap1", &good_identity)
+            .await;
+        assert!(
+            symlink_temp.is_err(),
+            "symlink restore temp must be refused: {symlink_temp:?}"
+        );
+        assert_eq!(std::fs::read(&temp_target).unwrap(), b"temp-sentinel");
+        assert_eq!(std::fs::read(&live).unwrap(), b"live-before");
     }
 
     /// #540: a clone's backing file lands at the TARGET's carrier

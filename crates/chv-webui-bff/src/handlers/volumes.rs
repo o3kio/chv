@@ -948,10 +948,27 @@ pub async fn restore_volume_snapshot(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing snapshot_name".into()))?
         .to_string();
+    // Row 3: optional caller-observed generation. Absence (or an explicit 0)
+    // stays legacy-compatible; malformed values are a caller error and the
+    // Core accept path requires a positive value.
+    let expected_generation = match payload.get("expected_generation") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            BffError::BadRequest(
+                "expected_generation must be an unsigned integer when supplied".into(),
+            )
+        })?),
+    };
 
     let response = state
         .mutations
-        .restore_volume_snapshot_with_audit(volume_id, snapshot_name, claims.sub, ticket.as_ref())
+        .restore_volume_snapshot_with_audit(
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            claims.sub,
+            ticket.as_ref(),
+        )
         .await?;
 
     state.cache.invalidate("volumes:").await;

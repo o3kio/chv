@@ -1891,6 +1891,60 @@ impl NodeClient {
         .await
     }
 
+    /// Row 3: Core-managed restore dispatch carrying the caller-observed
+    /// generation and durable provenance. Legacy callers keep
+    /// [`Self::restore_volume`] / deadline wrappers with zero/empty fields.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_volume_core(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        expected_generation: u64,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        backend_class: &str,
+        volume_spec_json: Vec<u8>,
+        owner_id: &str,
+        volume_kind: &str,
+    ) -> Result<proto::AckResponse, ChvError> {
+        let req = proto::RestoreVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            expected_generation,
+            backend_class: backend_class.to_string(),
+            volume_spec_json,
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
+        };
+        let method = "restore_volume";
+        let span = tracing::info_span!("restore_volume", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .restore_volume(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn restore_volume_with_deadline_impl(
         &mut self,
@@ -1914,6 +1968,11 @@ impl NodeClient {
             node_id: node_id.to_string(),
             volume_id: volume_id.to_string(),
             snapshot_name: snapshot_name.to_string(),
+            expected_generation: 0,
+            backend_class: String::new(),
+            volume_spec_json: Vec::new(),
+            owner_id: String::new(),
+            volume_kind: String::new(),
         };
         let method = "restore_volume";
         let span = tracing::info_span!("restore_volume", operation_id);

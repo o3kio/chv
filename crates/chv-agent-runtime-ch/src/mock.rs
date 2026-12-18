@@ -97,6 +97,9 @@ pub struct MockHostResourceController {
     /// `(volume_id, snapshot_name)` passed to `delete_volume_snapshot`, in
     /// call order.
     pub delete_snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(volume_id, snapshot_name)` passed to `restore_volume_snapshot`, in
+    /// call order.
+    pub restore_snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
     /// `(volume_id, backend_class, locator, options, size_bytes, operation_id)`
     /// passed to `provision_volume` (row 1), in call order.
     pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
@@ -122,6 +125,7 @@ impl MockHostResourceController {
             clone_calls: Arc::new(Mutex::new(Vec::new())),
             destroy_calls: Arc::new(Mutex::new(Vec::new())),
             delete_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
+            restore_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             provision_calls: Arc::new(Mutex::new(Vec::new())),
             resize_calls: Arc::new(Mutex::new(Vec::new())),
         }
@@ -400,6 +404,34 @@ impl HostResourceController for MockHostResourceController {
             .lock()
             .unwrap()
             .push((volume_id.to_string(), snapshot_name.to_string()));
+        Ok(())
+    }
+
+    async fn restore_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        _operation_id: Option<&str>,
+        _expected_generation: Option<u64>,
+    ) -> Result<(), ChvError> {
+        self.begin_step("restore_snapshot")?;
+        self.record("restore_snapshot", &format!("{volume_id}:{snapshot_name}"));
+        self.restore_snapshot_calls
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), snapshot_name.to_string()));
+        if self
+            .volume_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|session| session.volume_id == volume_id)
+        {
+            return Err(ChvError::VolumeInUse {
+                volume_id: volume_id.to_string(),
+                reason: "a live session still exists for the volume".to_string(),
+            });
+        }
         Ok(())
     }
 
