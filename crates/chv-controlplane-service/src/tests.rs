@@ -6886,6 +6886,8 @@ async fn test_lifecycle_create_volume_shim_stays_closed() {
                 vm_id: String::new(),
                 volume_spec_json: br#"{"size_bytes":4096}"#.to_vec(),
             }),
+            owner_id: String::new(),
+            volume_kind: String::new(),
         }))
         .await;
 

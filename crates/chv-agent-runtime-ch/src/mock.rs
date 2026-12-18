@@ -22,6 +22,17 @@ pub type RecordedOpenOptions = (String, String, HashMap<String, String>);
 /// class, validated locator, and class option map.
 pub type RecordedDestroyOptions = (String, String, String, HashMap<String, String>);
 
+/// Arguments passed to one `provision_volume` call: volume id, backend class,
+/// validated locator, class option map, requested size, and operation id.
+pub type RecordedProvisionOptions = (
+    String,
+    String,
+    String,
+    HashMap<String, String>,
+    u64,
+    Option<String>,
+);
+
 /// One live stord session the mock controller knows about, used by the
 /// post-restart detached-session sweep (#711).
 #[derive(Debug, Clone)]
@@ -83,6 +94,9 @@ pub struct MockHostResourceController {
     /// `(volume_id, backend_class, locator, options)` passed to
     /// `destroy_volume` (#1080), in call order.
     pub destroy_calls: Arc<Mutex<Vec<RecordedDestroyOptions>>>,
+    /// `(volume_id, backend_class, locator, options, size_bytes, operation_id)`
+    /// passed to `provision_volume` (row 1), in call order.
+    pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
 }
 
 impl MockHostResourceController {
@@ -102,6 +116,7 @@ impl MockHostResourceController {
             snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             clone_calls: Arc::new(Mutex::new(Vec::new())),
             destroy_calls: Arc::new(Mutex::new(Vec::new())),
+            provision_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -165,6 +180,33 @@ impl MockHostResourceController {
 
 #[async_trait]
 impl HostResourceController for MockHostResourceController {
+    async fn provision_volume(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        size_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::resources::ProvisionedVolume, ChvError> {
+        self.begin_step("provision")?;
+        self.record("provision", volume_id);
+        self.provision_calls.lock().unwrap().push((
+            volume_id.to_string(),
+            backend_class.to_string(),
+            locator.to_string(),
+            options,
+            size_bytes,
+            operation_id.map(str::to_string),
+        ));
+        Ok(chv_hypervisor_api::resources::ProvisionedVolume {
+            volume_id: volume_id.to_string(),
+            export_kind: "raw".to_string(),
+            export_path: format!("/var/lib/chv/volumes/{locator}"),
+            size_bytes,
+        })
+    }
+
     async fn open_volume(
         &self,
         volume_id: &str,

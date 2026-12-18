@@ -335,6 +335,13 @@ message CreateVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   VolumeMutationSpec volume = 3;
+  // #1080-row-1: durable ownership provenance from `volumes.owner_id` and
+  // `volumes.volume_kind`. A core-managed create fails closed unless owner_id
+  // is a safe non-empty id and volume_kind is exactly "data"; the legacy
+  // non-core handler ignores these fields. The CP derives them from durable
+  // rows, never from caller-supplied request fields.
+  string owner_id = 4;
+  string volume_kind = 5;
 }
 
 // #522 (DP2, PR 1 of the decomposition): the standalone volume-delete
@@ -350,8 +357,10 @@ message CreateVolumeRequest {
 // cached stord handle, destroys the backing store, and evicts its
 // cache entry. On core-managed nodes the agent translates this request
 // into a durable Core `DeleteVolume` operation (#1080) and reports the
-// executor outcome through the normal ack/replay lifecycle; standalone
-// volume create remains refused in core-managed mode (DP10).
+// executor outcome through the normal ack/replay lifecycle. Standalone
+// volume create on core-managed nodes routes through Core as well, qualified
+// for backend class local only (non-local classes remain refused before
+// journaling; they are legacy-only).
 message DeleteVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -1134,9 +1143,9 @@ message ResolveInspectRequiredOperationRequest {
 //
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
-// `DeleteVolume`/`SnapshotVm` operation non-terminal indefinitely.
-// `GetOperationStatus` closes that observation gap for exactly these four
-// operation kinds.
+// `CreateVolume`/`DeleteVolume`/`SnapshotVm` operation non-terminal
+// indefinitely. `GetOperationStatus` closes that observation gap for exactly
+// these five operation kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1152,6 +1161,7 @@ enum CoreOperationKind {
   CORE_OPERATION_KIND_CLONE_VOLUME = 2;
   CORE_OPERATION_KIND_SNAPSHOT_VM = 3;
   CORE_OPERATION_KIND_DELETE_VOLUME = 4;
+  CORE_OPERATION_KIND_CREATE_VOLUME = 5;
 }
 
 // Journal-derived state of one Core operation.
@@ -1193,8 +1203,9 @@ message GetOperationStatusRequest {
   CoreOperationKind kind = 2;
   // Journal subject, matching the dispatch's journaling subject exactly: the
   // SOURCE volume for `SNAPSHOT_VOLUME`, the TARGET volume for
-  // `CLONE_VOLUME` (never the clone source), the deleted volume for
-  // `DELETE_VOLUME`, and the VM for `SNAPSHOT_VM`.
+  // `CLONE_VOLUME` (never the clone source), the created volume for
+  // `CREATE_VOLUME`, the deleted volume for `DELETE_VOLUME`, and the VM for
+  // `SNAPSHOT_VM`.
   // The Core operation id is derived from it in the agent; it is never
   // accepted from the caller.
   string subject_id = 3;

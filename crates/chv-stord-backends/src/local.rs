@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1630,6 +1631,189 @@ impl StorageBackend for LocalFileBackend {
             export_path: path.to_string_lossy().to_string(),
             attachment_handle,
         })
+    }
+
+    /// Row 1: provision-only standalone local volume creation.
+    ///
+    /// This never creates a session, handle, or lease. It is deliberately
+    /// stricter than legacy `open` create-on-open: the carrier locator must
+    /// be the canonical relative `{volume_id}.img`, only `image_type` /
+    /// `migratable` options are accepted, declared qcow2 is refused (stord
+    /// has no qcow2 writer), and the carrier is created with
+    /// `create_new` + `O_NOFOLLOW` so an existing file, directory, symlink, or
+    /// concurrent winner is never overwritten or truncated.
+    async fn provision(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        size_bytes: u64,
+    ) -> Result<VolumeExport, ChvError> {
+        if !matches!(
+            locator.backend_class.as_str(),
+            "local" | "local-file" | "localdisk"
+        ) {
+            return Err(ChvError::InvalidArgument {
+                field: "backend_class".to_string(),
+                reason: format!(
+                    "local backend provision only qualifies local classes, got '{}'",
+                    locator.backend_class
+                ),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        let expected_locator = format!("{volume_id}.img");
+        if locator.locator != expected_locator {
+            return Err(ChvError::InvalidArgument {
+                field: "locator".to_string(),
+                reason: format!(
+                    "local volume provision requires the canonical carrier locator '{expected_locator}', got '{}'",
+                    locator.locator
+                ),
+            });
+        }
+        for key in locator.options.keys() {
+            if key.contains("nfs") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: "local volume provision must not carry NFS export fields".to_string(),
+                });
+            }
+            if !matches!(key.as_str(), "image_type" | "migratable") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: format!(
+                        "local volume provision does not accept option '{key}' (only image_type and migratable)"
+                    ),
+                });
+            }
+        }
+        let declared = declared_image_type_for_open(locator, None)?;
+        if declared == Some(DeclaredImageType::Qcow2) {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: format!(
+                    "declared image_type qcow2 has no existing file at {}; stord does not materialise a declared qcow2 volume (provision a real qcow2 image first)",
+                    locator.locator
+                ),
+            });
+        }
+        let migratable = match locator.options.get("migratable").map(|raw| raw.trim()) {
+            None => false,
+            Some("true") => true,
+            Some("false") => false,
+            Some("") | Some(_) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "migratable".to_string(),
+                    reason: "migratable must be 'true' or 'false'".to_string(),
+                })
+            }
+        };
+        if migratable && declared == Some(DeclaredImageType::Qcow2) {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: "a migratable volume must be raw; qcow2 cannot be shared".to_string(),
+            });
+        }
+        if size_bytes == 0
+            || size_bytes > chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64
+            || i64::try_from(size_bytes).is_err()
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "size_bytes".to_string(),
+                reason: format!(
+                    "size_bytes must be between 1 and {} bytes",
+                    chv_hypervisor_api::resources::MAX_VOLUME_BYTES
+                ),
+            });
+        }
+
+        let path = self.resolve_path(locator);
+        let class = locator.backend_class.clone();
+        let path_for_task = path.clone();
+        tokio::task::spawn_blocking(move || {
+            match std::fs::symlink_metadata(&path_for_task) {
+                Ok(_) => {
+                    return Err(ChvError::AlreadyExists {
+                        resource: "volume carrier".to_string(),
+                        id: path_for_task.to_string_lossy().into_owned(),
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to inspect volume carrier {}: {error}",
+                            path_for_task.display()
+                        ),
+                    });
+                }
+            }
+            if let Some(parent) = path_for_task.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    capacity_exhausted_error(&class, "failed to create parent directory", &error)
+                        .unwrap_or_else(|| ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!("failed to create parent directory: {error}"),
+                        })
+                })?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path_for_task)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        return ChvError::AlreadyExists {
+                            resource: "volume carrier".to_string(),
+                            id: path_for_task.to_string_lossy().into_owned(),
+                        };
+                    }
+                    capacity_exhausted_error(&class, "failed to create volume file", &error)
+                        .unwrap_or_else(|| ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!("failed to create volume file: {error}"),
+                        })
+                })?;
+            if let Err(error) = file.set_len(size_bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&path_for_task);
+                return Err(capacity_exhausted_error(
+                    &class,
+                    "failed to set volume file size",
+                    &error,
+                )
+                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to set volume file size: {error}"),
+                }));
+            }
+            file.sync_all()
+                .map_err(|error| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to sync new volume file: {error}"),
+                })?;
+            Ok::<(), ChvError>(())
+        })
+        .await
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {error}"),
+        })??;
+
+        self.record_volume_class(volume_id, "local").await;
+        self.clear_degraded(volume_id).await;
+        info!(volume_id, path = %path.display(), size_bytes, "provisioned standalone local volume without a session");
+        Ok(VolumeExport {
+            export_kind: "raw".to_string(),
+            export_path: path.to_string_lossy().to_string(),
+            attachment_handle: format!("local-{}-{}", volume_id, locator.locator),
+        })
+    }
+
+    fn supports_provision(&self, backend_class: &str) -> bool {
+        matches!(backend_class, "local" | "local-file" | "localdisk")
     }
 
     async fn close(&self, volume_id: &str, handle: &str) -> Result<(), ChvError> {
@@ -5708,6 +5892,115 @@ mod tests {
         assert!(
             reason.starts_with("NFS_EXPORT_IDENTITY_MISMATCH:"),
             "unexpected reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn provision_creates_exact_sized_raw_carrier_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut locator = artifact_locator("vol-prov.img");
+        locator
+            .options
+            .insert("image_type".to_string(), "raw".to_string());
+        locator
+            .options
+            .insert("migratable".to_string(), "true".to_string());
+        assert!(backend.supports_provision("local"));
+        assert!(backend.supports_provision("local-file"));
+        assert!(backend.supports_provision("localdisk"));
+        assert!(!backend.supports_provision("lvm"));
+        assert!(!backend.supports_provision("nfs"));
+
+        let export = backend
+            .provision("vol-prov", &locator, 4096)
+            .await
+            .expect("provision local carrier");
+        assert_eq!(export.export_kind, "raw");
+        assert_eq!(
+            export.export_path,
+            dir.path().join("vol-prov.img").to_string_lossy()
+        );
+        let path = dir.path().join("vol-prov.img");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+        assert_eq!(dir_entries(dir.path()), vec!["vol-prov.img".to_string()]);
+
+        // A second provision for the same carrier must refuse and preserve the
+        // existing bytes rather than truncating an unrelated artifact.
+        std::fs::write(&path, b"provenance").unwrap();
+        let error = backend
+            .provision("vol-prov", &locator, 4096)
+            .await
+            .expect_err("existing carrier must refuse");
+        assert!(matches!(error, ChvError::AlreadyExists { .. }), "{error:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"provenance");
+    }
+
+    #[tokio::test]
+    async fn provision_refuses_unqualified_classes_locators_options_and_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+
+        let with_options = |class: &str, locator: &str, options: &[(&str, &str)]| {
+            let mut loc = artifact_locator(locator);
+            loc.backend_class = class.to_string();
+            for (key, value) in options {
+                loc.options.insert((*key).to_string(), (*value).to_string());
+            }
+            loc
+        };
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        let cases: Vec<(&str, BackendLocator, u64)> = vec![
+            (
+                "foreign class",
+                with_options("lvm", "vol-bad.img", &[]),
+                4096,
+            ),
+            (
+                "non-canonical locator",
+                with_options("local", "other.img", &[]),
+                4096,
+            ),
+            (
+                "nfs option",
+                with_options("local", "vol-bad.img", &[("nfs_mount_path", "/mnt/x")]),
+                4096,
+            ),
+            (
+                "unknown option",
+                with_options("local", "vol-bad.img", &[("unexpected", "1")]),
+                4096,
+            ),
+            (
+                "qcow2 image",
+                with_options("local", "vol-bad.img", &[("image_type", "qcow2")]),
+                4096,
+            ),
+            (
+                "invalid migratable",
+                with_options("local", "vol-bad.img", &[("migratable", "maybe")]),
+                4096,
+            ),
+            ("zero size", with_options("local", "vol-bad.img", &[]), 0),
+            (
+                "oversized",
+                with_options("local", "vol-bad.img", &[]),
+                max_plus_one,
+            ),
+        ];
+        for (label, locator, size) in cases {
+            let error = backend
+                .provision("vol-bad", &locator, size)
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "refused provisions must create nothing"
         );
     }
 

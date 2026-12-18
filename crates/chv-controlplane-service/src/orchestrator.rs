@@ -11,7 +11,8 @@ use chv_controlplane_store::{
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
+    BOOT_DID_NOT_EXECUTE_ERROR_CODE, VOLUME_CREATE_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -204,7 +205,12 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 fn is_execution_acked_operation(operation_type: &str) -> bool {
     matches!(
         operation_type,
-        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm" | "StopVm"
+        "SnapshotVolume"
+            | "CloneVolume"
+            | "DeleteVolume"
+            | "CreateVolume"
+            | "SnapshotVm"
+            | "StopVm"
     )
 }
 
@@ -284,6 +290,7 @@ fn core_operation_status_identity(
         "SnapshotVolume" => CoreOperationKind::SnapshotVolume,
         "CloneVolume" => CoreOperationKind::CloneVolume,
         "DeleteVolume" => CoreOperationKind::DeleteVolume,
+        "CreateVolume" => CoreOperationKind::CreateVolume,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
         _ => return None,
     };
@@ -1710,11 +1717,20 @@ impl Orchestrator {
                 e,
                 ChvError::BackendUnavailable { backend, .. } if backend == "nfs"
             ));
+        let create_volume_pre_send_refusal = row.operation_type == "CreateVolume"
+            && matches!(
+                e,
+                ChvError::InvalidArgument { .. }
+                    | ChvError::Conflict { .. }
+                    | ChvError::Precondition { .. }
+                    | ChvError::ResourceExhausted { .. }
+            );
         if !lane.is_supervised()
             && !delete_volume_pre_send_refusal
+            && !create_volume_pre_send_refusal
             && matches!(
                 row.operation_type.as_str(),
-                "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm"
+                "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "CreateVolume" | "SnapshotVm"
             )
         {
             if let Err(poll_err) = self
@@ -4186,13 +4202,158 @@ impl Orchestrator {
                         ),
                     });
                 }
-                // E07.2b: re-check the node's `nfs` facts at dispatch and
-                // carry the export identity + recorded format. Missing,
-                // stale, or ineligible facts fail the operation; the
-                // class is never lowered to local and the volume is never
-                // created on an unmounted path.
-                let nfs_spec = self
-                    .nfs_dispatch_spec(
+                // Row 1 authority resolution: the durable node authority must
+                // be explicitly `legacy` or `core-managed` for this surface.
+                // NULL/missing/unknown/`core-native` fail closed rather than
+                // silently falling back to the direct-stord path. A CreateVolume
+                // accepted under one authority class may not be replayed or
+                // dispatched after the node switched class (downgrade/upgrade).
+                let node_domain =
+                    NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
+                        reason: format!("invalid node_id {node_id:?}: {e}"),
+                    })?;
+                let mode = NodeRepository::new(self.pool.clone())
+                    .get_authority_mode(&node_domain)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to read authority mode for node {node_id}: {e}"),
+                    })?;
+                let authority = match mode.as_deref() {
+                    Some(AUTHORITY_MODE_LEGACY) => AUTHORITY_MODE_LEGACY,
+                    Some(AUTHORITY_MODE_CORE_MANAGED) => AUTHORITY_MODE_CORE_MANAGED,
+                    other => {
+                        return Err(ChvError::InvalidArgument {
+                            field: "authority_mode".to_string(),
+                            reason: format!(
+                                "CreateVolume dispatch for {} requires an explicit 'legacy' or \
+                                 'core-managed' node authority, found {}",
+                                row.resource_id,
+                                other.unwrap_or("<missing>")
+                            ),
+                        });
+                    }
+                };
+                if let Some(accepted) = row
+                    .correlation_id
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix(VOLUME_CREATE_AUTHORITY_PREFIX))
+                {
+                    if accepted != authority {
+                        return Err(ChvError::Precondition {
+                            code: "VOLUME_CREATE_AUTHORITY_MISMATCH".to_string(),
+                            reason: format!(
+                                "CreateVolume operation {} was accepted under '{accepted}' \
+                                 authority but node {node_id} is now '{authority}'; refusing \
+                                 to replay or downgrade the operation",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                }
+                let size = u64::try_from(capacity).map_err(|_| ChvError::InvalidArgument {
+                    field: "capacity_bytes".to_string(),
+                    reason: format!(
+                        "CreateVolume dispatch for {} has an invalid capacity {capacity}",
+                        row.resource_id
+                    ),
+                })?;
+                let mut dispatch_class = row.volume_storage_class.as_deref();
+                let (owner_id, volume_kind, migratable) =
+                    if authority == AUTHORITY_MODE_CORE_MANAGED {
+                        // Core-managed create is local-qualified end to end. The
+                        // class comes only from the durable volume row (NULL means
+                        // local); any non-local class, qcow2 format, or NFS export
+                        // linkage is refused before any agent RPC. Owner/kind
+                        // provenance likewise comes only from the durable row.
+                        let backend_class = row.volume_storage_class.as_deref().unwrap_or("local");
+                        if backend_class != "local" {
+                            return Err(ChvError::InvalidArgument {
+                                field: "storage_class".to_string(),
+                                reason: format!(
+                                "core-managed CreateVolume only qualifies backend class 'local', \
+                                 got '{backend_class}' for operation {}",
+                                row.operation_id
+                            ),
+                            });
+                        }
+                        if let Some(image_type) = row.volume_image_type.as_deref() {
+                            if image_type != "raw" {
+                                return Err(ChvError::InvalidArgument {
+                                    field: "image_type".to_string(),
+                                    reason: format!(
+                                    "core-managed local CreateVolume only qualifies image_type \
+                                     'raw', got '{image_type}' for operation {}",
+                                    row.operation_id
+                                ),
+                                });
+                            }
+                        }
+                        if row
+                            .export_ref
+                            .as_deref()
+                            .is_some_and(|export_ref| !export_ref.trim().is_empty())
+                        {
+                            return Err(ChvError::InvalidArgument {
+                                field: "export_ref".to_string(),
+                                reason: format!(
+                                    "core-managed local CreateVolume for {} must not carry an NFS \
+                                 export_ref",
+                                    row.resource_id
+                                ),
+                            });
+                        }
+                        if size > chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64
+                            || i64::try_from(size).is_err()
+                        {
+                            return Err(ChvError::InvalidArgument {
+                                field: "capacity_bytes".to_string(),
+                                reason: format!(
+                                "core-managed CreateVolume capacity_bytes {size} for {} must be \
+                                 at most {} bytes",
+                                row.resource_id,
+                                chv_hypervisor_api::resources::MAX_VOLUME_BYTES
+                            ),
+                            });
+                        }
+                        let owner_id = row
+                            .volume_owner_id
+                            .as_deref()
+                            .filter(|owner| chv_common::is_safe_id(owner))
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "owner_id".to_string(),
+                                reason: format!(
+                                    "CreateVolume operation {} has no safe owner_id provenance; \
+                                 refusing the Core-managed create",
+                                    row.operation_id
+                                ),
+                            })?
+                            .to_string();
+                        let volume_kind = row.volume_kind.as_deref().unwrap_or_default();
+                        if volume_kind != "data" {
+                            return Err(ChvError::InvalidArgument {
+                                field: "volume_kind".to_string(),
+                                reason: format!(
+                                    "CreateVolume operation {} targets volume_kind '{}', but \
+                                 core-managed create is only supported for 'data' volumes",
+                                    row.operation_id, volume_kind
+                                ),
+                            });
+                        }
+                        dispatch_class = Some(backend_class);
+                        (owner_id, volume_kind.to_string(), row.volume_migratable)
+                    } else {
+                        (
+                            row.volume_owner_id.clone().unwrap_or_default(),
+                            row.volume_kind.clone().unwrap_or_default(),
+                            None,
+                        )
+                    };
+                // E07.2b: legacy-path re-check of the node's `nfs` facts at
+                // dispatch: missing, stale, or ineligible facts fail the
+                // operation and the class is never lowered to local. Core
+                // local qualification already refused NFS above.
+                let nfs_spec = if authority == AUTHORITY_MODE_LEGACY {
+                    self.nfs_dispatch_spec(
                         node_id,
                         row,
                         "volume create dispatch",
@@ -4203,12 +4364,15 @@ impl Orchestrator {
                             reason,
                         },
                     )
-                    .await?;
+                    .await?
+                } else {
+                    None
+                };
                 client
                     .create_volume(
                         node_id,
                         &row.resource_id,
-                        capacity as u64,
+                        size,
                         &generation,
                         &row.operation_id,
                         None,
@@ -4216,11 +4380,14 @@ impl Orchestrator {
                         // the #511 wire-key seam; NULL emits a
                         // key-free size-only payload (local default at
                         // the agent).
-                        row.volume_storage_class.as_deref(),
+                        dispatch_class,
                         // #984: same non-nfs qcow2 carrier as the attach
                         // arm; raw/undeclared rows stay byte-identical.
                         row.volume_image_type.as_deref(),
                         nfs_spec.as_ref(),
+                        &owner_id,
+                        &volume_kind,
+                        migratable,
                     )
                     .await
             }
@@ -5081,7 +5248,11 @@ impl Orchestrator {
                 // via `terminalise_if_superseded` below.
                 if matches!(
                     row.operation_type.as_str(),
-                    "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm"
+                    "SnapshotVolume"
+                        | "CloneVolume"
+                        | "DeleteVolume"
+                        | "CreateVolume"
+                        | "SnapshotVm"
                 ) && !matches!(
                     e,
                     ChvError::Unimplemented { .. } | ChvError::StaleGenerationRefused { .. }
@@ -7827,6 +7998,24 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert node inventory");
+    }
+
+    /// Row 1: set the node's explicit durable authority for dispatch tests.
+    async fn set_node_authority(pool: &StorePool, node_id: &str, authority_mode: &str) {
+        sqlx::query("UPDATE node_inventory SET authority_mode = ? WHERE node_id = ?")
+            .bind(authority_mode)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .expect("set node authority");
+    }
+
+    /// Row 1: make a CreateVolume node explicitly legacy-authority (the
+    /// historical direct-stord path). Create dispatch refuses NULL authority.
+    async fn seed_legacy_create_node(pool: &StorePool, node_id: &str) {
+        seed_node(pool, node_id).await;
+        seed_node_tenant_ready(pool, node_id).await;
+        set_node_authority(pool, node_id, "legacy").await;
     }
 
     /// Seed the node's `nfs` facts advertised in inventory, with the given
@@ -13045,6 +13234,7 @@ mod tests {
         // The create arm places new storage: the node must be schedulable
         // (the VM-create placement discipline).
         seed_node_tenant_ready(&pool, "node-cr").await;
+        set_node_authority(&pool, "node-cr", "legacy").await;
 
         // A class-carrying volume and a NULL-class one, with distinct
         // capacities the dispatch must carry verbatim.
@@ -13159,8 +13349,7 @@ mod tests {
     #[tokio::test]
     async fn create_volume_dispatch_without_capacity_enters_the_retry_arm() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-cr2").await;
-        seed_node_tenant_ready(&pool, "node-cr2").await;
+        seed_legacy_create_node(&pool, "node-cr2").await;
         // No volumes row for the resource: the claim resolves
         // capacity NULL (and node via the vm fallback — seed a VM row so
         // the dispatch gets past node resolution and fails at the arm).
@@ -13237,8 +13426,7 @@ mod tests {
     #[tokio::test]
     async fn create_volume_nfs_dispatch_without_facts_never_calls_the_agent() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-crnfs").await;
-        seed_node_tenant_ready(&pool, "node-crnfs").await;
+        seed_legacy_create_node(&pool, "node-crnfs").await;
         sqlx::query(
             "UPDATE node_inventory SET storage_classes = '[\"nfs\"]' WHERE node_id = 'node-crnfs'",
         )
@@ -13318,8 +13506,7 @@ mod tests {
     #[tokio::test]
     async fn create_volume_nfs_dispatch_refuses_below_fresh_available_capacity() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-cr-nfs-cap").await;
-        seed_node_tenant_ready(&pool, "node-cr-nfs-cap").await;
+        seed_legacy_create_node(&pool, "node-cr-nfs-cap").await;
         sqlx::query(
             "INSERT INTO volumes \
              (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
@@ -13423,8 +13610,7 @@ mod tests {
     #[tokio::test]
     async fn create_volume_nfs_stale_facts_refuse_before_capacity() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-cr-nfs-stale").await;
-        seed_node_tenant_ready(&pool, "node-cr-nfs-stale").await;
+        seed_legacy_create_node(&pool, "node-cr-nfs-stale").await;
         sqlx::query(
             "INSERT INTO volumes \
              (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
@@ -13523,34 +13709,53 @@ mod tests {
         }
     }
 
-    /// #513 DP7 (the CP half of the core-managed posture): an agent
-    /// refusing the create with gRPC `Unimplemented` (the fail-closed
-    /// core-managed gate) takes the operation terminal on the FIRST
-    /// dispatch — `Failed`/`UNSUPPORTED_BY_AGENT` carrying the agent's
-    /// refusal text, zero retries, no `mark_for_retry` resurrection —
-    /// the #378 §7 fast-fail machinery, pinned on the new arm.
+    /// Row 1: a Core-managed local CreateVolume dispatches with durable
+    /// provenance only (owner/kind/size/class from the volume row) and
+    /// succeeds through the agent's Core branch. The accepted authority marker
+    /// is persisted in correlation_id and checked on dispatch.
     #[tokio::test]
-    async fn create_volume_dispatch_refusal_fails_fast_without_retry() {
+    async fn core_managed_create_volume_dispatch_carries_provenance_and_succeeds() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-cr3").await;
-        seed_node_tenant_ready(&pool, "node-cr3").await;
+        seed_node(&pool, "node-cr-core").await;
+        seed_node_tenant_ready(&pool, "node-cr-core").await;
+        set_node_authority(&pool, "node-cr-core", "core-managed").await;
         sqlx::query(
-            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
-             VALUES ('vol-cr-cm', 'node-cr3', 'Vol vol-cr-cm', 1024)",
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, \
+              storage_class, image_type, migratable) \
+             VALUES ('vol-cr-core', 'node-cr-core', 'Core Vol', 'u-owner', 4096, 'data', \
+                     'local', 'raw', 1)",
         )
         .execute(&pool)
         .await
-        .expect("seed volume");
+        .expect("seed core volume");
         sqlx::query(
-            "INSERT INTO operations \
-             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
-              desired_generation, requested_at, updated_at) \
-             VALUES ('op-cr-cm', 'idem-op-cr-cm', 'Volume', 'vol-cr-cm', 'CreateVolume', \
-              'Accepted', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind) \
+             VALUES ('vol-cr-core-bare', 'node-cr-core', 'Core Bare', 'u-owner', 2048, 'data')",
         )
         .execute(&pool)
         .await
-        .expect("seed create op");
+        .expect("seed bare core volume");
+        for (op_id, volume_id) in [
+            ("op-cr-core", "vol-cr-core"),
+            ("op-cr-core-bare", "vol-cr-core-bare"),
+        ] {
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+                  desired_generation, requested_at, updated_at, correlation_id) \
+                 VALUES (?, ?, 'Volume', ?, 'CreateVolume', 'Accepted', 1, \
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                  'volume-create-authority=core-managed')",
+            )
+            .bind(op_id)
+            .bind(format!("idem-{op_id}"))
+            .bind(volume_id)
+            .execute(&pool)
+            .await
+            .expect("seed core create op");
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -13559,72 +13764,226 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        let agent = MockLifecycleAgent {
-            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            snapshot_status: tonic::Status::unimplemented(""),
-            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            ack_overrides: std::sync::Arc::default(),
-            snapshot_vm_status: tonic::Status::unimplemented(""),
-            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
-            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            network_policy_status: tonic::Status::ok(""),
-            stop_status: tonic::Status::unimplemented(""),
-            supersede_on_stop: None,
-            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            delete_status: tonic::Status::ok(""),
-            create_status: tonic::Status::unimplemented(
-                "create_volume is unsupported in core-managed mode",
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-core", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.create_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "both core creates dispatch: {calls:?}");
+        for call in &calls {
+            assert_eq!(call.node_id, "node-cr-core");
+            assert_eq!(call.owner_id, "u-owner");
+            assert_eq!(call.volume_kind, "data");
+            let spec: serde_json::Value =
+                serde_json::from_slice(&call.volume.as_ref().unwrap().volume_spec_json)
+                    .expect("spec json");
+            assert_eq!(spec["backend_class"], "local");
+            if call.volume.as_ref().unwrap().volume_id == "vol-cr-core" {
+                assert_eq!(spec["size_bytes"], 4096);
+                assert_eq!(spec["migratable"], true);
+            } else {
+                assert_eq!(spec["size_bytes"], 2048);
+                assert_eq!(spec["migratable"], false);
+            }
+            // The legacy wire compatibility helper only materializes qcow2;
+            // raw is the implicit format selected by the local backend. CP
+            // still validates the durable row is raw (qcow2 refused above).
+            assert!(spec.get("image_type").is_none());
+        }
+        for op_id in ["op-cr-core", "op-cr-core-bare"] {
+            let status: String =
+                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                    .bind(op_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("op status");
+            assert_eq!(status, "Succeeded", "{op_id}");
+        }
+    }
+
+    /// Row 1: dispatch refuses NULL/unknown/core-native authority and a mode
+    /// downgrade/upgrade on replay before any agent RPC.
+    #[tokio::test]
+    async fn create_volume_dispatch_refuses_missing_or_mismatched_authority() {
+        for (node, authority, marker, expected) in [
+            (
+                "node-cr-null",
+                None::<&str>,
+                None::<&str>,
+                "explicit 'legacy' or 'core-managed'",
             ),
-            ..MockLifecycleAgent::default()
-        };
-        spawn_mock_lifecycle_agent(&pattern, "node-cr3", agent.clone());
+            (
+                "node-cr-native",
+                Some("core-native"),
+                None,
+                "explicit 'legacy' or 'core-managed'",
+            ),
+            (
+                "node-cr-downgrade",
+                Some("legacy"),
+                Some("volume-create-authority=core-managed"),
+                "VOLUME_CREATE_AUTHORITY_MISMATCH",
+            ),
+            (
+                "node-cr-upgrade",
+                Some("core-managed"),
+                Some("volume-create-authority=legacy"),
+                "VOLUME_CREATE_AUTHORITY_MISMATCH",
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            seed_node(&pool, node).await;
+            seed_node_tenant_ready(&pool, node).await;
+            if let Some(authority) = authority {
+                set_node_authority(&pool, node, authority).await;
+            }
+            sqlx::query(
+                "INSERT INTO volumes \
+                 (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind) \
+                 VALUES (?, ?, 'Vol', 'u-owner', 1024, 'data')",
+            )
+            .bind(format!("vol-{node}"))
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("seed volume");
+            let op_id = format!("op-{node}");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+                  desired_generation, requested_at, updated_at, correlation_id) \
+                 VALUES (?, ?, 'Volume', ?, 'CreateVolume', 'Accepted', 1, \
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+            )
+            .bind(&op_id)
+            .bind(format!("idem-{op_id}"))
+            .bind(format!("vol-{node}"))
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .expect("seed create op");
 
-        let orchestrator = test_orchestrator(&pool, &pattern);
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
 
-        // First (and only) dispatch: the op must go terminal here.
-        orchestrator.tick().await.expect("tick 1");
-        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
-            op_row(&pool, "op-cr-cm").await;
-        assert_eq!(
-            status, "Failed",
-            "Unimplemented is terminal on first dispatch"
-        );
-        assert_eq!(
-            error_code.as_deref(),
-            Some("UNSUPPORTED_BY_AGENT"),
-            "the error code must name the cause"
-        );
-        assert!(
-            error_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("create_volume is unsupported in core-managed mode"),
-            "the agent's refusal text must ride the error message: {error_message:?}"
-        );
-        assert_eq!(retry_count, 0, "no retry may be scheduled");
-        assert_eq!(next_retry_at, None, "mark_for_retry must never run");
-        assert!(
-            completed_at.is_some(),
-            "the terminal write stamps completed_at"
-        );
+            assert!(
+                agent.create_calls.lock().unwrap().is_empty(),
+                "{node} must refuse before any agent RPC"
+            );
+            let (status, _, error_message, _, _, _) = op_row(&pool, &op_id).await;
+            assert_eq!(status, "RetryPending", "{node}");
+            assert!(
+                error_message.unwrap_or_default().contains(expected),
+                "{node} refusal must carry {expected:?}"
+            );
+        }
+    }
 
-        // Further ticks must not resurrect the terminal row or re-dispatch.
-        orchestrator.tick().await.expect("tick 2");
-        orchestrator.tick().await.expect("tick 3");
-        assert_eq!(
-            agent.create_calls.lock().unwrap().len(),
-            1,
-            "exactly one agent dispatch across all ticks"
-        );
-        let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, "op-cr-cm").await;
-        assert_eq!(status, "Failed", "the terminal row stays terminal");
-        assert_eq!(retry_count, 0);
-        assert_eq!(next_retry_at, None);
+    /// Row 1: Core-managed create is local-only end to end at dispatch too:
+    /// non-local classes, declared qcow2, NFS export linkage, missing
+    /// owner/kind provenance, and oversized/malformed facts all refuse before
+    /// any agent RPC.
+    #[tokio::test]
+    async fn core_managed_create_volume_dispatch_refuses_unqualified_facts() {
+        for (suffix, volume_sql, expected) in [
+            (
+                "lvm",
+                "'u-owner', 1024, 'data', 'lvm', 'raw', 1, NULL",
+                "only qualifies backend class 'local'",
+            ),
+            (
+                "qcow2",
+                "'u-owner', 1024, 'data', 'local', 'qcow2', 0, NULL",
+                "only qualifies image_type 'raw'",
+            ),
+            (
+                "export",
+                "'u-owner', 1024, 'data', 'local', 'raw', 1, 'exp-1'",
+                "must not carry an NFS export_ref",
+            ),
+            (
+                "noowner",
+                "NULL, 1024, 'data', 'local', 'raw', 1, NULL",
+                "no safe owner_id provenance",
+            ),
+            (
+                "kind",
+                "'u-owner', 1024, 'boot', 'local', 'raw', 1, NULL",
+                "only supported for 'data' volumes",
+            ),
+        ] {
+            let node = format!("node-cr-{suffix}");
+            let op_id = format!("op-cr-{suffix}");
+            let pool = create_test_pool().await;
+            seed_node(&pool, &node).await;
+            seed_node_tenant_ready(&pool, &node).await;
+            set_node_authority(&pool, &node, "core-managed").await;
+            let sql = format!(
+                "INSERT INTO volumes \
+                 (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, \
+                  storage_class, image_type, migratable, export_ref) \
+                 VALUES (?, ?, 'Vol', {volume_sql})"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(format!("vol-cr-{suffix}"))
+                .bind(&node)
+                .execute(&pool)
+                .await
+                .expect("seed volume");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+                  desired_generation, requested_at, updated_at, correlation_id) \
+                 VALUES (?, ?, 'Volume', ?, 'CreateVolume', 'Accepted', 1, \
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                  'volume-create-authority=core-managed')",
+            )
+            .bind(&op_id)
+            .bind(format!("idem-{op_id}"))
+            .bind(format!("vol-cr-{suffix}"))
+            .execute(&pool)
+            .await
+            .expect("seed create op");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
+
+            assert!(
+                agent.create_calls.lock().unwrap().is_empty(),
+                "{suffix} must refuse before any agent RPC"
+            );
+            let (status, _, error_message, _, _, _) = op_row(&pool, &op_id).await;
+            assert_eq!(status, "RetryPending", "{suffix}");
+            assert!(
+                error_message.unwrap_or_default().contains(expected),
+                "{suffix} refusal must carry {expected:?}"
+            );
+        }
     }
 
     /// #522 PR 1 (DP2): the `DeleteVolume` dispatch arm resolves the
@@ -19880,6 +20239,13 @@ mod tests {
         assert_eq!(kind, proto::CoreOperationKind::CloneVolume);
         assert_eq!(subject, "vol-target");
         assert_eq!(generation, 7);
+
+        let create = claimed_lifecycle_row("op-id", "CreateVolume", "vol-new", 1);
+        let (kind, subject, generation) =
+            core_operation_status_identity(&create).expect("create identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::CreateVolume);
+        assert_eq!(subject, "vol-new");
+        assert_eq!(generation, 1);
 
         let snapshot = claimed_lifecycle_row("op-id", "SnapshotVolume", "vol-source", 4);
         let (kind, subject, generation) =
@@ -26799,8 +27165,7 @@ mod tests {
     #[tokio::test]
     async fn create_volume_linked_export_uses_node_mount_identity() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-cr-linked").await;
-        seed_node_tenant_ready(&pool, "node-cr-linked").await;
+        seed_legacy_create_node(&pool, "node-cr-linked").await;
         seed_nfs_facts(
             &pool,
             "node-cr-linked",
@@ -27416,8 +27781,7 @@ mod tests {
     #[tokio::test]
     async fn create_volume_linked_export_refuses_after_disable_before_dispatch() {
         let pool = create_test_pool().await;
-        seed_node(&pool, "node-cr-disabled").await;
-        seed_node_tenant_ready(&pool, "node-cr-disabled").await;
+        seed_legacy_create_node(&pool, "node-cr-disabled").await;
         seed_nfs_facts(
             &pool,
             "node-cr-disabled",

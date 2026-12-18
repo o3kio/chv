@@ -814,6 +814,7 @@ async fn server_audit_unimplemented_shim_writes_failed_row() {
                 volume_id: "vol-shim".into(),
                 ..Default::default()
             }),
+            ..Default::default()
         },
         "node-a",
     );
@@ -4774,6 +4775,7 @@ async fn server_audit_unadopted_shims_and_relays_write_direct_rows_without_outbo
                     volume_id: "vol-shim".into(),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             "node-a",
         ))

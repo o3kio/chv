@@ -478,8 +478,9 @@ scope is **Core-managed `DeleteVolume` (delete-only)**:
   per-source attachment observations, clears legacy observed fallback
   fields, and retains the `volumes`/`volume_desired_state` tombstones.
   Projection forgets the volume from the compatibility cache.
-- **Retained limitations.** Standalone create stays guarded
-  (`volume create is not supported on core-managed nodes`), and
+- **Retained limitations.** Standalone create on core-managed nodes is
+  qualified only for backend class `local` raw `data` volumes (row 1,
+  2026-12-18); non-local classes remain unsupported/legacy-only, and
   VM-created embedded disks still carry NULL `volume_kind` so the DP6
   guard continues to refuse them (VM delete never deletes volumes).
   iscsi/ceph destroy remains unsupported.

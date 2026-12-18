@@ -8,8 +8,8 @@ use chv_nwd_api::chv_nwd_api::{
 };
 use chv_stord_api::chv_stord_api::{
     storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, CloseVolumeRequest,
-    DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy,
-    GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
+    CreateVolumeRequest, DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest,
+    DevicePolicy, GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
     PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest,
     RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest, StatVolumeRequest,
     TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
@@ -130,6 +130,19 @@ fn map_prepare_result(
         // `RESOURCE_EXHAUSTED` instead of flattening it to
         // `RUNTIME_UNAVAILABLE`.
         ErrorCode::RESOURCE_EXHAUSTED => Err(ChvError::ResourceExhausted { reason }),
+        ErrorCode::ALREADY_EXISTS => Err(ChvError::AlreadyExists {
+            resource: format!("stord {operation}"),
+            id: volume_id.to_string(),
+        }),
+        ErrorCode::CONFLICT => Err(ChvError::Conflict {
+            resource: format!("stord {operation}"),
+            id: volume_id.to_string(),
+        }),
+        ErrorCode::FAILED_PRECONDITION => Err(ChvError::Precondition {
+            code: format!("stord_{operation}"),
+            reason,
+        }),
+        ErrorCode::UNIMPLEMENTED => Err(ChvError::Unimplemented { reason }),
         // stord ships its own `ChvError::NotFound` Display text, which names
         // the real missing resource (a stord session, a local snapshot
         // artifact). Preserve that identity instead of stamping every miss
@@ -249,6 +262,7 @@ async fn connect_stord_channel(
 enum StordMethod {
     ListVolumeSessions,
     OpenVolume,
+    CreateVolume,
     ReleaseVolumeLease,
     AttachVolumeToVm,
     DetachVolumeFromVm,
@@ -285,6 +299,7 @@ impl StordMethod {
             | Self::PrepareClone
             | Self::RestoreSnapshot => true,
             Self::ListVolumeSessions
+            | Self::CreateVolume
             | Self::ReleaseVolumeLease
             | Self::AttachVolumeToVm
             | Self::DetachVolumeFromVm
@@ -381,6 +396,80 @@ impl StordClient {
                 reason: e.to_string(),
             })?;
         Ok(true)
+    }
+
+    /// Row 1: operation-scoped standalone volume provision. Sends the
+    /// provision-only RPC and maps in-band refusals through the shared typed
+    /// policy; no session handle is expected or retained.
+    pub async fn create_volume(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: std::collections::HashMap<String, String>,
+        size_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::resources::ProvisionedVolume, ChvError> {
+        let req = CreateVolumeRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: operation_id.unwrap_or("").to_string(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
+                backend_class: backend_class.to_string(),
+                locator: locator.to_string(),
+                options,
+            }),
+            size_bytes,
+        };
+        let span = tracing::info_span!("create_volume", operation_id = operation_id.unwrap_or(""));
+        let resp = self
+            .client_for(StordMethod::CreateVolume)
+            .create_volume(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        if let Some(result) = resp.result.as_ref() {
+            map_prepare_result(result, "create_volume", volume_id)?;
+        }
+        if resp.volume_id != volume_id {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: format!(
+                    "stord create_volume returned volume id '{}' for requested '{}'",
+                    resp.volume_id, volume_id
+                ),
+            });
+        }
+        if resp.size_bytes != size_bytes {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: format!(
+                    "stord create_volume returned size {} for requested {}",
+                    resp.size_bytes, size_bytes
+                ),
+            });
+        }
+        if resp.export_kind.is_empty() || resp.export_path.is_empty() {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: "stord create_volume returned an empty export identity".to_string(),
+            });
+        }
+        Ok(chv_hypervisor_api::resources::ProvisionedVolume {
+            volume_id: resp.volume_id,
+            export_kind: resp.export_kind,
+            export_path: resp.export_path,
+            size_bytes: resp.size_bytes,
+        })
     }
 
     pub async fn open_volume(
@@ -2622,6 +2711,12 @@ mod tests {
                     export_path: String::new(),
                 },
             ))
+        }
+        async fn create_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CreateVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CreateVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
         }
         async fn close_volume(
             &self,

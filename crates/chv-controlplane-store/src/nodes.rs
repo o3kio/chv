@@ -14,6 +14,13 @@ use std::collections::HashSet;
 /// ingestion and compared by accept-time policy checks.
 pub const AUTHORITY_MODE_LEGACY: &str = "legacy";
 pub const AUTHORITY_MODE_CORE_MANAGED: &str = "core-managed";
+
+/// Row 1: `operations.correlation_id` marker recording the authority class
+/// under which a CreateVolume operation was accepted (`legacy` or
+/// `core-managed`). The orchestrator refuses to dispatch or replay an
+/// operation after the node's authority mode changes. Rows predating this
+/// marker have no prefix and retain their historical dispatch semantics.
+pub const VOLUME_CREATE_AUTHORITY_PREFIX: &str = "volume-create-authority=";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
 
 /// How long after a rotation a superseded (previous) client serial may prove

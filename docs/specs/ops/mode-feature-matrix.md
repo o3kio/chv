@@ -60,6 +60,7 @@ of performing its legacy side effect.
 | Native local HTTP API at `/run/chv/core/core-v1.sock` | **Not started** | Yes | Yes |
 | VM power actions (start/stop/reboot) | Legacy reconciler/AgentServer effectors | Accepted by the legacy lifecycle RPC, submitted to Core, executed by the executor | Native `POST /v1/vms/{id}/actions/{...}` returns structured `422 unsupported`; no legacy surface |
 | VM create/delete | Legacy effectors | Core executor | Core executor via the native CRUD surface |
+| Standalone volume create (`POST /v1/volumes/create`) | Legacy direct-stord path for all classes | Core executor for backend class `local` only (raw `data`, no NFS export linkage); non-local classes remain refused and legacy-only | No legacy RPC surface; no native volume-create route added by row 1 |
 | VM spec update / resize (`UpdateVm`) | Legacy path supports resize | Refused at the legacy desired-state boundary (generations ≥ 2); the Core executor marks `UpdateVm` `Unsupported` | Native `PATCH` journals the request; the executor marks `UpdateVm` `Unsupported` |
 | NodeCache | Legacy authoritative cache | Compatibility projection: rebuilt from the Core store at startup and projected after successful Core execution | **No** legacy cache; a present legacy NodeCache fails closed during activation |
 | Console WebSocket / legacy console server (`127.0.0.1:8444` default) | Yes | Yes | **No** — no legacy console server (the Core adapter still owns VMM process/console cleanup) |
@@ -88,15 +89,20 @@ of performing its legacy side effect.
   metrics/supervisor stack, not the absence of execution.
 - **Remaining Core executor gaps.** The Core executor supports
   `AttachVolume` and `DetachVolume` (E07 durable journal + lease/device
-  hot-plug) as well as create/delete/start/stop/reboot, snapshot/clone/delete
-  volume, and VM snapshot. It still returns `Unsupported` for `UpdateVm`,
-  `AttachNetwork`, and `DetachNetwork`
+  hot-plug) as well as create/delete/start/stop/reboot, standalone
+  `CreateVolume` for backend class `local` only (raw `data` volumes with no
+  NFS export linkage, provision-only stord path with operation-scoped claims
+  and no session/lease), snapshot/clone/delete volume, and VM snapshot. It
+  still returns `Unsupported` for `UpdateVm`, `AttachNetwork`, and
+  `DetachNetwork`
   ([`crates/chv-agent-runtime-ch/src/core_runtime.rs`](../../../crates/chv-agent-runtime-ch/src/core_runtime.rs)).
-  Resize-through-Core and network hot-plug are deferred; standalone volume
-  create, standalone volume resize (`mutate_volume` `action = "resize"` is
-  accepted by the BFF/control plane and journaled, then refused by the agent),
-  volume restore/delete-snapshot, VM snapshot restore, and live migration also
-  fail closed in `core-managed` and are tracked as open parity gaps in
+  Resize-through-Core and network hot-plug are deferred; **non-local**
+  standalone volume create (`lvm`, `ceph`, `iscsi`, `nfs`) remains unsupported
+  for core-managed nodes and legacy-only, standalone volume resize
+  (`mutate_volume` `action = "resize"` is accepted by the BFF/control plane and
+  journaled, then refused by the agent), volume restore/delete-snapshot, VM
+  snapshot restore, and live migration also fail closed in `core-managed` and
+  are tracked as open parity gaps in
   [`legacy-authority-retirement.md`](legacy-authority-retirement.md).
 - **`core-native` refuses a legacy cache.** Activation fails closed before
   migration/creation when a legacy `NodeCache` is present; this prevents a
@@ -165,10 +171,12 @@ evidence is recorded (in this document or a linked decision record):
    Core have a replacement that covers the supported lifecycle, or are
    documented as intentionally unsupported.
 4. The remaining Core executor gaps (`UpdateVm`, network attach/detach) and
-   the other open core-managed lifecycle parity gaps (standalone volume create,
-   standalone volume resize, volume restore/delete-snapshot, VM snapshot
-   restore, live migration and control-plane-driven re-homing) are either
-   implemented or explicitly out of scope for the supported lifecycle.
+   the other open core-managed lifecycle parity gaps (non-local standalone
+   volume create — the local class is qualified through Core but `lvm`/`ceph`/
+   `iscsi`/`nfs` remain legacy-only, standalone volume resize, volume
+   restore/delete-snapshot, VM snapshot restore, live migration and
+   control-plane-driven re-homing) are either implemented or explicitly out of
+   scope for the supported lifecycle.
 5. A deprecation announcement and migration guidance have shipped in the
    CHANGELOG and release notes for at least one published minor release before
    removal.

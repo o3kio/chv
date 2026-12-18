@@ -109,6 +109,17 @@ pub enum LegacyVolumeMutation {
         /// the stord local backend navigates (`{target}.img`).
         clone_name: String,
     },
+    /// Row 1: standalone data-volume create. Only the local backend class is
+    /// qualified for Core-managed create; non-local classes and NFS export
+    /// fields are refused here, before any Core journal row or desired-state
+    /// write. The carrier's spec is parsed into typed fields rather than
+    /// forwarding an opaque JSON blob into the journal.
+    Create {
+        volume_id: String,
+        volume_spec_json: Vec<u8>,
+        owner_id: String,
+        volume_kind: String,
+    },
     /// #1080: standalone data-volume delete. The destroy carrier's class and
     /// export identity are parsed and validated here before journaling; the
     /// durable ownership/kind provenance travels in the Core command so the
@@ -306,6 +317,38 @@ pub fn adapt_legacy_volume_mutation(
                     target_volume_id,
                     snapshot_name: clone_name,
                     source_generation,
+                },
+            )
+        }
+        LegacyVolumeMutation::Create {
+            volume_id,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if volume_kind != "data" {
+                return invalid(
+                    "volume_kind",
+                    "must be 'data' for core-managed create_volume",
+                );
+            }
+            let spec = parse_create_volume_spec(&volume_spec_json)?;
+            (
+                volume_id.clone(),
+                MutationCommand::CreateVolume {
+                    volume_id,
+                    source_generation,
+                    backend_class: spec.backend_class,
+                    size_bytes: spec.size_bytes,
+                    image_type: spec.image_type,
+                    migratable: spec.migratable,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    owner_id,
+                    volume_kind,
                 },
             )
         }
@@ -676,6 +719,146 @@ fn convert_attach_spec(
     };
     attachment.validate()?;
     Ok(attachment)
+}
+
+/// Parsed and validated CreateVolume carrier payload for the Core adapter.
+struct ParsedCreateVolumeSpec {
+    backend_class: String,
+    size_bytes: u64,
+    image_type: Option<String>,
+    migratable: Option<bool>,
+}
+
+/// Parse the standalone CreateVolume carrier for Core-managed create (row 1).
+///
+/// The qualified class set is strictly local: any non-local or unknown class
+/// is refused before journaling, and NFS/export or otherwise unrecognized
+/// fields are rejected rather than silently dropped. The size must be positive
+/// and fit both `MAX_VOLUME_BYTES` and `i64` (the CP/BFF row shape stores it
+/// signed).
+fn parse_create_volume_spec(spec_json: &[u8]) -> Result<ParsedCreateVolumeSpec, ChvError> {
+    if spec_json.is_empty() {
+        return invalid(
+            "volume_spec_json",
+            "requires size_bytes (a standalone create must provision its backing store)",
+        );
+    }
+    let spec: serde_json::Value =
+        serde_json::from_slice(spec_json).map_err(|error| ChvError::InvalidArgument {
+            field: "volume_spec_json".to_owned(),
+            reason: format!("is not valid JSON: {error}"),
+        })?;
+    let object = spec.as_object().ok_or_else(|| ChvError::InvalidArgument {
+        field: "volume_spec_json".to_owned(),
+        reason: "must be a JSON object".to_owned(),
+    })?;
+    for key in object.keys() {
+        if key == "nfs"
+            || key.contains("nfs")
+            || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+        {
+            return invalid(key, "local volume create must not carry nfs export fields");
+        }
+        if !matches!(
+            key.as_str(),
+            "size_bytes" | "backend_class" | "image_type" | "migratable"
+        ) {
+            return invalid(
+                key,
+                &format!(
+                    "local volume create does not accept spec field '{key}' (only size_bytes, backend_class, image_type, and migratable)"
+                ),
+            );
+        }
+    }
+    let size_bytes = object
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| ChvError::InvalidArgument {
+            field: "size_bytes".to_owned(),
+            reason:
+                "must be a positive integer (a standalone create must provision its backing store)"
+                    .to_owned(),
+        })?;
+    if size_bytes == 0 {
+        return invalid("size_bytes", "must be greater than zero");
+    }
+    if size_bytes > chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64
+        || i64::try_from(size_bytes).is_err()
+    {
+        return invalid(
+            "size_bytes",
+            &format!(
+                "must be at most {} bytes",
+                chv_hypervisor_api::resources::MAX_VOLUME_BYTES
+            ),
+        );
+    }
+    let backend_class = match object.get("backend_class") {
+        None | Some(serde_json::Value::Null) => "local".to_owned(),
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "backend_class".to_owned(),
+                reason: "must be a string".to_owned(),
+            })?
+            .trim()
+            .to_owned(),
+    };
+    let backend_class = if backend_class.is_empty() {
+        "local".to_owned()
+    } else {
+        backend_class
+    };
+    if !chv_hypervisor_api::resources::is_known_backend_class(&backend_class) {
+        return invalid(
+            "backend_class",
+            "must be one of local, iscsi, ceph, lvm, nfs",
+        );
+    }
+    if backend_class != "local" {
+        return invalid(
+            "backend_class",
+            &format!(
+                "core-managed create_volume only qualifies backend class local, got '{backend_class}'"
+            ),
+        );
+    }
+    let image_type = match object.get("image_type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let normalized = chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_owned(),
+                    reason,
+                })?;
+            Some(normalized.to_owned())
+        }
+        Some(_) => return invalid("image_type", "must be a string"),
+    };
+    let migratable = match object.get("migratable") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(value)) => Some(*value),
+        Some(_) => return invalid("migratable", "must be a boolean"),
+    };
+    if image_type.as_deref() == Some("qcow2") {
+        if migratable == Some(true) {
+            return invalid(
+                "migratable",
+                "a migratable volume must be raw because two hosts cannot share a qcow2 image",
+            );
+        }
+        return invalid(
+            "image_type",
+            "core-managed create_volume only qualifies image_type raw, got 'qcow2'",
+        );
+    }
+    Ok(ParsedCreateVolumeSpec {
+        backend_class,
+        size_bytes,
+        image_type,
+        migratable,
+    })
 }
 
 /// Parse and validate the delete carrier's `volume_spec_json` (`{"nfs": {...}}`)
@@ -2354,5 +2537,141 @@ mod tests {
             Some("qcow2"),
             "the create definition must carry the declared non-nfs image type"
         );
+    }
+    #[test]
+    fn create_volume_carrier_adapts_only_qualified_local_data_volumes() {
+        let mut create_meta = meta();
+        create_meta.desired_state_version = "1".into();
+        let spec =
+            br#"{"backend_class":"local","size_bytes":4096,"image_type":"raw","migratable":true}"#;
+        let result = adapt_legacy_volume_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVolumeMutation::Create {
+                volume_id: "vol-core-create".into(),
+                volume_spec_json: spec.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("qualified local core create must adapt");
+        assert_eq!(result.submission.expected_vm_version, None);
+        assert_eq!(
+            result.submission.operation_id,
+            legacy_volume_operation_id(
+                "node-a",
+                &cellhv_core_types::VolumeId::new("vol-core-create").unwrap(),
+                "op-42",
+            )
+            .unwrap()
+        );
+        let MutationCommand::CreateVolume {
+            volume_id,
+            source_generation,
+            backend_class,
+            size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } = result.submission.command
+        else {
+            panic!("expected CreateVolume");
+        };
+        assert_eq!(volume_id.as_str(), "vol-core-create");
+        assert_eq!(source_generation, version(1));
+        assert_eq!(backend_class, "local");
+        assert_eq!(size_bytes, 4096);
+        assert_eq!(image_type.as_deref(), Some("raw"));
+        assert_eq!(migratable, Some(true));
+        assert_eq!(nfs_mount_path, None);
+        assert_eq!(nfs_fsid, None);
+        assert_eq!(owner_id, "u-operator");
+        assert_eq!(volume_kind, "data");
+
+        // Absent class defaults to local; absent image/migratable stay unset.
+        let bare = adapt_legacy_volume_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVolumeMutation::Create {
+                volume_id: "vol-core-bare".into(),
+                volume_spec_json: br#"{"size_bytes":2048}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("absent class defaults to local");
+        let MutationCommand::CreateVolume {
+            backend_class,
+            image_type,
+            migratable,
+            ..
+        } = bare.submission.command
+        else {
+            panic!("expected CreateVolume");
+        };
+        assert_eq!(backend_class, "local");
+        assert_eq!(image_type, None);
+        assert_eq!(migratable, None);
+    }
+
+    #[test]
+    fn create_volume_carrier_refuses_unqualified_specs_and_provenance_pre_journal() {
+        let mut create_meta = meta();
+        create_meta.desired_state_version = "1".into();
+        let adapt = |volume_id: &str, spec: &[u8], owner_id: &str, kind: &str| {
+            adapt_legacy_volume_mutation(
+                &create_meta,
+                "node-a",
+                LegacyVolumeMutation::Create {
+                    volume_id: volume_id.into(),
+                    volume_spec_json: spec.to_vec(),
+                    owner_id: owner_id.into(),
+                    volume_kind: kind.into(),
+                },
+            )
+        };
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        let oversized = format!(r#"{{"size_bytes":{max_plus_one}}}"#);
+        let cases: Vec<(&str, &str, Vec<u8>, &str, &str)> = vec![
+            ("unsafe id", "../vol", br#"{"size_bytes":4096}"#.to_vec(), "u-operator", "data"),
+            ("empty owner", "vol-bad", br#"{"size_bytes":4096}"#.to_vec(), "", "data"),
+            ("path owner", "vol-bad", br#"{"size_bytes":4096}"#.to_vec(), "../owner", "data"),
+            ("non-data kind", "vol-bad", br#"{"size_bytes":4096}"#.to_vec(), "u-operator", "root"),
+            ("lvm class", "vol-bad", br#"{"backend_class":"lvm","size_bytes":4096}"#.to_vec(), "u-operator", "data"),
+            ("nfs class", "vol-bad", br#"{"backend_class":"nfs","size_bytes":4096}"#.to_vec(), "u-operator", "data"),
+            ("unknown class", "vol-bad", br#"{"backend_class":"bogus","size_bytes":4096}"#.to_vec(), "u-operator", "data"),
+            (
+                "nfs block",
+                "vol-bad",
+                br#"{"size_bytes":4096,"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#.to_vec(),
+                "u-operator",
+                "data",
+            ),
+            ("nfs key", "vol-bad", br#"{"size_bytes":4096,"nfs_fsid":"0x1"}"#.to_vec(), "u-operator", "data"),
+            ("export_ref", "vol-bad", br#"{"size_bytes":4096,"export_ref":"exp-1"}"#.to_vec(), "u-operator", "data"),
+            ("mount_path", "vol-bad", br#"{"size_bytes":4096,"mount_path":"/mnt/x"}"#.to_vec(), "u-operator", "data"),
+            ("unknown field", "vol-bad", br#"{"size_bytes":4096,"unexpected":true}"#.to_vec(), "u-operator", "data"),
+            ("missing size", "vol-bad", br#"{"backend_class":"local"}"#.to_vec(), "u-operator", "data"),
+            ("zero size", "vol-bad", br#"{"size_bytes":0}"#.to_vec(), "u-operator", "data"),
+            ("oversized", "vol-bad", oversized.into_bytes(), "u-operator", "data"),
+            ("non-string image", "vol-bad", br#"{"size_bytes":4096,"image_type":1}"#.to_vec(), "u-operator", "data"),
+            ("unknown image", "vol-bad", br#"{"size_bytes":4096,"image_type":"vmdk"}"#.to_vec(), "u-operator", "data"),
+            ("migratable non-bool", "vol-bad", br#"{"size_bytes":4096,"migratable":"yes"}"#.to_vec(), "u-operator", "data"),
+            ("qcow2 migratable", "vol-bad", br#"{"size_bytes":4096,"image_type":"qcow2","migratable":true}"#.to_vec(), "u-operator", "data"),
+            ("qcow2 non-migratable", "vol-bad", br#"{"size_bytes":4096,"image_type":"qcow2","migratable":false}"#.to_vec(), "u-operator", "data"),
+            ("qcow2 undeclared migratable", "vol-bad", br#"{"size_bytes":4096,"image_type":"qcow2"}"#.to_vec(), "u-operator", "data"),
+            ("invalid json", "vol-bad", b"{".to_vec(), "u-operator", "data"),
+        ];
+        for (label, volume_id, spec, owner, kind) in cases {
+            let error = adapt(volume_id, &spec, owner, kind)
+                .expect_err(&format!("{label} must be refused before journaling"));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
     }
 }

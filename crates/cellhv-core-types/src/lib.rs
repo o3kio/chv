@@ -203,6 +203,7 @@ pub enum OperationKind {
     SnapshotVolume,
     CloneVolume,
     DeleteVolume,
+    CreateVolume,
     SnapshotVm,
 }
 
@@ -213,7 +214,7 @@ impl OperationKind {
     pub fn is_volume_subject(self) -> bool {
         matches!(
             self,
-            Self::SnapshotVolume | Self::CloneVolume | Self::DeleteVolume
+            Self::SnapshotVolume | Self::CloneVolume | Self::DeleteVolume | Self::CreateVolume
         )
     }
 }

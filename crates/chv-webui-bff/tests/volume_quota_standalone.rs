@@ -240,6 +240,14 @@ async fn seed_node(state: &AppState, node_id: &str) {
         .execute(&state.pool)
         .await
         .expect("seed node");
+    sqlx::query(
+        "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES (?, 'x86_64', 1, 1024, 'legacy')",
+    )
+    .bind(node_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed legacy node inventory");
 }
 
 /// Seed a quota row with only a storage cap (the column under test).

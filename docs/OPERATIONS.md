@@ -1020,13 +1020,17 @@ outside the configured allowlist (including symlink escapes), treats an
 already-missing local/LVM artifact as idempotent success, and keeps
 iscsi/ceph destroy a loud refusal.
 
-Scope limits: this is **delete-only** for core-managed nodes. `chvctl volume
-create` remains refused on core-managed nodes
-(`volume create is not supported on core-managed nodes`), and VM-created
-embedded disks have NULL `volume_kind` so the DP6 guard still refuses them.
-VM delete still detaches and **retains** disks by default — it never deletes
-volumes implicitly. Legacy rows with NULL `owner_id` or non-`data` kind fail
-closed at dispatch.
+Scope limits: this delete path covers core-managed nodes only for detached,
+leased-clean standalone `data` volumes. Standalone `chvctl volume create` on a
+core-managed node is supported only for backend class `local` (raw `data`
+volumes with no NFS export linkage) through the Core-journaled `CreateVolume`
+operation, which provisions via stord's provision-only path with
+operation-scoped claims and leaves no open session or lease. Non-local classes
+(`lvm`, `ceph`, `iscsi`, `nfs`) remain refused on core-managed nodes and
+legacy-only. VM-created embedded disks have NULL `volume_kind` so the DP6
+guard still refuses them. VM delete still detaches and **retains** disks by
+default — it never deletes volumes implicitly. Legacy rows with NULL
+`owner_id` or non-`data` kind fail closed at dispatch.
 
 Operational checks:
 

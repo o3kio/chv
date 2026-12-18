@@ -136,7 +136,9 @@ derived from Core execution** — never an independent authority.
   `CreateVm` writes the legacy VmSpec fragment + generation + VM attachments;
   `DeleteVm` removes the VM axis state; `StartVm`/`RebootVm` set desired state
   `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
-  disk/attachment axis changes (E07); `UpdateVm`/network attach/detach remain
+  disk/attachment axis changes (E07); `CreateVolume` records the observed
+  volume generation and removes any cached handle without projecting onto the
+  VM axis; `UpdateVm`/network attach/detach remain
   no-ops because the executor fails them closed as `Unsupported`. Projection is **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
@@ -182,7 +184,10 @@ derived from Core execution** — never an independent authority.
   `send_gratuitous_arp` (nwd). **Deliberate boundaries:** the lifecycle handlers
   the control plane needs in core-managed remain core-routed (`create_vm`/`start_vm`/`stop_vm`/`reboot_vm`/`delete_vm`,
   and since #1080 the delete-only standalone `delete_volume`); `resize_vm` /
-  `attach_volume` / `detach_volume` were already gated; read-only/handshake
+  `attach_volume` / `detach_volume` were already gated (and since the row 1
+  local-only qualification, standalone `create_volume` is core-routed for
+  backend class `local` only; non-local classes remain refused pre-journal);
+  read-only/handshake
   handlers (`acknowledge_desired_state_version`, `ping_vmm`) remain; and the
   operator node-state transitions (`pause/resume_node_scheduling`,
   `drain_node`, `enter/exit_maintenance`) remain available because they manage
@@ -207,6 +212,23 @@ derived from Core execution** — never an independent authority.
   checks; standalone create remains refused. See
   [`docs/design/issue-522-volume-delete-api.md`](../design/issue-522-volume-delete-api.md)
   §5.1.1.)*
+  *(Dated note, 2026-12-18 — Row 1 local-only qualification: standalone
+  `create_volume` is core-routed in core-managed mode as a volume-subject Core
+  operation (`CreateVolume`, additive migration `0009_create_volume_operation`)
+  for backend class `local` raw `data` volumes with no NFS export linkage. The
+  adapter/runtime reject non-local classes, qcow2, NFS fields, unsafe
+  IDs/owner, non-`data` kind, and zero/oversized sizes before journaling or
+  side effects. Execution calls the provision-only stord RPC through
+  `HostResourceController::provision_volume` with the operation ID; stord
+  serializes on the per-volume mutation gate and keeps durable
+  `Started`/`Pending`/`Committed` claims with parameter binding and
+  absence/exact-size probes, returning without an open session or lease. The
+  projection records the observed volume generation and clears any cached
+  handle, never the VM axis. **Non-local classes remain unsupported on
+  core-managed nodes and legacy-only** — this is not all-class retirement. See
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
+  1 and [`issue-513-volume-create-api.md`](../design/issue-513-volume-create-api.md)
+  addendum.)*
 - **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power

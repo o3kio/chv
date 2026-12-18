@@ -63,7 +63,7 @@ unit evidence is not transferred to an older candidate.
 | Area | Current truthful state | Readiness |
 |---|---|---|
 | Legacy code removal / `AgentAuthorityMode` collapse | Not attempted in #1050. `AgentAuthorityMode::Legacy` and `Reconciler::new_legacy` remain selectable. | **NO-GO** |
-| Core-managed standalone volume create | BFF refuses `POST /v1/volumes/create` on core-managed nodes; `AgentServer::create_volume` returns `unimplemented` in core-managed mode. | Blocking gap |
+| Core-managed standalone volume create | Row 1 local-only qualification (2026-12-18): Core-managed create works for backend class `local` raw `data` volumes with no NFS export linkage through the Core-journaled `CreateVolume` operation. Non-local classes remain refused on core-managed nodes and legacy-only. | Closed for local class only; blocking gap for non-local classes |
 | Core-managed volume delete | Implemented by #1080 (`6b1b66b0`): journaled `DeleteVolume`, orchestrator dispatch, executor/reclaim path, and tests. Delete-only; legacy parity remains incomplete while standalone create is open. | Closed for delete |
 | Volume restore / delete-snapshot, VM restore-snapshot | `restore_volume`, `delete_volume_snapshot`, and `restore_snapshot` are `unimplemented` in core-managed mode; BFF/CP reject the still-unsupported volume restore/delete-snapshot surfaces on core-managed nodes. | Blocking gap / disposition required |
 | Live migration and CP re-homing | Core-managed `migrate_vm` returns `unimplemented`; the E09 two-node lab ran with `authority_mode = "legacy"` (recorded as a lane deviation). In core-managed mode the observe-only reconciler blocks drain and alerts (`drain_blocked`); no CP-driven re-home path is implemented. | Blocking gap |
@@ -128,7 +128,9 @@ feature-by-mode contract.
 
 The known baseline gaps that block this ADR are:
 
-1. standalone volume create on core-managed nodes;
+1. standalone volume create on core-managed nodes for non-local classes
+   (local class has a Core-managed path; `lvm`/`ceph`/`iscsi`/`nfs` remain
+   legacy-only);
 2. volume restore/delete-snapshot and VM restore-snapshot (replace or
    explicitly remove from the supported surface);
 3. Core-managed live migration and control-plane-driven re-homing/drain parity;

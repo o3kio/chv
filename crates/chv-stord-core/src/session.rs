@@ -1,5 +1,6 @@
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -18,13 +19,41 @@ pub struct Session {
 #[derive(Debug, Clone, Default)]
 pub struct SessionTable {
     inner: Arc<DashMap<(String, String), Session>>,
+    /// Serializes volume mutations for the SAME volume across session
+    /// open/close/attach/detach, snapshot/clone/restore, destroy, and the
+    /// operation-scoped Core create/provision path. Weak entries keep the gate
+    /// map bounded across volume churn; unrelated volumes do not block each
+    /// other.
+    mutation_gates: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl SessionTable {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(DashMap::new()),
+            mutation_gates: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Hold across the complete check-and-mutate critical section for
+    /// `volume_id`. This gate is per volume so copy-heavy operations on one
+    /// volume do not stall traffic for other volumes on the node.
+    pub async fn mutation_guard(&self, volume_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = match self.mutation_gates.lock() {
+                Ok(gates) => gates,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            gates.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = gates.get(volume_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(volume_id.to_string(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
     }
 
     pub fn upsert(&self, session: Session) {
@@ -169,5 +198,30 @@ mod tests {
         );
         assert!(!updated);
         assert!(table.get("vol-1", "h1").is_none());
+    }
+
+    #[tokio::test]
+    async fn mutation_guard_serializes_same_volume_and_allows_other_volumes() {
+        let table = SessionTable::new();
+        let first = table.mutation_guard("vol-1").await;
+        // Another volume is independent while vol-1 is held.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            table.mutation_guard("vol-2"),
+        )
+        .await
+        .expect("an unrelated volume must not be blocked by vol-1's gate");
+        drop(other);
+        let table_for_wait = table.clone();
+        let waiter = tokio::spawn(async move {
+            let _guard = table_for_wait.mutation_guard("vol-1").await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "same-volume mutation must wait for the gate"
+        );
+        drop(first);
+        waiter.await.unwrap();
     }
 }

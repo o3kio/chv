@@ -543,63 +543,115 @@ pub async fn create_volume(
         ));
     }
 
-    // Both node checks share one NodeId parse. A node_id that does not
-    // parse skips the checks (fail-open) and keeps today's behavior —
-    // the checks add rejection modes, never new parse errors (the
-    // create_vm discipline).
-    if let Ok(node) = chv_controlplane_types::domain::NodeId::new(node_id.clone()) {
-        // DP5 (#516): the node-capability check — the single shared
-        // composition the lifecycle RPC uses, fired BEFORE the
-        // transaction so a rejection journals nothing. Fails OPEN on a
-        // node that never reported classes (stord's own backend
-        // validation at the open is the backstop); a classless request
-        // (NULL = local) rejects on an LVM-only node, same as vm
-        // create.
-        if let Some(reason) = state
+    // Both node checks and the authority resolution share one NodeId
+    // parse. A malformed node_id cannot name an explicitly qualified node,
+    // so it fails closed before any journal write.
+    let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
+        .map_err(|e| BffError::BadRequest(format!("invalid node_id: {e}")))?;
+    // DP5 (#516): the node-capability check — the single shared
+    // composition the lifecycle RPC uses, fired BEFORE the
+    // transaction so a rejection journals nothing. Fails OPEN on a
+    // node that never reported classes (stord's own backend
+    // validation at the open is the backstop); a classless request
+    // (NULL = local) rejects on an LVM-only node, same as vm
+    // create.
+    if let Some(reason) = state
+        .node_repo
+        .node_storage_class_rejection(&node, storage_class.as_deref(), "volume create")
+        .await?
+    {
+        tracing::warn!(%node_id, class = ?storage_class, "create_volume: rejecting storage class the node does not offer");
+        return Err(BffError::BadRequest(reason));
+    }
+
+    // Row 1 authority resolution: this surface recognizes exactly
+    // `legacy` and `core-managed`. NULL/missing/unknown/`core-native`
+    // fail closed rather than silently choosing the direct-stord path.
+    // Core-managed create is qualified for backend class `local` only
+    // (which includes an absent/NULL class) and raw format only; every
+    // non-local class (`lvm`, `ceph`, `iscsi`, `nfs`) remains
+    // legacy-only and is refused before any journal/desired-state row.
+    let mode = state.node_repo.get_authority_mode(&node).await?;
+    let authority = match mode.as_deref() {
+        Some(chv_controlplane_store::AUTHORITY_MODE_LEGACY) => {
+            chv_controlplane_store::AUTHORITY_MODE_LEGACY
+        }
+        Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) => {
+            let qualified_class = storage_class.as_deref().unwrap_or("local");
+            if qualified_class != "local" {
+                tracing::warn!(
+                    %node_id,
+                    storage_class = %qualified_class,
+                    "create_volume: rejecting non-local class on core-managed node"
+                );
+                return Err(BffError::BadRequest(format!(
+                    "volume create on core-managed nodes only qualifies storage_class \
+                     'local' (absent or explicit), got '{qualified_class}'; non-local \
+                     classes remain legacy-only"
+                )));
+            }
+            if image_type != "raw" {
+                tracing::warn!(
+                    %node_id,
+                    %image_type,
+                    "create_volume: rejecting non-raw image_type on core-managed node"
+                );
+                return Err(BffError::BadRequest(format!(
+                    "volume create on core-managed nodes only qualifies image_type 'raw', \
+                     got '{image_type}'; qcow2 provisioning is not supported by the local \
+                     Core create path"
+                )));
+            }
+            if export_ref.is_some() {
+                return Err(BffError::BadRequest(
+                    "volume create on core-managed nodes must not carry an NFS export_ref".into(),
+                ));
+            }
+            chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+        }
+        other => {
+            tracing::warn!(
+                %node_id,
+                authority = ?other,
+                "create_volume: rejecting node without explicit legacy/core-managed authority"
+            );
+            return Err(BffError::BadRequest(format!(
+                "volume create on node {node_id} requires an explicit 'legacy' or \
+                 'core-managed' authority, found {}",
+                other.unwrap_or("<missing>")
+            )));
+        }
+    };
+    // Persist the acceptance authority in the durable operation row so CP
+    // dispatch can refuse a replay after the node's mode changes rather than
+    // silently downgrading/upgrading an already-accepted create.
+    let authority_marker = format!(
+        "{}{authority}",
+        chv_controlplane_store::VOLUME_CREATE_AUTHORITY_PREFIX
+    );
+
+    // E07.2b/E07: an explicit `nfs` class additionally requires fresh,
+    // eligible, and still-advertised export facts. A linked volume uses
+    // the registry's canonical-identity resolver directly: the legacy
+    // gate compares UID/GID by mount path and would falsely refuse a
+    // portable export merely because another export shares that path.
+    // An unlinked volume keeps the legacy gate unchanged. Fail closed
+    // (503) BEFORE the transaction so a rejection journals nothing.
+    // Core-managed non-local classes were already refused above, so this
+    // fact resolution remains legacy-only.
+    if storage_class.as_deref() == Some("nfs") {
+        if let Some(export_ref) = export_ref.as_deref() {
+            chv_controlplane_store::StorageExportRepository::new(state.pool.clone())
+                .resolve_for_node(export_ref, &node, "volume create")
+                .await
+                .map_err(export_resolve_error)?;
+        } else if let Some(reason) = state
             .node_repo
-            .node_storage_class_rejection(&node, storage_class.as_deref(), "volume create")
+            .node_nfs_placement_rejection(&node, "volume create")
             .await?
         {
-            tracing::warn!(%node_id, class = ?storage_class, "create_volume: rejecting storage class the node does not offer");
-            return Err(BffError::BadRequest(reason));
-        }
-
-        // E07.2b/E07: an explicit `nfs` class additionally requires fresh,
-        // eligible, and still-advertised export facts. A linked volume uses
-        // the registry's canonical-identity resolver directly: the legacy
-        // gate compares UID/GID by mount path and would falsely refuse a
-        // portable export merely because another export shares that path.
-        // An unlinked volume keeps the legacy gate unchanged. Fail closed
-        // (503) BEFORE the transaction so a rejection journals nothing.
-        if storage_class.as_deref() == Some("nfs") {
-            if let Some(export_ref) = export_ref.as_deref() {
-                chv_controlplane_store::StorageExportRepository::new(state.pool.clone())
-                    .resolve_for_node(export_ref, &node, "volume create")
-                    .await
-                    .map_err(export_resolve_error)?;
-            } else if let Some(reason) = state
-                .node_repo
-                .node_nfs_placement_rejection(&node, "volume create")
-                .await?
-            {
-                tracing::warn!(%node_id, "create_volume: rejecting nfs placement without eligible facts");
-                return Err(nfs_placement_error(reason));
-            }
-        }
-
-        // DP7 (#378 mirror): reject at accept on core-managed nodes —
-        // the same authority-mode resolution the CP's volume-op
-        // rejection uses (`get_authority_mode`, compared against
-        // `AUTHORITY_MODE_CORE_MANAGED`, fail-open on every other
-        // value). The provisioning RPC is a legacy-path stord side
-        // effect; on a core-managed node the single writer is Core,
-        // which cannot express a standalone volume create.
-        let mode = state.node_repo.get_authority_mode(&node).await?;
-        if mode.as_deref() == Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
-            tracing::warn!(%node_id, "create_volume: rejecting create on core-managed node");
-            return Err(BffError::BadRequest(
-                "volume create is not supported on core-managed nodes".into(),
-            ));
+            tracing::warn!(%node_id, "create_volume: rejecting nfs placement without eligible facts");
+            return Err(nfs_placement_error(reason));
         }
     }
 
@@ -713,14 +765,15 @@ pub async fn create_volume(
     let idempotency_key = format!("create-volume-{}", volume_id);
     sqlx::query(
         r#"
-        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, requested_at, created_at, updated_at)
-        VALUES (?, ?, 'volume', ?, 'CreateVolume', 'Accepted', ?, 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO operations (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation, correlation_id, requested_at, created_at, updated_at)
+        VALUES (?, ?, 'volume', ?, 'CreateVolume', 'Accepted', ?, 1, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&operation_id)
     .bind(&idempotency_key)
     .bind(&volume_id)
     .bind(&requested_by)
+    .bind(&authority_marker)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert operation: {}", e)))?;

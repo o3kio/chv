@@ -92,6 +92,36 @@ impl AgentResourceController {
 
 #[async_trait]
 impl HostResourceController for AgentResourceController {
+    async fn provision_volume(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        size_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<chv_hypervisor_api::resources::ProvisionedVolume, ChvError> {
+        validate_provision_volume_request(
+            volume_id,
+            backend_class,
+            locator,
+            &options,
+            size_bytes,
+            operation_id,
+        )?;
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        client
+            .create_volume(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                size_bytes,
+                operation_id,
+            )
+            .await
+    }
+
     async fn open_volume(
         &self,
         volume_id: &str,
@@ -643,6 +673,101 @@ impl VolumeGenerationOracle for NodeCacheVolumeGeneration {
     }
 }
 
+/// Re-validate the row-1 Core standalone create contract at the production
+/// controller boundary (defense in depth; the runtime owns the journaled
+/// validation). Only canonical `local` is qualified and the locator/options
+/// must match the local provisioner contract exactly.
+fn validate_provision_volume_request(
+    volume_id: &str,
+    backend_class: &str,
+    locator: &str,
+    options: &HashMap<String, String>,
+    size_bytes: u64,
+    operation_id: Option<&str>,
+) -> Result<(), ChvError> {
+    use chv_hypervisor_api::resources::MAX_VOLUME_BYTES;
+    if !chv_common::is_safe_id(volume_id) {
+        return Err(ChvError::InvalidArgument {
+            field: "volume_id".to_string(),
+            reason: format!(
+                "'{volume_id}' is not a safe volume id (must be a single path component)"
+            ),
+        });
+    }
+    if backend_class != "local" {
+        return Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: format!(
+                "core-managed volume create is only qualified for backend class 'local', got '{backend_class}'"
+            ),
+        });
+    }
+    let expected_locator = format!("{volume_id}.img");
+    if locator != expected_locator {
+        return Err(ChvError::InvalidArgument {
+            field: "locator".to_string(),
+            reason: format!(
+                "local volume provision requires the canonical carrier locator '{expected_locator}', got '{locator}'"
+            ),
+        });
+    }
+    if size_bytes == 0 || size_bytes > MAX_VOLUME_BYTES as u64 || i64::try_from(size_bytes).is_err()
+    {
+        return Err(ChvError::InvalidArgument {
+            field: "size_bytes".to_string(),
+            reason: format!("size_bytes must be between 1 and {MAX_VOLUME_BYTES} bytes"),
+        });
+    }
+    if operation_id.map(str::trim).unwrap_or_default().is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "operation_id".to_string(),
+            reason: "core-managed volume provision requires a non-empty operation id".to_string(),
+        });
+    }
+    for key in options.keys() {
+        if key.contains("nfs") || key.starts_with("nfs_") {
+            return Err(ChvError::InvalidArgument {
+                field: key.clone(),
+                reason: "local volume provision must not carry NFS export fields".to_string(),
+            });
+        }
+        if !matches!(key.as_str(), "image_type" | "migratable") {
+            return Err(ChvError::InvalidArgument {
+                field: key.clone(),
+                reason: format!(
+                    "local volume provision does not accept option '{key}' (only image_type and migratable)"
+                ),
+            });
+        }
+    }
+    if let Some(image_type) = options.get("image_type") {
+        match image_type.as_str() {
+            "raw" => {}
+            "qcow2" => {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: "declared image_type qcow2 cannot be provisioned by the local backend; only raw creates are qualified".to_string(),
+                });
+            }
+            other => {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: format!("image_type must be raw or qcow2, got '{other}'"),
+                });
+            }
+        }
+    }
+    if let Some(migratable) = options.get("migratable") {
+        if !matches!(migratable.as_str(), "true" | "false") {
+            return Err(ChvError::InvalidArgument {
+                field: "migratable".to_string(),
+                reason: "migratable must be 'true' or 'false'".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Re-validate the class/locator/options contract for a destroy at the
 /// production controller boundary (defense in depth; the Core runtime
 /// already validated the journaled request). Never allow a locator outside
@@ -1015,6 +1140,8 @@ mod tests {
         events: Arc<StdMutex<Vec<String>>>,
         destroy_calls: Arc<StdMutex<Vec<stord_proto::DestroyVolumeRequest>>>,
         destroy_response: Arc<StdMutex<Option<stord_proto::Result>>>,
+        create_calls: Arc<StdMutex<Vec<stord_proto::CreateVolumeRequest>>>,
+        create_response: Arc<StdMutex<Option<stord_proto::CreateVolumeResponse>>>,
     }
 
     #[tonic::async_trait]
@@ -1044,6 +1171,31 @@ mod tests {
         ) -> Result<Response<stord_proto::ListVolumeSessionsResponse>, Status> {
             Ok(Response::new(stord_proto::ListVolumeSessionsResponse {
                 sessions: self.sessions.lock().unwrap().clone(),
+            }))
+        }
+        async fn create_volume(
+            &self,
+            req: Request<stord_proto::CreateVolumeRequest>,
+        ) -> Result<Response<stord_proto::CreateVolumeResponse>, Status> {
+            let inner = req.into_inner();
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("create:{}", inner.volume_id));
+            self.create_calls.lock().unwrap().push(inner.clone());
+            if let Some(response) = self.create_response.lock().unwrap().clone() {
+                return Ok(Response::new(response));
+            }
+            Ok(Response::new(stord_proto::CreateVolumeResponse {
+                result: Some(stord_proto::Result {
+                    status: "ok".to_string(),
+                    error_code: String::new(),
+                    human_summary: String::new(),
+                }),
+                volume_id: inner.volume_id.clone(),
+                export_kind: "raw".to_string(),
+                export_path: format!("/run/chv/volumes/{}.img", inner.volume_id),
+                size_bytes: inner.size_bytes,
             }))
         }
         async fn close_volume(
@@ -1702,6 +1854,198 @@ mod tests {
                 .unwrap();
         });
         socket
+    }
+
+    #[tokio::test]
+    async fn provision_volume_forwards_the_validated_local_request_to_stord() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let create_calls = sink.create_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"));
+        let options = HashMap::from([
+            ("image_type".to_string(), "raw".to_string()),
+            ("migratable".to_string(), "true".to_string()),
+        ]);
+
+        let provisioned = controller
+            .provision_volume(
+                "vol-create",
+                "local",
+                "vol-create.img",
+                options.clone(),
+                4096,
+                Some("op-create-1"),
+            )
+            .await
+            .expect("validated provision forwards to stord");
+        assert_eq!(provisioned.volume_id, "vol-create");
+        assert_eq!(provisioned.export_kind, "raw");
+        assert_eq!(provisioned.size_bytes, 4096);
+        let calls = create_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].meta.as_ref().map(|m| m.operation_id.as_str()),
+            Some("op-create-1")
+        );
+        assert_eq!(calls[0].volume_id, "vol-create");
+        assert_eq!(calls[0].size_bytes, 4096);
+        let backend = calls[0].backend.as_ref().expect("backend");
+        assert_eq!(backend.backend_class, "local");
+        assert_eq!(backend.locator, "vol-create.img");
+        assert_eq!(backend.options, options);
+    }
+
+    #[tokio::test]
+    async fn provision_volume_refuses_invalid_shapes_before_stord() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let create_calls = sink.create_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"));
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        type ProvisionCase<'a> = (
+            &'a str,
+            &'a str,
+            &'a str,
+            &'a str,
+            HashMap<String, String>,
+            u64,
+            Option<&'a str>,
+        );
+        let cases: Vec<ProvisionCase<'_>> = vec![
+            (
+                "unsafe volume id",
+                "../vol",
+                "local",
+                "../vol.img",
+                HashMap::new(),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "unknown class",
+                "vol-1",
+                "bogus",
+                "vol-1.img",
+                HashMap::new(),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "non-local class",
+                "vol-1",
+                "lvm",
+                "vol-1.img",
+                HashMap::new(),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "non-canonical locator",
+                "vol-1",
+                "local",
+                "other.img",
+                HashMap::new(),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "zero size",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::new(),
+                0,
+                Some("op-1"),
+            ),
+            (
+                "oversized",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::new(),
+                max_plus_one,
+                Some("op-1"),
+            ),
+            (
+                "missing operation id",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::new(),
+                4096,
+                None,
+            ),
+            (
+                "blank operation id",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::new(),
+                4096,
+                Some("  "),
+            ),
+            (
+                "nfs option",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::from([("nfs_mount_path".to_string(), "/mnt/x".to_string())]),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "unknown option",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::from([("unexpected".to_string(), "1".to_string())]),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "qcow2 image",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::from([("image_type".to_string(), "qcow2".to_string())]),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "unknown image",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::from([("image_type".to_string(), "vmdk".to_string())]),
+                4096,
+                Some("op-1"),
+            ),
+            (
+                "invalid migratable",
+                "vol-1",
+                "local",
+                "vol-1.img",
+                HashMap::from([("migratable".to_string(), "maybe".to_string())]),
+                4096,
+                Some("op-1"),
+            ),
+        ];
+        for (label, volume_id, class, locator, options, size, op) in cases {
+            let error = controller
+                .provision_volume(volume_id, class, locator, options, size, op)
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+        assert!(
+            create_calls.lock().unwrap().is_empty(),
+            "validation refusals must never reach stord"
+        );
     }
 
     #[tokio::test]

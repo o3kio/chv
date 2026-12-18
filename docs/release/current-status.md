@@ -120,9 +120,14 @@ is not cut, and has no qualification. `release/0.4` is not cut.
   bitmap resumption.
 - **Core-managed volume delete (#1080).** Detached, leased-clean standalone
   `data` volumes can be reclaimed through a Core-journaled `DeleteVolume`;
-  standalone volume create remains refused on core-managed nodes, and VM-delete
-  still retains disks by default. The backing file/LV is irreversibly
-  reclaimed.
+  VM-delete still retains disks by default. The backing file/LV is
+  irreversibly reclaimed.
+- **Core-managed standalone volume create (row 1, local-only).** Core-managed
+  nodes now accept standalone create for backend class `local` raw `data`
+  volumes with no NFS export linkage through a Core-journaled `CreateVolume`
+  operation (provision-only stord path with operation-scoped claims). Non-local
+  classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain refused on core-managed nodes
+  and legacy-only; this is not all-class retirement.
 
 The **partial #480 entry smoke lane** ran on 2026-12-15 on the three-node
 nested-KVM lab at `6f7c0d36` (snapshot.11 packages): rows 1, 2, 4, 6, 7, 8 and

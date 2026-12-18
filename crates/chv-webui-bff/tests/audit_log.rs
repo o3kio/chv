@@ -991,6 +991,10 @@ async fn seed_node(state: &AppState, node_id: &str) {
 async fn volume_create_commits_audit_evidence_with_the_mutation() {
     let state = build_state().await;
     seed_node(&state, "node-a").await;
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-a'")
+        .execute(&state.pool)
+        .await
+        .expect("set legacy authority");
     let ticket = outbox_ticket("volume.create", "/v1/volumes/create");
 
     let response = chv_webui_bff::handlers::volumes::create_volume(
@@ -1042,6 +1046,10 @@ async fn volume_create_commits_audit_evidence_with_the_mutation() {
 async fn routed_volume_create_is_outbox_backed() {
     let state = build_state().await;
     seed_node(&state, "node-a").await;
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-a'")
+        .execute(&state.pool)
+        .await
+        .expect("set legacy authority");
     let admin = token(&state, "u-admin", "admin", "admin");
 
     let response = send(

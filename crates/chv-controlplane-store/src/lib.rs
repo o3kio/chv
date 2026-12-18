@@ -120,7 +120,7 @@ pub use nodes::{
     NodeInventoryInput, NodeLifecycleRow, NodeRemovalInput, NodeRemovalOutcome, NodeRepository,
     NodeSchedulingPatchInput, NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput,
     NodeVersionInput, NodeWorkloadRow, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE,
-    AUTHORITY_MODE_LEGACY, PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS,
+    AUTHORITY_MODE_LEGACY, PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS, VOLUME_CREATE_AUTHORITY_PREFIX,
 };
 pub use notification_outbox::{
     enqueue_on_tx, NotificationEventInput, NotificationOutboxRepository, OutboxEventRow,

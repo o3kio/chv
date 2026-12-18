@@ -44,13 +44,15 @@ symbol names are the contract.
 
 Compatibility-routed to Core in `core-managed` (translate and submit through
 `legacy_core_adapter`): `create_vm`, `start_vm`, `stop_vm`, `reboot_vm`,
-`delete_vm`, `delete_volume`, `attach_volume`, `detach_volume`,
-`snapshot_volume`, `clone_volume`, `snapshot_vm`, and the create/update half
-of `apply_vm_desired_state` (creation only; generations ≥ 2 are refused).
+`delete_vm`, `delete_volume`, `create_volume` (standalone local `data`
+volumes only; non-local classes fail closed before journaling),
+`attach_volume`, `detach_volume`, `snapshot_volume`, `clone_volume`,
+`snapshot_vm`, and the create/update half of `apply_vm_desired_state`
+(creation only; generations ≥ 2 are refused).
 
 Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
 effector still present for `legacy`: `apply_node_desired_state`,
-`apply_volume_desired_state`, `apply_network_desired_state`, `create_volume`,
+`apply_volume_desired_state`, `apply_network_desired_state`,
 `resize_vm`, `resize_volume`, `restore_volume`, `delete_volume_snapshot`,
 `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `remove_device`,
 `add_net`, `resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
@@ -74,8 +76,8 @@ is the inverse gate: available only in core-managed mode.
 
 - `crates/chv-agent-core/src/legacy_core_adapter.rs` — lossless mapping for
   the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete` for VMs;
-  `AttachVolume`/`DetachVolume`; volume `Delete`, `Snapshot`, `Clone`; VM
-  `Snapshot`), deterministic namespaced operation IDs/idempotency mapping,
+  `AttachVolume`/`DetachVolume`; volume `Create` (local raw `data` only),
+  `Delete`, `Snapshot`, `Clone`; VM `Snapshot`), deterministic namespaced operation IDs/idempotency mapping,
   durable audit metadata, and fail-closed refusal of forced actions and
   unmapped legacy fields. This module is retained in `core-managed` until the
   Controller gRPC surface itself is retired or replaced.
@@ -133,17 +135,26 @@ is the inverse gate: available only in core-managed mode.
   branch uses the reported `authority_mode` to avoid `ForceStopVm` on
   core-managed nodes.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — core-managed
-  `ForceStopVm` fast-fail and `CreateVolume` dispatch refusal (agent
-  `unimplemented` backstop), plus the core-managed async execution/observation
-  paths that coexist with legacy dispatch. `ResizeVolume` accept/journaling
-  is not gated by authority mode, while the agent's `resize_volume` fails
-  closed as `unimplemented` in core-managed mode.
+  `ForceStopVm` fast-fail and authority-aware `CreateVolume` dispatch, plus
+  the core-managed async execution/observation paths that coexist with legacy
+  dispatch. Create dispatch requires an explicit `legacy` or `core-managed`
+  authority (NULL/missing/unknown/`core-native` and a replay mode mismatch
+  refuse pre-send); the Core-managed arm derives all provenance from durable
+  volume rows and qualifies only local raw `data` volumes with no NFS export
+  linkage, while the legacy arm preserves all classes and NFS resolution.
+  `ResizeVolume` accept/journaling is not gated by authority mode, while the
+  agent's `resize_volume` fails closed as `unimplemented` in core-managed
+  mode.
 - `crates/chv-webui-bff/src/handlers/volumes.rs` (`mutate_volume`) — accepts
   the explicit `action = "resize"` payload and routes it to the
   control-plane's journaled `ResizeVolume` accept (`bff_mutations.rs`), with
   no core-managed rejection; the agent's `unimplemented` response is the
-  current fail-closed backstop. The same file has the `get_authority_mode`
-  check rejecting standalone volume create on core-managed nodes.
+  current fail-closed backstop. The same file's standalone create route is
+  authority-aware: it requires explicit `legacy`/`core-managed` authority,
+  accepts Core-managed local raw creates with no NFS export_ref (recording the
+  accepted authority on the operation row), and refuses non-local classes,
+  qcow2, NFS export linkage, and missing/unknown/`core-native` authority before
+  journaling anything. Legacy create behavior is unchanged for all classes.
 - Proto/schema carriers retained for compatibility (not removed here):
   `proto/controlplane/control-plane-node.proto` `AuthorityMode` and
   `legacy_copy_replay_v1`, migration `0057_node_authority_mode.sql`, and
@@ -157,7 +168,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 
 | # | Gap / legacy behavior | Core-managed status today | Closure / disposition required | Status |
 |---|---|---|---|---|
-| 1 | Standalone `CreateVolume` (`AgentServer::create_volume`, BFF `/v1/volumes/create`) | Accepted on legacy; BFF rejects core-managed and agent returns `unimplemented` | Add a Core-journaled standalone volume-create command/executor/projection with provenance, class/NFS/lease checks and BFF/orchestrator routing, or explicitly remove standalone create from the supported product surface and its callers | **Open** |
+| 1 | Standalone `CreateVolume` (`AgentServer::create_volume`, BFF `/v1/volumes/create`) | Accepted on legacy for all classes. Core-managed create is qualified **only** for backend class `local` raw `data` volumes with no NFS export linkage: BFF/CP authority checks, Core-journaled `CreateVolume` (migration 0009), executor/projection, and stord operation-scoped provision-only path with durable claims and no session/lease. Non-local classes remain refused on core-managed nodes and legacy-only; no claim of all-class retirement is made | Non-local core-managed create still needs either a backend-qualified Core provision/probe implementation or an explicit unsupported disposition/removal before the legacy handler can be deleted | **Open — local-only qualification** |
 | 2 | Volume delete | Legacy stord destroy; #1080 added Core `DeleteVolume` with provenance/class/lease/attachment/generation checks, executor reclaim, and tests (`6b1b66b0`) | Retain evidence; no removal blocker remaining for delete itself | **Closed — #1080** |
 | 3 | Volume restore and delete-snapshot (`restore_volume`, `delete_volume_snapshot`) | Legacy effectors; agent returns `unimplemented`, CP reject helper returns `InvalidArgument` on core-managed | Implement Core operations/executor/projection or explicitly retire the supported API and remove handlers/routes | **Open** |
 | 4 | VM snapshot restore (`restore_snapshot`) | Legacy effector; agent returns `unimplemented` in core-managed (`snapshot_vm` itself is routed to Core) | Implement Core restore or explicitly scope out/snapshot-restore-disallow with call-path removal | **Open** |
@@ -184,9 +195,10 @@ map to this checklist as follows:
    verify every supported topology/installer lane and keep this criterion open
    until recorded.
 2. No supported deployment depends on legacy mutation/AgentServer-only RPCs —
-   blocked by checklist rows 1, 3–10, 13, and 16.
+   blocked by checklist rows 1 (non-local classes remain legacy-only),
+   3–10, 13, and 16.
 3. Compatibility adapter paths have replacement or documented intentionally
-   unsupported status — blocked by rows 1, 3–10, and 16.
+   unsupported status — blocked by rows 1 (non-local classes), 3–10, and 16.
 4. Remaining Core executor gaps implemented or explicitly out of scope —
    blocked by rows 7–8 and the standalone volume-resize gap in row 16.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
@@ -212,6 +224,24 @@ Changed:
 - recorded the #1080 `DeleteVolume` closure, the standalone volume-resize gap
   (`mutate_volume` `action = "resize"` / `resize_volume`), the
   `apply_network_policy` core-managed carve-out, and the remaining open gaps.
+
+Row 1 update (2026-12-18, local-only qualification):
+
+- standalone `CreateVolume` now has a Core-managed path for backend class
+  `local` only (raw `data`, no NFS export linkage, safe IDs/owner, bounded
+  positive size). BFF/CP require explicit `legacy`/`core-managed` authority and
+  refuse a replay after a mode change; CP derives provenance from durable rows
+  and refuses non-local/qcow2/export facts before dispatch. The Core operation
+  (additive migration `0009_create_volume_operation.sql`) is projected without
+  VM-axis mutation, and stord provisions through a provision-only RPC with a
+  durable operation-scoped claim and per-volume mutation gate, leaving no open
+  session or lease. Local provisioning uses the canonical `{volume_id}.img`
+  carrier and refuses overwrite/ambiguous recovery.
+- **Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain unsupported for
+  core-managed standalone create and stay on the legacy path.** Row 1 remains
+  Open until those classes are implemented/qualified or explicitly dispositioned
+  and the legacy handler is removed; this change does not claim full row 1
+  retirement.
 
 Not changed (intentionally, because removal is not yet safe):
 
