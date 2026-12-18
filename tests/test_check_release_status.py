@@ -158,7 +158,11 @@ class ReleaseStatusTests(unittest.TestCase):
         )
         self.assertFalse(release["candidate"]["superseded_as_stable_base"])
         self.assertEqual(data["last_updated"], "2026-12-18")
-        self.assertEqual(data["stage_c_window"]["state"], "not-open")
+        self.assertEqual(data["stage_c_window"]["state"], "open")
+        self.assertEqual(
+            data["stage_c_window"]["opened_at"], "2026-12-18T15:00:19Z"
+        )
+        self.assertEqual(data["stage_c_window"]["ended_on"], "PENDING")
         frozen = data["frozen_release_branch"]
         self.assertEqual(frozen["name"], "release/0.4")
         self.assertTrue(frozen["cut"])
@@ -180,6 +184,7 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertTrue(matrix["covers_latest_candidate"])
         self.assertFalse(matrix["is_qualification"])
         self.assertIn("rc.20 and rc.21 are blocked", matrix["note"])
+        self.assertIn("opened its Stage C window", matrix["note"])
         storage = next(
             cap for cap in data["capabilities"] if cap["id"] == "storage-profiles"
         )
@@ -193,9 +198,10 @@ class ReleaseStatusTests(unittest.TestCase):
 
     def test_not_open_stage_row_does_not_claim_a_window_opened(self):
         data = self.valid_data()
-        self.assertEqual(data["stage_c_window"]["state"], "not-open")
-        self.assertEqual(data["stage_c_window"]["opened_at"], "PENDING")
-        self.assertEqual(data["stage_c_window"]["ended_on"], "PENDING")
+        data["stage_c_window"]["state"] = "not-open"
+        data["stage_c_window"]["opened_at"] = "PENDING"
+        data["stage_c_window"]["ended_on"] = "PENDING"
+        checker.validate_status(data, ROOT)
 
         row = checker._render_current_status_stage_row(data)
 
@@ -204,33 +210,69 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertNotIn("opened 2026-", row)
         self.assertNotIn("opened PENDING", row)
 
+        data = self.valid_data()
         data["stage_c_window"]["state"] = "open"
+        data["stage_c_window"]["opened_at"] = "PENDING"
         with self.assertRaisesRegex(checker.StatusError, "opened_at"):
             checker.validate_status(data, ROOT)
 
+    def test_open_stage_row_renders_opening_timestamp_without_end_date(self):
+        data = self.valid_data()
+        data["stage_c_window"]["state"] = "open"
+        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        data["stage_c_window"]["ended_on"] = "PENDING"
+        checker.validate_status(data, ROOT)
+
+        row = checker._render_current_status_stage_row(data)
+
+        self.assertIn("opened 2026-12-17T16:57:58Z", row)
+        self.assertIn("**open**", row)
+        self.assertNotIn("on PENDING", row)
+
     def test_not_open_stage_window_rejects_real_opening_or_closing_facts(self):
         data = self.valid_data()
+        data["stage_c_window"]["state"] = "not-open"
         data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        data["stage_c_window"]["ended_on"] = "PENDING"
         with self.assertRaisesRegex(checker.StatusError, "opened_at.*PENDING"):
             checker.validate_status(data, ROOT)
 
         data = self.valid_data()
+        data["stage_c_window"]["state"] = "not-open"
+        data["stage_c_window"]["opened_at"] = "PENDING"
         data["stage_c_window"]["ended_on"] = "2026-12-17"
         with self.assertRaisesRegex(checker.StatusError, "ended_on.*PENDING"):
             checker.validate_status(data, ROOT)
 
-    def test_open_or_closed_stage_window_rejects_pending_sentinel(self):
+    def test_open_stage_window_requires_pending_end_date(self):
         data = self.valid_data()
         data["stage_c_window"]["state"] = "open"
+        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        data["stage_c_window"]["ended_on"] = "2026-12-17"
+        with self.assertRaisesRegex(
+            checker.StatusError, "ended_on.*PENDING.*open"
+        ):
+            checker.validate_status(data, ROOT)
+
+    def test_terminal_stage_window_rejects_pending_sentinel(self):
+        data = self.valid_data()
+        data["stage_c_window"]["state"] = "closed"
         data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
         with self.assertRaisesRegex(checker.StatusError, "ended_on.*PENDING"):
             checker.validate_status(data, ROOT)
 
         data = self.valid_data()
         data["stage_c_window"]["state"] = "closed"
-        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
-        with self.assertRaisesRegex(checker.StatusError, "ended_on.*PENDING"):
+        data["stage_c_window"]["opened_at"] = "PENDING"
+        data["stage_c_window"]["ended_on"] = "2026-12-18"
+        with self.assertRaisesRegex(checker.StatusError, "opened_at.*PENDING"):
             checker.validate_status(data, ROOT)
+
+        data = self.valid_data()
+        data["stage_c_window"]["state"] = "completed"
+        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        data["stage_c_window"]["ended_on"] = "2026-12-18"
+        checker.validate_status(data, ROOT)
 
     def test_yaml_subset_parser_handles_blocks_comments_and_scalars(self):
         parsed = checker.parse_yaml(
@@ -584,7 +626,8 @@ escaped: "a\"b # c" # real
         self.assertIn("e057da25953f80c39783d9d1cd93594e56cc7300", status_page)
         self.assertIn("--version 0.4.0-rc.23", status_page)
         self.assertNotIn("--version v0.4.0-rc.23", status_page)
-        self.assertIn("**not open**", status_page)
+        self.assertIn("opened 2026-12-18T15:00:19Z", status_page)
+        self.assertIn("**open**", status_page)
         self.assertIn(
             "| Frozen release branch | **Cut.** Policy (#1046) adopted: "
             "`release/0.4` was cut from the prepared `v0.4.0-rc.20` "

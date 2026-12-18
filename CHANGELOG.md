@@ -360,13 +360,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.23] - 2026-12-17
 
+> **Post-publication qualification result:** exact-tag real-KVM run
+> [50303508733](https://github.com/o3kio/chv/actions/runs/50303508733) passed
+> 6/6 and exact-tag fresh-host run
+> [50313279730](https://github.com/o3kio/chv/actions/runs/50313279730) passed
+> 4/4 on the immutable rc.23 tag. A clean install of the published tarball on
+> the nested-KVM test host `dev` began at `2026-12-18T15:00:19Z` (installer
+> completion banner at `15:00:53Z`) and opened the 21–30 day Stage C window.
+> Day 1's #857 create → start/stop/start → delete drill passed with guest-boot
+> proof and disclosed residuals
+> ([record](docs/evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)).
+> The window is open, not complete; rc.23 remains unqualified until it
+> completes and the stable promotion gates pass.
+>
 > Corrective successor on the frozen `release/0.4` branch. `v0.4.0-rc.22`
 > remains non-qualifying after exact-tag run 50099726769 failed (3/6); its
 > immutable tag is not moved. This candidate carries the #1104 startup
 > reclamation race fix and the #1100 qualification-harness corrections needed
 > for a successor exact-tag lane. **Window restart: yes** — a new 21–30 day
 > Stage C window must open from a clean install of rc.23 only after both
-> exact-tag lanes pass; no qualification is claimed by publication.
+> exact-tag lanes pass; no qualification is claimed by publication. The
+> post-publication result above records both lanes passing and the clean
+> install opening the window; it does not qualify rc.23.
 
 ### Fixed
 - **Agent startup orphan reclamation race (#1104).** Adoption now opens each

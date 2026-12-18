@@ -4,7 +4,8 @@ This is the canonical path from a fresh Ubuntu 24.04 amd64 host to a working
 CHV deployment: Web UI, enrolled node, default network, and a test VM — one
 command, about 10–15 minutes. Tier: `[QUALIFIED — KVM-VERIFIED]` for the
 `scripts/install.sh` path on Ubuntu 24.04 amd64 (the path is qualified; the
-current candidate is not qualified and its Stage C window is not open; see
+current candidate is not qualified and its Stage C window is open, day 1
+recorded and not complete; see
 [current release status](../release/current-status.md)). For
 the no-nginx lab variant, read the
 [comparison](#choosing-installsh-vs-quick-installsh) at the end.

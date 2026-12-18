@@ -5,7 +5,11 @@
 completed with conclusion `success` on the published `v0.4.0-rc.23` ref
 (`e057da25953f80c39783d9d1cd93594e56cc7300`). All six scenarios passed with
 `rc=0`. This is CI nested-KVM evidence, not field or bare-metal evidence, and
-it does not open or complete the Stage C window.
+it does not itself open or complete the Stage C window. A separate clean
+install of the published tarball on the nested-KVM test host `dev` began at
+`2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and opened the
+21–30 day window; the window is open, not complete
+([day-1 record](clean-install-day1.md)).
 
 ## Candidate and release evidence
 
@@ -127,7 +131,9 @@ evidence directories are present for all six scenarios.
 - It does **not** claim a completed Stage C window, candidate qualification, or
   a stable `v0.4.0` tag. Stage C opens only with a clean install of the
   published rc.23 artifact after both exact-tag lanes pass; it is not opened by
-  this lane record.
+  this lane record. A separate [rc.23 clean install](clean-install-day1.md)
+  opened the window at `2026-12-18T15:00:19Z` with day 1 recorded; it remains
+  open and incomplete, so rc.23 is still unqualified.
 - It does **not** claim field, bare-metal, multi-host, or cluster-1.0
   capability evidence. The lane is single-node; cluster features retain their
   own lab/contract boundaries and remain unqualified for production.

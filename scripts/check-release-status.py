@@ -911,7 +911,9 @@ def validate_status(data: dict, root: pathlib.Path) -> None:
         )
     # A not-open window has no opening/closing facts: both fields must use the
     # explicit "PENDING" sentinel, never a fabricated or stale real timestamp.
-    # Any other state must carry real facts (the placeholder is rejected).
+    # An open window carries its real opening timestamp but has no closing date
+    # yet, so ended_on must remain "PENDING". Terminal states carry both real
+    # facts and reject the sentinel in either field.
     if stage_state == "not-open":
         if stage["opened_at"] != "PENDING":
             _fail(
@@ -925,6 +927,21 @@ def validate_status(data: dict, root: pathlib.Path) -> None:
             )
         stage_opened = "PENDING"
         stage_ended = "PENDING"
+    elif stage_state == "open":
+        if stage["opened_at"] == "PENDING":
+            _fail(
+                "stage_c_window.opened_at",
+                "PENDING is only valid when state is 'not-open'",
+            )
+        stage_opened = _validate_timestamp(
+            stage["opened_at"], "stage_c_window.opened_at"
+        )
+        if stage["ended_on"] != "PENDING":
+            _fail(
+                "stage_c_window.ended_on",
+                "must be 'PENDING' when state is 'open'",
+            )
+        stage_ended = "PENDING"
     else:
         if stage["opened_at"] == "PENDING":
             _fail(
@@ -934,7 +951,7 @@ def validate_status(data: dict, root: pathlib.Path) -> None:
         if stage["ended_on"] == "PENDING":
             _fail(
                 "stage_c_window.ended_on",
-                "PENDING is only valid when state is 'not-open'",
+                "PENDING is only valid when state is 'not-open' or 'open'",
             )
         stage_opened = _validate_timestamp(
             stage["opened_at"], "stage_c_window.opened_at"

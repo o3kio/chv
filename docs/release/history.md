@@ -18,9 +18,10 @@
 - The current artifact-specific matrix is the
   [v0.4.0-rc.23 support matrix](v0.4.0-rc.23-support-matrix.md). It covers
   the tagged `v0.4.0-rc.23` artifact only and is **not a qualification**:
-  publication and artifact verification succeeded, and the exact-tag real-KVM
-  6/6 (run 50303508733) and fresh-host 4/4 (run 50313279730) lanes passed, but
-  no clean install has opened a Stage C window.
+  publication and artifact verification succeeded, the exact-tag real-KVM
+  6/6 (run 50303508733) and fresh-host 4/4 (run 50313279730) lanes passed, and
+  a clean install on 2026-12-18 opened its Stage C window (day 1 recorded; the
+  window is open, not complete).
 - The [v0.4.0-rc.22 support matrix](v0.4.0-rc.22-support-matrix.md) is now a
   historical record for the non-qualifying rc.22 artifact. Its exact-tag
   real-KVM lane failed overall (3/6 scenarios passed), fresh-host was withheld,
@@ -36,7 +37,8 @@
   exact-tag real-KVM lane failed and the candidate is non-qualifying.
   `v0.4.0-rc.23` is the published successor carrying #1104 and the #1100
   qualification-harness corrections via #1105; its exact-tag lanes passed on
-  its immutable tag, and no clean install has opened its Stage C window.
+  its immutable tag, and its clean install opened the Stage C window on
+  2026-12-18 (day 1 recorded; the window is open, not complete).
 - The historical [v0.4.0-rc.8 support matrix](v0.4.0-rc.8-support-matrix.md)
   remains the record for the rc.8 artifact.
 - Stable `v0.4.0` is not tagged, and no current candidate is qualified.
@@ -46,7 +48,7 @@
 The full per-candidate Stage C record (moved out of the current-status
 at-a-glance table so current state and history stay separate):
 
-rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: opened 2026-12-14T15:54:49Z; **invalidated 2026-12-14** by the first Phase 1 product merge (recorded 2026-12-15), before any completed window. rc.20: published 2026-12-17 but **blocked and unqualified** by the Core-managed agent startup defect after per-node credential enrollment; its tag is immutable and was never moved, and no Stage C window opened on it. rc.21: published 2026-12-17 as the successor but **blocked and unqualified** because its tag omits #1096/#1095 and retains the #1054 startup blocker; exact-tag real-KVM **failed 6/6**, fresh-host was **not run**, and **Stage C is not open**. No window may open on rc.21. rc.22: published `2026-12-17T16:57:58Z` as the corrected candidate carrying #1096/#1095 and the #1098 harness fix; artifact verification succeeded, but exact-tag real-KVM run 50099726769 **failed overall (3/6 passed)** with m4.5/m4.6/m4.7 failed, fresh-host was **withheld**, and **Stage C is not open**. No window may open on rc.22. rc.23: published `2026-12-18T00:12:11Z` carrying #1104 and the #1100 qualification-harness corrections via #1105; artifact verification succeeded, and exact-tag real-KVM 6/6 (run 50303508733) and fresh-host 4/4 (run 50313279730) both passed on the immutable tag, but no clean install has opened a Stage C window and **Stage C is not open**. A new 21–30 day window may open only from a clean install of the published rc.23 artifact; if the clean install fails, a successor RC is required without moving the rc.23 tag.
+rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: opened 2026-12-14T15:54:49Z; **invalidated 2026-12-14** by the first Phase 1 product merge (recorded 2026-12-15), before any completed window. rc.20: published 2026-12-17 but **blocked and unqualified** by the Core-managed agent startup defect after per-node credential enrollment; its tag is immutable and was never moved, and no Stage C window opened on it. rc.21: published 2026-12-17 as the successor but **blocked and unqualified** because its tag omits #1096/#1095 and retains the #1054 startup blocker; exact-tag real-KVM **failed 6/6**, fresh-host was **not run**, and **Stage C is not open**. No window may open on rc.21. rc.22: published `2026-12-17T16:57:58Z` as the corrected candidate carrying #1096/#1095 and the #1098 harness fix; artifact verification succeeded, but exact-tag real-KVM run 50099726769 **failed overall (3/6 passed)** with m4.5/m4.6/m4.7 failed, fresh-host was **withheld**, and **Stage C is not open**. No window may open on rc.22. rc.23: published `2026-12-18T00:12:11Z` carrying #1104 and the #1100 qualification-harness corrections via #1105; artifact verification succeeded, and exact-tag real-KVM 6/6 (run 50303508733) and fresh-host 4/4 (run 50313279730) both passed on the immutable tag. A clean install of the published rc.23 artifact on the nested-KVM test host `dev` began at `2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and **opened the Stage C window**; day 1 is recorded ([day-1 record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)). The 21–30 day window is open, not complete; rc.23 remains unqualified until it completes.
 
 ## Per-RC qualification history
 
@@ -82,10 +84,15 @@ and the exact-tag fresh-host lane passed 4/4 in run
 [50313279730](https://github.com/o3kio/chv/actions/runs/50313279730)
 (`LEG_FAILURES=0`, no `WARN` assertion lines; see the
 [fresh-host evidence](../evidence/production-readiness/v0.4.0-rc23/fresh-host-qualification.md)).
-Both are CI nested-KVM/container evidence. No clean install has opened a
-Stage C window, no qualification is claimed, and if a subsequent clean-install
-or promotion gate fails a successor RC is required without moving the
-immutable rc.23 tag.
+Both are CI nested-KVM/container evidence. Separately, a clean install of the
+published rc.23 artifact on the nested-KVM test host `dev` began at
+`2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and opened its
+Stage C window; day 1 is the #857
+create → start/stop/start → delete drill with guest-boot proof and disclosed
+residuals ([day-1 record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)).
+The window is open, not complete; no qualification is claimed, and if a
+subsequent window or promotion gate fails a successor RC is required without
+moving the immutable rc.23 tag.
 
 **Pending:** Prompt 06 (reference deployment / field qualification) will add the
 first field-evidence tier and is not pre-claimed here. The artifact support
