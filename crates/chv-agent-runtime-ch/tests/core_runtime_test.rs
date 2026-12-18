@@ -28,7 +28,7 @@ use chv_hypervisor_api::resources::{
     VmNicAttachmentRef,
 };
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -197,7 +197,8 @@ impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticAnyAttachme
 fn harness(fail_on: Option<&str>) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
-    let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
     let controller = Arc::new(match fail_on {
         Some(step) => MockHostResourceController::new_with_fail(step),
         None => MockHostResourceController::new(),
@@ -237,7 +238,8 @@ fn harness_with(
 ) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
-    let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+    let adapter =
+        Arc::new(MockCloudHypervisorAdapter::default().with_runtime_dir(runtime_dir.clone()));
     let controller = Arc::new(MockHostResourceController::new());
     let runtime = Arc::new(configure(
         CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
@@ -2089,7 +2091,7 @@ async fn delete_after_force_stop_is_idempotent() {
     std::fs::create_dir_all(&vm_dir).expect("vm dir");
     std::fs::write(vm_pid_file(&vm_dir), "12345").expect("pid file");
     std::fs::write(vm_config_file(&vm_dir), "{}").expect("persisted config");
-    std::fs::write(vm_api_socket(&vm_dir), b"").expect("api socket file");
+    drop(std::os::unix::net::UnixListener::bind(vm_api_socket(&vm_dir)).expect("api socket"));
     std::fs::write(vm_dir.join("vol-0.img"), b"disk").expect("volume backing");
 
     let delete = MutationCommand::DeleteVm {
@@ -2124,6 +2126,68 @@ async fn delete_after_force_stop_is_idempotent() {
     assert!(
         vm_dir.join("vol-0.img").exists(),
         "storage-layer files (retained volume backing) must survive the runtime delete"
+    );
+}
+
+#[tokio::test]
+async fn delete_after_force_stop_preserves_suspicious_orphan_artifacts() {
+    let h = harness(None);
+    let vm_id = "vm-force-suspicious";
+    let vm_dir = vm_dir_path(&h, vm_id);
+    let outside = h.runtime_dir.join("outside-targets");
+    std::fs::create_dir_all(&vm_dir).expect("vm dir");
+    std::fs::create_dir_all(&outside).expect("outside dir");
+    let pid_target = outside.join("pid-target");
+    let config_target = outside.join("config-target");
+    std::fs::write(&pid_target, "pid-untouched").expect("pid target");
+    std::fs::write(&config_target, "config-untouched").expect("config target");
+    std::os::unix::fs::symlink(&pid_target, vm_pid_file(&vm_dir)).expect("pid symlink");
+    std::os::unix::fs::symlink(&config_target, vm_config_file(&vm_dir)).expect("config symlink");
+    let api_socket = vm_api_socket(&vm_dir);
+    std::fs::write(&api_socket, b"regular-preserved").expect("regular api socket path");
+
+    let delete = MutationCommand::DeleteVm {
+        vm_id: VmId::new(vm_id).expect("vm id"),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DeleteVm,
+            vm_id,
+            "op-del-force-suspicious",
+            envelope(delete),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "delete must succeed even when suspicious artifacts are preserved: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(&api_socket).expect("regular api path preserved"),
+        b"regular-preserved",
+        "orphan cleanup must not unlink a regular file at the api socket path"
+    );
+    assert!(
+        std::fs::symlink_metadata(vm_pid_file(&vm_dir))
+            .expect("pid symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "orphan cleanup must not follow or replace a symlinked pidfile"
+    );
+    assert!(
+        std::fs::symlink_metadata(vm_config_file(&vm_dir))
+            .expect("config symlink metadata")
+            .file_type()
+            .is_symlink(),
+        "orphan cleanup must not follow or replace a symlinked config"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&pid_target).unwrap(),
+        "pid-untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_target).unwrap(),
+        "config-untouched"
     );
 }
 
@@ -6665,4 +6729,1204 @@ async fn resize_volume_maps_backend_failure_without_projection() {
         calls(&h.controller).is_empty(),
         "the failed resize records no successful side effect"
     );
+}
+
+// -------------------------------------------------------------------------
+// Row 4: Core-managed VM snapshot restore
+// -------------------------------------------------------------------------
+
+use chv_agent_runtime_ch::restore_marker::{
+    marker_path, read_marker, write_marker, RestoreMarker, RestorePhase,
+};
+
+fn restore_config(h: &Harness, vm_id: &str) -> serde_json::Value {
+    let vm_dir = vm_dir_path(h, vm_id);
+    serde_json::json!({
+        "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+        "memory": { "size": 1024 },
+        "payload": { "kernel": "/kernel" },
+        "disks": [],
+        "net": [],
+        "serial": {
+            "mode": "Socket",
+            "socket": vm_dir.join("serial.sock").to_string_lossy(),
+        },
+        "console": { "mode": "Off" },
+    })
+}
+
+fn seed_snapshot_restore(h: &Harness, vm_id: &str, artifact: &str) -> PathBuf {
+    let vm_dir = vm_dir_path(h, vm_id);
+    let snapshot_dir = vm_dir.join("snapshots").join(artifact);
+    std::fs::create_dir_all(&snapshot_dir).expect("snapshot dir");
+    let config = restore_config(h, vm_id);
+    std::fs::write(
+        vm_config_file(&vm_dir),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .expect("persisted config");
+    std::fs::write(
+        snapshot_dir.join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .expect("snapshot config");
+    std::fs::write(snapshot_dir.join("state.json"), br#"{"vcpus":{}}"#).expect("snapshot state");
+    std::fs::write(snapshot_dir.join("memory-ranges"), b"").expect("memory ranges");
+    snapshot_dir
+}
+
+fn restore_snapshot_entry(vm_id: &str, op_id: &str, snapshot_path: &str) -> OperationJournalEntry {
+    entry(
+        OperationKind::RestoreSnapshot,
+        vm_id,
+        op_id,
+        envelope(MutationCommand::RestoreSnapshot {
+            vm_id: VmId::new(vm_id).unwrap(),
+            snapshot_path: snapshot_path.to_string(),
+            expected_generation: ResourceVersion::ONE,
+        }),
+    )
+}
+
+fn write_restore_marker(h: &Harness, vm_id: &str, phase: RestorePhase, path: &str) {
+    let vm_dir = vm_dir_path(h, vm_id);
+    write_marker(
+        &vm_dir,
+        &RestoreMarker {
+            phase,
+            snapshot_path: path.to_string(),
+        },
+    )
+    .expect("write restore marker");
+}
+
+#[tokio::test]
+async fn restore_snapshot_executes_fresh_restore_and_records_restored_paused_marker() {
+    let h = harness(None);
+    let vm_id = "vm-restore-happy";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+    let canonical_text = canonical.to_string_lossy().into_owned();
+
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(vm_id, "op-restore-happy", "snap-1"))
+        .await;
+    assert!(result.is_ok(), "qualified restore must succeed: {result:?}");
+    assert_eq!(result.unwrap(), None);
+
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .clone(),
+        vec![(
+            vm_id.to_string(),
+            canonical_text.clone(),
+            Some("op-restore-happy".to_string())
+        )]
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![format!("restore-fresh:{vm_id}:{canonical_text}")],
+        "only the fresh restore may run (no create/pause/resume/cold boot)"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(calls(&h.controller).is_empty());
+    assert_eq!(
+        h.adapter.vm_info(vm_id).await.expect("restored VM").state,
+        "Paused"
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical_text,
+        })
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_accepts_authorized_absolute_snapshot_path() {
+    let h = harness(None);
+    let vm_id = "vm-restore-abs";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-abs");
+    let canonical = std::fs::canonicalize(&snapshot_dir).expect("canonical snapshot");
+    let requested = snapshot_dir.to_string_lossy().into_owned();
+
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(vm_id, "op-restore-abs", &requested))
+        .await;
+    assert!(
+        result.is_ok(),
+        "absolute confined path must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.adapter.restore_snapshot_fresh_calls.lock().unwrap()[0].1,
+        canonical.to_string_lossy()
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical.to_string_lossy().into_owned(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_refuses_kind_and_subject_mismatches_before_side_effects() {
+    let h = harness(None);
+    let vm_id = "vm-restore-mismatch";
+    let _ = seed_snapshot_restore(&h, vm_id, "snap-1");
+
+    // Wrong command variant for the kind.
+    let wrong_command = entry(
+        OperationKind::RestoreSnapshot,
+        vm_id,
+        "op-restore-wrong-command",
+        envelope(MutationCommand::SnapshotVm {
+            vm_id: VmId::new(vm_id).unwrap(),
+            snapshot_name: "snap-1".to_string(),
+        }),
+    );
+    let result = h.runtime.execute(wrong_command).await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+
+    // Journal subject disagrees with the command VM.
+    let wrong_subject = entry(
+        OperationKind::RestoreSnapshot,
+        "vm-other-subject",
+        "op-restore-wrong-subject",
+        envelope(MutationCommand::RestoreSnapshot {
+            vm_id: VmId::new(vm_id).unwrap(),
+            snapshot_path: "snap-1".to_string(),
+            expected_generation: ResourceVersion::ONE,
+        }),
+    );
+    let result = h.runtime.execute(wrong_subject).await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+
+    // Unsafe VM id in the command.
+    let unsafe_vm = entry(
+        OperationKind::RestoreSnapshot,
+        "..",
+        "op-restore-unsafe-vm",
+        envelope(MutationCommand::RestoreSnapshot {
+            vm_id: VmId::new("..").unwrap(),
+            snapshot_path: "snap-1".to_string(),
+            expected_generation: ResourceVersion::ONE,
+        }),
+    );
+    let result = h.runtime.execute(unsafe_vm).await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(calls(&h.controller).is_empty());
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_id)).unwrap(), None);
+}
+
+#[tokio::test]
+async fn restore_snapshot_refuses_unconfined_or_missing_artifacts_before_side_effects() {
+    let h = harness(None);
+
+    // No VM runtime/snapshot root at all.
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            "vm-artifact-no-root",
+            "op-artifact-no-root",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, "vm-artifact-no-root")).unwrap(),
+        None
+    );
+
+    // Traversal request.
+    let vm_id = "vm-artifact-traversal";
+    let _ = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-artifact-traversal",
+            "../vm-artifact-traversal",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_id)).unwrap(), None);
+
+    // Absolute path outside the VM snapshot root.
+    let outside = h.runtime_dir.join("outside-snapshot");
+    std::fs::create_dir_all(&outside).unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-artifact-outside",
+            &outside.to_string_lossy(),
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_id)).unwrap(), None);
+
+    // Leaf symlink.
+    let vm_symlink = "vm-artifact-leaf-symlink";
+    let real = seed_snapshot_restore(&h, vm_symlink, "real-snap");
+    let link = vm_dir_path(&h, vm_symlink)
+        .join("snapshots")
+        .join("link-snap");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_symlink,
+            "op-artifact-leaf-symlink",
+            "link-snap",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_symlink)).unwrap(), None);
+
+    // Missing/invalid required artifacts.
+    type SnapshotDirMutator = fn(&PathBuf);
+    let cases: [(&str, SnapshotDirMutator); 9] = [
+        ("vm-artifact-missing-config", |dir| {
+            std::fs::remove_file(dir.join("config.json")).unwrap();
+        }),
+        ("vm-artifact-config-symlink", |dir| {
+            std::fs::remove_file(dir.join("config.json")).unwrap();
+            std::os::unix::fs::symlink("/etc/hostname", dir.join("config.json")).unwrap();
+        }),
+        ("vm-artifact-config-invalid-json", |dir| {
+            std::fs::write(dir.join("config.json"), b"{not-json").unwrap();
+        }),
+        ("vm-artifact-config-empty", |dir| {
+            std::fs::write(dir.join("config.json"), b"   ").unwrap();
+        }),
+        ("vm-artifact-missing-state", |dir| {
+            std::fs::remove_file(dir.join("state.json")).unwrap();
+        }),
+        ("vm-artifact-invalid-state", |dir| {
+            std::fs::write(dir.join("state.json"), b"not json").unwrap();
+        }),
+        ("vm-artifact-null-state", |dir| {
+            std::fs::write(dir.join("state.json"), b"null").unwrap();
+        }),
+        ("vm-artifact-missing-memory-ranges", |dir| {
+            std::fs::remove_file(dir.join("memory-ranges")).unwrap();
+        }),
+        ("vm-artifact-memory-ranges-dir", |dir| {
+            std::fs::remove_file(dir.join("memory-ranges")).unwrap();
+            std::fs::create_dir(dir.join("memory-ranges")).unwrap();
+        }),
+    ];
+    for (vm_case, mutate) in cases {
+        let snapshot_dir = seed_snapshot_restore(&h, vm_case, "snap-1");
+        mutate(&snapshot_dir);
+        let result = h
+            .runtime
+            .execute(restore_snapshot_entry(
+                vm_case,
+                &format!("op-{vm_case}"),
+                "snap-1",
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{vm_case} must fail closed as InvalidRequest, got {result:?}"
+        );
+        assert_eq!(
+            read_marker(&vm_dir_path(&h, vm_case)).unwrap(),
+            None,
+            "{vm_case} must not write a restore marker"
+        );
+    }
+
+    // Snapshot root symlink is refused too.
+    let vm_root_symlink = "vm-artifact-root-symlink";
+    let _ = seed_snapshot_restore(&h, vm_root_symlink, "snap-1");
+    let snapshots_root = vm_dir_path(&h, vm_root_symlink).join("snapshots");
+    let moved = vm_dir_path(&h, vm_root_symlink).join("snapshots-real");
+    std::fs::rename(&snapshots_root, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &snapshots_root).unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_root_symlink,
+            "op-root-symlink",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_root_symlink)).unwrap(),
+        None
+    );
+
+    assert!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "invalid artifacts must never reach the hypervisor"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_refuses_cross_vm_or_tampered_snapshot_config_before_side_effects() {
+    let h = harness(None);
+
+    let mutate_snapshot_config =
+        |vm_id: &str,
+         snapshot_dir: &PathBuf,
+         mutate: &dyn Fn(&Harness, &str, &mut serde_json::Value)| {
+            let persisted_path = vm_config_file(&vm_dir_path(&h, vm_id));
+            let persisted_before = std::fs::read(&persisted_path).unwrap();
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(snapshot_dir.join("config.json")).unwrap())
+                    .unwrap();
+            mutate(&h, vm_id, &mut config);
+            std::fs::write(
+                snapshot_dir.join("config.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            // Cross-checking is read-only: the authorized persisted config must
+            // stay byte-identical across every refusal.
+            assert_eq!(std::fs::read(&persisted_path).unwrap(), persisted_before);
+        };
+
+    // Cross-VM / unauthorized disk path.
+    let vm_cross = "vm-config-cross-vm";
+    let snap_cross = seed_snapshot_restore(&h, vm_cross, "snap-1");
+    mutate_snapshot_config(vm_cross, &snap_cross, &|_h, _vm, config| {
+        config["disks"] = serde_json::json!([
+            { "path": "/var/lib/chv/vms/vm-other/disk.img" }
+        ]);
+    });
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(vm_cross, "op-cross-vm", "snap-1"))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_cross)).unwrap(), None);
+
+    // Tampered boot kernel path.
+    let vm_kernel = "vm-config-tampered-kernel";
+    let snap_kernel = seed_snapshot_restore(&h, vm_kernel, "snap-1");
+    mutate_snapshot_config(vm_kernel, &snap_kernel, &|_h, _vm, config| {
+        config["payload"] = serde_json::json!({ "kernel": "/tampered/kernel" });
+    });
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_kernel,
+            "op-tampered-kernel",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_kernel)).unwrap(), None);
+
+    // Disk path set mismatch (snapshot dropped an authorized disk).
+    let vm_disk_set = "vm-config-disk-set";
+    let snap_disk_set = seed_snapshot_restore(&h, vm_disk_set, "snap-1");
+    let persisted_path = vm_config_file(&vm_dir_path(&h, vm_disk_set));
+    let mut persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&persisted_path).unwrap()).unwrap();
+    let disk_path = vm_dir_path(&h, vm_disk_set)
+        .join("disk.img")
+        .to_string_lossy()
+        .into_owned();
+    persisted["disks"] = serde_json::json!([{ "path": disk_path }]);
+    std::fs::write(&persisted_path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(vm_disk_set, "op-disk-set", "snap-1"))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_disk_set)).unwrap(), None);
+    let _ = snap_disk_set;
+
+    // Serial transport mismatch.
+    let vm_serial = "vm-config-serial-mismatch";
+    let snap_serial = seed_snapshot_restore(&h, vm_serial, "snap-1");
+    mutate_snapshot_config(vm_serial, &snap_serial, &|_h, _vm, config| {
+        config["serial"] = serde_json::json!({ "mode": "Off" });
+    });
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_serial,
+            "op-serial-mismatch",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_serial)).unwrap(), None);
+
+    // Unauthorized vsock device addition.
+    let vm_vsock = "vm-config-vsock-mismatch";
+    let snap_vsock = seed_snapshot_restore(&h, vm_vsock, "snap-1");
+    let vsock_socket = vm_dir_path(&h, vm_vsock)
+        .join("vsock.sock")
+        .to_string_lossy()
+        .into_owned();
+    mutate_snapshot_config(vm_vsock, &snap_vsock, &move |_h, _vm, config| {
+        config["vsock"] = serde_json::json!({ "cid": 3, "socket": vsock_socket });
+    });
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_vsock,
+            "op-vsock-mismatch",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert_eq!(read_marker(&vm_dir_path(&h, vm_vsock)).unwrap(), None);
+
+    assert!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "tampered snapshot configs must never reach the hypervisor"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_retry_re_restores_from_restore_intent_and_is_idempotent_when_paused() {
+    let h = harness(None);
+    let vm_id = "vm-restore-retry";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir).unwrap();
+    let canonical_text = canonical.to_string_lossy().into_owned();
+    write_restore_marker(&h, vm_id, RestorePhase::RestoreIntent, &canonical_text);
+
+    // The mock has no runtime entry -> dead VMM -> safely re-restore from the
+    // marker's confined path (never cold-boot/create).
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(vm_id, "op-restore-retry", "snap-1"))
+        .await;
+    assert!(
+        result.is_ok(),
+        "restore_intent retry must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .clone(),
+        vec![(
+            vm_id.to_string(),
+            canonical_text.clone(),
+            Some("op-restore-retry".to_string())
+        )]
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical_text.clone(),
+        })
+    );
+    assert_eq!(h.adapter.vm_info(vm_id).await.unwrap().state, "Paused");
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+
+    // Replaying the completed restore while the VMM is live and Paused is an
+    // idempotent success with no second hypervisor restore.
+    let retry = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-retry-2",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        retry.is_ok(),
+        "paused restored retry must be idempotent: {retry:?}"
+    );
+    assert_eq!(
+        h.adapter.restore_snapshot_fresh_calls.lock().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical_text,
+        })
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_marker_failures_and_wrong_states_fail_closed() {
+    let h = harness(None);
+
+    // restore_intent with a live or unexpected VMM state fails closed.
+    for (vm_id, state) in [
+        ("vm-marker-intent-running", "Running"),
+        ("vm-marker-intent-paused", "Paused"),
+        ("vm-marker-intent-created", "Created"),
+        ("vm-marker-intent-unexpected", "Unknown"),
+    ] {
+        let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+        let canonical = std::fs::canonicalize(&snapshot_dir).unwrap();
+        let canonical_text = canonical.to_string_lossy().into_owned();
+        write_restore_marker(&h, vm_id, RestorePhase::RestoreIntent, &canonical_text);
+        h.adapter.seed_vm(vm_id, state);
+        let result = h
+            .runtime
+            .execute(restore_snapshot_entry(
+                vm_id,
+                &format!("op-{vm_id}"),
+                "snap-1",
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Conflict)),
+            "{vm_id} ({state}) must fail closed as Conflict, got {result:?}"
+        );
+        assert_eq!(
+            read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+            Some(RestoreMarker {
+                phase: RestorePhase::RestoreIntent,
+                snapshot_path: canonical_text,
+            })
+        );
+    }
+
+    // restored_paused with a wrong state or mismatched path fails closed.
+    let vm_running = "vm-marker-paused-running";
+    let snap_running = seed_snapshot_restore(&h, vm_running, "snap-1");
+    let canonical_running = std::fs::canonicalize(&snap_running)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    write_restore_marker(
+        &h,
+        vm_running,
+        RestorePhase::RestoredPaused,
+        &canonical_running,
+    );
+    h.adapter.seed_vm(vm_running, "Running");
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_running,
+            "op-marker-paused-running",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::Conflict)));
+
+    let vm_mismatch = "vm-marker-path-mismatch";
+    let snap_mismatch = seed_snapshot_restore(&h, vm_mismatch, "snap-1");
+    let _ = std::fs::canonicalize(&snap_mismatch).unwrap();
+    write_restore_marker(
+        &h,
+        vm_mismatch,
+        RestorePhase::RestoredPaused,
+        "/var/lib/chv/vms/other/snapshots/snap-1",
+    );
+    h.adapter.seed_vm(vm_mismatch, "Paused");
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_mismatch,
+            "op-marker-path-mismatch",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::Conflict)));
+
+    // resuming is always fail-closed on restore retry (live, dead, paused).
+    for (vm_id, seeded_state) in [
+        ("vm-marker-resuming-running", Some("Running")),
+        ("vm-marker-resuming-dead", None),
+        ("vm-marker-resuming-paused", Some("Paused")),
+    ] {
+        let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+        let canonical = std::fs::canonicalize(&snapshot_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        write_restore_marker(&h, vm_id, RestorePhase::Resuming, &canonical);
+        if let Some(state) = seeded_state {
+            h.adapter.seed_vm(vm_id, state);
+        }
+        let result = h
+            .runtime
+            .execute(restore_snapshot_entry(
+                vm_id,
+                &format!("op-{vm_id}"),
+                "snap-1",
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Conflict)),
+            "{vm_id} resuming marker must fail closed, got {result:?}"
+        );
+    }
+
+    // Malformed marker file fails closed as Conflict, not a silent retry.
+    let vm_malformed = "vm-marker-malformed";
+    let _ = seed_snapshot_restore(&h, vm_malformed, "snap-1");
+    std::fs::write(marker_path(&vm_dir_path(&h, vm_malformed)), b"not-json").unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_malformed,
+            "op-marker-malformed",
+            "snap-1",
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::Conflict)));
+
+    assert!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "no failed/malformed marker may trigger a fresh restore"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_marker_errors_precede_artifact_and_config_validation() {
+    let h = harness(None);
+
+    // Malformed marker with no snapshot artifacts and no persisted config:
+    // the marker error must win instead of being masked as InvalidRequest.
+    let vm_malformed = "vm-precedence-malformed";
+    let vm_dir = vm_dir_path(&h, vm_malformed);
+    std::fs::create_dir_all(&vm_dir).unwrap();
+    let marker_path = marker_path(&vm_dir);
+    std::fs::write(&marker_path, b"not-json").unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_malformed,
+            "op-precedence-malformed",
+            "snap-missing",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "malformed marker must fail closed as Conflict, got {result:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), "not-json");
+
+    // Resuming marker wins over a missing snapshot directory and missing
+    // persisted vm-config.
+    let vm_resuming = "vm-precedence-resuming";
+    let vm_dir = vm_dir_path(&h, vm_resuming);
+    let snapshot_dir = seed_snapshot_restore(&h, vm_resuming, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    write_restore_marker(&h, vm_resuming, RestorePhase::Resuming, &canonical);
+    std::fs::remove_dir_all(&snapshot_dir).unwrap();
+    std::fs::remove_file(vm_config_file(&vm_dir)).unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_resuming,
+            "op-precedence-resuming",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "resuming marker must win over artifact/config errors, got {result:?}"
+    );
+
+    // Mismatched restored_paused marker wins over missing snapshot artifacts
+    // and missing persisted vm-config (snapshot directory still resolves).
+    let vm_mismatch = "vm-precedence-mismatch";
+    let vm_dir = vm_dir_path(&h, vm_mismatch);
+    let snapshot_dir = seed_snapshot_restore(&h, vm_mismatch, "snap-1");
+    write_restore_marker(
+        &h,
+        vm_mismatch,
+        RestorePhase::RestoredPaused,
+        "/var/lib/chv/vms/other/snapshots/snap-1",
+    );
+    std::fs::remove_file(snapshot_dir.join("config.json")).unwrap();
+    std::fs::remove_file(snapshot_dir.join("state.json")).unwrap();
+    std::fs::remove_file(vm_config_file(&vm_dir)).unwrap();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_mismatch,
+            "op-precedence-mismatch",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "mismatched marker must win over artifact/config errors, got {result:?}"
+    );
+
+    // None of these marker failures may dispatch a fresh restore.
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_restored_paused_dead_vmm_retries_fresh_restore() {
+    let h = harness(None);
+    let vm_id = "vm-marker-paused-dead";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    write_restore_marker(&h, vm_id, RestorePhase::RestoredPaused, &canonical);
+
+    // A restarted agent/core runtime has the durable restored_paused marker
+    // but no live VMM entry. Retrying the operation must re-run the fresh
+    // restore from the confined artifact instead of failing permanently.
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-marker-paused-dead-retry",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "dead restored_paused retry must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .clone(),
+        vec![(
+            vm_id.to_string(),
+            canonical.clone(),
+            Some("op-marker-paused-dead-retry".to_string()),
+        )]
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical.clone(),
+        })
+    );
+    assert_eq!(h.adapter.vm_info(vm_id).await.unwrap().state, "Paused");
+
+    // A further retry sees the live paused VMM and is idempotent.
+    let again = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-marker-paused-dead-retry-2",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        again.is_ok(),
+        "live paused retry must be idempotent: {again:?}"
+    );
+    assert_eq!(
+        h.adapter.restore_snapshot_fresh_calls.lock().unwrap().len(),
+        1
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_adapter_marker_write_failure_leaves_retryable_intent() {
+    let h = harness(None);
+    let vm_id = "vm-restore-marker-write-failure";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    h.adapter.fail_next_restore_marker_write();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-marker-failure",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "adapter marker-write failure (Precondition) must surface as Conflict, got {result:?}"
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: canonical.clone(),
+        }),
+        "marker-write failure must leave the retryable restore_intent"
+    );
+    assert!(
+        h.adapter.vm_info(vm_id).await.is_err(),
+        "failed adapter marker write must not leave a registered VM"
+    );
+
+    // A retry from restore_intent re-runs and records restored_paused.
+    let retry = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-marker-failure-retry",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        retry.is_ok(),
+        "retry after marker-write failure must succeed: {retry:?}"
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical,
+        })
+    );
+    assert_eq!(
+        h.adapter.restore_snapshot_fresh_calls.lock().unwrap().len(),
+        2,
+        "initial failed attempt plus successful retry both invoke the adapter"
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_rejects_adapter_success_without_expected_marker() {
+    let h = harness(None);
+    let vm_id = "vm-restore-no-marker";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    h.adapter.skip_next_restore_marker_write();
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-no-marker",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "adapter success without the restored_paused marker must fail closed as Conflict, got {result:?}"
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: canonical,
+        }),
+        "Core must not synthesize or advance the marker when the adapter skipped it"
+    );
+    assert_eq!(
+        h.adapter.restore_snapshot_fresh_calls.lock().unwrap().len(),
+        1
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn restore_snapshot_adapter_failure_leaves_retryable_intent_marker() {
+    let h = harness(None);
+    let vm_id = "vm-restore-failure";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    *h.adapter.fail_restore_snapshot_fresh.lock().unwrap() = true;
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-failure",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "adapter failure must surface as Internal, got {result:?}"
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: canonical.clone(),
+        }),
+        "failed fresh restore must leave the fail-closed retryable intent"
+    );
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    // The retry sees restore_intent + no live VMM and re-runs only the fresh
+    // restore from the recorded confined path.
+    *h.adapter.fail_restore_snapshot_fresh.lock().unwrap() = false;
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-restore-failure-retry",
+            "snap-1",
+        ))
+        .await;
+    assert!(result.is_ok(), "retry must succeed: {result:?}");
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .clone(),
+        vec![(
+            vm_id.to_string(),
+            canonical.clone(),
+            Some("op-restore-failure-retry".to_string())
+        )]
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical,
+        })
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+fn marker_standin_socket(vm_dir: &Path) -> PathBuf {
+    vm_dir.join("vm.sock")
+}
+
+async fn spawn_marker_standin(vm_dir: &Path) -> (tokio::process::Child, u32) {
+    let socket = marker_standin_socket(vm_dir);
+    let child = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 30; true")
+        .arg("--api-socket")
+        .arg(&socket)
+        .process_group(0)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn marker stand-in");
+    let pid = child.id().expect("stand-in pid");
+    let needle = socket.to_string_lossy().into_owned();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|raw| String::from_utf8_lossy(&raw).replace('\0', " "))
+            .unwrap_or_default();
+        if cmdline.contains(&needle) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "stand-in cmdline never contained {needle:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    (child, pid)
+}
+
+async fn reap_marker_standin(child: &mut tokio::process::Child, pid: u32) {
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
+
+#[tokio::test]
+async fn restore_snapshot_marker_intent_vm_info_error_proven_dead_retries() {
+    let h = harness(None);
+    let vm_id = "vm-marker-vm-info-error-dead";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    write_restore_marker(&h, vm_id, RestorePhase::RestoreIntent, &canonical);
+    h.adapter.fail_next_vm_info_with(ChvError::Io {
+        path: "/proc".to_string(),
+        source: std::io::Error::other("injected vm_info Io error"),
+    });
+
+    // vm_info is not authoritative: with no live process owning the runtime
+    // dir socket, the retry is proven dead and may re-run the fresh restore.
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-marker-vm-info-error-dead",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "proven-dead vm_info error retry must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .clone(),
+        vec![(
+            vm_id.to_string(),
+            canonical.clone(),
+            Some("op-marker-vm-info-error-dead".to_string()),
+        )]
+    );
+    assert_eq!(
+        read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+        Some(RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: canonical,
+        })
+    );
+    assert_eq!(h.adapter.vm_info(vm_id).await.unwrap().state, "Paused");
+}
+
+#[tokio::test]
+async fn restore_snapshot_marker_live_process_conflicts_when_vm_info_fails_or_not_found() {
+    let h = harness(None);
+    let vm_id = "vm-marker-live-no-info";
+    let snapshot_dir = seed_snapshot_restore(&h, vm_id, "snap-1");
+    let canonical = std::fs::canonicalize(&snapshot_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    write_restore_marker(&h, vm_id, RestorePhase::RestoreIntent, &canonical);
+    let (mut standin, pid) = spawn_marker_standin(&vm_dir_path(&h, vm_id)).await;
+
+    for (label, error) in [
+        (
+            "non-NotFound Io",
+            ChvError::Io {
+                path: "/proc".to_string(),
+                source: std::io::Error::other("injected vm_info Io error"),
+            },
+        ),
+        (
+            "NotFound",
+            ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            },
+        ),
+    ] {
+        h.adapter.fail_next_vm_info_with(error);
+        let result = h
+            .runtime
+            .execute(restore_snapshot_entry(
+                vm_id,
+                &format!("op-marker-live-{label}"),
+                "snap-1",
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Conflict)),
+            "{label}: live VMM without vm_info must fail closed as Conflict, got {result:?}"
+        );
+        assert!(
+            h.adapter
+                .restore_snapshot_fresh_calls
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "{label}: no fresh restore may run over a live VMM"
+        );
+        assert_eq!(
+            read_marker(&vm_dir_path(&h, vm_id)).unwrap(),
+            Some(RestoreMarker {
+                phase: RestorePhase::RestoreIntent,
+                snapshot_path: canonical.clone(),
+            }),
+            "{label}: refusal must leave the marker unchanged"
+        );
+        assert!(std::fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok());
+    }
+
+    // restored_paused with a live VMM whose vm_info errors is also not proof
+    // of a dead VMM: it must conflict rather than re-run the fresh restore.
+    write_restore_marker(&h, vm_id, RestorePhase::RestoredPaused, &canonical);
+    h.adapter.fail_next_vm_info_with(ChvError::Io {
+        path: "/proc".to_string(),
+        source: std::io::Error::other("injected vm_info Io error"),
+    });
+    let result = h
+        .runtime
+        .execute(restore_snapshot_entry(
+            vm_id,
+            "op-marker-paused-live-no-info",
+            "snap-1",
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "restored_paused live VMM without vm_info must conflict, got {result:?}"
+    );
+    assert!(h
+        .adapter
+        .restore_snapshot_fresh_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+
+    reap_marker_standin(&mut standin, pid).await;
 }

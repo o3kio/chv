@@ -138,6 +138,7 @@ impl MutationService for NoopMutations {
         &self,
         _vm_id: String,
         _source: String,
+        _expected_generation: Option<u64>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
         unreachable!()
@@ -240,6 +241,7 @@ impl MutationService for NoopMutations {
         &self,
         vm_id: String,
         _source: String,
+        _expected_generation: Option<u64>,
         _requested_by: String,
         audit: Option<&AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
@@ -1402,12 +1404,22 @@ async fn seed_lifecycle_rows(state: &AppState) {
     .execute(&state.pool)
     .await
     .expect("seed vm");
-    // Empty path: delete's artifact removal treats an empty stored path as
-    // nothing to remove, so the test stays off the filesystem.
+    // Use a confined stored path that does not exist on disk: restore's
+    // artifact-path validation accepts it, while delete's removal treats a
+    // missing artifact as success, so the test stays off the filesystem.
+    let snapshot_path = state
+        .agent_runtime_dir
+        .join("vms")
+        .join("abc123")
+        .join("snapshots")
+        .join("snap-routed")
+        .to_string_lossy()
+        .to_string();
     sqlx::query(
         "INSERT INTO vm_snapshots (snapshot_id, vm_id, name, snapshot_path, status) \
-         VALUES ('snap-routed', 'abc123', 'snap-routed', '', 'ready')",
+         VALUES ('snap-routed', 'abc123', 'snap-routed', ?, 'ready')",
     )
+    .bind(&snapshot_path)
     .execute(&state.pool)
     .await
     .expect("seed snapshot");

@@ -35,14 +35,15 @@
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
 use crate::adapter::{CloudHypervisorAdapter, VmConfig, VmDiskConfig, VmNicConfig};
+use crate::restore_marker::{self, MarkerReadError, RestoreMarker, RestorePhase};
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{CanonicalRequest, MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{OperationKind, RequestedPowerState, StorageAttachmentRef};
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
-    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_config_file, vm_pid_file, vm_runtime_dir,
-    HostResourceController, NetworkUsageLookup, NoObservedAttachments, ObservedAttachmentSource,
-    VmNicAttachmentRef, DEFAULT_NIC_CIDR,
+    ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_runtime_dir, HostResourceController,
+    NetworkUsageLookup, NoObservedAttachments, ObservedAttachmentSource, VmNicAttachmentRef,
+    DEFAULT_NIC_CIDR,
 };
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::HashMap;
@@ -402,6 +403,26 @@ pub struct CloudHypervisorCoreRuntime {
     volume_generation: Arc<dyn VolumeGenerationOracle>,
 }
 
+/// Liveness verdict for a restore-marker retry. `adapter.vm_info` gives the
+/// authoritative live state when it succeeds, but `vm_info` errors do not
+/// prove a dead VMM: a tracked dead-adopted entry or a transient API failure
+/// can surface as `Io`/other errors. Every non-live adapter result is
+/// therefore corroborated with the pinned `/proc` socket-owner probe before
+/// retrying a fresh restore.
+enum CoreMarkerVmProbe {
+    Live {
+        state: String,
+    },
+    LiveWithoutInfo {
+        pid: u32,
+    },
+    ProvenDead,
+    Unknown {
+        error: Option<ChvError>,
+        reason: String,
+    },
+}
+
 impl CloudHypervisorCoreRuntime {
     pub fn new(
         adapter: Arc<dyn CloudHypervisorAdapter>,
@@ -569,6 +590,26 @@ impl CloudHypervisorCoreRuntime {
             }
             other => Self::map_err(other),
         }
+    }
+
+    fn map_marker_error(error: MarkerReadError) -> RuntimeFailure {
+        warn!(error = %error, "restore marker failed validation; failing closed");
+        match error {
+            MarkerReadError::Invalid(_) => RuntimeFailure::Conflict,
+            MarkerReadError::Io(_) => RuntimeFailure::Internal,
+        }
+    }
+
+    fn write_restore_marker_file(
+        vm_dir: &Path,
+        phase: RestorePhase,
+        snapshot_path: &str,
+    ) -> Result<(), RuntimeFailure> {
+        let marker = RestoreMarker {
+            phase,
+            snapshot_path: snapshot_path.to_string(),
+        };
+        restore_marker::write_marker(vm_dir, &marker).map_err(Self::map_marker_error)
     }
 
     async fn create_vm(
@@ -1950,28 +1991,26 @@ impl CloudHypervisorCoreRuntime {
             operation_id = op_id,
             "no runtime entry for delete (force-stopped or prior delete); cleaning adapter-owned artifacts from the runtime dir"
         );
-        for artifact in [
-            vm_api_socket(&vm_dir),
-            vm_pid_file(&vm_dir),
-            vm_config_file(&vm_dir),
-        ] {
-            match tokio::fs::remove_file(&artifact).await {
-                Ok(()) => info!(
-                    vm_id,
-                    operation_id = op_id,
-                    path = %artifact.display(),
-                    "removed orphaned vm artifact"
-                ),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(
-                    vm_id,
-                    operation_id = op_id,
-                    path = %artifact.display(),
-                    error = %e,
-                    "orphaned vm artifact removal failed (continuing)"
-                ),
-            }
-        }
+        // Confined cleanup: only a real Unix socket at the api socket path and
+        // regular pid/config files are removed, relative to a pinned no-follow
+        // vm directory; symlinks/non-regular entries are preserved and logged.
+        crate::process::remove_confined_socket_best_effort(
+            &vm_api_socket(&vm_dir),
+            vm_id,
+            "orphaned vm api socket",
+        );
+        crate::process::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::process::VM_PID_FILE_NAME,
+            vm_id,
+            "orphaned vm pidfile",
+        );
+        crate::process::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            crate::process::VM_CONFIG_FILE_NAME,
+            vm_id,
+            "orphaned vm config",
+        );
     }
 }
 
@@ -3065,6 +3104,411 @@ impl CloudHypervisorCoreRuntime {
         }
         Ok(None)
     }
+
+    /// Corroborate `adapter.vm_info` with the runtime-dir `/proc` liveness
+    /// probe so an adapter error can never be mistaken for a proven-dead VMM.
+    async fn probe_marker_vm_liveness(&self, vm_id: &str, vm_dir: &Path) -> CoreMarkerVmProbe {
+        match self.adapter.vm_info(vm_id).await {
+            Ok(info) => CoreMarkerVmProbe::Live { state: info.state },
+            Err(error) => {
+                let adapter_error_was_not_found = matches!(error, ChvError::NotFound { .. });
+                match crate::process::probe_vm_runtime_liveness(vm_dir) {
+                    crate::process::VmRuntimeLiveness::None => CoreMarkerVmProbe::ProvenDead,
+                    crate::process::VmRuntimeLiveness::Found(pid) => {
+                        CoreMarkerVmProbe::LiveWithoutInfo { pid }
+                    }
+                    crate::process::VmRuntimeLiveness::Unreadable(reason) => {
+                        CoreMarkerVmProbe::Unknown {
+                            // Preserve the adapter's own error mapping when the
+                            // original vm_info failure was not NotFound.
+                            error: if adapter_error_was_not_found {
+                                None
+                            } else {
+                                Some(error)
+                            },
+                            reason,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn marker_probe_unknown_failure(
+        error: Option<ChvError>,
+        vm_id: &str,
+        phase: &str,
+        reason: &str,
+    ) -> RuntimeFailure {
+        if let Some(error) = error {
+            return Self::map_err(error);
+        }
+        warn!(
+            vm_id = vm_id,
+            phase = phase,
+            reason = reason,
+            "refusing snapshot restore retry: VMM liveness could not be proven"
+        );
+        RuntimeFailure::Internal
+    }
+
+    /// Execute a Core-managed VM snapshot restore (Row 4).
+    ///
+    /// The snapshot artifacts are validated read-only under the VM's confined
+    /// snapshot root and cross-checked against the authorized persisted
+    /// `vm-config.json` BEFORE any marker write or hypervisor effect. A durable
+    /// restore marker makes retries explicit:
+    /// - `restore_intent` dead -> re-run the fresh restore from the marker path;
+    /// - `restored_paused` live paused + matching path -> idempotent success;
+    /// - mismatch, wrong state, malformed, or a dead `resuming` marker fail
+    ///   closed.
+    ///
+    /// Failure leaves `restore_intent` recorded (fail-closed, retryable); this
+    /// path never calls `/vm.create` or cold-boots.
+    async fn restore_snapshot(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::RestoreSnapshot {
+            vm_id,
+            snapshot_path,
+            expected_generation: _,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let journal_vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if journal_vm_id != &vm_id {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if !is_safe_resource_id(vm_id.as_str()) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id.as_str());
+        // Validate any existing marker before snapshot artifact or persisted
+        // config validation: malformed, mismatched, or resuming markers must
+        // not be masked by artifact/config errors (mirrors adapter ordering).
+        let marker = restore_marker::read_marker(&vm_dir).map_err(Self::map_marker_error)?;
+        if let Some(marker) = &marker {
+            if marker.phase == RestorePhase::Resuming {
+                match self.probe_marker_vm_liveness(vm_id.as_str(), &vm_dir).await {
+                    CoreMarkerVmProbe::Live { state } => {
+                        warn!(
+                            vm_id = vm_id.as_str(),
+                            operation_id = op_id,
+                            state = %state,
+                            "refusing snapshot restore retry: restore is in the resuming phase"
+                        );
+                        return Err(RuntimeFailure::Conflict);
+                    }
+                    CoreMarkerVmProbe::LiveWithoutInfo { pid } => {
+                        warn!(
+                            vm_id = vm_id.as_str(),
+                            operation_id = op_id,
+                            pid,
+                            "refusing snapshot restore retry: resuming marker has a live VMM without vm.info"
+                        );
+                        return Err(RuntimeFailure::Conflict);
+                    }
+                    CoreMarkerVmProbe::ProvenDead => {
+                        warn!(
+                            vm_id = vm_id.as_str(),
+                            operation_id = op_id,
+                            "refusing snapshot restore retry: resuming marker is dead (fail closed)"
+                        );
+                        return Err(RuntimeFailure::Conflict);
+                    }
+                    CoreMarkerVmProbe::Unknown { error, reason } => {
+                        warn!(
+                            vm_id = vm_id.as_str(),
+                            operation_id = op_id,
+                            reason = %reason,
+                            "resuming retry: VM liveness probe is unknown; failing closed"
+                        );
+                        return Err(Self::marker_probe_unknown_failure(
+                            error,
+                            vm_id.as_str(),
+                            "resuming",
+                            &reason,
+                        ));
+                    }
+                }
+            }
+        }
+        let canonical_path = restore_marker::resolve_confined_snapshot_path(
+            &self.runtime_dir,
+            vm_id.as_str(),
+            &snapshot_path,
+        )
+        .map_err(|reason| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                reason = %reason,
+                "refusing snapshot restore: invalid or unconfined snapshot path"
+            );
+            RuntimeFailure::InvalidRequest
+        })?;
+        let canonical_path = canonical_path
+            .to_str()
+            .ok_or(RuntimeFailure::InvalidRequest)?
+            .to_string();
+        if let Some(marker) = &marker {
+            if marker.snapshot_path != canonical_path {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    marker_path = %marker.snapshot_path,
+                    requested_path = %canonical_path,
+                    "refusing snapshot restore: restore marker records a different snapshot path"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+        }
+        let persisted = restore_marker::read_vm_config_json(&vm_dir).map_err(|reason| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                reason = %reason,
+                "refusing snapshot restore: persisted vm config is unavailable or invalid"
+            );
+            RuntimeFailure::InvalidRequest
+        })?;
+        let inspected = restore_marker::inspect_confined_snapshot(
+            &self.runtime_dir,
+            vm_id.as_str(),
+            &snapshot_path,
+        )
+        .map_err(|reason| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                reason = %reason,
+                "refusing snapshot restore: invalid or unconfined snapshot artifacts"
+            );
+            RuntimeFailure::InvalidRequest
+        })?;
+        if inspected.canonical_path.to_str() != Some(canonical_path.as_str()) {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                "refusing snapshot restore: canonical snapshot path changed during validation"
+            );
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        restore_marker::validate_snapshot_config_against_persisted(
+            &inspected.config,
+            &persisted,
+            &vm_dir,
+        )
+        .map_err(|reason| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                reason = %reason,
+                "refusing snapshot restore: snapshot config does not match the authorized VM config"
+            );
+            RuntimeFailure::InvalidRequest
+        })?;
+        match marker {
+            None => {
+                Self::write_restore_marker_file(
+                    &vm_dir,
+                    RestorePhase::RestoreIntent,
+                    &canonical_path,
+                )?;
+                self.complete_fresh_snapshot_restore(
+                    vm_id.as_str(),
+                    &canonical_path,
+                    &vm_dir,
+                    op_id,
+                )
+                .await?;
+                Ok(None)
+            }
+            Some(marker) => {
+                match marker.phase {
+                    RestorePhase::RestoreIntent => {
+                        match self.probe_marker_vm_liveness(vm_id.as_str(), &vm_dir).await {
+                            CoreMarkerVmProbe::Live { state } => {
+                                // Any live/known VM runtime entry during the
+                                // pre-spawn intent phase is unexpected; fail
+                                // closed rather than re-restoring over it.
+                                warn!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    state = %state,
+                                    "refusing snapshot restore retry: restore_intent marker has an existing VMM"
+                                );
+                                return Err(RuntimeFailure::Conflict);
+                            }
+                            CoreMarkerVmProbe::LiveWithoutInfo { pid } => {
+                                warn!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    pid,
+                                    "refusing snapshot restore retry: restore_intent marker has a live VMM without vm.info"
+                                );
+                                return Err(RuntimeFailure::Conflict);
+                            }
+                            CoreMarkerVmProbe::ProvenDead => {
+                                debug!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    "restore_intent retry: no live VMM, re-restoring"
+                                );
+                            }
+                            CoreMarkerVmProbe::Unknown { error, reason } => {
+                                // The liveness probe itself failed; fail
+                                // closed instead of guessing whether a VMM
+                                // is still present.
+                                warn!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    reason = %reason,
+                                    "restore_intent retry: VM liveness probe is unknown; failing closed"
+                                );
+                                return Err(Self::marker_probe_unknown_failure(
+                                    error,
+                                    vm_id.as_str(),
+                                    "restore_intent",
+                                    &reason,
+                                ));
+                            }
+                        }
+                        self.complete_fresh_snapshot_restore(
+                            vm_id.as_str(),
+                            &canonical_path,
+                            &vm_dir,
+                            op_id,
+                        )
+                        .await?;
+                        Ok(None)
+                    }
+                    RestorePhase::RestoredPaused => {
+                        match self.probe_marker_vm_liveness(vm_id.as_str(), &vm_dir).await {
+                            CoreMarkerVmProbe::Live { state }
+                                if state.eq_ignore_ascii_case("paused") =>
+                            {
+                                info!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    "snapshot restore is already complete: restored VM is paused"
+                                );
+                                Ok(None)
+                            }
+                            CoreMarkerVmProbe::Live { state } => {
+                                warn!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    state = %state,
+                                    "refusing snapshot restore retry: restored_paused marker but VM state is not Paused"
+                                );
+                                Err(RuntimeFailure::Conflict)
+                            }
+                            CoreMarkerVmProbe::LiveWithoutInfo { pid } => {
+                                warn!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    pid,
+                                    "refusing snapshot restore retry: restored_paused marker has a live VMM without vm.info"
+                                );
+                                Err(RuntimeFailure::Conflict)
+                            }
+                            CoreMarkerVmProbe::ProvenDead => {
+                                debug!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    "restored_paused retry: no live VMM, revalidating and re-restoring"
+                                );
+                                self.complete_fresh_snapshot_restore(
+                                    vm_id.as_str(),
+                                    &canonical_path,
+                                    &vm_dir,
+                                    op_id,
+                                )
+                                .await?;
+                                Ok(None)
+                            }
+                            CoreMarkerVmProbe::Unknown { error, reason } => {
+                                warn!(
+                                    vm_id = vm_id.as_str(),
+                                    operation_id = op_id,
+                                    reason = %reason,
+                                    "restored_paused retry: VM liveness probe is unknown; failing closed"
+                                );
+                                Err(Self::marker_probe_unknown_failure(
+                                    error,
+                                    vm_id.as_str(),
+                                    "restored_paused",
+                                    &reason,
+                                ))
+                            }
+                        }
+                    }
+                    RestorePhase::Resuming => {
+                        // Resuming markers are rejected before path/config/
+                        // artifact validation; retain a fail-closed arm.
+                        warn!(
+                            vm_id = vm_id.as_str(),
+                            operation_id = op_id,
+                            "refusing snapshot restore retry: restore is in the resuming phase"
+                        );
+                        Err(RuntimeFailure::Conflict)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn complete_fresh_snapshot_restore(
+        &self,
+        vm_id: &str,
+        canonical_path: &str,
+        vm_dir: &Path,
+        op_id: &str,
+    ) -> Result<(), RuntimeFailure> {
+        self.adapter
+            .restore_snapshot_fresh(vm_id, canonical_path, Some(op_id))
+            .await
+            .map_err(Self::map_err)?;
+        // The adapter owns the durable transition to restored_paused after it
+        // verifies the paused VMM state. Verify that contract rather than
+        // writing a duplicate marker from the Core runtime.
+        match restore_marker::read_marker(vm_dir).map_err(Self::map_marker_error)? {
+            Some(marker)
+                if marker.phase == RestorePhase::RestoredPaused
+                    && marker.snapshot_path == canonical_path => {}
+            Some(marker) => {
+                warn!(
+                    vm_id = vm_id,
+                    operation_id = op_id,
+                    phase = ?marker.phase,
+                    "fresh restore returned success but restore marker is not restored_paused"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+            None => {
+                warn!(
+                    vm_id = vm_id,
+                    operation_id = op_id,
+                    "fresh restore returned success but restore marker is missing"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+        }
+        info!(
+            vm_id = vm_id,
+            operation_id = op_id,
+            snapshot = canonical_path,
+            "snapshot restore completed (adapter recorded restored_paused marker)"
+        );
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -3113,6 +3557,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::ResizeVolume => self.resize_volume(&operation, op_id).await,
             OperationKind::RestoreVolume => self.restore_volume(&operation, op_id).await,
             OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
+            OperationKind::RestoreSnapshot => self.restore_snapshot(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and
             // durable handle bookkeeping. Fail closed and honest (Unsupported)

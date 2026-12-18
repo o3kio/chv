@@ -1115,11 +1115,13 @@ impl NodeClient {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn restore_snapshot(
         &mut self,
         node_id: &str,
         vm_id: &str,
         generation: &str,
+        expected_generation: u64,
         source: &str,
         operation_id: &str,
         requested_by: Option<&str>,
@@ -1135,6 +1137,7 @@ impl NodeClient {
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
             source: source.to_string(),
+            expected_generation,
         };
         let method = "restore_snapshot";
         let span = tracing::info_span!("restore_snapshot", operation_id);

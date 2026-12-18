@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chv_errors::ChvError;
-use chv_hypervisor_api::resources::{HostResourceController, VolumeResizeRequest};
+use chv_hypervisor_api::resources::{vm_runtime_dir, HostResourceController, VolumeResizeRequest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +13,7 @@ use crate::adapter::{
     AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
     VmConfig, VmCounters, VmInfo,
 };
+use crate::restore_marker::{self, RestoreMarker, RestorePhase};
 
 /// Options passed to one `open_volume` call: the volume id, the backend
 /// class the runtime threaded into the open, and the option map.
@@ -537,6 +538,9 @@ impl HostResourceController for MockHostResourceController {
     }
 }
 
+/// `(vm_id, snapshot_dir, operation_id)` recorded for a fresh restore call.
+pub type RestoreSnapshotFreshCall = (String, String, Option<String>);
+
 #[derive(Debug, Clone, Default)]
 pub struct MockCloudHypervisorAdapter {
     pub vms: Arc<Mutex<HashMap<String, VmConfig>>>,
@@ -664,6 +668,10 @@ pub struct MockCloudHypervisorAdapter {
     /// `Internal` error, exercising the attach path's indeterminate-probe
     /// fail-closed arm. Consumed on use; per-instance state.
     pub fail_get_vm_state: Arc<Mutex<bool>>,
+    /// A typed one-shot `vm_info` failure. Consumed on use; lets tests model
+    /// an adapter introspection error (for example `Io` or `NotFound`) while
+    /// the runtime dir itself has a provably dead or live VMM.
+    pub next_vm_info_error: Arc<Mutex<Option<ChvError>>>,
     /// VM ids passed to `resume_vm`, in call order (E04 pause window).
     pub resume_calls: Arc<Mutex<Vec<String>>>,
     /// `(vm_id, destination)` passed to `snapshot_vm`, in call order (E04).
@@ -684,6 +692,26 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a post-send ambiguous resize keeps its typed outcome
     /// through the legacy RPC surface.
     pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
+    /// `(vm_id, snapshot_dir, operation_id)` passed to
+    /// `restore_snapshot_fresh`, in call order (Row 4 Core-managed restore).
+    pub restore_snapshot_fresh_calls: Arc<Mutex<Vec<RestoreSnapshotFreshCall>>>,
+    /// When true, `restore_snapshot_fresh` fails deterministically with a
+    /// generic `Internal` error without recording the call or changing state.
+    pub fail_restore_snapshot_fresh: Arc<Mutex<bool>>,
+    /// Typed one-shot `restore_snapshot_fresh` failure. Consumed on use.
+    pub next_restore_snapshot_fresh_error: Arc<Mutex<Option<ChvError>>>,
+    /// Runtime root used by the mock to write the durable `restored_paused`
+    /// marker after a fresh restore, mirroring the real adapter's contract.
+    /// When `None`, the mock keeps its legacy behavior of not touching disk.
+    pub restore_runtime_dir: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// One-shot marker-write failure during `restore_snapshot_fresh`; consumed
+    /// on use. Models the real adapter's post-restore marker write failing and
+    /// tearing the restored VM down without registering state.
+    pub fail_restore_snapshot_fresh_marker: Arc<Mutex<bool>>,
+    /// One-shot marker-write skip during `restore_snapshot_fresh`; consumed
+    /// on use. Models a misbehaving adapter that reports success without
+    /// recording the durable `restored_paused` marker contract.
+    pub skip_restore_snapshot_fresh_marker: Arc<Mutex<bool>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -718,6 +746,11 @@ impl MockCloudHypervisorAdapter {
         *self.fail_get_vm_state.lock().unwrap() = true;
     }
 
+    /// Arm a one-shot typed `vm_info` failure.
+    pub fn fail_next_vm_info_with(&self, error: ChvError) {
+        *self.next_vm_info_error.lock().unwrap() = Some(error);
+    }
+
     /// Arm a one-shot typed `update_vm_compute` failure.
     pub fn fail_next_update_compute_with(&self, error: ChvError) {
         *self.next_update_compute_error.lock().unwrap() = Some(error);
@@ -726,6 +759,24 @@ impl MockCloudHypervisorAdapter {
     /// Arm a one-shot typed legacy `resize_vm` failure.
     pub fn fail_next_resize_with(&self, error: ChvError) {
         *self.next_resize_error.lock().unwrap() = Some(error);
+    }
+
+    /// Configure the runtime root used for durable restore-marker writes.
+    pub fn with_runtime_dir(self, runtime_dir: std::path::PathBuf) -> Self {
+        *self.restore_runtime_dir.lock().unwrap() = Some(runtime_dir);
+        self
+    }
+
+    /// Arm a one-shot restore-marker write failure in
+    /// `restore_snapshot_fresh`. Consumed on use.
+    pub fn fail_next_restore_marker_write(&self) {
+        *self.fail_restore_snapshot_fresh_marker.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot restore-marker write skip in
+    /// `restore_snapshot_fresh`. Consumed on use.
+    pub fn skip_next_restore_marker_write(&self) {
+        *self.skip_restore_snapshot_fresh_marker.lock().unwrap() = true;
     }
 
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
@@ -1083,7 +1134,87 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
+    async fn restore_snapshot_fresh(
+        &self,
+        vm_id: &str,
+        snapshot_dir: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if let Some(error) = self
+            .next_restore_snapshot_fresh_error
+            .lock()
+            .unwrap()
+            .take()
+        {
+            return Err(error);
+        }
+        if *self.fail_restore_snapshot_fresh.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced fresh restore failure (fail_restore_snapshot_fresh knob)"
+                    .to_string(),
+            });
+        }
+        self.restore_snapshot_fresh_calls.lock().unwrap().push((
+            vm_id.to_string(),
+            snapshot_dir.to_string(),
+            operation_id.map(str::to_string),
+        ));
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push(format!("restore-fresh:{vm_id}:{snapshot_dir}"));
+        if let Some(runtime_dir) = self.restore_runtime_dir.lock().unwrap().clone() {
+            if std::mem::take(&mut *self.fail_restore_snapshot_fresh_marker.lock().unwrap()) {
+                return Err(ChvError::Precondition {
+                    code: "RESTORE_MARKER_INVALID".to_string(),
+                    reason: "forced restore marker write failure (mock knob)".to_string(),
+                });
+            }
+            if !std::mem::take(&mut *self.skip_restore_snapshot_fresh_marker.lock().unwrap()) {
+                let vm_dir = vm_runtime_dir(&runtime_dir, vm_id);
+                let marker = RestoreMarker {
+                    phase: RestorePhase::RestoredPaused,
+                    snapshot_path: snapshot_dir.to_string(),
+                };
+                restore_marker::write_marker(&vm_dir, &marker).map_err(|error| match error {
+                    restore_marker::MarkerReadError::Invalid(reason) => ChvError::Precondition {
+                        code: "RESTORE_MARKER_INVALID".to_string(),
+                        reason,
+                    },
+                    restore_marker::MarkerReadError::Io(io) => ChvError::Internal {
+                        reason: format!("restore marker I/O error: {io}"),
+                    },
+                })?;
+            }
+        }
+        self.vms
+            .lock()
+            .unwrap()
+            .entry(vm_id.to_string())
+            .or_insert_with(|| VmConfig {
+                vm_id: vm_id.to_string(),
+                cpus: 1,
+                memory_bytes: 1024,
+                kernel_path: std::path::PathBuf::from("/dev/null"),
+                firmware_path: None,
+                disks: Vec::new(),
+                nics: Vec::new(),
+                api_socket_path: std::path::PathBuf::from("/dev/null"),
+                cloud_init_userdata: None,
+                hypervisor_overrides: None,
+                vsock: None,
+            });
+        self.vm_states
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_string(), "Paused".to_string());
+        Ok(())
+    }
+
     async fn vm_info(&self, vm_id: &str) -> Result<VmInfo, ChvError> {
+        if let Some(error) = self.next_vm_info_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let map = self.vms.lock().unwrap();
         let config = map.get(vm_id).ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),

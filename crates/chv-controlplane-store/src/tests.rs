@@ -11278,8 +11278,7 @@ async fn attach_placement_guard_aborts_operation_insert_on_stale_snapshot() {
     let err = repo
         .create_or_get_for_attach(&explicit, "node-guard-a", None, &guard)
         .await
-        .err()
-        .expect("a stale placement snapshot must abort the journal write");
+        .expect_err("a stale placement snapshot must abort the journal write");
     match err {
         StoreError::Conflict { entity, reason, .. } => {
             assert_eq!(entity, "volume_attach");
@@ -11314,8 +11313,7 @@ async fn attach_placement_guard_aborts_operation_insert_on_stale_snapshot() {
             &guard,
         )
         .await
-        .err()
-        .expect("the auto-generation path must enforce the same guard");
+        .expect_err("the auto-generation path must enforce the same guard");
     assert!(matches!(err, StoreError::Conflict { .. }), "{err:?}");
 
     let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
@@ -11580,8 +11578,7 @@ async fn detach_placement_guard_uses_physical_vm_and_aborts_stale_snapshot() {
             &guard,
         )
         .await
-        .err()
-        .expect("a stale VM node must abort the detach journal write");
+        .expect_err("a stale VM node must abort the detach journal write");
     match err {
         StoreError::Conflict { entity, reason, .. } => {
             assert_eq!(entity, "volume_detach");

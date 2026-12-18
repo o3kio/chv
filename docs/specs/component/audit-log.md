@@ -865,7 +865,11 @@ the evidence in the same transaction.
 
 For VM snapshot/restore, an already-accepted operation replay performs
 no guarded UPDATE, so `accept_if_pending_adopted` does not enqueue and
-the direct path records the replay. For `MigrateVm`, a `Pending` replay
+the direct path records the replay. Row 4 Core-managed `RestoreSnapshot`
+keeps this acceptance coupling (including a `Succeeded` replay returning the
+original operation without probes/writes); runtime `restore-marker.json`
+phases are agent-local recovery state and create no extra outbox rows. For
+`MigrateVm`, a `Pending` replay
 uses the same `accept_if_pending_adopted` transaction (guarded
 `Pending`→`Accepted` transition plus enqueue), so its state change and
 evidence commit together; only a pure already-`Accepted` replay is a

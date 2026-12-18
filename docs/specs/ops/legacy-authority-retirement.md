@@ -51,16 +51,19 @@ volumes only; non-local classes fail closed before journaling),
 family; non-local classes fail closed), `resize_volume` (detached local raw
 `data` standalone volumes growth-only with a positive `expected_generation`;
 non-local classes, qcow2/unknown images, and attached volumes fail closed
-before side effects), `snapshot_vm`, `resize_vm`, and `apply_vm_desired_state`
-(generation 1 creates; generations ≥ 2 are compute-only `UpdateVm`
-desired-definition updates).
+before side effects), `snapshot_vm`, `restore_snapshot` (Row 4: stopped-VM
+Core-journaled restore under exact `core-managed` authority with a positive
+matching `expected_generation`; the legacy direct-CH path is unchanged for
+exact `legacy`), `resize_vm`, and `apply_vm_desired_state` (generation 1
+creates; generations ≥ 2 are compute-only `UpdateVm` desired-definition
+updates).
 
 Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
 effector still present for `legacy`: `apply_node_desired_state`,
 `apply_volume_desired_state`, `apply_network_desired_state`,
 `restore_volume`, `pause_vm`,
 `resume_vm`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
-`resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
+`resize_disk`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `migrate_vm`, `update_overlay`,
 `send_gratuitous_arp`, and `cancel_migration`.
 
@@ -84,7 +87,8 @@ is the inverse gate: available only in core-managed mode.
   compute-only `UpdateVm` for VMs; `AttachVolume`/`DetachVolume`; volume
   `Create` (local raw `data` only), `Delete`, `Snapshot`, `DeleteSnapshot`
   (standalone local-carrier `data` only), `Resize` (detached local raw `data`
-  growth-only only), `Clone`; VM `Snapshot`),
+  growth-only only), `Clone`; VM `Snapshot`, VM `RestoreSnapshot` (row 4:
+  journal-only VM-subject command carrying a positive observed generation)),
   deterministic namespaced operation IDs/idempotency mapping,
   durable audit metadata, and fail-closed refusal of forced actions and
   unmapped or immutable legacy fields. This module is retained in `core-managed`
@@ -147,12 +151,30 @@ is the inverse gate: available only in core-managed mode.
   fails closed). `clone_volume` and snapshot-create route to the Core path
   without this check; the old `ensure_volume_snapshot_family_supported` /
   `ensure_node_not_core_managed` blanket restore refusal was removed with
-  row 3. The node-removal stop/force-stop branch uses the reported
+  row 3. `restore_snapshot` resolves the durable VM placement/authority: exact
+  `core-managed` routes the stopped-VM restore through the narrow Core path
+  (positive matching `expected_generation`, strict path/safe VM id, desired
+  power `Stopped`/`Created`, observed runtime absent/`Stopped`/`Created`/
+  `Shutdown`), while exact `legacy` authorizes via durable VM authority,
+  preserves historical request-node acceptance, and dispatches to the effective
+  VM placement node (`dispatch_node_id` NULL falls back to
+  `vm_desired_state.target_node_id`, then `live_vms.node_id`) on the historic
+  direct-CH path while
+  journaling `expected_generation = NULL`; missing/NULL/`core-native`/unknown
+  authority fails closed before journaling. The node-removal
+  stop/force-stop branch uses the reported
   `authority_mode` to avoid `ForceStopVm` on core-managed nodes.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — core-managed
   `ForceStopVm` fast-fail and authority-aware `CreateVolume`/`ResizeVolume`/
-  `RestoreVolume` dispatch, plus the core-managed async execution/observation
-  paths that coexist with legacy dispatch. Create and resize dispatch resolve
+  `RestoreVolume`/`RestoreSnapshot` dispatch, plus the core-managed async
+  execution/observation paths that coexist with legacy dispatch. Restore
+  snapshot resolves authority fail-closed (exact `legacy`/`core-managed`
+  only), distinguishes Core rows by a positive journaled
+  `expected_generation`, refuses Core-marked rows on a legacy node and
+  non-Core rows on a core-managed node, requires a non-empty source, joins
+  Core restore rows to the Core observation family (excluded from the legacy
+  copy lane), and keeps pre-send/store-read refusals in the bounded retry arm.
+  Create and resize dispatch resolve
   authority fail-open: missing/NULL is treated as `legacy` (preserving
   pre-#378 nodes), explicit `core-managed` enters the Core lane, explicit
   `core-native`/unknown values and a replay mode mismatch refuse pre-send
@@ -199,7 +221,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 1 | Standalone `CreateVolume` (`AgentServer::create_volume`, BFF `/v1/volumes/create`) | Accepted on legacy for all classes. Core-managed create is qualified **only** for backend class `local` raw `data` volumes with no NFS export linkage: BFF/CP authority checks, Core-journaled `CreateVolume` (migration `0010_create_volume_operation.sql`), executor/projection, and stord operation-scoped provision-only path with durable claims and no session/lease. Non-local classes remain refused on core-managed nodes and legacy-only; no claim of all-class retirement is made | Non-local core-managed create still needs either a backend-qualified Core provision/probe implementation or an explicit unsupported disposition/removal before the legacy handler can be deleted | **Open — local-only qualification** |
 | 2 | Volume delete | Legacy stord destroy; #1080 added Core `DeleteVolume` with provenance/class/lease/attachment/generation checks, executor reclaim, and tests (`6b1b66b0`) | Retain evidence; no removal blocker remaining for delete itself | **Closed — #1080** |
 | 3 | Volume restore (`restore_volume`) | Legacy direct-stord restore is preserved only on explicit `legacy` nodes and journals `expected_generation = NULL`. Core-managed restore is qualified **only** for detached standalone local raw `data` volumes with no NFS/export linkage, safe volume/owner IDs, canonical safe snapshot name (≤255 bytes), a positive caller-observed `expected_generation` (≤`i64::MAX`) matching current desired generation, snapshot existence proven by the read-only probe before journaling, and no attachments/leases/marker conflicts: Core-journaled `RestoreVolume` (additive migration `0012_restore_volume_operation.sql`), executor/projection, and operation-scoped stord pending/committed restore claims requiring backend verified-restore capability with verified xattr-identity/no-follow restore. Missing/NULL/`core-native`/unknown authority, non-local classes (`lvm`/`ceph`/`iscsi`/`nfs`), qcow2/unknown images, attached volumes, and live/ambiguous leases fail closed; Core-row replay after a downgrade to legacy is refused when it carries an explicit operation id or positive caller-observed generation (an `E = 0`/`desired_state_version = "auto"` replay retains the historical legacy path). `StatVolumeSnapshot` proves existence only, so restore has no accept-time capacity/size qualification | Non-local classes, qcow2/unknown images, and attached volumes remain refused on core-managed nodes and legacy-only; no all-class/all-case retirement claim is made | **Open — local detached raw qualification** |
-| 4 | VM snapshot restore (`restore_snapshot`) | Legacy effector; agent returns `unimplemented` in core-managed (`snapshot_vm` itself is routed to Core) | Implement Core restore or explicitly scope out/snapshot-restore-disallow with call-path removal | **Open** |
+| 4 | VM snapshot restore (`restore_snapshot`) | Row 4 narrow stopped-VM artifact qualification (on `main` after the rc.23 cut; not in rc.22/rc.23): exact `core-managed` authority routes a stopped VM (desired `Stopped`/`Created`, observed runtime absent/`Stopped`/`Created`/`Shutdown`) with a positive matching `expected_generation` through the Core-journaled `RestoreSnapshot` operation (additive migration `0013_restore_snapshot_operation.sql`, VM-subject journal-only command), with durable replay/authority/dispatch-node fences, a confined structural config cross-check before any marker write, and a durable `restore_intent`/`restored_paused`/`resuming` marker for retries/process recovery (fresh VMM restore with `resume: false`, no `/vm.create`, controlled resume). Exact `legacy` keeps the unchanged direct-CH path and journals `expected_generation = NULL`; missing/NULL/`core-native`/unknown authority fails closed. Snapshot integrity/memory/device/firmware compatibility and KVM/lab/release qualification are not claimed; the Web UI sends no `expected_generation` so Core-managed UI restore fails closed, and no supported BFF/CLI read endpoint currently exposes VM `desired_generation`, so only an API caller with an independently authoritative value can use the Core-managed path in this slice | Broader snapshot-restore cases beyond confined structural stopped-VM artifacts remain unqualified; keep the legacy handler until those cases are implemented/qualified or explicitly dispositioned | **Open — narrow stopped-VM artifact qualification** |
 | 5 | Live migration (`migrate_vm`/`MigrateVm`) | Core-managed agent returns `unimplemented`; CP migration state machine has no core-managed lane; E09 lane ran legacy (lane deviation); #1050 fence now refuses `migration.live` on legacy | Add Core migration/re-homing commands, executor state machine and CP orchestration; qualify in core-managed and record evidence (no qualification claim now) | **Open** |
 | 6 | Drain semantics / CP-driven re-homing | Legacy reconciler requests migrations and tracks drain; core-managed blocks drain + raises `drain_blocked`, no re-home path implemented | Implement CP-driven re-home/evacuation for core-managed nodes (and its failure/rollback semantics), or record explicit operator procedure and verify no supported deployment relies on auto-evacuation; align docs/tests | **Open** |
 | 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2, direct `resize_vm`) | Implemented: Core `UpdateVm` is a compute-only desired-definition update; legacy desired-state generation ≥ 2 and direct `resize_vm` route to Core; stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge without a VMM side effect; running VMs needing a live compute change are refused typed (`Unsupported`) before any config write/VMM side effect and are never implicitly restarted. Native `PATCH` journals compute-only updates; CP observes `ResizeVm` through `GetOperationStatus` (`CORE_OPERATION_KIND_UPDATE_VM = 6`); NodeCache projection preserves attachment generations and never regresses generation. Live CPU/memory resize is not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`). Evidence: `update_vm_is_compute_only_and_rejects_every_immutable_field`, `update_vm_acceptance_cas_replay_and_topology_preservation`, `update_vm_compute_*`/`legacy_resize_persists_next_boot_compute`, `update_vm_*` runtime tests, `update_vm_projection_preserves_attachment_generations_and_monotonic_generation`, `resize_vm_in_progress_ack_polls_core_update_journal`, `native_update_vm_persists_compute_only_and_rejects_immutable_changes`, `resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance` | Retain evidence; stopped/next-boot compute updates are supported, while running live compute changes remain explicitly rejected typed until create-time hotplug reservation and guest qualification exist | **Closed** |
@@ -225,18 +247,19 @@ map to this checklist as follows:
    until recorded.
 2. No supported deployment depends on legacy mutation/AgentServer-only RPCs —
    blocked by checklist rows 1 (non-local classes remain legacy-only),
-   3 (non-local/qcow2/attached restore remains legacy-only), 4–6, 8–10, 13,
-   and 16 (non-local classes remain legacy-only; row 16 non-local/attached
-   resize remains legacy-only).
+   3 (non-local/qcow2/attached restore remains legacy-only), 4 (narrow
+   stopped-VM artifact qualification only), 5–6, 8–10, 13, and 16 (non-local
+   classes remain legacy-only; row 16 non-local/attached resize remains
+   legacy-only).
 3. Compatibility adapter paths have replacement or documented intentionally
    unsupported status — blocked by rows 1 (non-local classes), 3 (non-local/
-   qcow2/attached restore), 4–6, 8–10, 13, and 16 (non-local and attached
-   resize).
+   qcow2/attached restore), 4 (narrow stopped-VM artifact qualification only),
+   5–6, 8–10, 13, and 16 (non-local and attached resize).
 4. Remaining Core executor gaps implemented or explicitly out of scope —
    blocked by row 8 (network attach/detach), the non-local/qcow2/attached
-   volume-restore qualification gap in row 3, the non-local/attached
-   volume-resize qualification gap in row 16, and the other open lifecycle
-   parity gaps.
+   volume-restore qualification gap in row 3, the row 4 narrow stopped-VM
+   artifact qualification gap, the non-local/attached volume-resize
+   qualification gap in row 16, and the other open lifecycle parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
    release notes for at least one published minor release — #1050 adds the
    unreleased announcement; a released minor still must ship it.
@@ -412,10 +435,117 @@ Row 3 update (2026-12-18, local detached raw qualification):
   exhaustion (`ENOSPC`/`EDQUOT`) as a runtime resource-exhaustion refusal.
   Design writeup: [`row-3-volume-restore.md`](../../design/row-3-volume-restore.md).
 
+Row 4 update (2026-12-18, narrow stopped-VM artifact qualification; on `main`
+after the rc.23 cut, not in rc.22/rc.23):
+
+- VM snapshot restore now has a Core-managed path **only** for a stopped VM
+  (desired power `Stopped`/`Created`, observed runtime absent/NULL or exact
+  `Stopped`/`Created`/`Shutdown`) with a positive caller-observed
+  `expected_generation` (≤`i64::MAX`) equal to the VM's current desired
+  generation, strict safe VM id, structurally valid confined snapshot path,
+  and a self-contained snapshot artifact directory. Authority is resolved from
+  durable VM placement: exact `legacy` authorizes via durable VM authority,
+  preserves historical request-node acceptance, and dispatches to the
+  effective VM placement node (`dispatch_node_id` NULL falls back to
+  `vm_desired_state.target_node_id`, then `live_vms.node_id`) on the historic
+  direct-CH path while
+  journaling `expected_generation = NULL`, exact `core-managed` enters the
+  Core path, and missing/NULL/`core-native`/unknown authority fails closed
+  before journaling or side effects. The Core restore
+  is journal-only and writes no desired state or generation bump. Row 4
+  remains **Open — narrow stopped-VM artifact qualification**; no
+  snapshot-integrity, memory, device, or firmware compatibility claim and no
+  KVM/lab/release qualification is made.
+- the BFF `/v1/vms/snapshots/restore` route reads `snapshot_id` and optional
+  `expected_generation` (not `vm_id`; the VM is derived from the stored
+  snapshot row), rejects malformed/out-of-range generations before dispatch,
+  rejects a final artifact symlink for restore, keeps owner/health/running
+  gates (`health_status = "Unknown"` and running states fail closed), and
+  forwards absent/null as zero. **The Web UI sends no `expected_generation`, so
+  Core-managed UI restore fails closed; API callers must supply the positive
+  matching value.** A Core-journaled row replayed after a node downgrade is
+  refused when it carries an explicit operation id or positive
+  caller-observed generation (an `E = 0`/`desired_state_version = "auto"`
+  replay retains the historical legacy path).
+- the control plane validates the Core stop/generation/path fences in
+  `prepare_core_restore_snapshot`, resolves replay before validation/probes/
+  power gate by operation id (`request:<id>`, `RestoreSnapshot:<node>:<vm>:
+  <generation>:source=<source>`) and natural observation `(vm, source,
+  expected_generation)` with ambiguity conflict, returns any terminal
+  `Succeeded` replay without probes/writes, refuses `Failed/NODE_REMOVED`,
+  reuses retryable journaled operations, and conflicts other terminal states.
+  It records `expected_generation`, `desired_generation`, and
+  `dispatch_node_id`, preserves source correlation and dispatch-payload
+  backfill, and leaves `SnapshotVm` unchanged. The orchestrator resolves
+  restore-snapshot authority fail-closed, passes `expected_generation`,
+  reconciles lost responses without redispatch, polled empty acks, keeps
+  pre-send/store-read refusals in bounded retry, and keeps Core restore rows
+  in the Core observation family and out of the legacy copy lane.
+- additive proto fields add
+  `RestoreSnapshotRequest.expected_generation = 5` and
+  `CORE_OPERATION_KIND_RESTORE_SNAPSHOT = 10`; the Core model adds
+  `OperationKind::RestoreSnapshot` (VM subject, never volume subject, ordinary
+  running-interrupted `InspectRequired` restart policy) and journal-only
+  `MutationCommand::RestoreSnapshot { vm_id, snapshot_path, expected_generation }`
+  that binds the caller-observed generation into the canonical request
+  fingerprint and journaled command, requires a positive `expected_generation`
+  ≤`i64::MAX` equal to `expected_vm_version`, and validates the same strict
+  path shape. Additive migration
+  `0013_restore_snapshot_operation.sql` preserves existing rows/order and five
+  indexes and extends the kind/subject constraints with `restore_snapshot`
+  (immutable-migration fixture hash updated); no standalone Core snapshot
+  table is introduced. The agent handler validates target node/expected
+  generation/safe VM id, adapts to Core with a replay-stable expected version,
+  submits/waits for the terminal ack, maps `GetOperationStatus` to a VM
+  subject, and projects the operation as a journal-only VM no-op. The legacy
+  direct-CH path ignores the additive field and keeps its stale-generation
+  check.
+- the runtime validates and confines the snapshot artifact under
+  `{runtime_dir}/vms/{vm_id}/snapshots` through pinned no-follow fds (no
+  symlink ancestors/leaf, strict bounded `config.json`/`state.json` and
+  regular `memory-ranges`) and cross-checks the snapshot config against the
+  persisted `vm-config.json` through a strict Cloud Hypervisor v53 allowlisted
+  normalizer (defaults/ranges, disk/payload/device sections, device IDs,
+  authorized absolute paths, and symlink-free path components) before any
+  marker write or hypervisor effect. This is a structural/config cross-check
+  only; it does not qualify snapshot integrity, guest memory contents, device
+  compatibility, or firmware compatibility. The runtime validates persisted
+  config/existing marker, stages a private 0700/0400 copy of the three
+  artifacts, spawns a fresh VMM with `--no-shutdown --api-socket` and no
+  `/vm.create`, proves no live VMM before stale-socket cleanup, retires a dead
+  tracked console generation, uses no-follow stderr logs and an atomic
+  no-follow pidfile, issues `PUT /api/v1/vm.restore` with `resume: false`
+  against the staged copy, requires exact `Paused`, acquires the console,
+  writes `restored_paused` before registering ownership, and removes the
+  staging copy; failure or cancellation tears down the
+  child/socket/pid/staging and rolls the marker back.
+- durable `restore-marker.json` phases (`restore_intent`, `restored_paused`,
+  `resuming`) are written atomically with bounded/strict-JSON/symlink-refusing
+  reads and a validated absolute path. Core operation retries re-restore dead
+  `restore_intent` after revalidation, accept live paused `restored_paused`
+  idempotently, revalidate and re-run the fresh restore for dead/absent
+  `restored_paused`, and conflict on mismatched paths/wrong states/`resuming`.
+  Process start recovery re-validates live
+  marker snapshot path/config before resume/convergence, re-validates and
+  re-restores/re-adopts dead phases, refuses live `restore_intent`, retries
+  resume for live paused `resuming`, converges live running `resuming`, and
+  refuses dead `resuming` (`RESTORE_MARKER_RESUMING_DEAD`) without
+  cold-booting. Resume writes `Resuming` before `vm.resume`, waits up to 5 s
+  for `Running`, confirms boot, clears the marker, and ensures vsock; normal
+  paused VMs are unchanged; stop/delete clear the marker. Runtime codes include
+  `RESTORE_RUNTIME_ROOT_UNAVAILABLE`, `RESTORE_VM_DIR_INVALID`,
+  `RESTORE_CONFIG_INVALID`, `RESTORE_MARKER_INVALID`,
+  `RESTORE_MARKER_SNAPSHOT_INVALID`, `RESTORE_STATE_UNEXPECTED`,
+  `RESTORE_VMM_ALREADY_RUNNING`, `RESTORE_MARKER_UNEXPECTED_LIVE`, and
+  `RESTORE_MARKER_RESUMING_DEAD`. Design writeup:
+  [`row-4-vm-snapshot-restore.md`](../../design/row-4-vm-snapshot-restore.md).
+
 Not changed (intentionally, because removal is not yet safe):
 
 - no legacy code path, reconciler arm, adapter, copy-replay lane, proto/schema
   field, or `AgentAuthorityMode` variant was deleted;
-- no data/schema migration was added or modified;
+- no legacy-authority schema migration was added or modified; the only schema
+  additions are the additive Core operation-kind migrations listed above
+  (`0012_restore_volume_operation.sql`, `0013_restore_snapshot_operation.sql`);
 - no qualification or removal claim is made; the target stays `2027-06-30`
   and the gate remains **NO-GO** until the rows above close.

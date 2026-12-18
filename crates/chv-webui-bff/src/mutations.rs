@@ -123,6 +123,7 @@ pub trait MutationService: Send + Sync {
         &self,
         vm_id: String,
         source: String,
+        expected_generation: Option<u64>,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError>;
 
@@ -131,10 +132,12 @@ pub trait MutationService: Send + Sync {
         &self,
         vm_id: String,
         source: String,
+        expected_generation: Option<u64>,
         requested_by: String,
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
-        self.restore_snapshot(vm_id, source, requested_by).await
+        self.restore_snapshot(vm_id, source, expected_generation, requested_by)
+            .await
     }
 
     async fn mutate_node(

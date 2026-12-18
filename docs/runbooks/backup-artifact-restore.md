@@ -196,17 +196,17 @@ sudo mkdir -p /var/lib/chv/agent/vms/<VM_ID>/snapshots/manual-restore
 sudo cp -a /tmp/<JOB_ID>.backup/* /var/lib/chv/agent/vms/<VM_ID>/snapshots/manual-restore/
 sudo chown -R chv:chv /var/lib/chv/agent/vms/<VM_ID>/snapshots/
 
-# Use the VM Snapshot Restore API to load it
-curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "vm_id": "<VM_ID>",
-    "snapshot_path": "/var/lib/chv/agent/vms/<VM_ID>/snapshots/manual-restore"
-  }'
+# There is no supported BFF/CLI route to register an externally placed
+# snapshot directory as a vm_snapshots row. POST /v1/vms/snapshots/create
+# generates a server-chosen snapshot id/path rather than consuming
+# manual-restore, and POST /v1/vms/snapshots/restore reads an existing
+# stored snapshot_id (plus optional expected_generation), not a raw path.
+# Use section 6c (direct Cloud Hypervisor API) for this manually placed
+# artifact, or use the standard API only when a matching vm_snapshots row
+# already exists for that confined snapshot directory.
 ```
 
-> **Note:** The backend-for-frontend (BFF) snapshot restore endpoint only accepts `vm_id` and `snapshot_id`, not a raw filesystem path. To restore from a manual path, use the Cloud Hypervisor API directly via the agent socket (see section 6c). Alternatively, copy the snapshot files into the expected snapshot directory and use the standard restore API.
+> **Note:** The backend-for-frontend (BFF) snapshot restore endpoint reads only `snapshot_id` and optional `expected_generation` (not `vm_id`, not a raw filesystem path); it derives the VM from an existing stored snapshot row. There is no supported BFF/CLI route to register a manually placed directory as a new snapshot row. A Core-managed node additionally requires a positive `expected_generation` matching the VM's current desired generation (the UI sends none and fails closed there) and validates the snapshot directory structurally. To restore from a manual path, use the Cloud Hypervisor API directly via the agent socket (see section 6c). See [VM Snapshot Restore](vm-snapshot-restore.md) for authority-mode and qualification caveats.
 
 ### 6c. Direct Cloud Hypervisor API (last resort)
 
@@ -289,5 +289,5 @@ create → ship → restore → verify capability ships with tests.
 
 ## Related Runbooks
 
-- [VM Snapshot Restore](vm-snapshot-restore.md) — For restoring from local snapshots (automated)
+- [VM Snapshot Restore](vm-snapshot-restore.md) — For restoring from local snapshots (API automated; authority-mode caveats)
 - [Control Plane DR](control-plane-dr.md) — If the control plane itself is lost

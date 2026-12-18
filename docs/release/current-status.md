@@ -192,6 +192,36 @@ C window.
   nodes and legacy-only; malformed/unsafe requests are rejected at the
   boundaries. This has no KVM or release qualification; row 3 remains
   **Open — local detached raw qualification**.
+- **Core-managed VM snapshot restore (row 4, narrow stopped-VM artifact
+  qualification).** Implemented on `main` after the rc.23 cut; it is **not in
+  `v0.4.0-rc.22` or `v0.4.0-rc.23`**. A stopped VM (desired power
+  `Stopped`/`Created`, observed runtime absent/`Stopped`/`Created`/`Shutdown`)
+  with a positive `expected_generation` matching its current desired generation
+  can restore through a Core-journaled VM-subject `RestoreSnapshot` operation
+  (additive migration `0013_restore_snapshot_operation.sql`, journal-only with
+  no desired-state/generation bump). Exact `legacy` authorizes via durable VM
+  authority, preserves historical request-node acceptance, and dispatches to
+  the effective VM placement node (`dispatch_node_id` NULL falls back to
+  `vm_desired_state.target_node_id`, then `live_vms.node_id`) on the unchanged
+  direct-CH path while
+  journaling `expected_generation = NULL`; missing/NULL/`core-native`/unknown
+  authority fails closed. The runtime
+  validates snapshot artifacts structurally under the confined VM snapshot root
+  and cross-checks them against the persisted config before writing a durable
+  `restore_intent`/`restored_paused`/`resuming` marker; it stages a private
+  copy, uses a fresh VMM restore with `resume: false`, no `/vm.create`, and
+  exact `Paused`, and a controlled resume, with start recovery revalidating
+  marker snapshot path/config and refusing dead `resuming` without
+  cold-booting. This is
+  structural/config validation only — no snapshot-integrity, memory, device,
+  or firmware compatibility claim and no KVM/lab/release qualification is
+  made. The BFF route reads `snapshot_id` and optional `expected_generation`
+  (not `vm_id`); the Web UI sends no `expected_generation`, so Core-managed UI
+  restore fails closed, and no supported BFF/CLI read endpoint currently
+  exposes VM `desired_generation`, so only an API caller with an independently
+  authoritative value can use the Core-managed path in this slice. Row 4
+  remains
+  **Open — narrow stopped-VM artifact qualification**.
 - **Release boundary.** This post-cut work does not change the rc.22 or rc.23
   tags, their tag-tree results, or rc.23's unopened Stage C window. It must not
   be inferred from an rc.22 or rc.23 install and does not promote the NFS,

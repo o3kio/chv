@@ -228,6 +228,9 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
     if row.operation_type == "RestoreVolume" {
         return is_core_managed_restore_row(row);
     }
+    if row.operation_type == "RestoreSnapshot" {
+        return is_core_managed_restore_snapshot_row(row);
+    }
     matches!(
         row.operation_type.as_str(),
         "SnapshotVolume"
@@ -268,6 +271,9 @@ fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     }
     if row.operation_type == "RestoreVolume" {
         return is_core_managed_restore_row(row);
+    }
+    if row.operation_type == "RestoreSnapshot" {
+        return is_core_managed_restore_snapshot_row(row);
     }
     matches!(
         row.operation_type.as_str(),
@@ -356,6 +362,7 @@ fn core_operation_status_identity(
         "CreateVolume" => CoreOperationKind::CreateVolume,
         "ResizeVolume" => CoreOperationKind::ResizeVolume,
         "RestoreVolume" => CoreOperationKind::RestoreVolume,
+        "RestoreSnapshot" => CoreOperationKind::RestoreSnapshot,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
         "ResizeVm" => CoreOperationKind::UpdateVm,
         _ => return None,
@@ -664,6 +671,15 @@ fn is_core_managed_resize_row(row: &AcceptedOperationRow) -> bool {
 /// copy contract and supervised copy lane.
 fn is_core_managed_restore_row(row: &AcceptedOperationRow) -> bool {
     row.operation_type == "RestoreVolume" && row.expected_generation.is_some()
+}
+
+/// Row 4: a `RestoreSnapshot` operation accepted under Core-managed authority
+/// is distinguished from the historical legacy restore by its positive
+/// caller-observed `expected_generation` (legacy rows journal E = NULL). Only
+/// those rows join the Core execution ack/observation/status-polling family;
+/// legacy rows keep the historical synchronous VM RPC contract.
+fn is_core_managed_restore_snapshot_row(row: &AcceptedOperationRow) -> bool {
+    row.operation_type == "RestoreSnapshot" && row.expected_generation.is_some()
 }
 
 /// #935: `RebootVm` dispatches `force` from `operations.correlation_id`
@@ -1281,6 +1297,12 @@ enum RestoreVolumeDispatchAuthority {
     CoreManaged,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoreSnapshotDispatchAuthority {
+    Legacy,
+    CoreManaged,
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -1318,9 +1340,13 @@ pub struct Orchestrator {
 /// #1081: claim SQL for `Accepted` operations. Kept as a named constant so
 /// the store/orchestrator tests exercise the exact production query, not a
 /// hand-maintained mirror. `AttachVolume`, `DetachVolume`,
-/// `DeleteVolumeSnapshot`, and `RestoreVolume` honor the durable
-/// `dispatch_node_id`; every other operation keeps resource-derived
-/// resolution. The removed-node guard uses the same effective target.
+/// `DeleteVolumeSnapshot`, `RestoreVolume`, and `RestoreSnapshot` honor the
+/// durable `dispatch_node_id`; every other operation keeps resource-derived
+/// resolution. `RestoreSnapshot` additionally falls back from a NULL
+/// `dispatch_node_id` through `vm_desired_state.target_node_id` to
+/// `live_vms.node_id`, matching the lifecycle authority resolver's
+/// `COALESCE(vm_desired_state.target_node_id, live_vms.node_id)`. The
+/// removed-node guard uses the same effective target.
 const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
     UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
     WHERE operation_id IN (
@@ -1331,9 +1357,11 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
                   CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
                        ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                  CASE WHEN o.operation_type = 'RestoreSnapshot'
+                       THEN (SELECT node_id FROM live_vms WHERE vm_id = o.resource_id) END,
                   (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
                   (SELECT node_id FROM networks WHERE network_id = o.resource_id)
               )
@@ -1353,9 +1381,11 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         correlation_id,
         COALESCE(
             CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
                  ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
+            CASE WHEN operations.operation_type = 'RestoreSnapshot'
+                 THEN (SELECT node_id FROM live_vms WHERE vm_id = operations.resource_id) END,
             (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
             (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
         ) AS node_id,
@@ -1385,9 +1415,11 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
                   CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
                        ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                  CASE WHEN o.operation_type = 'RestoreSnapshot'
+                       THEN (SELECT node_id FROM live_vms WHERE vm_id = o.resource_id) END,
                   (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
                   (SELECT node_id FROM networks WHERE network_id = o.resource_id)
               )
@@ -1407,9 +1439,11 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         correlation_id,
         COALESCE(
             CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume', 'RestoreSnapshot'
                  ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
+            CASE WHEN operations.operation_type = 'RestoreSnapshot'
+                 THEN (SELECT node_id FROM live_vms WHERE vm_id = operations.resource_id) END,
             (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
             (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
         ) AS node_id,
@@ -1964,13 +1998,27 @@ impl Orchestrator {
             ));
         let restore_volume_observation =
             is_core_managed_restore_row(row) && !restore_volume_pre_send_refusal;
+        let restore_snapshot_pre_send_refusal = is_core_managed_restore_snapshot_row(row)
+            && (matches!(
+                e,
+                ChvError::InvalidArgument { .. }
+                    | ChvError::Conflict { .. }
+                    | ChvError::Precondition { .. }
+            ) || matches!(
+                e,
+                ChvError::BackendUnavailable { backend, .. }
+                    if backend == "controlplane-store"
+            ));
+        let restore_snapshot_observation =
+            is_core_managed_restore_snapshot_row(row) && !restore_snapshot_pre_send_refusal;
         if !lane.is_supervised()
             && (existing_core_observation_family
                 || delete_volume_observation
                 || snapshot_delete_observation
                 || create_volume_observation
                 || resize_volume_observation
-                || restore_volume_observation)
+                || restore_volume_observation
+                || restore_snapshot_observation)
         {
             if let Err(poll_err) = self
                 .poll_core_operation_execution(
@@ -4045,6 +4093,42 @@ impl Orchestrator {
         }
     }
 
+    /// Row 4: resolve VM snapshot restore dispatch authority without
+    /// collapsing missing or unknown modes into the legacy path. Exact
+    /// `legacy` keeps the historical direct-CH RPC on the effective VM
+    /// placement node; exact `core-managed` enters the Core journal lane.
+    async fn restore_snapshot_dispatch_authority(
+        &self,
+        node_id: &str,
+    ) -> Result<RestoreSnapshotDispatchAuthority, ChvError> {
+        let node_id = NodeId::new(node_id).map_err(|e| ChvError::InvalidArgument {
+            field: "node_id".to_string(),
+            reason: format!("invalid node_id {node_id:?}: {e}"),
+        })?;
+        let mode = NodeRepository::new(self.pool.clone())
+            .get_authority_mode(&node_id)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!(
+                    "failed to read authority mode for node {}: {e}",
+                    node_id.as_str()
+                ),
+            })?;
+        match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => Ok(RestoreSnapshotDispatchAuthority::Legacy),
+            Some(AUTHORITY_MODE_CORE_MANAGED) => Ok(RestoreSnapshotDispatchAuthority::CoreManaged),
+            other => Err(ChvError::InvalidArgument {
+                field: "authority_mode".to_string(),
+                reason: format!(
+                    "RestoreSnapshot on node {node_id} requires an explicit 'legacy' or \
+                     'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                ),
+            }),
+        }
+    }
+
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
@@ -4329,17 +4413,88 @@ impl Orchestrator {
                     .await
             }
             "RestoreSnapshot" => {
+                // Preserve the historical raw correlation payload on the
+                // legacy path exactly (including a NULL column -> "").
                 let source = row.correlation_id.as_deref().unwrap_or("");
-                client
-                    .restore_snapshot(
-                        node_id,
-                        &row.resource_id,
-                        &generation,
-                        source,
-                        &row.operation_id,
-                        None,
-                    )
-                    .await
+                match self.restore_snapshot_dispatch_authority(node_id).await? {
+                    RestoreSnapshotDispatchAuthority::Legacy => {
+                        // A Core-managed restore is durably identifiable by its
+                        // positive caller-observed E (legacy rows journal
+                        // E = NULL). Never let a post-accept authority
+                        // downgrade strip its generation/provenance fences and
+                        // reroute it into the legacy VM path.
+                        if is_core_managed_restore_snapshot_row(row) {
+                            return Err(ChvError::InvalidArgument {
+                                field: "authority_mode".to_string(),
+                                reason: format!(
+                                    "RestoreSnapshot operation {} was accepted as Core-managed \
+                                     but node {node_id} is now 'legacy'; refusing to \
+                                     downgrade its dispatch authority",
+                                    row.operation_id
+                                ),
+                            });
+                        }
+                        client
+                            .restore_snapshot(
+                                node_id,
+                                &row.resource_id,
+                                &generation,
+                                0,
+                                source,
+                                &row.operation_id,
+                                None,
+                            )
+                            .await
+                    }
+                    RestoreSnapshotDispatchAuthority::CoreManaged => {
+                        // A legacy row accepted under legacy authority must
+                        // never be replayed as a Core-journaled restore after
+                        // the node flipped to core-managed.
+                        if !is_core_managed_restore_snapshot_row(row) {
+                            return Err(ChvError::InvalidArgument {
+                                field: "authority_mode".to_string(),
+                                reason: format!(
+                                    "legacy RestoreSnapshot operation {} requires node {node_id} \
+                                     authority 'legacy', found 'core-managed'",
+                                    row.operation_id
+                                ),
+                            });
+                        }
+                        if source.is_empty() {
+                            return Err(ChvError::InvalidArgument {
+                                field: "source".to_string(),
+                                reason: format!(
+                                    "Core-managed RestoreSnapshot operation {} has no source \
+                                     payload",
+                                    row.operation_id
+                                ),
+                            });
+                        }
+                        let expected_generation = row
+                            .expected_generation
+                            .and_then(|value| u64::try_from(value).ok())
+                            .filter(|value| *value > 0)
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "expected_generation".to_string(),
+                                reason: format!(
+                                    "Core-managed RestoreSnapshot operation {} requires a positive \
+                                     journaled expected_generation",
+                                    row.operation_id
+                                ),
+                            })?;
+                        client
+                            .restore_snapshot(
+                                node_id,
+                                &row.resource_id,
+                                &generation,
+                                expected_generation,
+                                source,
+                                &row.operation_id,
+                                None,
+                            )
+                            .await
+                    }
+                }
             }
             "AttachVolume" => {
                 let corr = row.correlation_id.as_deref().unwrap_or("");
@@ -19129,6 +19284,10 @@ mod tests {
         /// Restore volume: every request the CP sent, so tests can pin the
         /// legacy wire shape vs the Core E/G/provenance fence.
         restore_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::RestoreVolumeRequest>>>,
+        /// Row 4: every VM snapshot restore request the CP sent, so tests can
+        /// pin the legacy shape vs the Core E/durable-node fence.
+        restore_snapshot_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::RestoreSnapshotRequest>>>,
         /// #355 PR 1: every ApplyNetworkPolicy request, answered with
         /// `network_policy_status` (OK by default) so tests can pin the
         /// network_id/policy bytes the CP threaded — and the fan-out
@@ -19202,6 +19361,7 @@ mod tests {
                 delete_status: tonic::Status::ok(""),
                 delete_snapshot_calls: Default::default(),
                 restore_calls: Default::default(),
+                restore_snapshot_calls: Default::default(),
                 network_policy_calls: Default::default(),
                 network_policy_status: tonic::Status::ok(""),
                 stop_status: tonic::Status::unimplemented(""),
@@ -19241,6 +19401,7 @@ mod tests {
             delete_status: tonic::Status::ok(""),
             delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             restore_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
             reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -19946,9 +20107,40 @@ mod tests {
 
         async fn restore_snapshot(
             &self,
-            _request: tonic::Request<proto::RestoreSnapshotRequest>,
+            request: tonic::Request<proto::RestoreSnapshotRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.restore_snapshot_calls.lock().unwrap().push(inner);
+            // No override preserves the mock's historical `Unimplemented`
+            // posture; Row 4 tests layer a terminal ack, a pre-send refusal,
+            // or a post-send transport loss on top.
+            let Some(ack) = self.ack_override("restore_snapshot") else {
+                return Err(tonic::Status::unimplemented(""));
+            };
+            if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
+                return Err(stale_generation_refusal_status(&ack.human_summary));
+            }
+            if ack.status == "__transport_error__" {
+                return Err(tonic::Status::unavailable(ack.human_summary));
+            }
+            if ack.omit_result {
+                return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: ack.status,
+                    node_observed_generation: "1".to_string(),
+                    error_code: ack.error_code,
+                    human_summary: ack.human_summary,
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn coredump_vm(
@@ -20323,6 +20515,87 @@ mod tests {
         .execute(pool)
         .await
         .expect("seed Core restore operation");
+    }
+
+    /// Row 4: seed the durable shape Core-managed VM snapshot restore
+    /// dispatch needs. `expected_generation` (E) and `desired_generation` (G)
+    /// are independent; the durable dispatch node may differ from the VM's
+    /// home node to pin the durable routing contract.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_core_restore_snapshot_dispatch_op(
+        pool: &StorePool,
+        vm_node_id: &str,
+        dispatch_node_id: &str,
+        vm_id: &str,
+        op_id: &str,
+        expected_generation: i64,
+        desired_generation: i64,
+        source: &str,
+    ) {
+        seed_copy_node(pool, vm_node_id, "core-managed", false).await;
+        if dispatch_node_id != vm_node_id {
+            seed_copy_node(pool, dispatch_node_id, "core-managed", false).await;
+        }
+        seed_vm(pool, vm_id, vm_node_id).await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = ?, \
+             desired_power_state = 'Stopped' WHERE vm_id = ?",
+        )
+        .bind(desired_generation)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("seed Core restore snapshot desired state");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, expected_generation, correlation_id, \
+              dispatch_node_id, requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, 'RestoreSnapshot', 'Accepted', ?, ?, ?, ?, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(op_id)
+        .bind(format!("idem-{op_id}"))
+        .bind(vm_id)
+        .bind(desired_generation)
+        .bind(expected_generation)
+        .bind(source)
+        .bind(dispatch_node_id)
+        .execute(pool)
+        .await
+        .expect("seed Core restore snapshot operation");
+    }
+
+    /// Row 4: seed a legacy VM snapshot restore row (E = NULL) with a NULL
+    /// durable dispatch node, matching the production legacy admission. The
+    /// orchestrator must resolve the effective dispatch target from the VM's
+    /// durable placement (`vm_desired_state.target_node_id`).
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_legacy_restore_snapshot_dispatch_op(
+        pool: &StorePool,
+        vm_node_id: &str,
+        vm_id: &str,
+        op_id: &str,
+        source: Option<&str>,
+        replay_capable: bool,
+    ) {
+        seed_copy_node(pool, vm_node_id, "legacy", replay_capable).await;
+        seed_vm(pool, vm_id, vm_node_id).await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, expected_generation, correlation_id, \
+              dispatch_node_id, requested_at, updated_at) \
+             VALUES (?, ?, 'vm', ?, 'RestoreSnapshot', 'Accepted', 1, NULL, ?, NULL, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(op_id)
+        .bind(format!("idem-{op_id}"))
+        .bind(vm_id)
+        .bind(source)
+        .execute(pool)
+        .await
+        .expect("seed legacy restore snapshot operation");
     }
 
     /// #988: the marker pair (`snapshot_op`, `snapshot_name`) as stored.
@@ -21575,6 +21848,758 @@ mod tests {
                 .contains("unsafe journaled volume id"),
             "the retry row must carry the unsafe-id refusal: {error_message:?}"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // Row 4: Core-managed VM RestoreSnapshot orchestrator contracts
+    // -----------------------------------------------------------------
+
+    /// Row 4: only an E-bearing RestoreSnapshot row joins the Core ack and
+    /// observation families; legacy E = NULL rows keep historical retry
+    /// semantics, and RestoreSnapshot is never routed through the copy lane.
+    #[test]
+    fn restore_snapshot_authority_classifies_core_and_legacy_rows() {
+        let mut core = claimed_lifecycle_row("op-rs-core", "RestoreSnapshot", "vm-rs", 7);
+        core.resource_kind = "vm".to_string();
+        core.expected_generation = Some(3);
+        let legacy = claimed_lifecycle_row("op-rs-legacy", "RestoreSnapshot", "vm-rs", 7);
+
+        assert!(is_core_managed_restore_snapshot_row(&core));
+        assert!(!is_core_managed_restore_snapshot_row(&legacy));
+        assert!(is_execution_acked_operation(&core));
+        assert!(!is_execution_acked_operation(&legacy));
+        assert!(is_core_execution_observed_operation(&core));
+        assert!(!is_core_execution_observed_operation(&legacy));
+
+        let (kind, subject, generation) =
+            core_operation_status_identity(&core).expect("RestoreSnapshot identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::RestoreSnapshot);
+        assert_eq!(subject, "vm-rs");
+        assert_eq!(generation, 7);
+        assert!(!Orchestrator::is_legacy_copy_operation("RestoreSnapshot"));
+    }
+
+    /// Row 4: Core-managed restore dispatch journals E and G separately,
+    /// reads its raw source from `correlation_id`, and sends the mutating RPC
+    /// to the durable dispatch node (not necessarily the VM's home node).
+    #[tokio::test]
+    async fn core_restore_snapshot_dispatch_threads_durable_node_and_payload() {
+        let pool = create_test_pool().await;
+        let vm_node = "node-core-rs-home";
+        let dispatch_node = "node-core-rs-dispatch";
+        let vm_id = "vm-core-rs-dispatch";
+        let op_id = "op-core-rs-dispatch";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            vm_node,
+            dispatch_node,
+            vm_id,
+            op_id,
+            3,
+            7,
+            "snap-vm-core",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "restore accepted",
+        );
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, dispatch_node, agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("tick dispatches Core VM snapshot restore");
+
+        {
+            let captured = calls.lock().unwrap().clone();
+            assert_eq!(
+                captured.len(),
+                1,
+                "exactly one restore snapshot RPC is sent; op={:?}",
+                op_row(&pool, op_id).await
+            );
+            let request = &captured[0];
+            let meta = request.meta.as_ref().expect("request meta");
+            assert_eq!(meta.operation_id, op_id);
+            assert_eq!(meta.target_node_id, dispatch_node);
+            assert_eq!(
+                meta.desired_state_version, "7",
+                "G stays the dispatch generation"
+            );
+            assert_eq!(request.node_id, dispatch_node);
+            assert_eq!(request.vm_id, vm_id);
+            assert_eq!(request.source, "snap-vm-core");
+            assert_eq!(request.expected_generation, 3, "E stays caller-observed");
+        }
+
+        let (desired_generation, expected_generation): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT desired_generation, expected_generation FROM operations \
+             WHERE operation_id = ?",
+        )
+        .bind(op_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read journal generations");
+        assert_eq!(desired_generation, Some(7));
+        assert_eq!(expected_generation, Some(3));
+        let (status, _, _, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert!(completed_at.is_some());
+        let vm_state: (i64, Option<String>) = sqlx::query_as(
+            "SELECT desired_generation, desired_power_state \
+             FROM vm_desired_state WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read vm desired state");
+        assert_eq!(
+            vm_state,
+            (7, Some("Stopped".to_string())),
+            "VM restore must not mutate or bump vm_desired_state"
+        );
+
+        orchestrator
+            .tick()
+            .await
+            .expect("a terminal operation is not claimed again");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "terminal replay must not issue another restore snapshot RPC"
+        );
+    }
+
+    /// Row 4: legacy validation preserves the raw `correlation_id` payload
+    /// (including NULL -> "") and routes to the VM's durable placement node
+    /// when `operations.dispatch_node_id` is NULL.
+    #[tokio::test]
+    async fn legacy_restore_snapshot_dispatch_preserves_raw_source_and_uses_vm_placement() {
+        for (op_id, source, expected_source) in [
+            (
+                "op-legacy-rs-source",
+                Some("snap-legacy-raw"),
+                "snap-legacy-raw",
+            ),
+            ("op-legacy-rs-null", None, ""),
+        ] {
+            let pool = create_test_pool().await;
+            let vm_node = "node-legacy-rs-home";
+            let vm_id = "vm-legacy-rs";
+            seed_legacy_restore_snapshot_dispatch_op(&pool, vm_node, vm_id, op_id, source, true)
+                .await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "restore accepted",
+            );
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, vm_node, agent);
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("legacy restore snapshot dispatch tick");
+            let captured = calls.lock().unwrap().clone();
+            assert_eq!(
+                captured.len(),
+                1,
+                "{op_id}: one legacy restore snapshot RPC"
+            );
+            let request = &captured[0];
+            let meta = request.meta.as_ref().expect("request meta");
+            assert_eq!(meta.operation_id, op_id);
+            assert_eq!(meta.target_node_id, vm_node);
+            assert_eq!(meta.desired_state_version, "1");
+            assert_eq!(request.node_id, vm_node);
+            assert_eq!(request.vm_id, vm_id);
+            assert_eq!(request.source, expected_source);
+            assert_eq!(
+                request.expected_generation, 0,
+                "{op_id}: legacy wire carries no invented Core E"
+            );
+            let (status, _, _, _, _, completed_at) = op_row(&pool, op_id).await;
+            assert_eq!(status, "Succeeded");
+            assert!(completed_at.is_some());
+        }
+    }
+
+    /// Row 4: a legacy RestoreSnapshot with NULL `dispatch_node_id` and NULL
+    /// `vm_desired_state.target_node_id` resolves placement through
+    /// `live_vms.node_id` for both accepted and retry claims (matching the
+    /// lifecycle authority resolver) and dispatches to that placement node.
+    #[tokio::test]
+    async fn legacy_restore_snapshot_dispatch_uses_live_vms_node_fallback() {
+        for (initial_status, op_id) in [
+            ("Accepted", "op-legacy-rs-vms-fallback-accepted"),
+            ("RetryPending", "op-legacy-rs-vms-fallback-retry"),
+        ] {
+            let pool = create_test_pool().await;
+            let vm_node = "node-legacy-rs-vms-home";
+            let vm_id = "vm-legacy-rs-vms";
+            let source = "snap-legacy-rs-vms";
+            seed_copy_node(&pool, vm_node, "legacy", true).await;
+            seed_vm(&pool, vm_id, vm_node).await;
+            sqlx::query("UPDATE vms SET node_id = ? WHERE vm_id = ?")
+                .bind(vm_node)
+                .bind(vm_id)
+                .execute(&pool)
+                .await
+                .expect("seed vms.node_id placement fallback");
+            sqlx::query("UPDATE vm_desired_state SET target_node_id = NULL WHERE vm_id = ?")
+                .bind(vm_id)
+                .execute(&pool)
+                .await
+                .expect("clear vm_desired_state.target_node_id");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, desired_generation, expected_generation, correlation_id, \
+                  dispatch_node_id, next_retry_at, requested_at, updated_at) \
+                 VALUES (?, ?, 'vm', ?, 'RestoreSnapshot', ?, 1, NULL, ?, NULL, \
+                         '2020-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                         '2026-01-01T00:00:00Z')",
+            )
+            .bind(op_id)
+            .bind(format!("idem-{op_id}"))
+            .bind(vm_id)
+            .bind(initial_status)
+            .bind(source)
+            .execute(&pool)
+            .await
+            .expect("seed legacy restore snapshot operation");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "restore accepted",
+            );
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, vm_node, agent);
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator
+                .tick()
+                .await
+                .expect("legacy restore snapshot vms fallback dispatch tick");
+            let captured = calls.lock().unwrap().clone();
+            assert_eq!(
+                captured.len(),
+                1,
+                "{op_id}: one legacy restore snapshot RPC via live_vms fallback"
+            );
+            let request = &captured[0];
+            let meta = request.meta.as_ref().expect("request meta");
+            assert_eq!(meta.operation_id, op_id);
+            assert_eq!(meta.target_node_id, vm_node);
+            assert_eq!(meta.desired_state_version, "1");
+            assert_eq!(request.node_id, vm_node);
+            assert_eq!(request.vm_id, vm_id);
+            assert_eq!(request.source, source);
+            assert_eq!(request.expected_generation, 0);
+            let (row_status, _, _, _, _, completed_at) = op_row(&pool, op_id).await;
+            assert_eq!(row_status, "Succeeded");
+            assert!(completed_at.is_some());
+        }
+    }
+
+    /// Row 4: a Core-managed row whose node was downgraded to `legacy` must
+    /// fail as a typed pre-send refusal (bounded retry, no RPC, no Core poll).
+    #[tokio::test]
+    async fn restore_snapshot_core_authority_downgrade_is_pre_send_refusal() {
+        let pool = create_test_pool().await;
+        let node = "node-core-rs-downgrade";
+        let vm_id = "vm-core-rs-downgrade";
+        let op_id = "op-core-rs-downgrade";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            3,
+            7,
+            "snap-vm-core",
+        )
+        .await;
+        sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = ?")
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("downgrade authority");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "must not be called",
+        );
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("authority downgrade refusal is handled without a tick error");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a Core row must never be downgraded into a legacy restore RPC"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("downgrade") && message.contains("authority"),
+            "the refusal must name the downgrade: {message:?}"
+        );
+    }
+
+    /// Row 4: a legacy E = NULL row on a node that flipped to `core-managed`
+    /// must not be replayed as a Core operation; it stays a typed pre-send
+    /// refusal in the bounded retry arm.
+    #[tokio::test]
+    async fn restore_snapshot_legacy_row_under_core_authority_is_pre_send_refusal() {
+        let pool = create_test_pool().await;
+        let node = "node-core-rs-legacy-row";
+        let vm_id = "vm-core-rs-legacy-row";
+        let op_id = "op-core-rs-legacy-row";
+        seed_legacy_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            vm_id,
+            op_id,
+            Some("snap-legacy"),
+            false,
+        )
+        .await;
+        sqlx::query("UPDATE node_inventory SET authority_mode = 'core-managed' WHERE node_id = ?")
+            .bind(node)
+            .execute(&pool)
+            .await
+            .expect("flip authority to core-managed");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "restore_snapshot",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "must not be called",
+        );
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("legacy row under Core authority is handled without a tick error");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a legacy row must not be replayed as a Core restore"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("legacy RestoreSnapshot") && message.contains("core-managed"),
+            "the refusal must name the legacy/Core mismatch: {message:?}"
+        );
+    }
+
+    /// Row 4: Core pre-send payload and authority refusals stay bounded
+    /// retries and never reach the agent or enter Core execution observation.
+    #[tokio::test]
+    async fn restore_snapshot_core_pre_send_refusals_are_bounded_retries() {
+        for case in [
+            "empty_source",
+            "zero_expected_generation",
+            "missing_authority",
+            "core_native_authority",
+            "unknown_authority",
+        ] {
+            let pool = create_test_pool().await;
+            let node = "node-core-rs-refusal";
+            let vm_id = "vm-core-rs-refusal";
+            let op_id = "op-core-rs-refusal";
+            let source = if case == "empty_source" {
+                ""
+            } else {
+                "snap-vm-core"
+            };
+            let expected_generation = if case == "zero_expected_generation" {
+                0
+            } else {
+                3
+            };
+            seed_core_restore_snapshot_dispatch_op(
+                &pool,
+                node,
+                node,
+                vm_id,
+                op_id,
+                expected_generation,
+                7,
+                source,
+            )
+            .await;
+            match case {
+                "missing_authority" => {
+                    sqlx::query(
+                        "UPDATE node_inventory SET authority_mode = NULL WHERE node_id = ?",
+                    )
+                    .bind(node)
+                    .execute(&pool)
+                    .await
+                    .expect("clear authority");
+                }
+                "core_native_authority" => {
+                    sqlx::query(
+                        "UPDATE node_inventory SET authority_mode = 'core-native' WHERE node_id = ?",
+                    )
+                    .bind(node)
+                    .execute(&pool)
+                    .await
+                    .expect("set core-native authority");
+                }
+                "unknown_authority" => {
+                    sqlx::query(
+                        "UPDATE node_inventory SET authority_mode = 'future-mode' WHERE node_id = ?",
+                    )
+                    .bind(node)
+                    .execute(&pool)
+                    .await
+                    .expect("set unknown authority");
+                }
+                _ => {}
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "restore_snapshot",
+                chv_common::ACK_STATUS_OK,
+                "",
+                "must not be called",
+            );
+            let calls = agent.restore_snapshot_calls.clone();
+            spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("pre-send refusal is handled without a tick error");
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{case}: a refused Core restore must not issue a mutating RPC"
+            );
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op_id).await;
+            assert_eq!(status, "RetryPending", "{case}");
+            assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"), "{case}");
+            assert_eq!(retry_count, 1, "{case}");
+            assert!(next_retry_at.is_some(), "{case}");
+            assert!(completed_at.is_none(), "{case}");
+            let message = error_message.unwrap_or_default();
+            let expected_fragment = match case {
+                "empty_source" => "no source payload",
+                "zero_expected_generation" => "positive journaled expected_generation",
+                _ => "requires an explicit 'legacy' or 'core-managed' authority",
+            };
+            assert!(
+                message.contains(expected_fragment),
+                "{case}: expected {expected_fragment:?}, got {message:?}"
+            );
+        }
+    }
+
+    /// Row 4: a store read failure resolving Core dispatch authority is a
+    /// pre-send refusal with its typed store cause, never Core observation.
+    #[tokio::test]
+    async fn core_restore_snapshot_authority_store_error_is_bounded_pre_send_retry() {
+        let pool = create_test_pool().await;
+        let node = "node-core-rs-store-err";
+        let vm_id = "vm-core-rs-store-err";
+        let op_id = "op-core-rs-store-err";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            2,
+            5,
+            "snap-vm-core",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+        sqlx::query("DROP TABLE node_inventory")
+            .execute(&pool)
+            .await
+            .expect("drop authority inventory table");
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("pre-send store failure is handled without a tick error");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a store read failure must not reach the agent"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        let message = error_message.unwrap_or_default();
+        assert!(
+            message.contains("controlplane-store"),
+            "the retry row must expose the typed store cause: {message:?}"
+        );
+    }
+
+    /// Row 4: the CP's post-send view can be uncertain while the agent's Core
+    /// journal already carries the terminal restore outcome. Observation must
+    /// converge the operation without sending a second restore RPC.
+    #[tokio::test]
+    async fn core_restore_snapshot_response_loss_reconciles_without_redispatch() {
+        let pool = create_test_pool().await;
+        let node = "node-core-rs-loss";
+        let vm_id = "vm-core-rs-loss";
+        let op_id = "op-core-rs-loss";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            4,
+            9,
+            "snap-vm-core",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.ack_overrides.lock().unwrap().insert(
+            "restore_snapshot".to_string(),
+            MockAck {
+                status: "__transport_error__".to_string(),
+                error_code: String::new(),
+                human_summary: "response lost after the side effect".to_string(),
+                omit_result: false,
+            },
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("dispatch loss is reconciled from the Core journal");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let (status, _, _, _, _, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert!(completed_at.is_some());
+
+        orchestrator
+            .tick()
+            .await
+            .expect("a terminal operation is not claimed again");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "terminal replay must not issue another restore snapshot RPC"
+        );
+    }
+
+    /// Row 4: a legacy E = NULL row with an ambiguous transport error keeps
+    /// the historical bounded retry contract (no Core execution observation).
+    #[tokio::test]
+    async fn legacy_restore_snapshot_ambiguous_transport_error_stays_bounded_retry() {
+        let pool = create_test_pool().await;
+        let node = "node-legacy-rs-loss";
+        let vm_id = "vm-legacy-rs-loss";
+        let op_id = "op-legacy-rs-loss";
+        seed_legacy_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            vm_id,
+            op_id,
+            Some("snap-legacy"),
+            false,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.ack_overrides.lock().unwrap().insert(
+            "restore_snapshot".to_string(),
+            MockAck {
+                status: "__transport_error__".to_string(),
+                error_code: String::new(),
+                human_summary: "legacy response lost".to_string(),
+                omit_result: false,
+            },
+        );
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("legacy transport failure is handled without a tick error");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let (status, _, _, retry_count, next_retry_at, completed_at) = op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(
+            retry_count, 1,
+            "legacy rows consume the bounded retry budget"
+        );
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+    }
+
+    /// Row 4: an empty ack for a Core-managed restore is not success; it
+    /// enters Core observation and leaves the operation non-terminal.
+    #[tokio::test]
+    async fn core_restore_snapshot_empty_ack_is_polled_not_succeeded() {
+        let pool = create_test_pool().await;
+        let node = "node-core-rs-empty-ack";
+        let vm_id = "vm-core-rs-empty-ack";
+        let op_id = "op-core-rs-empty-ack";
+        seed_core_restore_snapshot_dispatch_op(
+            &pool,
+            node,
+            node,
+            vm_id,
+            op_id,
+            2,
+            5,
+            "snap-vm-core",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_empty_ack("restore_snapshot");
+        let calls = agent.restore_snapshot_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("empty ack is handled without a tick error");
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_ne!(
+            error_code.as_deref(),
+            Some("DISPATCH_FAILED"),
+            "an empty ack is observed, not a dispatch failure"
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
     }
 
     /// Row 3: the supervised legacy copy lane's send seam must refuse a

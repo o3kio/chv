@@ -518,6 +518,11 @@ message RestoreSnapshotRequest {
   string node_id = 2;
   string vm_id = 3;
   string source = 4;
+  // Row 4 Core-managed VM snapshot restore. Additive; legacy (non-core-managed)
+  // handlers ignore this field. `expected_generation` is the caller-observed VM
+  // desired generation and must be positive for Core-managed requests. Legacy
+  // behavior is preserved when the field is 0/absent.
+  uint64 expected_generation = 5;
 }
 
 message CoredumpVmRequest {
@@ -1224,9 +1229,9 @@ message ResolveInspectRequiredOperationRequest {
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
 // `CreateVolume`/`ResizeVolume`/`RestoreVolume`/`DeleteVolume`/`DeleteVolumeSnapshot`/
-// `SnapshotVm`, or a legacy desired-state VM update (`ResizeVm`) operation
-// non-terminal indefinitely. `GetOperationStatus` closes that observation gap
-// for exactly these operation kinds.
+// `SnapshotVm`/`RestoreSnapshot`, or a legacy desired-state VM update (`ResizeVm`)
+// operation non-terminal indefinitely. `GetOperationStatus` closes that
+// observation gap for exactly these operation kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1260,6 +1265,14 @@ enum CoreOperationKind {
   // canonical snapshot name, positive caller-observed generation, proven
   // snapshot identity, and no attachments or live leases.
   CORE_OPERATION_KIND_RESTORE_VOLUME = 9;
+  // Core-managed VM snapshot restore (`MutationCommand::RestoreSnapshot`),
+  // narrowly qualified for Core-managed authority only: legacy behavior is
+  // preserved, and requests with a missing/NULL/core-native/unknown authority
+  // provenance are refused. The subject is the VM; the caller-observed VM
+  // desired generation (`expected_generation`) must be positive and match the
+  // current VM resource version before journaling. Journal-only: no desired
+  // VM state or version bump.
+  CORE_OPERATION_KIND_RESTORE_SNAPSHOT = 10;
 }
 
 // Journal-derived state of one Core operation.
@@ -1304,7 +1317,7 @@ message GetOperationStatusRequest {
   // `CLONE_VOLUME` (never the clone source), the created volume for
   // `CREATE_VOLUME`, the resized volume for `RESIZE_VOLUME`, the deleted volume
   // for `DELETE_VOLUME` and `DELETE_VOLUME_SNAPSHOT`, and the VM for
-  // `SNAPSHOT_VM` and `UPDATE_VM`.
+  // `SNAPSHOT_VM`, `RESTORE_SNAPSHOT`, and `UPDATE_VM`.
   // The Core operation id is derived from it in the agent; it is never
   // accepted from the caller.
   string subject_id = 3;
