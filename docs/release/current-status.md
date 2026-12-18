@@ -228,6 +228,20 @@ its published artifact.
   authoritative value can use the Core-managed path in this slice. Row 4
   remains
   **Open — narrow stopped-VM artifact qualification**.
+- **Core-managed VM pause/resume (row 9 slice, #1115).** Merged to `main` as
+  `91af5b9b` after the rc.23 cut; it is **not part of rc.22 or rc.23**. Exact
+  `core-managed` `pause_vm`/`resume_vm` submit Core-journaled
+  `PauseVm`/`ResumeVm` operations through additive migration
+  `0014_pause_resume_operations.sql`, project desired `Paused`/`Running`,
+  accept desired `Paused` on legacy-cache import, and treat paused VMs as live
+  for the live-disk volume snapshot/clone copy gate. `resume_vm` persists a
+  non-clearing operation-scoped fence authorization under the derived Core
+  operation id and the executor admits only the matching authorization while
+  retaining the fence; CP handles both as execution-acked operations with
+  terminal outcome replay and bounded dispatch-error retry. No
+  `CoreOperationKind`/`GetOperationStatus` mapping is added, no KVM/lab/release
+  qualification is claimed, the legacy implementations remain, and the other
+  Row 9 effectors still fail closed as `unimplemented`.
 - **Release boundary.** This post-cut work does not change the rc.22 or rc.23
   tags, their tag-tree results, or rc.23's open Stage C window; the window has
   only its day-1 record. It must not

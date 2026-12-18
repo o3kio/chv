@@ -30,8 +30,13 @@ The internal `SubmitMutation` envelope contains:
   requester identity, the caller's non-empty external operation ID, a positive
   request timestamp in Unix milliseconds, and an optional legacy desired
   generation (required to be `>= 1` when present);
-- exactly one closed `MutationCommand`: create, update, delete, start, stop, or
-  reboot.
+- exactly one closed `MutationCommand`: VM lifecycle (`CreateVm`, `UpdateVm`,
+  `DeleteVm`, `StartVm`, `StopVm`, `RebootVm`, `PauseVm`, `ResumeVm`),
+  volume/network attach-detach (`AttachVolume`, `DetachVolume`,
+  `AttachNetwork`, `DetachNetwork`), volume operations (`SnapshotVolume`,
+  `CloneVolume`, `DeleteVolume`, `DeleteVolumeSnapshot`, `CreateVolume`,
+  `ResizeVolume`, `RestoreVolume`), or VM snapshot/restore (`SnapshotVm`,
+  `RestoreSnapshot`).
 
 The durable request is canonical JSON containing both the command and expected
 resource version. Its fingerprint is the lowercase SHA-256 digest of that
@@ -112,11 +117,14 @@ operation, idempotency mapping, and `operation.accepted` event.
 - Create requires expected version 1, definition version 1, and unknown
   observed power state.
 - Update requires definition version `expected + 1`, preserves observed power
-  state, and cannot change requested power state. Attachment topology updates
-  are explicitly unsupported in this slice.
-- Start and stop change only requested power state and advance the resource
-  version. Reboot sets requested state to running while reserving a new
-  version.
+  state, cannot change requested power state, and is compute-only (identity,
+  boot, attachment topology, cloud-init, hypervisor tuning, and vsock changes
+  are refused; attachment topology changes use the dedicated attach/detach
+  commands).
+- Start, stop, pause, and resume change only requested power state (start and
+  resume set `running`, stop sets `stopped`, pause sets `paused`) and advance
+  the resource version. Reboot sets requested state to running while reserving
+  a new version.
 - Delete records a tombstone and retains operation history.
 - Stale-version and validation failures leave no operation, mapping, event, or
   version reservation.

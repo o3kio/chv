@@ -54,11 +54,11 @@ of performing its legacy side effect.
 |---|---|---|---|
 | Selection | Explicit opt-in only; a missing key now defaults to `core-managed` (fail-closed) | Every shipped config (`chv.yaml`, `examples/agent.toml`, `install.sh` template) and the loader default | Explicit opt-in; standalone composition |
 | Legacy Controller connection, enrollment, inventory, health reporting | Yes | Yes | **No** — returns before the legacy stack |
-| Legacy gRPC `AgentServer` (lifecycle, reconcile, snapshot, migration, console) | Yes, full surface | Yes, as a compatibility adapter; lifecycle mutations submit to Core, legacy effectors fail closed with `unimplemented` | **No** |
+| Legacy gRPC `AgentServer` (lifecycle, reconcile, snapshot, migration, console) | Yes, full surface | Yes, as a compatibility adapter; Core-routed lifecycle mutations submit to Core, remaining legacy-only/unmigrated mutation handlers fail closed with `unimplemented`, and `apply_network_policy` is an accepted shared carve-out | **No** |
 | Legacy `Reconciler` provider-mutation surface | Yes, full mutation surface | Observe-only (`Reconciler::new_observe_only`); structurally has no mutation state | **No** |
 | Core journal + executor (`CoreRuntimeOwner`, `JournalExecutor`) | No | Yes; sole provider effector | Yes |
 | Native local HTTP API at `/run/chv/core/core-v1.sock` | **Not started** | Yes | Yes |
-| VM power actions (start/stop/reboot/pause/resume) | Legacy reconciler/AgentServer effectors | Accepted by the legacy lifecycle RPC, submitted to Core, executed by the executor; pause/resume are the Row 9 Core-managed slice (`Paused` projection/import, resume keeps the current-epoch lease-fence check, persists a non-clearing operation-scoped resume fence authorization checked by the executor, and retains the fence) | Native `POST /v1/vms/{id}/actions/{...}` returns structured `422 unsupported`; no legacy surface |
+| VM power actions (start/stop/reboot/pause/resume) | Legacy reconciler/AgentServer effectors | Accepted by the legacy lifecycle RPC, submitted to Core, executed by the executor; pause/resume are the Row 9 Core-managed slice (`Paused` projection/import, resume keeps the current-epoch lease-fence check, persists a non-clearing operation-scoped resume fence authorization checked by the executor, and retains the fence). Row 9 remains Open and unqualified (`CoreOperationKind`/`GetOperationStatus` is not mapped; the other Row 9 effectors still fail closed) | Native `POST /v1/vms/{id}/actions/{start,stop,reboot}` return structured `422 unsupported`; `/actions/pause` and `/actions/resume` are unregistered and return `404 not_found`; no legacy surface |
 | VM create/delete | Legacy effectors | Core executor | Core executor via the native CRUD surface |
 | Standalone volume create (`POST /v1/volumes/create`) | Legacy direct-stord path for all classes | Core executor for backend class `local` only (raw `data`, no NFS export linkage); non-local classes remain refused and legacy-only | No legacy RPC surface; no native volume-create route added by row 1 |
 | Standalone volume snapshot delete (`POST /v1/volumes/delete-snapshot`) | Legacy direct-stord path | Core-journaled `DeleteVolumeSnapshot` for detached standalone `data` volumes on the local carrier family (positive generation, snapshot existence probe, operation-scoped pending/committed delete records); non-local classes, attached volumes, and invalid authority fail closed | No legacy RPC surface; no native standalone volume snapshot-delete route |
@@ -71,7 +71,7 @@ of performing its legacy side effect.
 | Agent metrics listener (packaged default `127.0.0.1:9901`) and `chv_agent_journal_*` families | Yes (legacy metrics; journal families absent) | Yes (journal families present) | **No** — no legacy metrics listener |
 | Supervised `chv-stord` / `chv-nwd` daemons | Yes | Yes | **No** — the Core resource controller connects to the sockets; it does not supervise the daemons |
 | Core state prerequisites | None | `StartupTransaction` imports/prepares the Core store and archive | Cache, Core store/archive, and native socket parents must be pre-existing `chv`-owned `0700` directories; an absent database is created with the configured non-placeholder `node_id`, or a one-time UUID when that id is empty |
-| Legacy mutation RPCs after Core is authoritative | N/A — legacy is the authority | Fail closed with gRPC `unimplemented` (e.g. `apply_node_desired_state`, legacy provider effectors) | N/A — no legacy RPC surface |
+| Remaining legacy-only/unmigrated mutation RPCs after Core is authoritative | N/A — legacy is the authority | Remaining legacy-only/unmigrated mutation RPCs fail closed with gRPC `unimplemented` (e.g. `apply_node_desired_state`, `apply_volume_desired_state`, `apply_network_desired_state`, remaining legacy provider effectors); Core-routed handlers submit to Core and `apply_network_policy` is an accepted core-managed carve-out | N/A — no legacy RPC surface |
 | Executor-fatal behavior | N/A | Agent exits non-zero for supervisor restart; in-flight `running` operations become InspectRequired | Same |
 
 ## Verified behavior notes
@@ -85,11 +85,14 @@ of performing its legacy side effect.
   handlers still ack `ok` at journal acceptance and execute asynchronously.
   Read `/v1/operations` for the real terminal state. See
   [VM Operation Failures](../../runbooks/vm-op-failures.md).
-- **The native power endpoints are deliberately not routed through the
-  executor in v1.** They always return `422 unsupported`
+- **The native power action routes are deliberately not routed through the
+  executor in v1.** Only the registered `start`, `stop`, and `reboot` routes
+  return structured `422 unsupported`
   ([`crates/cellhv-core-api/src/lib.rs`](../../../crates/cellhv-core-api/src/lib.rs),
-  `unsupported_action`). In `core-managed`, power actions still work through
-  the legacy lifecycle RPC, which submits to Core.
+  `unsupported_action`); `/v1/vms/{id}/actions/pause` and
+  `/v1/vms/{id}/actions/resume` are unregistered and return `404 not_found`.
+  In `core-managed`, power actions still work through the legacy lifecycle RPC,
+  which submits to Core (including the Row 9 pause/resume slice).
 - **`core-native` still composes the executor and Cloud Hypervisor adapter.**
   It is not a read-only mode: the native CRUD surface accepts create/delete/
   compute-only update and the executor can perform them. The distinction from
@@ -183,7 +186,7 @@ This is an operator note; no code change is implied.
 | Shipped configs select `core-managed` | `packaging/config/chv.yaml`, `docs/examples/agent.toml`, `scripts/install.sh`, `scripts/quick-install.sh` |
 | `core-native` returns before the legacy stack | `cmd/chv-agent/src/main.rs` (`run_core_native`, early return in `main`) |
 | `core-managed` composition | `cmd/chv-agent/src/main.rs` (`start_core_managed`, `CoreManaged` reconciler arm) |
-| Legacy mutation fail-closed | `crates/chv-agent-core/src/agent_server.rs` (`with_core_authority`, `Status::unimplemented` guards) |
+| Remaining legacy-only/unmigrated mutation fail-closed | `crates/chv-agent-core/src/agent_server.rs` (`with_core_authority`, `Status::unimplemented` guards) |
 | Native API routes/errors | `crates/cellhv-core-api/src/lib.rs` |
 | Native mode composition and prerequisites | [`docs/specs/cellhv-core-native-authority-mode.md`](../cellhv-core-native-authority-mode.md) |
 | Native API contract | [`docs/specs/cellhv-core-native-api-v1.md`](../cellhv-core-native-api-v1.md) |

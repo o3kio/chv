@@ -56,7 +56,11 @@ executor's single full-side-effect effector: for an acquired `CreateVm` it is
 responsible for the entire VM bring-up that the legacy reconcile path
 (`prepare_vm_resources`) used to do — stord volume open/attach, nwd
 topology/NIC setup, the VM runtime directory, and the Cloud Hypervisor
-create. Start/stop/reboot/delete go straight to the adapter. `UpdateVm` is a
+create. Start/reboot consult the durable lease fence before booting/rebooting,
+stop/delete go straight to the adapter, `PauseVm` pauses through the adapter,
+and `ResumeVm` consults the durable fence, admits only the matching
+operation-scoped resume authorization, calls adapter resume, and clears only
+that authorization while retaining the fence. `UpdateVm` is a
 compute-only update: stopped/non-running VMs atomically persist verified
 next-boot compute config; running VMs already at target converge without a VMM
 side effect; running VMs needing a live compute change fail typed `Unsupported`
@@ -216,36 +220,38 @@ derived from Core execution** — never an independent authority.
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
   parity-gap inventory is
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
-  Completing the enforcement, every legacy
-  `agent_server` gRPC handler that would otherwise write a fragment or drive a
-  provider (CH/stord/nwd) side effect FAILS CLOSED in core-managed mode with
-  `unimplemented` — 28 gated legacy effector/desired-state mutators
-  (25 from the M2.2b enforcement below, plus the pre-existing
-  `resize_vm`/`attach_volume`/`detach_volume`):
-  the four `apply_*_desired_state` handlers (node/vm/volume/network — direct
-  second writers incl. `observed_generation`), `resize_volume` /
-  `snapshot_volume` / `restore_volume` / `delete_volume_snapshot` /
-  `clone_volume` (stord), `pause_vm` / `resume_vm` / `power_button_vm` /
-  `add_disk` / `remove_device` / `add_net` / `resize_disk` / `snapshot_vm` /
-  `restore_snapshot` / `coredump_vm` / `migrate_vm` (CH live-VM), and
+  As of 2026-12-18, **16 Core-gated legacy-only mutation handlers** still fail
+  closed in core-managed mode with `unimplemented`:
+  the three remaining `apply_*_desired_state` handlers
+  (`apply_node_desired_state`, `apply_volume_desired_state`,
+  `apply_network_desired_state` — direct second writers incl.
+  `observed_generation`; `apply_vm_desired_state` is now core-routed),
+  `power_button_vm` / `add_disk` / `remove_device` / `add_net` /
+  `resize_disk` / `coredump_vm` / `migrate_vm` (CH live-VM),
   `start_network` / `stop_network` / `restart_network` / `update_overlay` /
-  `send_gratuitous_arp` (nwd). **Deliberate boundaries:** the lifecycle handlers
-  the control plane needs in core-managed remain core-routed (`create_vm`/`start_vm`/`stop_vm`/`reboot_vm`/`delete_vm`,
-  and since #1080 the delete-only standalone `delete_volume`); `resize_vm` /
-  `attach_volume` / `detach_volume` were already gated (and since the row 1
-  local-only qualification, standalone `create_volume` is core-routed for
-  backend class `local` only; non-local classes remain refused pre-journal);
-  read-only/handshake
-  handlers (`acknowledge_desired_state_version`, `ping_vmm`) remain; and the
+  `send_gratuitous_arp` (nwd), and `cancel_migration`. The Core-routed handlers
+  are `create_vm`, `start_vm`, `stop_vm`, `reboot_vm`, `delete_vm`,
+  `resize_vm`, `apply_vm_desired_state` (generation 1 creates and generation ≥ 2
+  compute-only `UpdateVm`), `attach_volume`, `detach_volume`, `create_volume`
+  (backend class `local` only; non-local classes remain refused pre-journal),
+  `delete_volume`, `resize_volume`, `restore_volume`, `delete_volume_snapshot`,
+  `snapshot_volume`, `clone_volume`, `snapshot_vm`, `restore_snapshot`,
+  `pause_vm`, and `resume_vm`. `remove_node` is also gRPC `unimplemented` in
+  every authority mode because node removal is a control-plane lifecycle
+  action, not a Core-gated legacy effector. `apply_network_policy` remains the
+  explicit accepted carve-out (see the 2026-10-08 note below). Read-only/
+  handshake handlers (`acknowledge_desired_state_version`, `ping_vmm`) remain;
   operator node-state transitions (`pause/resume_node_scheduling`,
   `drain_node`, `enter/exit_maintenance`) remain available because they manage
   node-level operational state, not VM/volume/network lifecycle — they do not
-  drive any provider side effect. Consequences at the 2026-10-08 baseline
-  (historical; see the dated notes below for surfaces Core-routed since):
+  drive any provider side effect.
+  *(Historical baseline note, 2026-10-08: the earlier M2.2b enforcement gated 28
+  legacy effector/desired-state mutators, including the four `apply_*`
+  handlers and handlers that have since become Core-routed;
   snapshot/restore, migration, live device hot-plug, and storage
   snapshot/clone were NOT available in core-managed until Core modeled them;
   an unimplemented call fails loudly (`unimplemented`) instead of running
-  behind the single authority.
+  behind the single authority. Dated notes below record each routing change.)*
   *(Dated note, 2026-10-08 — #355 PR 1, the one exception to the enumeration
   above: the network firewall-policy carrier `apply_network_policy` is a live
   nwd-side-effect handler that is deliberately ACCEPTED in core-managed mode,

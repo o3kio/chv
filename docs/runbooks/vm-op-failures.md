@@ -98,9 +98,12 @@ and unsupported require a prior `running` claim.
 use the agent logs and the control-plane task/operation record. The Core
 operation journal and `chv_agent_journal_*` metrics are not the legacy path.
 
-**In `core-native` mode**, the native power endpoints deliberately return a
-structured `422 unsupported`; they do not enter the executor. Create/delete
-and compute-only `PATCH` updates are accepted through the native CRUD surface
+**In `core-native` mode**, the native power action routes
+`POST /v1/vms/{id}/actions/start`, `stop`, and `reboot` deliberately return a
+structured `422 unsupported`; they do not enter the executor. `/actions/pause`
+and `/actions/resume` are unregistered and return `404 not_found`.
+Create/delete and compute-only `PATCH` updates are accepted through the native
+CRUD surface
 and executed by the composed journal executor. A stopped/non-running VM update
 persists next-boot config; a running VM needing a live compute change is
 refused typed `unsupported` before side effects, and live resize is not
@@ -236,8 +239,9 @@ a legacy task record.
    live compute change is refused typed `unsupported` before any VMM side
    effect. Stop the VM and retry the update if next-boot application is
    acceptable (no implicit restart occurs). Live vCPU/memory resize is not
-   implemented or advertised. In `core-native`, power actions are deliberately
-   unsupported in v1.
+   implemented or advertised. In `core-native`, the registered `start`/`stop`/
+   `reboot` power routes are deliberately unsupported (`422`) in v1, while
+   `/actions/pause` and `/actions/resume` are unregistered (`404 not_found`).
 6. **InspectRequired:** verify the real-world VM state, then resolve with the
    matching disposition (`succeeded` when the intent happened, `failed` when
    it did not). Follow
