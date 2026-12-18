@@ -957,7 +957,6 @@ dependencies = [
  "async-channel",
  "cellhv-core-store",
  "cellhv-core-types",
- "chv-hypervisor-api",
  "serde",
  "serde_json",
  "tempfile",

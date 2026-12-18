@@ -1272,12 +1272,10 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
                     "size_bytes must be greater than zero".to_owned(),
                 ));
             }
-            if *size_bytes > chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64
-                || i64::try_from(*size_bytes).is_err()
-            {
+            if *size_bytes > MAX_VOLUME_BYTES as u64 || i64::try_from(*size_bytes).is_err() {
                 return Err(OperationServiceError::Invalid(format!(
                     "size_bytes must be at most {} bytes",
-                    chv_hypervisor_api::resources::MAX_VOLUME_BYTES
+                    MAX_VOLUME_BYTES
                 )));
             }
             if nfs_mount_path.is_some() || nfs_fsid.is_some() {
@@ -1301,6 +1299,13 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
 
 const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm", "nfs"];
 const CREATE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
+
+/// Mirrors `chv_hypervisor_api::resources::MAX_VOLUME_BYTES` (the shared
+/// volume-capacity ceiling). `cellhv-core-operations` must stay free of a
+/// `chv-hypervisor-api` dependency (enforced by
+/// `scripts/check-cellhv-core-architecture.py`), so this bound is duplicated
+/// here deliberately; keep the two values in lockstep.
+const MAX_VOLUME_BYTES: i64 = 64 * 1024 * 1024 * 1024 * 1024;
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {
@@ -3547,7 +3552,7 @@ mod tests {
             "data",
             "local",
             1,
-            chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64,
+            MAX_VOLUME_BYTES as u64,
             None,
             None,
         );
@@ -3624,7 +3629,7 @@ mod tests {
                     "data",
                     "local",
                     1,
-                    chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1,
+                    MAX_VOLUME_BYTES as u64 + 1,
                     None,
                     None,
                 ),
