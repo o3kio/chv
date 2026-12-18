@@ -50,7 +50,7 @@
 	});
 </script>
 
-<Modal bind:open closeOnBackdrop={true} onClose={handleCancel}>
+<Modal bind:open ariaLabel={`Delete instance "${instanceName}"?`} closeOnBackdrop={true} onClose={handleCancel}>
 	{#snippet header()}
 		<div class="flex items-center gap-3">
 			<AlertTriangle class="h-5 w-5 text-danger" aria-hidden="true" />

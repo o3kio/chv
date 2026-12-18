@@ -6,7 +6,7 @@
  */
 export function menuItemClasses(selected: boolean, danger = false): string {
 	const base =
-		'w-full flex items-center gap-3 px-4 py-2.5 text-sm transition-colors duration-150 focus-visible:outline-hidden';
+		'w-full min-h-11 flex items-center gap-3 px-4 py-2.5 text-sm transition-colors duration-150 focus-visible:outline-hidden';
 	if (danger) {
 		return selected
 			? `${base} bg-(--sidebar-hover) text-(--sidebar-danger-text)`

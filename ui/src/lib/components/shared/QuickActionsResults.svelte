@@ -37,10 +37,11 @@
         {@const Icon = action.icon}
         <button
           type="button"
+          id="quick-action-{globalIndex}"
           data-index={globalIndex}
           role="option"
           aria-selected={selectedIndex === globalIndex}
-          class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
+          class="w-full min-h-11 px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
           class:bg-[var(--content-selected)]={selectedIndex === globalIndex}
           onclick={() => selectAction(action)}
         >

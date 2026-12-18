@@ -27,19 +27,15 @@
 
 <div class="menu-content">
 	<!-- Main Navigation -->
-	<ul class="nav-list" role="menubar">
+	<ul class="nav-list">
 		{#each navItems as item}
-			<li role="none">
+			<li>
 				<a
 					href={item.href}
-					role="menuitem"
 					class="nav-item"
 					class:active={isActive(item.href)}
 					aria-current={isActive(item.href) ? 'page' : undefined}
-					onclick={(e) => {
-						e.preventDefault();
-						handleNavClick(item.href);
-					}}
+					onclick={() => handleNavClick(item.href)}
 				>
 					<item.icon size={20} aria-hidden="true" />
 					<span>{item.label}</span>
@@ -50,27 +46,24 @@
 
 	<!-- Nodes Section -->
 	{#if nodes.length > 0}
-		<div class="section-divider" role="separator"></div>
+		<hr class="section-divider" />
 
-		<div class="section-title">Nodes</div>
+		<h2 class="section-title">Nodes</h2>
 
-		<ul class="nav-list" role="menubar">
+		<ul class="nav-list">
 			{#each nodes as node}
-				<li role="none">
+				<li>
 					<a
 						href={`/nodes/${node.id}`}
-						role="menuitem"
 						class="nav-item"
 						class:active={isActive(`/nodes/${node.id}`)}
 						aria-current={isActive(`/nodes/${node.id}`) ? 'page' : undefined}
-						onclick={(e) => {
-							e.preventDefault();
-							handleNavClick(`/nodes/${node.id}`);
-						}}
+						onclick={() => handleNavClick(`/nodes/${node.id}`)}
 					>
 						<Server size={20} aria-hidden="true" />
 						<span>{node.name}</span>
-						<span class="status-indicator" class:online={node.status === 'online'} aria-label={node.status === 'online' ? 'Online' : 'Offline'}></span>
+						<span class="status-indicator" class:online={node.status === 'online'} aria-hidden="true"></span>
+						<span class="sr-only">{node.status === 'online' ? 'Online' : 'Offline'}</span>
 					</a>
 				</li>
 			{/each}
@@ -95,6 +88,7 @@
 		display: flex;
 		align-items: center;
 		gap: 0.75rem;
+		min-height: 44px;
 		padding: 0.75rem 1rem;
 		color: var(--sidebar-text);
 		text-decoration: none;
@@ -132,12 +126,14 @@
 	}
 
 	.section-divider {
+		border: 0;
 		height: 1px;
 		background: var(--sidebar-border);
 		margin: 0.5rem 1rem;
 	}
 
 	.section-title {
+		margin: 0;
 		padding: 0.5rem 1rem;
 		font-size: 0.625rem;
 		font-weight: 600;

@@ -195,7 +195,8 @@
 			disabled until you review and enable them.
 		</p>
 	{:else}
-		<div class="overflow-x-auto">
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="overflow-x-auto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" role="region" aria-label="Scrollable table" tabindex="0">
 			<table class="w-full text-xs border-collapse">
 				<thead>
 					<tr class="text-left text-(--shell-text-muted) border-b border-(--shell-line)">

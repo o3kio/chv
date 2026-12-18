@@ -6,20 +6,19 @@
 		active?: boolean;
 		onEscape?: () => void;
 		restoreFocus?: boolean;
+		initialFocus?: string;
 	}
 
-	let { 
-		children, 
-		active = true, 
+	let {
+		children,
+		active = true,
 		onEscape,
-		restoreFocus = true 
+		restoreFocus = true,
+		initialFocus
 	}: Props = $props();
 
 	let containerRef = $state<HTMLDivElement | null>(null);
-	let previouslyFocusedElement = $state<HTMLElement | null>(null);
-	let isInitialized = $state(false);
 
-	// Selectors for focusable elements
 	const FOCUSABLE_SELECTORS = [
 		'button:not([disabled]):not([aria-hidden="true"])',
 		'a[href]:not([aria-hidden="true"])',
@@ -30,81 +29,148 @@
 		'[contenteditable]:not([contenteditable="false"])'
 	].join(', ');
 
-	function getFocusableElements(): HTMLElement[] {
-		if (!containerRef) return [];
-		return Array.from(containerRef.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTORS))
-			.filter(el => {
-				// Check if element is actually visible
-				const style = window.getComputedStyle(el);
-				return style.display !== 'none' && style.visibility !== 'hidden';
-			});
+	function getFocusableElements(container: HTMLElement): HTMLElement[] {
+		return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTORS)).filter((el) => {
+			const style = window.getComputedStyle(el);
+			if (style.display === 'none' || style.visibility === 'hidden') return false;
+			if (el.hasAttribute('disabled') || el.closest('[hidden], [inert]')) return false;
+			return true;
+		});
 	}
 
-	function handleKeyDown(event: KeyboardEvent) {
-		if (!active) return;
-
-		if (event.key === 'Escape' && onEscape) {
-			event.preventDefault();
-			onEscape();
-			return;
+	function focusInitial(container: HTMLElement) {
+		const candidates: HTMLElement[] = [];
+		if (initialFocus) {
+			const preferred = container.querySelector<HTMLElement>(initialFocus);
+			if (preferred) candidates.push(preferred);
 		}
+		const marked = container.querySelector<HTMLElement>('[data-focus-initial]');
+		if (marked) candidates.push(marked);
+		const focusable = getFocusableElements(container);
+		if (focusable.length > 0) candidates.push(focusable[0]);
+		const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+		if (dialog) candidates.push(dialog);
 
-		if (event.key !== 'Tab') return;
-
-		const focusableElements = getFocusableElements();
-		if (focusableElements.length === 0) {
-			event.preventDefault();
-			return;
-		}
-
-		const firstElement = focusableElements[0];
-		const lastElement = focusableElements[focusableElements.length - 1];
-
-		if (event.shiftKey) {
-			// Shift+Tab - move backwards
-			if (document.activeElement === firstElement || !containerRef?.contains(document.activeElement)) {
-				event.preventDefault();
-				lastElement.focus();
-			}
-		} else {
-			// Tab - move forwards
-			if (document.activeElement === lastElement || !containerRef?.contains(document.activeElement)) {
-				event.preventDefault();
-				firstElement.focus();
-			}
-		}
+		const target = candidates.find(
+			(el) => el && document.contains(el) && !el.hasAttribute('disabled')
+		);
+		target?.focus({ preventScroll: true });
 	}
 
-	// Initialize focus trap
+	let previousInitialFocus: string | undefined;
+
 	$effect(() => {
-		if (active && containerRef && !isInitialized) {
-			previouslyFocusedElement = document.activeElement as HTMLElement;
-			
-			// Focus the first focusable element
-			const focusableElements = getFocusableElements();
-			if (focusableElements.length > 0) {
-				// Small delay to allow the DOM to settle
-				setTimeout(() => {
-					focusableElements[0].focus();
-				}, 0);
-			}
-			isInitialized = true;
-		}
+		const selector = initialFocus;
+		if (!active || !containerRef || selector === previousInitialFocus) return;
+		previousInitialFocus = selector;
+		const timer = window.setTimeout(() => {
+			if (active && containerRef) focusInitial(containerRef);
+		}, 0);
+		return () => window.clearTimeout(timer);
 	});
 
-	// Cleanup - restore focus
 	$effect(() => {
+		if (!active || !containerRef) return;
+		const container = containerRef;
+		const previouslyFocused =
+			document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		const previousOverflow = document.body.style.overflow;
+		const inerted: { el: HTMLElement; wasInert: boolean; previousAriaHidden: string | null }[] =
+			[];
+
+		// Walk from the trap container up to <body>, marking every sibling branch
+		// inert so background content is unreachable by pointer, keyboard and AT.
+		let node: HTMLElement | null = container;
+		while (node && node.parentElement) {
+			const parent: HTMLElement = node.parentElement;
+			for (const sibling of Array.from(parent.children)) {
+				if (sibling === node || !(sibling instanceof HTMLElement)) continue;
+				const tag = sibling.tagName;
+				if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') continue;
+				if (sibling.hasAttribute('data-focus-trap-ignore')) continue;
+				inerted.push({
+					el: sibling,
+					wasInert: sibling.inert,
+					previousAriaHidden: sibling.getAttribute('aria-hidden')
+				});
+				sibling.inert = true;
+				sibling.setAttribute('aria-hidden', 'true');
+			}
+			if (parent === document.body) break;
+			node = parent;
+		}
+		document.body.style.overflow = 'hidden';
+
+		function handleKeyDown(event: KeyboardEvent) {
+			if (event.defaultPrevented) return;
+			if (event.key === 'Escape' && onEscape) {
+				event.preventDefault();
+				event.stopPropagation();
+				onEscape();
+				return;
+			}
+			if (event.key !== 'Tab') return;
+
+			const focusable = getFocusableElements(container);
+			const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+			if (focusable.length === 0) {
+				event.preventDefault();
+				dialog?.focus({ preventScroll: true });
+				return;
+			}
+
+			const activeElement = document.activeElement as HTMLElement | null;
+			const inside = Boolean(activeElement && container.contains(activeElement));
+			const first = focusable[0];
+			const last = focusable[focusable.length - 1];
+
+			if (!inside) {
+				event.preventDefault();
+				(event.shiftKey ? last : first).focus();
+			} else if (event.shiftKey) {
+				if (activeElement === first || activeElement === dialog) {
+					event.preventDefault();
+					last.focus();
+				}
+			} else if (activeElement === last) {
+				event.preventDefault();
+				first.focus();
+			}
+		}
+
+		function handleFocusIn(event: FocusEvent) {
+			const target = event.target as Node | null;
+			if (target && container.contains(target)) return;
+			const focusable = getFocusableElements(container);
+			const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
+			(focusable[0] ?? dialog)?.focus({ preventScroll: true });
+		}
+
+		const focusTimer = window.setTimeout(() => focusInitial(container), 0);
+		window.addEventListener('keydown', handleKeyDown);
+		document.addEventListener('focusin', handleFocusIn);
+
 		return () => {
-			if (restoreFocus && previouslyFocusedElement && document.contains(previouslyFocusedElement)) {
-				previouslyFocusedElement.focus();
+			window.clearTimeout(focusTimer);
+			window.removeEventListener('keydown', handleKeyDown);
+			document.removeEventListener('focusin', handleFocusIn);
+			for (const item of inerted) {
+				item.el.inert = item.wasInert;
+				if (item.previousAriaHidden === null) {
+					item.el.removeAttribute('aria-hidden');
+				} else {
+					item.el.setAttribute('aria-hidden', item.previousAriaHidden);
+				}
+			}
+			document.body.style.overflow = previousOverflow;
+			if (restoreFocus && previouslyFocused && previouslyFocused.isConnected) {
+				previouslyFocused.focus({ preventScroll: true });
 			}
 		};
 	});
 </script>
 
-<svelte:window onkeydown={handleKeyDown} />
-
-<div bind:this={containerRef} class="focus-trap-container">
+<div bind:this={containerRef} class="focus-trap-container" data-focus-trap={active ? 'true' : undefined}>
 	{@render children()}
 </div>
 

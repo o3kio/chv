@@ -12,6 +12,12 @@
 	import MutationControls from './MutationControls.svelte';
 	import InspectorEmptyState from './InspectorEmptyState.svelte';
 
+	interface Props {
+		onClose?: () => void;
+	}
+
+	let { onClose }: Props = $props();
+
 	const active = $derived(selection.active);
 	let details = $state<any>(null);
 	let isLoading = $state(false);
@@ -80,7 +86,7 @@
 </script>
 
 <div class="flex flex-col h-full bg-(--bg-surface)">
-	<InspectorHeader />
+	<InspectorHeader {onClose} />
 
 	{#if active.id}
 		<div class="flex-1 p-5 flex flex-col gap-6 overflow-y-auto" in:fade={{ duration: 100 }}>

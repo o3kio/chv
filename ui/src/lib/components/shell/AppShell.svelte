@@ -5,6 +5,7 @@
 	import SidebarNav from '#lib/components/shell/SidebarNav.svelte';
 	import TopCommandBar from '#lib/components/shell/TopCommandBar.svelte';
 	import InspectDrawer from '#lib/components/shell/InspectDrawer.svelte';
+	import FocusTrap from '#lib/components/shared/FocusTrap.svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 
@@ -12,9 +13,30 @@
 
 	const currentPage = $derived(getPageDefinition(page.url.pathname));
 	const showInspector = $derived(Boolean(selection.active.id));
+	let inspectorOpen = $state(false);
+
+	$effect(() => {
+		if (!showInspector) inspectorOpen = false;
+	});
+
+	const documentTitle = $derived.by(() => {
+		const pathname = page.url.pathname;
+		if (pathname.startsWith('/architectures') || pathname.startsWith('/backup-jobs')) {
+			return null;
+		}
+		if (pathname.startsWith('/vms/')) return 'Instance details · CellHV';
+		if (pathname.startsWith('/nodes/')) return 'Host details · CellHV';
+		return `${currentPage.title} · CellHV`;
+	});
 </script>
 
-<a class="absolute -top-16 left-4 z-20 px-[0.9rem] py-[0.65rem] rounded-xl bg-(--action-primary-bg) text-(--action-primary-text) no-underline focus:top-4" href="#shell-main">Skip to content</a>
+<svelte:head>
+	{#if documentTitle}
+		<title>{documentTitle}</title>
+	{/if}
+</svelte:head>
+
+<a class="absolute -top-16 left-4 z-20 px-[0.9rem] py-[0.65rem] rounded-xl bg-(--action-primary-bg) text-(--action-primary-text) no-underline focus:top-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--content-focus)" href="#shell-main">Skip to content</a>
 
 <div class="grid min-h-screen bg-(--shell-bg) text-(--shell-text) dot-grid max-[960px]:grid-cols-1!" style="grid-template-columns: var(--sidebar-width) 1fr;">
 	<div class="shell-sidebar hidden max-[960px]:block">
@@ -27,8 +49,25 @@
 
 	<div class="flex flex-col min-w-0 max-[960px]:pt-[56px]">
 		<TopCommandBar page={currentPage} />
+		{#if showInspector}
+			<div class="hidden max-[1279px]:flex items-center justify-between gap-3 border-b border-(--shell-line) bg-(--shell-surface) px-5 py-2 max-[960px]:px-3.5">
+				<span class="min-w-0 truncate text-(length:--chv-text-sm) text-(--shell-text-secondary)">
+					Inspecting <strong class="text-(--shell-text)">{selection.active.label ?? selection.active.id}</strong>
+				</span>
+				<button
+					type="button"
+					class="min-h-10 shrink-0 rounded-sm border border-(--border-subtle) bg-(--bg-surface-muted) px-3 text-(length:--chv-text-sm) font-medium text-(--shell-text) hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					aria-expanded={inspectorOpen}
+					aria-controls="mobile-inspector"
+					onclick={() => (inspectorOpen = true)}
+				>
+					Open inspector
+				</button>
+			</div>
+		{/if}
 		<div class="flex-1 grid min-h-0 {showInspector ? 'max-[1279px]:grid-cols-1!' : ''}" style="grid-template-columns: {showInspector ? 'minmax(0, 1fr) minmax(18rem, var(--inspector-width, 320px))' : 'minmax(0, 1fr)'};">
-			<main id="shell-main" class="min-w-0 px-5 py-4 pb-6 overflow-y-auto max-[960px]:px-3.5 max-[960px]:py-3.5 max-[960px]:pb-5">
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+			<main id="shell-main" tabindex="-1" class="min-w-0 px-5 py-4 pb-6 overflow-y-auto max-[960px]:px-3.5 max-[960px]:py-3.5 max-[960px]:pb-5 focus:outline-hidden">
 				{@render children?.()}
 			</main>
 			{#if showInspector}
@@ -39,3 +78,22 @@
 		</div>
 	</div>
 </div>
+
+{#if showInspector}
+	<FocusTrap active={showInspector && inspectorOpen} onEscape={() => (inspectorOpen = false)}>
+		<div class="fixed inset-0 z-50 justify-end {inspectorOpen ? 'flex' : 'hidden'}">
+			<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+			<div class="absolute inset-0 bg-black/50" aria-hidden="true" onclick={() => (inspectorOpen = false)}></div>
+			<div
+				id="mobile-inspector"
+				role="dialog"
+				aria-modal="true"
+				aria-label="Quick inspector"
+				hidden={!inspectorOpen}
+				class="relative h-full w-[min(22rem,100vw)] border-l border-(--shell-line) bg-(--shell-surface) shadow-xl"
+			>
+				<InspectDrawer onClose={() => (inspectorOpen = false)} />
+			</div>
+		</div>
+	</FocusTrap>
+{/if}

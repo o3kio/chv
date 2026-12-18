@@ -131,15 +131,16 @@
   <!-- Trigger Button -->
   <button
     bind:this={triggerElement}
+    id="user-menu-trigger"
     type="button"
-    class="w-full flex items-center gap-3 px-2 py-2 rounded-sm hover:bg-(--sidebar-hover) cursor-pointer transition-colors duration-150 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-2"
+    class="w-full min-h-11 flex items-center gap-3 px-2 py-2 rounded-sm hover:bg-(--sidebar-hover) cursor-pointer transition-colors duration-150 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-2"
     onclick={toggleMenu}
     onkeydown={handleKeyDown}
     aria-haspopup="true"
     aria-expanded={isOpen}
     aria-controls="user-menu"
   >
-    <div class="w-8 h-8 rounded-full bg-(--action-primary-bg) flex items-center justify-center text-(--action-primary-text) text-xs font-semibold shrink-0">
+    <div class="w-8 h-8 rounded-full bg-(--action-primary-bg) flex items-center justify-center text-(--action-primary-text) text-xs font-semibold shrink-0" aria-hidden="true">
       {userName.charAt(0).toUpperCase()}
     </div>
     <div class="flex-1 min-w-0 text-left">
@@ -170,7 +171,7 @@
           onclick={() => handleItemClick(item.href)}
           tabindex="-1"
         >
-          <Icon size={16} />
+          <Icon size={16} aria-hidden="true" />
           <span>{item.label}</span>
         </button>
       {/each}
@@ -183,7 +184,7 @@
         onclick={handleThemeToggle}
         tabindex="-1"
       >
-        {#if theme.value === 'dark'}<Sun size={16} />{:else}<Moon size={16} />{/if}
+        {#if theme.value === 'dark'}<Sun size={16} aria-hidden="true" />{:else}<Moon size={16} aria-hidden="true" />{/if}
         <span>{theme.value === 'dark' ? 'Light Mode' : 'Dark Mode'}</span>
       </button>
       
@@ -198,7 +199,7 @@
         onclick={handleLogout}
         tabindex="-1"
       >
-        <LogOut size={16} />
+        <LogOut size={16} aria-hidden="true" />
         <span>Logout</span>
       </button>
     </div>

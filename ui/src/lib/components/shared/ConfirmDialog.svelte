@@ -24,8 +24,6 @@
 		onCancel
 	}: Props = $props();
 
-	let confirmButtonRef = $state<HTMLButtonElement | null>(null);
-
 	function handleConfirm() {
 		open = false;
 		onConfirm();
@@ -36,22 +34,13 @@
 		onCancel?.();
 	}
 
-	// Focus the confirm button when modal opens
-	$effect(() => {
-		if (open) {
-			requestAnimationFrame(() => {
-				confirmButtonRef?.focus();
-			});
-		}
-	});
-
 	const confirmButtonClasses = {
 		danger: 'border border-(--action-danger-bg) text-(--color-danger) hover:bg-(--content-hover) focus:ring-(--color-danger)/30',
 		primary: 'bg-(--action-primary-bg) text-(--action-primary-text) hover:bg-(--action-primary-bg-hover) focus:ring-(--color-primary)/30'
 	};
 </script>
 
-<Modal bind:open closeOnBackdrop={true} onClose={handleCancel}>
+<Modal bind:open title={title} closeOnBackdrop={true} onClose={handleCancel}>
 	{#snippet header()}
 		<div class="flex items-center gap-3">
 			{#if variant === 'danger'}
@@ -72,7 +61,6 @@
 			{cancelText}
 		</button>
 		<button
-			bind:this={confirmButtonRef}
 			type="button"
 			onclick={handleConfirm}
 			class="px-4 py-2 rounded-sm font-medium transition-colors focus:outline-hidden focus:ring-2 focus:ring-offset-1 {confirmButtonClasses[variant]}"

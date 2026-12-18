@@ -27,11 +27,26 @@ let sequenceTimeout = $state<number | null>(null);
 
 const SEQUENCE_TIMEOUT_MS = 1000;
 
-// Platform detection
-const isMac = browser ? navigator.platform.toUpperCase().includes('MAC') : false;
+// Platform detection (prefer userAgentData where available).
+function detectMac(): boolean {
+  if (!browser) return false;
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = nav.userAgentData?.platform ?? nav.platform ?? '';
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+const isMac = detectMac();
 
 export function getModifierKey(): string {
   return isMac ? '⌘' : 'Ctrl';
+}
+
+export function isMacPlatform(): boolean {
+  return isMac;
+}
+
+export function getCommandPaletteShortcutLabel(): string {
+  return isMac ? '⌘K' : 'Ctrl+K';
 }
 
 export function formatShortcut(shortcut: Shortcut): string {
@@ -49,14 +64,14 @@ export function formatShortcut(shortcut: Shortcut): string {
   return parts.join(' + ');
 }
 
-// Check if an element is an input field
+// Check if an element (or an ancestor) is an editable field.
 function isInputElement(element: Element | null): boolean {
-  if (!element) return false;
+  if (!element || typeof element.tagName !== 'string') return false;
   const tagName = element.tagName.toLowerCase();
-  return tagName === 'input' || 
-         tagName === 'textarea' || 
-         tagName === 'select' ||
-         element.getAttribute('contenteditable') === 'true';
+  if (tagName === 'input' || tagName === 'textarea' || tagName === 'select') return true;
+  if (typeof (element as HTMLElement).isContentEditable === 'boolean' && (element as HTMLElement).isContentEditable) return true;
+  if (element.getAttribute('contenteditable') === 'true') return true;
+  return Boolean(element.closest?.('input, textarea, select, [contenteditable="true"]'));
 }
 
 // Check if modifiers match
@@ -79,9 +94,20 @@ function modifiersMatch(event: KeyboardEvent, expected: ('ctrl' | 'meta' | 'alt'
 }
 
 // Handle keyboard event
+function isInsideModalSurface(event: KeyboardEvent): boolean {
+  const target = event.target as Element | null;
+  return Boolean(
+    target?.closest?.(
+      '[role="dialog"][aria-modal="true"], [data-focus-trap="true"]'
+    )
+  );
+}
+
 function handleKeyDown(event: KeyboardEvent) {
+  const inDialog = isInsideModalSurface(event);
+
   // Handle '?' for help (with shift, so it's Shift+?)
-  if (event.key === '?' && !isInputElement(document.activeElement)) {
+  if (event.key === '?' && !inDialog && !isInputElement(document.activeElement)) {
     event.preventDefault();
     helpOpen = true;
     return;
@@ -89,12 +115,18 @@ function handleKeyDown(event: KeyboardEvent) {
   
   // Handle Escape to close help
   if (event.key === 'Escape' && helpOpen) {
-    event.preventDefault();
-    helpOpen = false;
+    if (!event.defaultPrevented) {
+      event.preventDefault();
+      helpOpen = false;
+    }
     return;
   }
+
+  // Dialogs and focus-trapped surfaces own their keyboard handling;
+  // global shortcuts stay suspended.
+  if (inDialog) return;
   
-  const target = event.target as Element;
+  const target = event.target instanceof Element ? event.target : document.activeElement;
   const inInput = isInputElement(target);
   
   // Check for sequence shortcuts (like 'g' then 'd')
@@ -204,10 +236,10 @@ function handleKeyDown(event: KeyboardEvent) {
 export function initKeyboardShortcuts() {
   if (!browser) return;
   
-  document.addEventListener('keydown', handleKeyDown);
+  window.addEventListener('keydown', handleKeyDown);
   
   return () => {
-    document.removeEventListener('keydown', handleKeyDown);
+    window.removeEventListener('keydown', handleKeyDown);
   };
 }
 

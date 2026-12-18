@@ -67,7 +67,7 @@
 	});
 </script>
 
-<Modal bind:open closeOnBackdrop={false} onClose={close}>
+<Modal bind:open ariaLabel="Enroll guest monitoring agent" closeOnBackdrop={false} onClose={close}>
 	{#snippet header()}
 		<div class="flex items-center gap-3">
 			<KeyRound class="h-5 w-5 text-(--color-info)" aria-hidden="true" />

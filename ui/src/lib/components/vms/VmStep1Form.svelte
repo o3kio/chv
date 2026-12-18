@@ -81,6 +81,7 @@
 			bind:value={name}
 			placeholder="my-vm"
 			disabled={submitting}
+			data-focus-initial
 			onblur={onNameBlur}
 		/>
 	</FormField>

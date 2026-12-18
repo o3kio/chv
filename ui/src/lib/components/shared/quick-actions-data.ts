@@ -1,4 +1,5 @@
 import { goto } from '$app/navigation';
+import { toggleHelp } from '#lib/stores/keyboard.svelte.ts';
 import {
   Terminal,
   Plus,
@@ -140,7 +141,7 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
       section: 'System',
       action: () => {
         closePalette();
-        // The keyboard store handles the '?' key
+        toggleHelp(true);
       }
     }
   ];

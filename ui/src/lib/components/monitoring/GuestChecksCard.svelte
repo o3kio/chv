@@ -105,7 +105,8 @@
 	{:else if checks.length === 0}
 		<p class="text-sm text-(--shell-text-secondary)">No checks configured for this guest.</p>
 	{:else}
-		<div class="overflow-x-auto">
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+		<div class="overflow-x-auto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" role="region" aria-label="Scrollable table" tabindex="0">
 			<table class="w-full text-xs border-collapse">
 				<thead>
 					<tr class="text-left text-(--shell-text-muted) border-b border-(--shell-line)">

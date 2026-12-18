@@ -73,6 +73,7 @@
 		class="filter-toggle"
 		onclick={() => isExpanded = !isExpanded}
 		aria-expanded={isExpanded}
+		aria-controls="filter-content"
 	>
 		<SlidersHorizontal size={16} />
 		<span>Filters</span>
@@ -85,7 +86,7 @@
 	</button>
 
 	<!-- Filter content -->
-	<div class="filter-content" class:expanded={isExpanded}>
+	<div id="filter-content" class="filter-content" class:expanded={isExpanded}>
 		<!-- Active filter chips -->
 		{#if activeCount > 0}
 			<div class="filter-chips" transition:slide={{ duration: 150 }}>
@@ -216,10 +217,6 @@
 		padding: 1rem;
 	}
 
-	.filter-content:not(.expanded) {
-		display: block;
-	}
-
 	.filter-chips {
 		display: flex;
 		flex-wrap: wrap;
@@ -247,10 +244,8 @@
 	}
 
 	.chip-remove {
-		display: inline-flex;
-		align-items: center;
-		justify-content: center;
-		padding: 0.125rem;
+		display: inline-flex; align-items: center; justify-content: center;
+		min-width: 1.5rem; min-height: 1.5rem; padding: 0.125rem;
 		background: transparent;
 		border: none;
 		border-radius: var(--radius-sm);
@@ -266,7 +261,7 @@
 	}
 
 	.clear-all-btn {
-		padding: 0.25rem 0.5rem;
+		min-height: 1.5rem; padding: 0.25rem 0.5rem;
 		background: transparent;
 		border: none;
 		border-radius: var(--radius-sm);

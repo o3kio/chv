@@ -170,7 +170,7 @@
 				{/if}
 			</div>
 
-			<div class="dashboard-panel-bar" aria-label="Dashboard panel visibility">
+			<div class="dashboard-panel-bar" role="group" aria-label="Dashboard panel visibility">
 				<span>Dashboard panels</span>
 				{#each availablePanels as panel}
 					<button
@@ -287,7 +287,7 @@
 												<span>{item.label}</span>
 												<span>{item.value} · {item.state}</span>
 											</div>
-											<div class="cap-bar" aria-label="{item.label}: {item.value}, {item.state}">
+											<div class="cap-bar" role="meter" aria-label="{item.label}: {item.value}, {item.state}" aria-valuemin="0" aria-valuemax="100" aria-valuenow={item.width}>
 												<div class="cap-fill" class:cap-fill--warm={item.state === 'Warm'} class:cap-fill--pressure={item.state === 'Pressure'} class:cap-fill--critical={item.state === 'Critical'} style={`width: ${item.width}%`}></div>
 											</div>
 										</div>

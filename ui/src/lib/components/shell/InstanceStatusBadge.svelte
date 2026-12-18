@@ -48,7 +48,7 @@
 	const c = $derived(config[status] ?? config.unknown);
 </script>
 
-<span class="inline-flex items-center gap-1.5 text-(length:--chv-text-xs) font-medium {c.toneClass}" aria-label="Status: {c.label}" title={showText ? undefined : c.label}>
+<span class="inline-flex items-center gap-1.5 text-(length:--chv-text-xs) font-medium {c.toneClass}" role="img" aria-label="Status: {c.label}" title={showText ? undefined : c.label}>
 	<span class="status-shape {c.dotClass}" aria-hidden="true">
 		<c.icon size={showText ? 10 : 12} strokeWidth={2.5} />
 	</span>
