@@ -359,7 +359,7 @@ Status is for the **baseline SMB production replacement**. Notes explain the sma
 | R3.7 | 🟡 Partial | cloud-init is supported; no native Sysprep/answer-file workflow. |
 | R3.8 | 🟡 Partial | VM templates are profiles (image + CPU/RAM + cloud-init), and `clone_vm_template` creates from an image; there is no disk-level linked clone because volume clone is rejected in core-managed mode. |
 | R3.9 | ❌ Gap | In the shipped core-managed authority, the Core executor returns `Unsupported` for `UpdateVm`; legacy resize is refused at generations ≥ 2; no CPU/memory hotplug. `docs/specs/ops/mode-feature-matrix.md`. |
-| R3.10 | ❌ Gap | Volume snapshot/clone/restore is rejected at accept time on core-managed nodes (HTTP 400); agent-side dispatch is `Unimplemented`. No VM memory snapshots. `crates/chv-controlplane-service/src/lifecycle.rs:388-441`. |
+| R3.10 | ❌ Gap | **Historical (2026-12-08); superseded in part.** At assessment time the volume snapshot family was described as rejected at accept time on core-managed nodes (HTTP 400) with `Unimplemented` dispatch. On post-rc.23 `main`, snapshot-create and clone use the E04 Core-journaled stopped-volume path, and delete-snapshot, restore, create, and resize have local-only Core qualification; non-local/attached/export-linked cases remain refused on core-managed nodes. No VM memory snapshots. `crates/chv-controlplane-service/src/lifecycle.rs`. |
 | R3.11 | ❌ Gap | `AttachVolume` is `Unsupported` in the Core executor; legacy attach is gated. |
 | R3.12 | ❌ Gap | `AttachNetwork` is `Unsupported` in the Core executor. |
 | R3.13 | ❌ Gap | No per-VM CPU/memory reservations/shares or storage/network QoS; per-user quotas exist but are not VM resource controls. |
@@ -609,9 +609,9 @@ For an SMB, this means: no image-level VM backup, no CBT, no restore validation,
 
 ### 8.4 Snapshots and clones
 
-In the shipped `core-managed` authority mode, the volume snapshot family (snapshot/restore/delete-snapshot/clone) is **rejected at accept time** with HTTP 400 before journaling (`crates/chv-controlplane-service/src/lifecycle.rs:388-441`). The agent-side dispatch is also `Unimplemented`. There are no VM memory snapshots and no VM-level rollback.
+**Historical assessment (2026-12-08); superseded in part.** At that time the report described the volume snapshot family (snapshot/restore/delete-snapshot/clone) as **rejected at accept time** with HTTP 400 before journaling (`crates/chv-controlplane-service/src/lifecycle.rs:388-441`). Post-rc.23 `main` routes snapshot-create/clone through the Core-journaled stopped-volume E04 path, and adds local detached raw qualification for delete-snapshot, restore (row 3), create, and resize; non-local/attached/export-linked cases stay legacy-only and refused on core-managed nodes. There are still no VM memory snapshots and no VM-level rollback. Current boundaries are authoritative in `docs/specs/ops/mode-feature-matrix.md` and `docs/specs/ops/legacy-authority-retirement.md`.
 
-Implication: the standard SMB patch workflow ("snapshot, patch, roll back if needed") is unavailable. Maintenance must rely on external backups (which CHV does not provide) or application-level rollback. Template instantiation is image-based and can help with stateless workloads, but it is not a snapshot/clone of a running or customized VM.
+Implication: the standard SMB patch workflow ("snapshot, patch, roll back if needed") still lacks a qualified running/customized-VM rollback path in core-managed mode — stopped-volume snapshot/clone are Core-journaled but unqualified, and no VM memory snapshot or VM-level rollback exists. Maintenance must rely on external backups (which CHV does not provide) or application-level rollback. Template instantiation is image-based and can help with stateless workloads, but it is not a snapshot/clone of a running or customized VM.
 
 ### 8.5 Storage
 
@@ -827,7 +827,7 @@ These are the changes that would move CHV from "lab/edge" to "SMB production rep
 | V2 | HA/failover for VMs and control plane | Absent; ADR-011 rejects control-plane HA | ADR-011 |
 | V3 | Live migration (concurrent-write) | Rejected; pause-first only | #394, #656 |
 | V4 | Native backup/restore with validation | Hard-fenced `501` | #654 |
-| V5 | Snapshots/clones in core-managed mode | Rejected at accept time | #378/#495 |
+| V5 | Snapshots/clones in core-managed mode | At assessment time rejected at accept time; post-rc.23 `main` routes snapshot-create/clone through the Core-journaled stopped-volume E04 path and has local-only Core qualification for delete-snapshot/restore/create/resize (non-local/attached cases remain refused; no VM memory snapshot/VM-level rollback) | #378/#495 |
 | V6 | Shared storage (NFS/SAN) or qualified Ceph/iSCSI | NFS deferred; iSCSI/Ceph unqualified, destroy refuses | ADR-004; backend code |
 | V7 | VLAN/802.1Q tagging and trunking | Absent | #517 |
 | V8 | Windows qualification + virtio-win + guest tools | Unqualified; no tools | ADR-022; monitor-agent spec |

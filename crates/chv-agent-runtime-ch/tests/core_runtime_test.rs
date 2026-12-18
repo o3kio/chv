@@ -5999,6 +5999,20 @@ async fn restore_volume_executes_with_distinct_dispatch_and_observed_generations
         [(volume_id.to_string(), "snap-1".to_string())]
     );
     assert_eq!(
+        h.controller
+            .restore_snapshot_fences
+            .lock()
+            .unwrap()
+            .as_slice(),
+        [(
+            volume_id.to_string(),
+            "snap-1".to_string(),
+            Some("op-restore-runtime".to_string()),
+            Some(3),
+        )],
+        "runtime must forward the operation id and caller-observed generation fence"
+    );
+    assert_eq!(
         calls(&h.controller),
         vec![format!("restore_snapshot:{volume_id}:snap-1")],
         "the only storage side effect is the named snapshot restore"
@@ -6217,6 +6231,36 @@ async fn restore_volume_refuses_invalid_subject_provenance_and_generations() {
     invalid_commands.push((
         "prefixed snapshot name",
         restore_volume_command("vol-bad-snapshot-prefix", "snapshot_name=snap-1"),
+    ));
+    invalid_commands.push((
+        "long snapshot name",
+        restore_volume_command("vol-bad-snapshot-long", &"a".repeat(256)),
+    ));
+    invalid_commands.push((
+        "non-ascii snapshot name",
+        restore_volume_command("vol-bad-snapshot-unicode", "snap-é"),
+    ));
+    let mut unicode_owner = restore_volume_command("vol-bad-owner-unicode", "snap-1");
+    if let MutationCommand::RestoreVolume { owner_id, .. } = &mut unicode_owner {
+        *owner_id = "u-é".to_string();
+    }
+    invalid_commands.push(("non-ascii owner", unicode_owner));
+    invalid_commands.push((
+        "non-ascii volume id",
+        restore_volume_command("vol-é", "snap-1"),
+    ));
+    let mut too_large_generation = restore_volume_command("vol-bad-generation", "snap-1");
+    if let MutationCommand::RestoreVolume {
+        expected_generation,
+        ..
+    } = &mut too_large_generation
+    {
+        *expected_generation =
+            ResourceVersion::new(i64::MAX as u64 + 1).expect("non-zero generation");
+    }
+    invalid_commands.push((
+        "expected generation exceeds signed journal bound",
+        too_large_generation,
     ));
 
     for (label, command) in invalid_commands {

@@ -1160,6 +1160,14 @@ impl LegacyCopyTaskContext {
                     .await
             }
             "RestoreVolume" => {
+                if is_core_managed_restore_row(row) {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "Core-managed RestoreVolume operation {} must not use the legacy copy replay lane",
+                            row.operation_id
+                        ),
+                    });
+                }
                 let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
                 client
                     .restore_volume_with_deadline_and_replay(
@@ -1243,8 +1251,9 @@ pub struct Orchestrator {
 
 /// #1081: claim SQL for `Accepted` operations. Kept as a named constant so
 /// the store/orchestrator tests exercise the exact production query, not a
-/// hand-maintained mirror. `AttachVolume` and `DetachVolume` honor the
-/// durable `dispatch_node_id`; every other operation keeps resource-derived
+/// hand-maintained mirror. `AttachVolume`, `DetachVolume`,
+/// `DeleteVolumeSnapshot`, and `RestoreVolume` honor the durable
+/// `dispatch_node_id`; every other operation keeps resource-derived
 /// resolution. The removed-node guard uses the same effective target.
 const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
     UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
@@ -1256,7 +1265,7 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
                   CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
                        ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
                   (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
@@ -1278,7 +1287,7 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         correlation_id,
         COALESCE(
             CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
                  ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
             (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
@@ -1310,7 +1319,7 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
               SELECT 1 FROM nodes n
               WHERE n.node_id = COALESCE(
                   CASE WHEN o.operation_type IN (
-                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                            'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
                        ) THEN o.dispatch_node_id END,
                   (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
                   (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
@@ -1332,7 +1341,7 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         correlation_id,
         COALESCE(
             CASE WHEN operations.operation_type IN (
-                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot'
+                      'AttachVolume', 'DetachVolume', 'DeleteVolumeSnapshot', 'RestoreVolume'
                  ) THEN operations.dispatch_node_id END,
             (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
             (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
@@ -1884,7 +1893,8 @@ impl Orchestrator {
                     | ChvError::Precondition { .. }
             ) || matches!(
                 e,
-                ChvError::BackendUnavailable { backend, .. } if backend == "nfs"
+                ChvError::BackendUnavailable { backend, .. }
+                    if backend == "nfs" || backend == "controlplane-store"
             ));
         let restore_volume_observation =
             is_core_managed_restore_row(row) && !restore_volume_pre_send_refusal;
@@ -3941,13 +3951,15 @@ impl Orchestrator {
         &self,
         node_id: &str,
     ) -> Result<RestoreVolumeDispatchAuthority, ChvError> {
-        let node_id = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+        let node_id = NodeId::new(node_id).map_err(|e| ChvError::InvalidArgument {
+            field: "node_id".to_string(),
             reason: format!("invalid node_id {node_id:?}: {e}"),
         })?;
         let mode = NodeRepository::new(self.pool.clone())
             .get_authority_mode(&node_id)
             .await
-            .map_err(|e| ChvError::Internal {
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
                 reason: format!(
                     "failed to read authority mode for node {}: {e}",
                     node_id.as_str()
@@ -4853,7 +4865,8 @@ impl Orchestrator {
                         .bind(&row.resource_id)
                         .fetch_optional(&self.pool)
                         .await
-                        .map_err(|e| ChvError::Internal {
+                        .map_err(|e| ChvError::BackendUnavailable {
+                            backend: "controlplane-store".to_string(),
                             reason: format!(
                                 "failed to recheck restore state for volume {}: {e}",
                                 row.resource_id
@@ -4907,8 +4920,19 @@ impl Orchestrator {
                             });
                         }
 
+                        if !chv_common::is_safe_id(&row.resource_id) {
+                            return Err(ChvError::InvalidArgument {
+                                field: "volume_id".to_string(),
+                                reason: format!(
+                                    "RestoreVolume operation {} has an unsafe journaled volume id \
+                                     '{}'",
+                                    row.operation_id, row.resource_id
+                                ),
+                            });
+                        }
                         let volume_id = ResourceId::new(row.resource_id.clone()).map_err(|e| {
-                            ChvError::Internal {
+                            ChvError::InvalidArgument {
+                                field: "volume_id".to_string(),
                                 reason: format!("invalid volume id {}: {e}", row.resource_id),
                             }
                         })?;
@@ -4983,16 +5007,12 @@ impl Orchestrator {
                             }
                         }
 
-                        let volume_spec_json = serde_json::to_vec(&serde_json::json!({
+                        let volume_spec_json = serde_json::json!({
                             "image_type": image_type,
                             "migratable": migratable,
-                        }))
-                        .map_err(|e| ChvError::Internal {
-                            reason: format!(
-                                "failed to serialize restore provenance for operation {}: {e}",
-                                row.operation_id
-                            ),
-                        })?;
+                        })
+                        .to_string()
+                        .into_bytes();
                         client
                             .restore_volume_core(
                                 node_id,
@@ -21303,10 +21323,11 @@ mod tests {
     #[tokio::test]
     async fn core_restore_dispatch_threads_provenance_and_completes() {
         let pool = create_test_pool().await;
+        let volume_node = "node-core-restore-home";
         let dispatch_node = "node-core-restore-dispatch";
         let volume_id = "vol-core-restore-dispatch";
         let op_id = "op-core-restore-dispatch";
-        seed_core_restore_dispatch_op(&pool, dispatch_node, dispatch_node, volume_id, op_id, 3, 7)
+        seed_core_restore_dispatch_op(&pool, volume_node, dispatch_node, volume_id, op_id, 3, 7)
             .await;
 
         let dir = tempfile::tempdir().unwrap();
@@ -21388,6 +21409,143 @@ mod tests {
             calls.lock().unwrap().len(),
             1,
             "terminal replay must not issue another restore RPC"
+        );
+    }
+
+    /// Row 3: a pre-send store read failure while resolving restore authority
+    /// must stay in the bounded-retry arm with its typed cause instead of
+    /// entering Core execution observation for an RPC that never happened.
+    #[tokio::test]
+    async fn core_restore_authority_store_error_is_bounded_pre_send_retry() {
+        let pool = create_test_pool().await;
+        let node = "node-core-restore-store-err";
+        let volume_id = "vol-core-restore-store-err";
+        let op_id = "op-core-restore-store-err";
+        seed_core_restore_dispatch_op(&pool, node, node, volume_id, op_id, 2, 5).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        let calls = agent.restore_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+        // Inject a durable store read failure on the exact authority lookup
+        // that happens before the mutating RPC.
+        sqlx::query("DROP TABLE node_inventory")
+            .execute(&pool)
+            .await
+            .expect("drop authority inventory table");
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("pre-send store failure is handled without a tick error");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a store read failure must not reach the agent"
+        );
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(
+            status, "RetryPending",
+            "a pre-send store refusal stays in the bounded retry arm"
+        );
+        assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("controlplane-store"),
+            "the retry row must expose the typed store cause: {error_message:?}"
+        );
+    }
+
+    /// Row 3: an unsafe journaled volume id that somehow reached dispatch is
+    /// a typed pre-send refusal, never an internal panic or agent RPC.
+    #[tokio::test]
+    async fn core_restore_unsafe_journaled_volume_id_is_bounded_pre_send_refusal() {
+        let pool = create_test_pool().await;
+        let node = "node-core-restore-unsafe-id";
+        let unsafe_id = "vol bad";
+        let op_id = "op-core-restore-unsafe-id";
+        seed_core_restore_dispatch_op(&pool, node, node, unsafe_id, op_id, 2, 5).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        let calls = agent.restore_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .tick()
+            .await
+            .expect("unsafe journaled id is handled without a tick error");
+        assert!(calls.lock().unwrap().is_empty());
+        let (status, _, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unsafe journaled volume id"),
+            "the retry row must carry the unsafe-id refusal: {error_message:?}"
+        );
+    }
+
+    /// Row 3: the supervised legacy copy lane's send seam must refuse a
+    /// Core-managed restore row even if a caller bypasses eligibility.
+    #[tokio::test]
+    async fn send_copy_rpc_refuses_core_managed_restore_without_legacy_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent-core-copy-guard.sock");
+        let socket_str = socket.to_str().unwrap().to_string();
+        let agent = mock_lifecycle_agent();
+        let calls = agent.restore_calls.clone();
+        spawn_mock_lifecycle_agent(&socket_str, "node-core-copy-guard", agent);
+        let mut client = crate::node_client::NodeClient::connect(&socket)
+            .await
+            .expect("connect mock agent");
+        let mut row = copy_claim_row(
+            "op-core-copy-guard",
+            "RestoreVolume",
+            "node-core-copy-guard",
+        );
+        row.expected_generation = Some(2);
+        row.correlation_id = Some("snap-1".to_string());
+        let result = LegacyCopyTaskContext::send_copy_rpc(
+            &mut client,
+            &row,
+            "node-core-copy-guard",
+            "1",
+            Duration::from_secs(5),
+        )
+        .await;
+        let error = result.expect_err("Core restore must be refused by the legacy send seam");
+        assert!(
+            error.to_string().contains("legacy copy replay lane"),
+            "unexpected refusal: {error}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the legacy send seam must not issue a direct restore RPC"
         );
     }
 
@@ -26411,6 +26569,107 @@ mod tests {
             .fetch_all(&pool)
             .await
             .expect("retry claim after removal")
+            .is_empty());
+    }
+
+    /// Row 3: RestoreVolume honors its durable `dispatch_node_id` for both
+    /// accepted and retry claims and for the removed-node guard, so a
+    /// tombstoned volume home node does not block dispatch to the recorded
+    /// target while a tombstoned dispatch node does.
+    #[tokio::test]
+    async fn restore_claims_use_dispatch_node_for_accept_retry_and_removed_guard() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-restore-claim-home").await;
+        seed_node(&pool, "node-restore-claim-target").await;
+        seed_core_restore_dispatch_op(
+            &pool,
+            "node-restore-claim-home",
+            "node-restore-claim-target",
+            "vol-restore-claim-accepted",
+            "op-restore-claim-accepted",
+            2,
+            5,
+        )
+        .await;
+        seed_core_restore_dispatch_op(
+            &pool,
+            "node-restore-claim-home",
+            "node-restore-claim-target",
+            "vol-restore-claim-retry",
+            "op-restore-claim-retry",
+            2,
+            5,
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET status = 'RetryPending', next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-restore-claim-retry'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark restore retry pending");
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+             WHERE node_id = 'node-restore-claim-home'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone restore volume home");
+
+        let accepted = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("accepted restore claim");
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].operation_id, "op-restore-claim-accepted");
+        assert_eq!(
+            accepted[0].node_id.as_deref(),
+            Some("node-restore-claim-target")
+        );
+        let retry = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry restore claim");
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].operation_id, "op-restore-claim-retry");
+        assert_eq!(
+            retry[0].node_id.as_deref(),
+            Some("node-restore-claim-target")
+        );
+
+        sqlx::query(
+            "UPDATE operations SET status = 'Accepted' \
+             WHERE operation_id = 'op-restore-claim-accepted'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'RetryPending', \
+             next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-restore-claim-retry'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+             WHERE node_id = 'node-restore-claim-target'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone restore dispatch node");
+        assert!(
+            sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+                .fetch_all(&pool)
+                .await
+                .expect("accepted restore claim after removal")
+                .is_empty()
+        );
+        assert!(sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry restore claim after removal")
             .is_empty());
     }
 

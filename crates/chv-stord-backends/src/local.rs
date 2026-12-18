@@ -1104,19 +1104,58 @@ async fn copy_file_cancellation_safe_with_source(
     dest: &Path,
     nofollow_temp: bool,
 ) -> Result<(), ChvError> {
-    // Create the guard and the temp synchronously in this poll; see the
-    // function docs for why no await may separate them. The Core verified
-    // restore path additionally sets O_NOFOLLOW so a symlink planted at the
-    // temp name is refused instead of followed.
-    let mut temp_guard = CopyTempGuard::new(temp.to_path_buf());
+    // Open the temp synchronously and arm the guard immediately after a
+    // successful open in this same poll; see the function docs for why no
+    // await may separate them. The Core verified restore path creates the
+    // temp exclusively with O_NOFOLLOW so a pre-existing file/hardlink is
+    // never truncated and a symlink is refused instead of followed. A stale
+    // regular temp left by a killed process is unlinked before the exclusive
+    // retry; symlinks or other non-regular objects remain untouched and
+    // refuse the restore.
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true);
     if nofollow_temp {
+        options.create_new(true);
         options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    } else {
+        options.create(true).truncate(true);
     }
-    let std_temp = options
-        .open(temp)
-        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to create copy temporary", &e))?;
+    let std_temp = match options.open(temp) {
+        Ok(file) => file,
+        Err(error) if nofollow_temp && error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = std::fs::symlink_metadata(temp).map_err(|inspect_error| {
+                LocalFileBackend::copy_error(
+                    ctx,
+                    "failed to inspect existing copy temporary",
+                    &inspect_error,
+                )
+            })?;
+            if !metadata.file_type().is_file() {
+                return Err(ChvError::Conflict {
+                    resource: "copy temporary".to_string(),
+                    id: temp.to_string_lossy().into_owned(),
+                });
+            }
+            std::fs::remove_file(temp).map_err(|remove_error| {
+                LocalFileBackend::copy_error(
+                    ctx,
+                    "failed to remove stale copy temporary",
+                    &remove_error,
+                )
+            })?;
+            options.open(temp).map_err(|retry_error| {
+                LocalFileBackend::copy_error(ctx, "failed to create copy temporary", &retry_error)
+            })?
+        }
+        Err(error) => {
+            return Err(LocalFileBackend::copy_error(
+                ctx,
+                "failed to create copy temporary",
+                &error,
+            ))
+        }
+    };
+    let mut temp_guard = CopyTempGuard::new(temp.to_path_buf());
     let mut temp_file = tokio::fs::File::from_std(std_temp);
 
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
@@ -2860,6 +2899,10 @@ impl StorageBackend for LocalFileBackend {
         matches!(backend_class, "local" | "local-file" | "localdisk")
     }
 
+    fn supports_verified_snapshot_restore(&self) -> bool {
+        true
+    }
+
     fn serves_detached_local_carrier(&self) -> bool {
         // `local`/`local-file`/`localdisk` carriers are `{volume_id}.img`
         // under `runtime_dir`, so a detached standalone volume is resolvable
@@ -3135,6 +3178,12 @@ impl StorageBackend for LocalFileBackend {
         }
         Self::require_safe_name(volume_id, "volume_id")?;
         Self::require_safe_name(snapshot_name, "snapshot_name")?;
+        if snapshot_name.len() > 255 {
+            return Err(ChvError::InvalidArgument {
+                field: "snapshot_name".to_string(),
+                reason: "snapshot_name must be at most 255 bytes for verified restore".to_string(),
+            });
+        }
         if expected_identity.is_empty() {
             return Err(ChvError::Conflict {
                 resource: "snapshot".to_string(),
@@ -5741,6 +5790,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_snapshot_verified_creates_temp_exclusively_over_regular_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let live = dir.path().join("vol-1.img");
+        let snap = dir.path().join("vol-1-snap1.img");
+        std::fs::write(&live, b"live-before").unwrap();
+        let identity = write_token_snapshot(&snap, b"snapshot-good");
+        let restore_tmp = live.with_extension("img.restore-tmp");
+        std::fs::write(&restore_tmp, b"stale-temp-bytes").unwrap();
+
+        backend
+            .restore_snapshot_verified("vol-1", "local-vol-1-vol-1.img", "snap1", &identity)
+            .await
+            .expect("stale regular temp must not block verified restore");
+
+        assert_eq!(std::fs::read(&live).unwrap(), b"snapshot-good");
+        assert!(
+            !restore_tmp.exists(),
+            "a successful restore must remove its temp after exclusive creation"
+        );
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"snapshot-good",
+            "the snapshot source must remain intact"
+        );
+    }
+
+    #[tokio::test]
     async fn restore_snapshot_verified_fails_closed_on_identity_and_hazards() {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalFileBackend::new(dir.path().to_path_buf());
@@ -5826,6 +5903,28 @@ mod tests {
         );
         assert_eq!(std::fs::read(&temp_target).unwrap(), b"temp-sentinel");
         assert_eq!(std::fs::read(&live).unwrap(), b"live-before");
+        std::fs::remove_file(&restore_tmp).unwrap();
+
+        // A hardlink planted at the restore temp name must never be
+        // truncated or written through: the linked sentinel stays identical,
+        // the stale link is unlinked, and restore uses a fresh exclusive temp.
+        let hardlink_sentinel = dir.path().join("hardlink-sentinel");
+        std::fs::write(&hardlink_sentinel, b"hardlink-sentinel").unwrap();
+        std::fs::hard_link(&hardlink_sentinel, &restore_tmp).unwrap();
+        backend
+            .restore_snapshot_verified("vol-1", handle, "snap1", &good_identity)
+            .await
+            .expect("a stale regular temp link is safely replaced");
+        assert_eq!(
+            std::fs::read(&hardlink_sentinel).unwrap(),
+            b"hardlink-sentinel",
+            "restore must unlink, not truncate or write through, a pre-existing temp link"
+        );
+        assert_eq!(std::fs::read(&live).unwrap(), b"snapshot-good");
+        assert!(
+            !restore_tmp.exists(),
+            "successful restore must remove its fresh temp"
+        );
     }
 
     /// #540: a clone's backing file lands at the TARGET's carrier

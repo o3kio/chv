@@ -2854,16 +2854,18 @@ impl CloudHypervisorCoreRuntime {
         if subject_volume.as_str() != volume_id.as_str() {
             return Err(RuntimeFailure::InvalidRequest);
         }
-        cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
-            .map_err(|_| RuntimeFailure::InvalidRequest)?;
-        cellhv_core_types::require_safe_id(&snapshot_name, "snapshot_name")
-            .map_err(|_| RuntimeFailure::InvalidRequest)?;
-        cellhv_core_types::require_safe_id(&owner_id, "owner_id")
-            .map_err(|_| RuntimeFailure::InvalidRequest)?;
-        if snapshot_name.trim() != snapshot_name
+        if !chv_common::is_safe_id(volume_id.as_str())
+            || !chv_common::is_safe_id(&snapshot_name)
+            || !chv_common::is_safe_id(&owner_id)
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if snapshot_name.len() > 255
+            || snapshot_name.trim() != snapshot_name
             || snapshot_name.starts_with("snapshot_name=")
             || source_generation.get() == 0
             || expected_generation.get() == 0
+            || i64::try_from(expected_generation.get()).is_err()
             || volume_kind != "data"
         {
             return Err(RuntimeFailure::InvalidRequest);

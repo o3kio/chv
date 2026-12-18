@@ -1406,6 +1406,11 @@ impl LifecycleServiceImplementation {
         snapshot_name: &str,
         expected_generation: u64,
     ) -> Result<(), ControlPlaneServiceError> {
+        // Residual caveat: this downgrade refusal can identify a Core row only
+        // when the replay carries an explicit operation id or a positive
+        // caller-observed generation. An E = 0 request with
+        // desired_state_version = "auto" has no Core identity to look up and
+        // retains the historical legacy path.
         let replay_key = if !meta.operation_id.trim().is_empty() {
             Some(format!("request:{}", meta.operation_id.trim()))
         } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {

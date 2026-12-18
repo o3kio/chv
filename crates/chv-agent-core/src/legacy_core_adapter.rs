@@ -551,10 +551,27 @@ pub fn adapt_legacy_volume_mutation(
             owner_id,
             volume_kind,
         } => {
-            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            if !chv_common::is_safe_id(&volume_id) {
+                return invalid(
+                    "volume_id",
+                    &format!(
+                        "'{volume_id}' is not a safe volume id (must be a single path component)"
+                    ),
+                );
+            }
             let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
             require_non_empty("snapshot_name", &snapshot_name)?;
-            cellhv_core_types::require_safe_id(&snapshot_name, "snapshot_name")?;
+            if snapshot_name.len() > 255 {
+                return invalid("snapshot_name", "must be at most 255 bytes");
+            }
+            if !chv_common::is_safe_id(&snapshot_name) {
+                return invalid(
+                    "snapshot_name",
+                    &format!(
+                        "'{snapshot_name}' is not a safe snapshot name (must be a single path component)"
+                    ),
+                );
+            }
             if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=")
             {
                 return invalid(
@@ -564,6 +581,12 @@ pub fn adapt_legacy_volume_mutation(
             }
             if expected_generation == 0 {
                 return invalid("expected_generation", "must be greater than zero");
+            }
+            if i64::try_from(expected_generation).is_err() {
+                return invalid(
+                    "expected_generation",
+                    &format!("must fit the signed journal column (1..={})", i64::MAX),
+                );
             }
             let expected_generation = ResourceVersion::new(expected_generation)?;
             let backend_class = if backend_class.is_empty() {
@@ -585,7 +608,9 @@ pub fn adapt_legacy_volume_mutation(
                     ),
                 );
             }
-            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if !chv_common::is_safe_id(&owner_id) {
+                return invalid("owner_id", &format!("'{owner_id}' is not a safe owner id"));
+            }
             if volume_kind != "data" {
                 return invalid(
                     "volume_kind",

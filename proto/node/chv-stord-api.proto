@@ -211,10 +211,11 @@ message RestoreSnapshotRequest {
   // The durable claim is also bound to the snapshot artifact's per-creation
   // identity token (a `user.*` extended attribute on the local runtime
   // filesystem); an absent or changed identity fails closed without
-  // overwriting the volume. Committed replay claims are retained for 7 days
-  // and then pruned while pending claims are retained indefinitely; a replay
-  // presented after its committed claim expired is a new operation and
-  // requires fresh observation.
+  // overwriting the volume. Committed replay claims are retained for 7 days;
+  // an expired committed claim is treated as absent on probe and lazily
+  // pruned/reclaimed on begin, so a replay presented after expiry is a new
+  // operation requiring fresh observation. Pending claims are never pruned or
+  // expired.
   uint64 expected_generation = 6;
 }
 

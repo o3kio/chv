@@ -43,7 +43,7 @@ curl -X POST https://controlplane.example.com/v1/volumes/restore-snapshot \
   }' | jq
 ```
 
-> **Note:** On core-managed nodes the restore is rejected at accept time (HTTP 400, "volume restore is not supported on core-managed nodes") — Path A applies to legacy-mode nodes only. For a volume accepted before that gate existed (pre-upgrade fail-open window), the agent's dispatch refusal now fails the operation terminally (`Failed` / `UNSUPPORTED_BY_AGENT`) on first dispatch instead of retrying for ~70 s.
+> **Note:** On core-managed nodes, Path A is supported only for detached local raw `data` standalone volumes with no NFS/export linkage, a safe owner, canonical snapshot name, and a positive `expected_generation` matching the volume's current desired generation; the restore runs as a Core-journaled operation and the BFF/control plane reject unqualified requests before side effects. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, attached volumes, export-linked volumes, and unsafe IDs/names remain legacy-only and are refused on core-managed nodes. Legacy-authority nodes keep the unchanged direct-stord behavior for all classes/attached cases.
 
 ### 2c. Monitor Operation
 

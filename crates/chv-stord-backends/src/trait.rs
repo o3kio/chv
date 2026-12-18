@@ -315,6 +315,15 @@ pub trait StorageBackend: Send + Sync + 'static {
         snapshot_name: &str,
     ) -> Result<(), ChvError>;
 
+    /// Whether this backend implements [`Self::restore_snapshot_verified`].
+    ///
+    /// The Core restore handler checks this before writing a pending durable
+    /// claim, so a backend that only inherits the default refusal can never
+    /// strand unresolved pending crash evidence. The default is `false`.
+    fn supports_verified_snapshot_restore(&self) -> bool {
+        false
+    }
+
     /// Verify the snapshot artifact's per-creation identity immediately before
     /// restoring it, then atomically publish the restored volume carrier.
     ///
@@ -717,6 +726,10 @@ impl StorageBackend for Box<dyn StorageBackend> {
         (**self)
             .restore_snapshot(volume_id, handle, snapshot_name)
             .await
+    }
+
+    fn supports_verified_snapshot_restore(&self) -> bool {
+        (**self).supports_verified_snapshot_restore()
     }
 
     async fn restore_snapshot_verified(

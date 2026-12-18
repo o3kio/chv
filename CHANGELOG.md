@@ -15,20 +15,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `export_ref` proves canonical identity linkage only, not dataset/fsid
   lineage; the cross-host/different-mount-path runtime lane remains unrun.
 - **Core-managed standalone volume restore — row 3, local detached raw
-  qualification.** `RestoreVolume` (`POST /v1/volumes/restore-snapshot` / legacy
-  lifecycle `RestoreVolume` RPC) now has a Core-journaled path for **detached
-  local raw `data` standalone volumes only**, with no NFS/export linkage, safe
-  volume/owner IDs, a canonical snapshot name, a positive caller-observed
-  `expected_generation` matching the volume's current desired generation, a
+  qualification.** This post-cut work is on `main` after the rc.23 cut and is
+  **not in `v0.4.0-rc.22` or `v0.4.0-rc.23`**. `RestoreVolume`
+  (`POST /v1/volumes/restore-snapshot` / legacy lifecycle `RestoreVolume` RPC)
+  now has a Core-journaled path for **detached local raw `data` standalone
+  volumes only**, with no NFS/export linkage, strict safe ASCII volume and
+  owner IDs, a canonical safe snapshot name capped at 255 bytes, a positive
+  caller-observed `expected_generation` fitting the signed journal column
+  (`1..=i64::MAX`) and matching the volume's current desired generation, a
   pre-journal read-only snapshot-existence probe, and no attachments,
   live/ambiguous leases, or conflicting snapshot-family marker. Authority is
   explicit and fail-closed: exact `legacy` keeps the historic direct-stord
-  restore and journals `expected_generation = NULL`, exact `core-managed`
-  enters the Core path, and missing/NULL/`core-native`/unknown authority
-  refuses before journaling or side effects; a Core-row replay after a downgrade
-  to legacy is refused. **Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`),
-  qcow2/unknown images, and attached volumes remain refused on core-managed
-  nodes and legacy-only** — this is not all-class/all-case retirement and the
+  restore and journals `expected_generation = NULL` (with no Core generation,
+  detached, or verified-identity fence added to that legacy path), exact
+  `core-managed` enters the Core path, and missing/NULL/`core-native`/unknown
+  authority refuses before journaling or side effects; a Core-row replay after a
+  downgrade to legacy is refused when it carries an explicit operation id or a
+  positive caller-observed generation. **Downgrade caveat:** the refusal cannot
+  identify an `E = 0` request with `desired_state_version = "auto"` as a Core
+  row, so that replay retains the historical legacy path. **Non-local classes
+  (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, and attached volumes
+  remain refused on core-managed nodes and legacy-only** — this is not
+  all-class/all-case retirement and the
   legacy path preserves those behaviors unchanged. The BFF restore mutation
   trait and route accept optional `expected_generation` (absence/NULL/zero stay
   legacy-compatible, malformed or out-of-range values are `BadRequest`, and
@@ -45,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fields, joins the execution-acked/Core-observation/status families, and keeps
   Core restore rows out of the legacy copy replay lane even after a node
   downgrade; legacy rows retain their bounded/synchronous legacy copy behavior.
+  Pre-send store-read failures while resolving authority stay in the bounded
+  retry arm instead of entering observation, and unsafe journaled volume IDs
+  are typed pre-send refusals.
   The agent adapter validates and translates the RPC into Core
   `MutationCommand::RestoreVolume` before journaling, the handler
   submits/waits for the terminal ack, `GetOperationStatus` maps
@@ -57,15 +68,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attachment facts under the volume lock and the host resource controller
   re-checks IDs/name/generation and live/cached lease gates before calling the
   operation-scoped stord restore with `require_detached`, `require_exists`, and
-  `expected_generation` additive proto fences. Stord persists durable
+  `expected_generation` additive proto fences. Stord requires the backend to
+  advertise `supports_verified_snapshot_restore()` (default false; local opts
+  in) and refuses other backends with `SNAPSHOT_UNSUPPORTED_BACKEND` before
+  probe, claim insertion, or byte copy. Stord persists durable
   `snapshot_restores` pending/committed claims (committed records retained for
-  7 days, pending records never pruned) bound to snapshot xattr identity;
-  pending replay with a missing or changed/empty identity fails closed rather
-  than inferring success, verified restore opens the canonical snapshot with
+  7 days; expired committed claims are treated as absent on probe and lazily
+  pruned/reclaimed on begin, forcing fresh qualification, while pending claims
+  are never pruned or expired) bound to snapshot xattr identity and enforcing
+  the 255-byte snapshot cap and `1..=i64::MAX` generation bound. Pending replay
+  with a missing or changed/empty identity fails closed rather than inferring
+  success, verified restore opens the canonical snapshot with
   `O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK`, proves `user.chv.snapshot.identity` on the
   same descriptor copied, refuses symlink/non-regular destinations and
-  artifacts, and reuses cancellation-safe temp cleanup/atomic rename; legacy
-  restore is byte-for-byte unchanged when the Core fences are absent/zero.
+  artifacts, creates its temporary exclusively with `create_new` +
+  `O_NOFOLLOW` (unlinking a stale regular temp before exclusive retry, never
+  truncating or following it), and reuses cancellation-safe temp
+  cleanup/atomic rename; legacy restore is byte-for-byte unchanged when the
+  Core fences are absent/zero.
   **Capacity/size boundary:** `StatVolumeSnapshot` proves existence only, not
   snapshot size or destination capacity, so Core restore performs no
   accept-time capacity/size qualification and surfaces filesystem exhaustion
@@ -76,14 +96,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   control-plane lifecycle/authority/replay/qualification/refusal/marker paths,
   orchestrator dispatch provenance/pre-send refusal/response-loss/status and
   copy-lane exclusion, CP store replay, and BFF route/mutation generation
-  parsing/validation. Docs: updated
+  parsing/validation, including capability-precheck, commit-persistence-failure
+  pending replay, session-appearing races, generation boundaries, exclusive
+  temp hazards, distinct dispatch-node routing, and pre-send store-error
+  bounded retry. Docs: updated
   `docs/specs/ops/legacy-authority-retirement.md` (row 3 remains
   **Open — local detached raw qualification**),
   `docs/specs/ops/mode-feature-matrix.md`,
   `docs/specs/adr/050-retire-legacy-authority.md`,
   `docs/specs/cellhv-core-journal-executor.md`,
   `docs/design/row-3-volume-restore.md`,
-  `docs/design/issue-379-storage-class-dispatch.md`, and `docs/OPERATIONS.md`.
+  `docs/design/issue-379-storage-class-dispatch.md`, `docs/OPERATIONS.md`,
+  `docs/DEPLOYMENT-ARCHITECTURE.md`,
+  `docs/runbooks/volume-snapshot-restore.md`, `docs/examples/controlplane.toml`,
+  `docs/release/current-status.md`, and historical qualifiers in
+  `docs/design/issue-378-accept-time-volume-op-rejection.md` and
+  `docs/analysis/2026-12-08-smb-vmware-exit-chv-assessment.md`.
   This entry makes no KVM or release-qualification claim.
 - **Core-managed standalone volume snapshot delete (#1103).** Detached,
   lease-clean standalone `data` volumes on the local carrier family can delete

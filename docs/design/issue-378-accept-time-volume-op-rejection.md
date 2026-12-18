@@ -8,9 +8,16 @@ BFF accepts the request with HTTP 200 "accepted", the CP journals a
 and the op eventually fails with no snapshot ever created. The operator saw
 success at step 1 and silence after.
 
-**Status:** DECIDED & IMPLEMENTED. The investigation below is unchanged
-(evidence cited `file:line` at main `60df52cf`); §6.1 records the maintainer
-decision (2026-10-05) and §12 the as-built record.
+**Status:** DECIDED & IMPLEMENTED — **historical design record (superseded in
+part).** The investigation below is unchanged (evidence cited `file:line` at
+main `60df52cf`); §6.1 records the maintainer decision (2026-10-05) and §12
+the as-built record at that time. The blanket core-managed refusal described
+here has since been superseded: snapshot-create and clone route to the Core
+column (E04 stopped-volume path), and post-rc.23 local-only Core slices
+qualify delete-snapshot, restore, create, and resize. Non-local, attached, and
+export-linked cases remain legacy-only and refused on core-managed nodes. See
+`docs/specs/ops/mode-feature-matrix.md` and
+`docs/specs/ops/legacy-authority-retirement.md` for current boundaries.
 
 ---
 

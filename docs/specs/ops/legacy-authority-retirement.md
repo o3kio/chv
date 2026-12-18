@@ -378,17 +378,30 @@ Row 3 update (2026-12-18, local detached raw qualification):
   attachment/lease/session facts under the volume lock before calling the
   operation-scoped stord restore. Succeeded operation replay returns the
   original operation without mutating state; stale generations conflict.
-- stord persists durable `snapshot_restores` pending/committed claims (committed
-  records retained for 7 days; pending claims are never pruned) keyed by
-  operation + volume + snapshot + expected generation and bound to the
-  snapshot xattr identity. Replay of a pending claim with a missing or changed
-  snapshot identity fails closed instead of inferring success. Verified restore
-  opens the canonical snapshot with no-follow/cloexec flags, proves the xattr
+- stord requires the selected backend to advertise
+  `supports_verified_snapshot_restore()` (default false; local opts in) and
+  refuses other backends with `SNAPSHOT_UNSUPPORTED_BACKEND` before probe,
+  claim insertion, or byte copy. It persists durable `snapshot_restores`
+  pending/committed claims (committed records retained for 7 days; an expired
+  committed claim is treated as absent on probe and lazily deleted/reclaimed on
+  begin so it is not replay authority; pending claims are never pruned or
+  expired) keyed by operation + volume + snapshot + expected generation and
+  bound to the snapshot xattr identity. Snapshot names are capped at 255 bytes
+  and generations must fit `1..=i64::MAX` across Core/agent/runtime/stord
+  boundaries. Replay of a pending claim with a missing or changed snapshot
+  identity fails closed instead of inferring success. Verified restore opens
+  the canonical snapshot with no-follow/cloexec flags, proves the xattr
   identity on the same descriptor the copy reads, refuses symlink/non-regular/
-  missing/empty/mismatched artifacts and non-regular destinations, and keeps
-  the cancellation-safe temp cleanup/atomic rename behavior. When the additive
-  Core fences are absent/zero the legacy restore path is byte-for-byte
-  unchanged.
+  missing/empty/mismatched artifacts and non-regular destinations, creates its
+  temporary exclusively with `create_new` + `O_NOFOLLOW` (unlinking a stale
+  regular temp before exclusive retry, never truncating or following it), and
+  keeps the cancellation-safe temp cleanup/atomic rename behavior. When the
+  additive Core fences are absent/zero the legacy restore path is byte-for-byte
+  unchanged. Legacy rows journal `expected_generation = NULL` and gain no Core
+  fence; a Core-row replay after a downgrade to legacy is refused only when it
+  carries an explicit operation id or positive caller-observed generation (an
+  `E = 0`/`desired_state_version = "auto"` replay retains the historical
+  legacy path).
 - **Capacity/size boundary:** the accept-time `StatVolumeSnapshot` probe
   returns only existence, not snapshot size or destination capacity. Core
   restore therefore performs no accept-time capacity/size comparison; the

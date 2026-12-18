@@ -56,7 +56,14 @@ refusal through the shared capacity-refusal mapping.
   enters the qualified Core path; missing/NULL/`core-native`/unknown authority
   refuses before journaling or side effects. A Core-journaled row replayed
   after the node downgrades to `legacy` is refused rather than silently
-  reverting to direct-stord behavior.
+  reverting to direct-stord behavior. **Legacy parity caveat:** legacy rows
+  journal `expected_generation = NULL` and keep the historical direct-stord
+  restore shape with no Core generation/detachment/verified-identity fence
+  added. **Downgrade replay caveat:** the downgrade refusal lookup keys on an
+  explicit request `operation_id` or a positive caller-observed generation; an
+  `E = 0` request with `desired_state_version = "auto"` replayed after a
+  downgrade retains the historical legacy path rather than claiming a Core
+  identity that was never journaled.
 - **Optional caller generation.** The BFF restore mutation trait and
   `/v1/volumes/restore-snapshot` route accept optional
   `expected_generation: Option<u64>`. Absence, explicit JSON `null`, and zero
@@ -124,20 +131,36 @@ refusal through the shared capacity-refusal mapping.
   per-volume mutation gate and persists `snapshot_restores` pending/committed
   records keyed by operation + volume + snapshot + expected generation and bound
   to the snapshot xattr identity. Committed records are retained for 7 days;
-  pending records are never pruned. Succeeded replay returns success without
-  re-reading mutable attach state. Pending replay re-proves the same snapshot
-  identity; a missing snapshot or changed/empty identity fails closed as a
-  conflict rather than inferring success. Executor/backend failure keeps the
-  pending claim because the carrier may already have been published; a commit
-  persistence failure likewise leaves the pending claim for verified replay.
+  pending records are never pruned or expired. An expired committed claim is
+  treated as absent by the probe and lazily deleted/reclaimed by the begin
+  path, so a replay presented after expiry must re-prove qualification as a new
+  operation; only a live committed claim short-circuits replay before mutable
+  attach state is read. Succeeded replay returns success without re-reading
+  mutable attach state. Pending replay re-proves the same snapshot identity; a
+  missing snapshot or changed/empty identity fails closed as a conflict rather
+  than inferring success. Executor/backend failure keeps the pending claim
+  because the carrier may already have been published; a commit persistence
+  failure likewise leaves the pending claim for verified replay. Snapshot
+  names are capped at 255 bytes and volume/owner IDs plus the canonical
+  snapshot name are strict safe ASCII IDs at operation, adapter, runtime,
+  controller, and stord boundaries.
+- **Backend capability precheck.** The Core handler requires the selected
+  backend to advertise `supports_verified_snapshot_restore()` (default
+  `false`; the local backend opts in). A backend without that capability is
+  refused with `SNAPSHOT_UNSUPPORTED_BACKEND` before probe, claim insertion, or
+  any byte copy, so a custom/legacy backend never gets a pending restore
+  record it cannot verify.
 - **Verified restore.** The verified backend API opens the canonical local
   snapshot with `O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK`, proves the
   `user.chv.snapshot.identity` xattr on the same descriptor the copy reads, and
   refuses missing/empty/mismatched identity, symlink, and non-regular
   artifacts. The destination carrier must be a regular non-symlink file. The
-  copy reuses the cancellation-safe temp cleanup and atomic rename pipeline
-  (with no-follow temp creation for the verified path); legacy restore keeps
-  its existing behavior.
+  verified copy creates its temporary exclusively with `create_new` and
+  `O_NOFOLLOW`; a pre-existing regular stale temp is unlinked before an
+  exclusive retry (never truncated or written through), while a symlink or
+  other non-regular temp is refused untouched. The copy reuses the
+  cancellation-safe temp cleanup and atomic rename pipeline; legacy restore
+  keeps its existing create+truncate behavior unchanged.
 
 ## Tests and residual risk
 

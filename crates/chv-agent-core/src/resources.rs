@@ -920,6 +920,12 @@ fn validate_restore_volume_snapshot_request(
             ),
         });
     }
+    if snapshot_name.len() > 255 {
+        return Err(ChvError::InvalidArgument {
+            field: "snapshot_name".to_string(),
+            reason: "snapshot_name must be at most 255 bytes".to_string(),
+        });
+    }
     if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=") {
         return Err(ChvError::InvalidArgument {
             field: "snapshot_name".to_string(),
@@ -933,13 +939,19 @@ fn validate_restore_volume_snapshot_request(
             reason: "Core snapshot restore requires a non-empty operation id".to_string(),
         });
     }
-    if expected_generation
-        .filter(|generation| *generation > 0)
-        .is_none()
-    {
+    let Some(generation) = expected_generation else {
         return Err(ChvError::InvalidArgument {
             field: "expected_generation".to_string(),
             reason: "Core snapshot restore requires a positive expected_generation".to_string(),
+        });
+    };
+    if generation == 0 || i64::try_from(generation).is_err() {
+        return Err(ChvError::InvalidArgument {
+            field: "expected_generation".to_string(),
+            reason: format!(
+                "Core snapshot restore requires expected_generation in 1..={}",
+                i64::MAX
+            ),
         });
     }
     Ok(())
@@ -3194,6 +3206,7 @@ mod tests {
         validate_restore_volume_snapshot_request("vol-a", "snap-1", Some("op-1"), Some(3))
             .expect("valid restore request");
         type RestoreCase<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<u64>);
+        let long_snapshot = "a".repeat(256);
         let cases: Vec<RestoreCase<'_>> = vec![
             ("unsafe volume", "../vol", "snap-1", Some("op-1"), Some(3)),
             ("unsafe snapshot", "vol-a", "../snap", Some("op-1"), Some(3)),
@@ -3216,6 +3229,20 @@ mod tests {
             ("empty operation", "vol-a", "snap-1", Some("  "), Some(3)),
             ("missing generation", "vol-a", "snap-1", Some("op-1"), None),
             ("zero generation", "vol-a", "snap-1", Some("op-1"), Some(0)),
+            (
+                "generation exceeds signed journal bound",
+                "vol-a",
+                "snap-1",
+                Some("op-1"),
+                Some(i64::MAX as u64 + 1),
+            ),
+            (
+                "snapshot name exceeds 255 bytes",
+                "vol-a",
+                &long_snapshot,
+                Some("op-1"),
+                Some(3),
+            ),
         ];
         for (label, volume_id, snapshot_name, operation_id, generation) in cases {
             let error = validate_restore_volume_snapshot_request(

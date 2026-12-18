@@ -56,7 +56,8 @@ pub struct SnapshotRestoreClaim {
 }
 
 /// Committed restore claims are idempotent replay evidence for a bounded
-/// window; pending claims are unresolved crash evidence and are never pruned.
+/// window and are treated as absent once expired; pending claims are
+/// unresolved crash evidence and are never pruned.
 const SNAPSHOT_RESTORE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Operation-scoped volume mutation kinds stored in the durable claim table.
@@ -698,6 +699,15 @@ impl SessionStore {
                     .to_string(),
             });
         }
+        let expected_generation_i64 = i64::try_from(expected_generation).map_err(|_| {
+            ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: format!(
+                    "expected_generation {expected_generation} exceeds the maximum signed journal value {}",
+                    i64::MAX
+                ),
+            }
+        })?;
         let conn = self.conn.clone();
         let operation_id = operation_id.to_string();
         let volume_id = volume_id.to_string();
@@ -708,11 +718,13 @@ impl SessionStore {
             let tx = conn.unchecked_transaction().map_err(|e| ChvError::Internal {
                 reason: format!("sqlite snapshot restore begin failed: {e}"),
             })?;
-            let existing: Option<(String, String, i64, String, String)> = tx
+            let now = chv_common::now_unix_ms();
+            let expired_cutoff = now.saturating_sub(SNAPSHOT_RESTORE_RETENTION_MS);
+            let mut existing: Option<(String, String, i64, String, String, i64)> = tx
                 .query_row(
                     "SELECT volume_id, snapshot_name, expected_generation, snapshot_identity, \
-                            state FROM snapshot_restores WHERE operation_id = ?1",
-                    params![operation_id],
+                            state, updated_unix_ms FROM snapshot_restores WHERE operation_id = ?1",
+                    params![&operation_id],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -720,6 +732,7 @@ impl SessionStore {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
                         ))
                     },
                 )
@@ -727,6 +740,24 @@ impl SessionStore {
                 .map_err(|e| ChvError::Internal {
                     reason: format!("sqlite snapshot restore lookup failed: {e}"),
                 })?;
+            if matches!(
+                &existing,
+                Some((_, _, _, _, state, updated_unix_ms))
+                    if state == "committed" && *updated_unix_ms < expired_cutoff
+            ) {
+                // An expired committed claim is not replay evidence anymore:
+                // expire it before the operation-id reuse checks so it behaves
+                // exactly like a new operation requiring fresh observation.
+                tx.execute(
+                    "DELETE FROM snapshot_restores \
+                     WHERE operation_id = ?1 AND state = 'committed'",
+                    params![&operation_id],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot restore expire failed: {e}"),
+                })?;
+                existing = None;
+            }
             let outcome = match existing {
                 Some((
                     existing_volume,
@@ -734,6 +765,7 @@ impl SessionStore {
                     existing_generation,
                     existing_identity,
                     state,
+                    _updated_unix_ms,
                 )) => {
                     if existing_volume != volume_id || existing_snapshot != snapshot_name {
                         return Err(ChvError::Conflict {
@@ -744,7 +776,7 @@ impl SessionStore {
                             ),
                         });
                     }
-                    if existing_generation != expected_generation as i64 {
+                    if existing_generation != expected_generation_i64 {
                         return Err(ChvError::Conflict {
                             resource: "snapshot restore operation".to_string(),
                             id: format!(
@@ -769,11 +801,10 @@ impl SessionStore {
                     }
                 }
                 None => {
-                    let now = chv_common::now_unix_ms();
                     tx.execute(
                         "DELETE FROM snapshot_restores \
                          WHERE state = 'committed' AND updated_unix_ms < ?1",
-                        params![now.saturating_sub(SNAPSHOT_RESTORE_RETENTION_MS)],
+                        params![expired_cutoff],
                     )
                     .map_err(|e| ChvError::Internal {
                         reason: format!("sqlite snapshot restore prune failed: {e}"),
@@ -784,11 +815,11 @@ impl SessionStore {
                           snapshot_identity, state, created_unix_ms, updated_unix_ms) \
                          VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
                         params![
-                            operation_id,
-                            volume_id,
-                            snapshot_name,
-                            expected_generation as i64,
-                            snapshot_identity,
+                            &operation_id,
+                            &volume_id,
+                            &snapshot_name,
+                            expected_generation_i64,
+                            &snapshot_identity,
                             now
                         ],
                     )
@@ -822,17 +853,28 @@ impl SessionStore {
         snapshot_name: &str,
         expected_generation: u64,
     ) -> Result<Option<SnapshotRestoreClaim>, ChvError> {
+        let expected_generation_i64 = i64::try_from(expected_generation).map_err(|_| {
+            ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: format!(
+                    "expected_generation {expected_generation} exceeds the maximum signed journal value {}",
+                    i64::MAX
+                ),
+            }
+        })?;
         let conn = self.conn.clone();
         let operation_id = operation_id.to_string();
         let volume_id = volume_id.to_string();
         let snapshot_name = snapshot_name.to_string();
         tokio::task::spawn_blocking(move || {
             let conn = conn.blocking_lock();
-            let existing: Option<(String, String, i64, String, String)> = conn
+            let now = chv_common::now_unix_ms();
+            let expired_cutoff = now.saturating_sub(SNAPSHOT_RESTORE_RETENTION_MS);
+            let existing: Option<(String, String, i64, String, String, i64)> = conn
                 .query_row(
                     "SELECT volume_id, snapshot_name, expected_generation, snapshot_identity, \
-                            state FROM snapshot_restores WHERE operation_id = ?1",
-                    params![operation_id],
+                            state, updated_unix_ms FROM snapshot_restores WHERE operation_id = ?1",
+                    params![&operation_id],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -840,6 +882,7 @@ impl SessionStore {
                             row.get(2)?,
                             row.get(3)?,
                             row.get(4)?,
+                            row.get(5)?,
                         ))
                     },
                 )
@@ -854,7 +897,15 @@ impl SessionStore {
                     existing_generation,
                     snapshot_identity,
                     state,
+                    updated_unix_ms,
                 )) => {
+                    if state == "committed" && updated_unix_ms < expired_cutoff {
+                        // Expired committed evidence is treated as absent on
+                        // probe; a replay must re-prove qualification and
+                        // `begin_snapshot_restore` prunes and re-claims it as
+                        // a new operation.
+                        return Ok(None);
+                    }
                     if existing_volume != volume_id || existing_snapshot != snapshot_name {
                         return Err(ChvError::Conflict {
                             resource: "snapshot restore operation".to_string(),
@@ -864,9 +915,7 @@ impl SessionStore {
                             ),
                         });
                     }
-                    if expected_generation == 0
-                        || existing_generation != expected_generation as i64
-                    {
+                    if expected_generation == 0 || existing_generation != expected_generation_i64 {
                         return Err(ChvError::Conflict {
                             resource: "snapshot restore operation".to_string(),
                             id: format!(
@@ -1621,6 +1670,55 @@ mod tests {
                 .await,
             Err(ChvError::InvalidArgument { .. })
         ));
+        let too_large = i64::MAX as u64 + 1;
+        assert!(matches!(
+            store
+                .begin_snapshot_restore(
+                    "op-too-large",
+                    "vol-1",
+                    "snap-a",
+                    too_large,
+                    "v1:identity-a"
+                )
+                .await,
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            store
+                .probe_snapshot_restore("op-too-large", "vol-1", "snap-a", too_large)
+                .await,
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        assert_eq!(
+            store
+                .probe_snapshot_restore("op-too-large", "vol-1", "snap-a", 3)
+                .await
+                .unwrap(),
+            None,
+            "an out-of-range generation must not create or leak a restore claim"
+        );
+
+        let max_generation = i64::MAX as u64;
+        assert_eq!(
+            store
+                .begin_snapshot_restore(
+                    "op-max-generation",
+                    "vol-1",
+                    "snap-max",
+                    max_generation,
+                    "v1:identity-max"
+                )
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Started
+        );
+        let max_claim = store
+            .probe_snapshot_restore("op-max-generation", "vol-1", "snap-max", max_generation)
+            .await
+            .unwrap()
+            .expect("i64::MAX is a valid signed journal generation");
+        assert_eq!(max_claim.state, SnapshotRestoreBegin::Pending);
+        assert_eq!(max_claim.expected_generation, max_generation);
     }
 
     #[tokio::test]
@@ -1653,6 +1751,14 @@ mod tests {
 
         assert_eq!(
             store
+                .probe_snapshot_restore("op-old-committed", "vol-1", "snap-a", 3)
+                .await
+                .unwrap(),
+            None,
+            "expired committed restore claims are not replay evidence even before pruning"
+        );
+        assert_eq!(
+            store
                 .begin_snapshot_restore("op-new", "vol-1", "snap-c", 3, "identity-c")
                 .await
                 .unwrap(),
@@ -1665,6 +1771,20 @@ mod tests {
                 .unwrap(),
             None,
             "expired committed restore claims are pruned"
+        );
+        assert_eq!(
+            store
+                .begin_snapshot_restore(
+                    "op-old-committed",
+                    "vol-1",
+                    "snap-reclaimed",
+                    5,
+                    "identity-reclaimed"
+                )
+                .await
+                .unwrap(),
+            SnapshotRestoreBegin::Started,
+            "an expired operation id is reusable as a new operation"
         );
         assert_eq!(
             store

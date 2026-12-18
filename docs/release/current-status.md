@@ -181,6 +181,17 @@ C window.
   `expected_generation` and no export linkage; non-local classes, qcow2/
   unknown images, attached volumes, and shrink/equal-size requests remain
   refused on core-managed nodes and legacy-only. This has no KVM qualification.
+- **Core-managed standalone volume restore (row 3, local detached raw
+  qualification).** Implemented on `main` after the rc.23 cut; it is **not in
+  `v0.4.0-rc.22` or `v0.4.0-rc.23`**. Detached local raw standalone `data`
+  volumes with no NFS/export linkage, safe volume/owner IDs, a canonical safe
+  snapshot name (≤255 bytes), and a positive matching `expected_generation`
+  can restore through a Core-journaled `RestoreVolume` operation backed by
+  durable identity-bound stord claims. Non-local classes, qcow2/unknown
+  images, and attached/export-linked volumes remain refused on core-managed
+  nodes and legacy-only; malformed/unsafe requests are rejected at the
+  boundaries. This has no KVM or release qualification; row 3 remains
+  **Open — local detached raw qualification**.
 - **Release boundary.** This post-cut work does not change the rc.22 or rc.23
   tags, their tag-tree results, or rc.23's unopened Stage C window. It must not
   be inferred from an rc.22 or rc.23 install and does not promote the NFS,

@@ -33,6 +33,10 @@ pub type RecordedProvisionOptions = (
     Option<String>,
 );
 
+/// Arguments passed to one `restore_volume_snapshot` call: volume id,
+/// snapshot name, optional operation id, and optional expected generation.
+pub type RecordedRestoreSnapshotFence = (String, String, Option<String>, Option<u64>);
+
 /// One live stord session the mock controller knows about, used by the
 /// post-restart detached-session sweep (#711).
 #[derive(Debug, Clone)]
@@ -100,6 +104,10 @@ pub struct MockHostResourceController {
     /// `(volume_id, snapshot_name)` passed to `restore_volume_snapshot`, in
     /// call order.
     pub restore_snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(volume_id, snapshot_name, operation_id, expected_generation)`
+    /// passed to `restore_volume_snapshot` (row 3), in call order, so tests
+    /// can pin that the runtime forwards both durable fences to stord.
+    pub restore_snapshot_fences: Arc<Mutex<Vec<RecordedRestoreSnapshotFence>>>,
     /// `(volume_id, backend_class, locator, options, size_bytes, operation_id)`
     /// passed to `provision_volume` (row 1), in call order.
     pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
@@ -126,6 +134,7 @@ impl MockHostResourceController {
             destroy_calls: Arc::new(Mutex::new(Vec::new())),
             delete_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             restore_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
+            restore_snapshot_fences: Arc::new(Mutex::new(Vec::new())),
             provision_calls: Arc::new(Mutex::new(Vec::new())),
             resize_calls: Arc::new(Mutex::new(Vec::new())),
         }
@@ -411,8 +420,8 @@ impl HostResourceController for MockHostResourceController {
         &self,
         volume_id: &str,
         snapshot_name: &str,
-        _operation_id: Option<&str>,
-        _expected_generation: Option<u64>,
+        operation_id: Option<&str>,
+        expected_generation: Option<u64>,
     ) -> Result<(), ChvError> {
         self.begin_step("restore_snapshot")?;
         self.record("restore_snapshot", &format!("{volume_id}:{snapshot_name}"));
@@ -420,6 +429,12 @@ impl HostResourceController for MockHostResourceController {
             .lock()
             .unwrap()
             .push((volume_id.to_string(), snapshot_name.to_string()));
+        self.restore_snapshot_fences.lock().unwrap().push((
+            volume_id.to_string(),
+            snapshot_name.to_string(),
+            operation_id.map(str::to_string),
+            expected_generation,
+        ));
         if self
             .volume_sessions
             .lock()
