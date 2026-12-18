@@ -200,6 +200,7 @@ fn convert_vm(
     let requested_power_state = match spec.desired_state.as_str() {
         "Running" => RequestedPowerState::Running,
         "Stopped" => RequestedPowerState::Stopped,
+        "Paused" => RequestedPowerState::Paused,
         other => {
             return Err(malformed(&format!(
                 "VM {id} desired_state {other:?} is invalid"
@@ -965,6 +966,34 @@ mod tests {
         assert!(matches!(
             plan(&serde_json::to_vec(&value).unwrap()),
             Err(MigrationError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn paused_desired_state_imports_and_unknown_states_stay_malformed() {
+        let mut value: serde_json::Value = serde_json::from_slice(&source("1")).unwrap();
+        let mut spec: serde_json::Value = serde_json::from_slice(
+            &value["vm_fragments"]["vm-a"]["spec_json"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u8)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        spec["desired_state"] = json!("Paused");
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        let import = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            import.definitions()[0].requested_power_state,
+            RequestedPowerState::Paused
+        );
+
+        spec["desired_state"] = json!("Hibernated");
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        assert!(matches!(
+            plan(&serde_json::to_vec(&value).unwrap()),
+            Err(MigrationError::Malformed(_))
         ));
     }
 

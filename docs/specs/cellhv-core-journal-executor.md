@@ -163,7 +163,8 @@ derived from Core execution** — never an independent authority.
   executor's Succeeded path (`Ok(None)`) projects the outcome into NodeCache:
   `CreateVm` writes the legacy VmSpec fragment + generation + VM attachments;
   `DeleteVm` removes the VM axis state; `StartVm`/`RebootVm` set desired state
-  `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
+  `Running`; `StopVm` sets `Stopped`; `PauseVm`/`ResumeVm` set desired state
+  `Paused`/`Running`; `AttachVolume`/`DetachVolume` project the
   disk/attachment axis changes (E07); `CreateVolume` records the observed
   volume generation and removes any cached handle without projecting onto the
   VM axis; `RestoreVolume` records the observed volume generation and never
@@ -201,7 +202,8 @@ derived from Core execution** — never an independent authority.
   mode variant is a compile error rather than a silent fallback to mutation.
   *(Historical note: the enumeration below is dated 2026-10-08 and predates
   later Core routing. As of 2026-12-18, `AttachVolume`/`DetachVolume`,
-  `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone `delete_volume`
+  `pause_vm`/`resume_vm` (row 9), `snapshot_volume`/`clone_volume`/`snapshot_vm`,
+  standalone `delete_volume`
   (#1080), standalone data-volume snapshot delete `delete_volume_snapshot`
   (#1103, local carrier family only; non-local classes refused), local-qualified
   standalone `create_volume` (row 1), detached local raw `restore_volume`
@@ -350,7 +352,31 @@ derived from Core execution** — never an independent authority.
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
   4 and
   [`row-4-vm-snapshot-restore.md`](../design/row-4-vm-snapshot-restore.md).)*
-- **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
+  *(Dated note, 2026-12-18 — Row 9 pause/resume slice: `pause_vm` and
+  `resume_vm` are core-routed in core-managed mode as VM-subject Core
+  operations (`PauseVm`/`ResumeVm`, additive migration
+  `0014_pause_resume_operations.sql`), extending `RequestedPowerState` with
+  `Paused` and the migration fixture pin. The legacy handlers submit and wait
+  for the terminal outcome through re-dispatch replay; CP execution-ack
+  handling includes both kinds while ambiguous dispatch errors keep the
+  lifecycle bounded-retry semantics (no Core observation/durable CP marker,
+  no `CoreOperationKind`/`GetOperationStatus` mapping). `resume_vm` keeps the
+  D-CL1 rule 8 current-epoch authority check in the handler, persists an
+  operation-scoped non-clearing resume authorization on the existing fence
+  under the derived Core operation id before submission, mints no start
+  authorization, and does not lift the lease fence; the executor consults the
+  durable fence before adapter resume, admits only the matching resume
+  authorization, and clears only that authorization after success while
+  retaining the fence. Projection maps `PauseVm`/`ResumeVm` to desired
+  `Paused`/`Running`, the legacy NodeCache import accepts desired `Paused`,
+  and the live-disk copy gate treats a desired `Paused` VM as still holding
+  its disk (blocking snapshot/clone like a running VM). The legacy
+  implementations remain for exact `legacy`; no KVM/lab/release qualification
+  or legacy-removal closure is claimed by this slice. See
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
+  9.)*
+- **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`/
+  `PauseVm`/`ResumeVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power
   ops — generation stays at the last create/rebuild value until the next

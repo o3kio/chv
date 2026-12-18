@@ -80,6 +80,12 @@ pub enum MutationCommand {
     RebootVm {
         vm_id: VmId,
     },
+    PauseVm {
+        vm_id: VmId,
+    },
+    ResumeVm {
+        vm_id: VmId,
+    },
     AttachVolume {
         vm_id: VmId,
         attachment: cellhv_core_types::StorageAttachmentRef,
@@ -272,6 +278,8 @@ impl MutationCommand {
             | Self::StartVm { vm_id }
             | Self::StopVm { vm_id }
             | Self::RebootVm { vm_id }
+            | Self::PauseVm { vm_id }
+            | Self::ResumeVm { vm_id }
             | Self::AttachVolume { vm_id, .. }
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
@@ -299,6 +307,8 @@ impl MutationCommand {
             | Self::StartVm { vm_id }
             | Self::StopVm { vm_id }
             | Self::RebootVm { vm_id }
+            | Self::PauseVm { vm_id }
+            | Self::ResumeVm { vm_id }
             | Self::AttachVolume { vm_id, .. }
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
@@ -406,6 +416,8 @@ impl MutationCommand {
             Self::StartVm { .. } => OperationKind::StartVm,
             Self::StopVm { .. } => OperationKind::StopVm,
             Self::RebootVm { .. } => OperationKind::RebootVm,
+            Self::PauseVm { .. } => OperationKind::PauseVm,
+            Self::ResumeVm { .. } => OperationKind::ResumeVm,
             Self::AttachVolume { .. } => OperationKind::AttachVolume,
             Self::DetachVolume { .. } => OperationKind::DetachVolume,
             Self::AttachNetwork { .. } => OperationKind::AttachNetwork,
@@ -1146,6 +1158,18 @@ impl OperationService {
                 vm_id,
                 expected,
                 RequestedPowerState::Stopped,
+            )?)),
+            MutationCommand::PauseVm { vm_id } => Ok(Some(power_desired(
+                &self.store,
+                vm_id,
+                expected,
+                RequestedPowerState::Paused,
+            )?)),
+            MutationCommand::ResumeVm { vm_id } => Ok(Some(power_desired(
+                &self.store,
+                vm_id,
+                expected,
+                RequestedPowerState::Running,
             )?)),
             MutationCommand::AttachVolume { vm_id, attachment } => {
                 // E07: dynamic attach is a dedicated attachment operation.

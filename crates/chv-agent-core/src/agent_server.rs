@@ -852,7 +852,7 @@ impl AgentServer {
         &self,
         vm_id: &str,
         fence_action: &str,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<crate::cache::LeaseFence>, Status> {
         // E09 (contract §4 rule 8): a VM whose attached `nfs` volume still
         // has a prepared handoff ticket is a standby destination. A prepared
         // hint grants no write authority, so an explicit boot must be refused
@@ -893,7 +893,7 @@ impl AgentServer {
             cache.lease_fence(vm_id).cloned()
         };
         let Some(fence) = fence else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(manager) = self.volume_leases.as_ref() else {
             return Err(Status::failed_precondition(format!(
@@ -918,7 +918,47 @@ impl AgentServer {
                     "explicit lifecycle action refused: the current nfs write epoch is not held by this node"
                 );
                 Status::failed_precondition(format!("NFS_LEASE_FENCED: {error}"))
-            })
+            })?;
+        Ok(Some(fence))
+    }
+
+    /// Persist an operation-scoped fence authorization only while the fence is
+    /// still the exact snapshot whose current-epoch authority was verified.
+    ///
+    /// Holding the cache lock across the comparison and the authorization
+    /// closes the race in which enforcement rewrites (or first creates) the
+    /// fence between the CP authority check and the authorization write: the
+    /// handler refuses instead of authorizing a fence it never verified.
+    async fn authorize_verified_lease_fence(
+        &self,
+        vm_id: &str,
+        verified_fence: Option<&crate::cache::LeaseFence>,
+        operation_id: &str,
+        action: &str,
+        resume: bool,
+    ) -> Result<(), Status> {
+        let mut cache = self.cache.lock().await;
+        if cache.lease_fence(vm_id) != verified_fence {
+            tracing::warn!(
+                marker = "NFS_LEASE_FENCED",
+                vm_id,
+                operation_id,
+                fence_action = action,
+                "lease fence changed while the explicit action's authority was being verified; refusing before Core submission"
+            );
+            return Err(Status::failed_precondition(format!(
+                "NFS_LEASE_FENCED: vm {vm_id}'s lease fence changed while the {action} authority was being verified; retry the explicit {action}"
+            )));
+        }
+        let updated = if resume {
+            cache.authorize_lease_fence_resume(vm_id, operation_id)
+        } else {
+            cache.authorize_lease_fence_start(vm_id, operation_id)
+        };
+        if updated {
+            self.persist_cache(&cache).await;
+        }
+        Ok(())
     }
 
     /// Require this process to serve the TCP listener. Set for
@@ -2806,7 +2846,7 @@ async fn core_accept_ack_result(
 
 /// Translate a Core acceptance for the executor-backed handlers whose ack
 /// reports the execution outcome: `snapshot_volume`, `clone_volume`,
-/// `snapshot_vm`, and explicit `stop_vm` (#1079).
+/// `snapshot_vm`, explicit `stop_vm` (#1079), `pause_vm`, and `resume_vm`.
 ///
 /// `authority.submit` only journals the command; the Core executor applies it
 /// asynchronously. Acking `"ok"` for a merely `Accepted`/`Running` row would
@@ -5036,7 +5076,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // D-CL1 rule 8, before any runtime/Core submission in BOTH authority
         // modes: a fenced VM may boot only under the current epoch this node
         // holds.
-        self.require_current_start_authority(&inner.vm_id, "start")
+        let verified_fence = self
+            .require_current_start_authority(&inner.vm_id, "start")
             .await?;
         if let Some(ref authority) = self.core_authority {
             let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
@@ -5065,13 +5106,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
             // Keep the fence (the executor clears it only after the adapter
-            // start succeeds) and scope the authorization to this operation.
-            {
-                let mut cache = self.cache.lock().await;
-                if cache.authorize_lease_fence_start(&inner.vm_id, &meta.operation_id) {
-                    self.persist_cache(&cache).await;
-                }
-            }
+            // start succeeds) and scope the authorization to the derived Core
+            // operation id the executor will see.
+            let core_operation_id = intent.submission.operation_id.as_str().to_string();
+            self.authorize_verified_lease_fence(
+                &inner.vm_id,
+                verified_fence.as_ref(),
+                &core_operation_id,
+                "start",
+                false,
+            )
+            .await?;
             let accepted = match authority.submit(intent.submission).await {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -5266,7 +5311,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
         // Same rule as StartVm: verify the current epoch before either mode
         // can submit or call the runtime.
-        self.require_current_start_authority(&inner.vm_id, "reboot")
+        let verified_fence = self
+            .require_current_start_authority(&inner.vm_id, "reboot")
             .await?;
         if let Some(ref authority) = self.core_authority {
             let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
@@ -5295,12 +5341,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 expected_version,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-            {
-                let mut cache = self.cache.lock().await;
-                if cache.authorize_lease_fence_start(&inner.vm_id, &meta.operation_id) {
-                    self.persist_cache(&cache).await;
-                }
-            }
+            let core_operation_id = intent.submission.operation_id.as_str().to_string();
+            self.authorize_verified_lease_fence(
+                &inner.vm_id,
+                verified_fence.as_ref(),
+                &core_operation_id,
+                "reboot",
+                false,
+            )
+            .await?;
             let accepted = match authority.submit(intent.submission).await {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -6863,13 +6912,53 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "pause_vm")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy hypervisor pause side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "pause_vm is unsupported in core-managed mode",
-            ));
+        if let Some(ref authority) = self.core_authority {
+            let inner = req.into_inner();
+            let meta = inner
+                .meta
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::Pause {
+                    vm_id: inner.vm_id.clone(),
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
         }
         let inner = req.into_inner();
         let meta = inner
@@ -6905,14 +6994,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "resume_vm")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy hypervisor resume side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "resume_vm is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -6925,13 +7006,10 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // fence and a resuming guest. A successful resume does NOT lift the
         // fence: contract §4 rule 8 names only a successful explicit
         // StartVm/RebootVm or a delete.
-        let fence = {
-            let cache = self.cache.lock().await;
-            cache.lease_fence(&inner.vm_id).cloned()
-        };
-        self.require_current_start_authority(&inner.vm_id, "resume")
+        let verified_fence = self
+            .require_current_start_authority(&inner.vm_id, "resume")
             .await?;
-        if let Some(fence) = fence {
+        if let Some(fence) = verified_fence.as_ref() {
             tracing::info!(
                 marker = "NFS_LEASE_FENCED",
                 vm_id = %inner.vm_id,
@@ -6940,6 +7018,87 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 operation_id = %meta.operation_id,
                 "explicit resume admitted under the current nfs write epoch; the lease fence is retained"
             );
+        }
+        if let Some(ref authority) = self.core_authority {
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &meta.target_node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::Resume {
+                    vm_id: inner.vm_id.clone(),
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            // A resume never lifts the fence, but the executor still needs a
+            // durable, operation-scoped, non-clearing authorization checked
+            // against the fence immediately before adapter.resume_vm. Persist
+            // it under the derived Core operation id before submission so an
+            // enforcement rewrite or process restart cannot bypass the
+            // current-epoch authority check performed above.
+            let core_operation_id = intent.submission.operation_id.as_str().to_string();
+            self.authorize_verified_lease_fence(
+                &inner.vm_id,
+                verified_fence.as_ref(),
+                &core_operation_id,
+                "resume",
+                true,
+            )
+            .await?;
+            let accepted = match authority.submit(intent.submission).await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    // The spent authorization must not admit a later resume;
+                    // the fence itself stays.
+                    let mut cache = self.cache.lock().await;
+                    if cache
+                        .clear_lease_fence_resume_authorization(&inner.vm_id, &core_operation_id)
+                    {
+                        self.persist_cache(&cache).await;
+                    }
+                    return Err(map_authority_error(error));
+                }
+            };
+            if matches!(
+                accepted.operation.status,
+                cellhv_core_types::OperationStatus::Succeeded
+                    | cellhv_core_types::OperationStatus::Failed
+                    | cellhv_core_types::OperationStatus::Unsupported
+            ) {
+                // A terminal replay will not run the executor; withdraw the
+                // authorization we just minted while retaining the fence.
+                let mut cache = self.cache.lock().await;
+                if cache.clear_lease_fence_resume_authorization(&inner.vm_id, &core_operation_id) {
+                    self.persist_cache(&cache).await;
+                }
+            }
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
         }
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
@@ -17330,6 +17489,7 @@ mod tests {
             action: crate::cache::LeaseFenceAction::Paused,
             at_unix_ms: 1_700_000_000_000,
             authorized_operation_id: None,
+            resume_authorized_operation_id: None,
         }
     }
 
@@ -19753,15 +19913,8 @@ mod tests {
         // they are no longer part of this fail-closed legacy-effector set.
         // Dedicated tests pin the Core-accepted paths.
 
-        // VM/hypervisor effectors.
-        let pause = proto::lifecycle_service_server::LifecycleService::pause_vm(
-            &server,
-            Request::new(proto::PauseVmRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
+        // VM/hypervisor effectors. pause_vm/resume_vm moved onto the Core
+        // journal path (row 9); dedicated tests pin their Core-accepted paths.
         let add_disk = proto::lifecycle_service_server::LifecycleService::add_disk(
             &server,
             Request::new(proto::AddDiskRequest {
@@ -19787,7 +19940,6 @@ mod tests {
         )
         .await;
         for (name, result) in [
-            ("pause_vm", pause),
             ("add_disk", add_disk),
             ("migrate_vm", migrate),
             ("coredump_vm", coredump),
@@ -22617,6 +22769,594 @@ mod tests {
             "the journaled failure reason must survive: {}",
             failed.human_summary
         );
+    }
+
+    /// Row 9: core-managed pause/resume acks report the executor's actual
+    /// outcome. A fresh submit is `in_progress`; replaying the same operation
+    /// id after the journal reaches a terminal state returns success or the
+    /// typed failure without re-executing the mutation.
+    #[tokio::test]
+    async fn core_managed_pause_and_resume_ack_wait_for_terminal_outcome() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_id = "vm-pause-ack";
+        let spec = format!(
+            r#"{{"name":"{vm_id}","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(submit_meta("1"), vm_id, vm_id, &spec)),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+
+        let pause_request = |operation_id: &str, generation: &str| proto::PauseVmRequest {
+            meta: Some(lifecycle_meta(operation_id, generation)),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let resume_request = |operation_id: &str, generation: &str| proto::ResumeVmRequest {
+            meta: Some(lifecycle_meta(operation_id, generation)),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+        };
+        let vm = cellhv_core_types::VmId::new(vm_id).unwrap();
+
+        let accepted = proto::lifecycle_service_server::LifecycleService::pause_vm(
+            &server,
+            Request::new(pause_request("op-pause-ok", "9")),
+        )
+        .await
+        .expect("pause accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            accepted.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a merely journaled pause is not a successful pause"
+        );
+        let pause_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-pause-ok").unwrap();
+        let entry = authority.operation(pause_id.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::PauseVm
+        );
+        assert_eq!(
+            authority
+                .vm(vm.clone())
+                .await
+                .unwrap()
+                .requested_power_state,
+            cellhv_core_types::RequestedPowerState::Paused
+        );
+        let token = claim_status_row(&authority, &pause_id, "attempt-pause-ok").await;
+        finish_status_row(
+            &authority,
+            &pause_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+        let succeeded = proto::lifecycle_service_server::LifecycleService::pause_vm(
+            &server,
+            Request::new(pause_request("op-pause-ok", "9")),
+        )
+        .await
+        .expect("terminal pause replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(succeeded.status, chv_common::ACK_STATUS_OK);
+
+        let accepted = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request("op-resume-ok", "10")),
+        )
+        .await
+        .expect("resume accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            accepted.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a merely journaled resume is not a successful resume"
+        );
+        let resume_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-resume-ok").unwrap();
+        let entry = authority.operation(resume_id.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::ResumeVm
+        );
+        assert_eq!(
+            authority
+                .vm(vm.clone())
+                .await
+                .unwrap()
+                .requested_power_state,
+            cellhv_core_types::RequestedPowerState::Running
+        );
+        let token = claim_status_row(&authority, &resume_id, "attempt-resume-ok").await;
+        finish_status_row(
+            &authority,
+            &resume_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+        let succeeded = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request("op-resume-ok", "10")),
+        )
+        .await
+        .expect("terminal resume replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(succeeded.status, chv_common::ACK_STATUS_OK);
+
+        // Terminal failure: the typed journal code reaches the ack unchanged.
+        let failed = proto::lifecycle_service_server::LifecycleService::pause_vm(
+            &server,
+            Request::new(pause_request("op-pause-fail", "11")),
+        )
+        .await
+        .expect("second pause accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(failed.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        let failed_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-pause-fail")
+                .unwrap();
+        let token = claim_status_row(&authority, &failed_id, "attempt-pause-fail").await;
+        finish_status_row(
+            &authority,
+            &failed_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "VMM_PAUSE_FAILED",
+                "reason": "VMM rejected the pause request",
+            })),
+        )
+        .await;
+        let failed = proto::lifecycle_service_server::LifecycleService::pause_vm(
+            &server,
+            Request::new(pause_request("op-pause-fail", "11")),
+        )
+        .await
+        .expect("terminal failure replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(failed.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(failed.error_code, "VMM_PAUSE_FAILED");
+        assert!(
+            failed.human_summary.contains("VMM rejected"),
+            "the journaled failure reason must survive: {}",
+            failed.human_summary
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// Build a core-managed server whose `vm-1` is lease-fenced and attached
+    /// to `vol-1`, with a journaled Core VM at version 1 so pause/resume can
+    /// submit against it.
+    async fn core_fenced_lifecycle_server(
+        agent_dir: &std::path::Path,
+        core_dir: &std::path::Path,
+        lease_authority: Arc<MockLeaseAuthority>,
+        seed_cache: impl FnOnce(&mut NodeCache),
+    ) -> (
+        AgentServer,
+        cellhv_core_operations::AuthorityHandle,
+        Arc<tokio::sync::Mutex<NodeCache>>,
+        Arc<MockCloudHypervisorAdapter>,
+        std::path::PathBuf,
+        cellhv_core_operations::AuthorityActorJoin,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(core_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let host = cellhv_core_types::HostIdentity {
+            id: cellhv_core_types::HostId::new("agent-server-test-host").unwrap(),
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
+        };
+        let service =
+            cellhv_core_operations::OperationService::create_new(&core_dir.join("core.db"), &host)
+                .unwrap();
+        let (core_authority, join) =
+            cellhv_core_operations::AuthorityActor::spawn(service, 16).unwrap();
+
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(agent_dir, adapter.clone()).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache.record_lease_fence("vm-1", test_fence());
+        seed_cache(&mut cache);
+        let cache_path = agent_dir.join("cache.json");
+        cache.save(&cache_path).await.expect("seed cache");
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            lease_authority,
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                agent_dir.join("stord.sock"),
+            )),
+            "node-1",
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+        let mut server = AgentServer::new(
+            cache.clone(),
+            runtime,
+            agent_dir.join("stord.sock"),
+            agent_dir.join("nwd.sock"),
+            Some(cache_path.clone()),
+            agent_dir.to_path_buf(),
+        )
+        .with_volume_leases(manager);
+        server.core_authority = Some(core_authority.clone());
+        let spec = r#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}"#;
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                submit_meta("1"),
+                "vm-1",
+                "vm-1",
+                spec,
+            )),
+        )
+        .await
+        .expect("seed the Core VM row");
+        (server, core_authority, cache, adapter, cache_path, join)
+    }
+
+    /// Row 9: the start handler authorizes the fence under the derived Core
+    /// operation id (the id the executor passes to `start_refusal`), not the
+    /// legacy request id. The fence stays until the executor's successful
+    /// adapter start clears it.
+    #[tokio::test]
+    async fn core_managed_fenced_start_authorizes_derived_core_operation_id() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let core_dir = tempfile::tempdir().unwrap();
+        let lease_authority = MockLeaseAuthority::granting(7);
+        *lease_authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, core_authority, cache, _adapter, cache_path, join) =
+            core_fenced_lifecycle_server(
+                agent_dir.path(),
+                core_dir.path(),
+                lease_authority,
+                |cache| insert_start_hint(cache, "vol-1", 7),
+            )
+            .await;
+        let req = proto::StartVmRequest {
+            meta: Some(lifecycle_meta("op-start-fenced", "2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let ack =
+            proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+                .await
+                .expect("current epoch start accepted")
+                .into_inner()
+                .result
+                .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+        let vm = cellhv_core_types::VmId::new("vm-1").unwrap();
+        let core_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-start-fenced")
+                .unwrap();
+        let entry = core_authority.operation(core_id.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::StartVm
+        );
+        {
+            let cache = cache.lock().await;
+            let fence = cache
+                .lease_fence("vm-1")
+                .expect("the handler keeps the fence for the executor");
+            assert_eq!(
+                fence.authorized_operation_id.as_deref(),
+                Some(core_id.as_str()),
+                "start authorization must use the derived Core operation id the executor sees"
+            );
+            assert_ne!(
+                fence.authorized_operation_id.as_deref(),
+                Some("op-start-fenced"),
+                "the legacy request id must not be recorded as the Core operation id"
+            );
+            assert!(fence.resume_authorized_operation_id.is_none());
+        }
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        let fence = reloaded
+            .lease_fence("vm-1")
+            .expect("the authorized fence stays durable until executor success");
+        assert_eq!(
+            fence.authorized_operation_id.as_deref(),
+            Some(core_id.as_str())
+        );
+
+        core_authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// Row 9: an authorization write must refuse if the fence changed (or first
+    /// appeared) between the CP current-epoch check and the cache lock. This
+    /// closes the TOCTOU where an enforcement rewrite could otherwise inherit
+    /// an authorization minted for the previously verified fence.
+    #[tokio::test]
+    async fn authorize_verified_lease_fence_refuses_a_changed_or_new_fence_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let authority = MockLeaseAuthority::granting(7);
+        let (server, cache, _adapter, cache_path) =
+            fenced_start_server(dir.path(), authority, |cache| {
+                insert_start_hint(cache, "vol-1", 7)
+            })
+            .await;
+        let verified = cache.lock().await.lease_fence("vm-1").cloned().unwrap();
+
+        // Enforcement rewrites the fence after the handler verified the old one.
+        let rewritten = crate::cache::LeaseFence {
+            action: crate::cache::LeaseFenceAction::Stopped,
+            at_unix_ms: verified.at_unix_ms + 1,
+            ..verified.clone()
+        };
+        cache
+            .lock()
+            .await
+            .record_lease_fence("vm-1", rewritten.clone());
+        let error = server
+            .authorize_verified_lease_fence(
+                "vm-1",
+                Some(&verified),
+                "core-resume-op",
+                "resume",
+                true,
+            )
+            .await
+            .expect_err("a rewritten fence must refuse the stale snapshot");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("NFS_LEASE_FENCED"), "{error}");
+        {
+            let cache = cache.lock().await;
+            let fence = cache.lease_fence("vm-1").unwrap();
+            assert_eq!(fence, &rewritten);
+            assert!(
+                fence.resume_authorized_operation_id.is_none(),
+                "the rewritten fence must not inherit the stale authorization"
+            );
+        }
+
+        // An unfenced snapshot must not authorize a fence that appeared later.
+        cache.lock().await.clear_lease_fence("vm-1");
+        cache.lock().await.record_lease_fence(
+            "vm-1",
+            crate::cache::LeaseFence {
+                resume_authorized_operation_id: None,
+                ..verified.clone()
+            },
+        );
+        let error = server
+            .authorize_verified_lease_fence("vm-1", None, "core-resume-op", "resume", true)
+            .await
+            .expect_err("a newly appeared fence must not be authorized without verification");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(
+            reloaded
+                .lease_fence("vm-1")
+                .is_some_and(|fence| fence.resume_authorized_operation_id.is_none()),
+            "no authorization for the new fence may be persisted"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_managed_fenced_resume_refuses_wrong_epoch_before_core_submission() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let core_dir = tempfile::tempdir().unwrap();
+        let lease_authority = MockLeaseAuthority::granting(7);
+        *lease_authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-2", 7)));
+        let (server, core_authority, cache, adapter, cache_path, join) =
+            core_fenced_lifecycle_server(
+                agent_dir.path(),
+                core_dir.path(),
+                lease_authority,
+                |cache| insert_start_hint(cache, "vol-1", 7),
+            )
+            .await;
+        set_vm_paused(&adapter);
+        let before = core_authority.operations().await.unwrap().len();
+
+        let req = proto::ResumeVmRequest {
+            meta: Some(lifecycle_meta("op-resume-refused", "2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let error = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("the wrong-epoch resume must be refused before Core submission");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(error.message().contains("NFS_LEASE_FENCED"), "{error}");
+        assert!(error.message().contains("another node"), "{error}");
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Paused"),
+            "a refused core-managed resume must not call the runtime"
+        );
+        let cache = cache.lock().await;
+        assert_eq!(
+            cache.lease_fence("vm-1").map(|fence| fence.action),
+            Some(crate::cache::LeaseFenceAction::Paused)
+        );
+        assert!(cache.lease_fence("vm-1").is_some_and(|fence| {
+            fence.authorized_operation_id.is_none()
+                && fence.resume_authorized_operation_id.is_none()
+        }));
+        drop(cache);
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        assert!(reloaded.lease_fence("vm-1").is_some());
+        assert_eq!(
+            core_authority.operations().await.unwrap().len(),
+            before,
+            "a fenced refusal must not journal a Core resume operation"
+        );
+
+        core_authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_fenced_resume_admits_current_epoch_and_keeps_fence() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let core_dir = tempfile::tempdir().unwrap();
+        let lease_authority = MockLeaseAuthority::granting(7);
+        *lease_authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let (server, core_authority, cache, adapter, cache_path, join) =
+            core_fenced_lifecycle_server(
+                agent_dir.path(),
+                core_dir.path(),
+                lease_authority.clone(),
+                |cache| insert_start_hint(cache, "vol-1", 7),
+            )
+            .await;
+        set_vm_paused(&adapter);
+        let resume_request = |operation_id: &str| proto::ResumeVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+
+        let accepted = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request("op-resume-fenced")),
+        )
+        .await
+        .expect("the current epoch held by this node admits the resume")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            accepted.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "the journaled resume waits for executor completion"
+        );
+        let vm = cellhv_core_types::VmId::new("vm-1").unwrap();
+        let core_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-resume-fenced")
+                .unwrap();
+        let entry = core_authority.operation(core_id.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::ResumeVm
+        );
+        assert_eq!(
+            core_authority
+                .vm(vm.clone())
+                .await
+                .unwrap()
+                .requested_power_state,
+            cellhv_core_types::RequestedPowerState::Running
+        );
+        {
+            let cache = cache.lock().await;
+            let fence = cache
+                .lease_fence("vm-1")
+                .expect("a successful resume does not lift the fence");
+            assert_eq!(fence.action, crate::cache::LeaseFenceAction::Paused);
+            assert!(
+                fence.authorized_operation_id.is_none(),
+                "resume must not mint a start authorization"
+            );
+            assert_eq!(
+                fence.resume_authorized_operation_id.as_deref(),
+                Some(core_id.as_str()),
+                "the handler must persist a non-clearing resume authorization for the derived Core operation id"
+            );
+        }
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        let fence = reloaded
+            .lease_fence("vm-1")
+            .expect("the retained fence stays durable");
+        assert_eq!(
+            fence.resume_authorized_operation_id.as_deref(),
+            Some(core_id.as_str()),
+            "the resume authorization must be durable before submission"
+        );
+        assert_eq!(
+            adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get("vm-1")
+                .map(String::as_str),
+            Some("Paused"),
+            "the handler journals the mutation; it never resumes the runtime inline"
+        );
+
+        let token = claim_status_row(&core_authority, &core_id, "attempt-resume-fenced").await;
+        finish_status_row(
+            &core_authority,
+            &core_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+        // The mock lease authority serves each `get` row once; re-arm the
+        // current held row for the replay handler's authority check.
+        *lease_authority.get_result.lock().unwrap() =
+            Some(Some(current_test_lease("vol-1", "node-1", 7)));
+        let succeeded = proto::lifecycle_service_server::LifecycleService::resume_vm(
+            &server,
+            Request::new(resume_request("op-resume-fenced")),
+        )
+        .await
+        .expect("terminal resume replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(succeeded.status, chv_common::ACK_STATUS_OK);
+        {
+            let cache = cache.lock().await;
+            let fence = cache
+                .lease_fence("vm-1")
+                .expect("terminal replay must not lift the fence");
+            assert_eq!(fence.action, crate::cache::LeaseFenceAction::Paused);
+            assert!(fence.authorized_operation_id.is_none());
+            assert!(
+                fence.resume_authorized_operation_id.is_none(),
+                "terminal replay must withdraw the transient resume authorization"
+            );
+        }
+        let reloaded = NodeCache::load(&cache_path).await.expect("reload cache");
+        let fence = reloaded
+            .lease_fence("vm-1")
+            .expect("the retained fence stays durable");
+        assert!(
+            fence.resume_authorized_operation_id.is_none(),
+            "the withdrawn resume authorization must be persisted"
+        );
+
+        core_authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 
     /// #801 acceptance: the older RPC is held at the agent past the newer

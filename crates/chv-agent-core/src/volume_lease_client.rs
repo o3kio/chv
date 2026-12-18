@@ -2557,6 +2557,7 @@ impl VolumeLeaseManager {
                     action: *action,
                     at_unix_ms,
                     authorized_operation_id: None,
+                    resume_authorized_operation_id: None,
                 },
             );
         }
@@ -4341,6 +4342,7 @@ mod tests {
                     action: crate::cache::LeaseFenceAction::Stopped,
                     at_unix_ms: 1_700_000_000_000,
                     authorized_operation_id: None,
+                    resume_authorized_operation_id: None,
                 },
             );
         }

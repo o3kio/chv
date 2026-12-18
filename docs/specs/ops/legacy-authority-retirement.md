@@ -54,15 +54,25 @@ non-local classes, qcow2/unknown images, and attached volumes fail closed
 before side effects), `snapshot_vm`, `restore_snapshot` (Row 4: stopped-VM
 Core-journaled restore under exact `core-managed` authority with a positive
 matching `expected_generation`; the legacy direct-CH path is unchanged for
-exact `legacy`), `resize_vm`, and `apply_vm_desired_state` (generation 1
-creates; generations ≥ 2 are compute-only `UpdateVm` desired-definition
-updates).
+exact `legacy`), `resize_vm`, `pause_vm`, `resume_vm` (Row 9 pause/resume
+slice: Core-journaled `PauseVm`/`ResumeVm` under additive migration
+`0014_pause_resume_operations.sql`; the agent ack waits for the executor
+outcome through re-dispatch replay; `resume_vm` keeps the D-CL1 rule 8
+current-epoch authority check, persists an operation-scoped non-clearing
+resume authorization under the derived Core operation id before submission,
+does not mint a start authorization, and does not lift the lease fence; the
+executor consults the durable fence, admits only the matching resume
+authorization, and clears only that authorization after success; start/reboot
+fence authorizations also use the derived Core operation id; desired
+`Paused` is treated as live by the volume snapshot/clone copy gate; no proto
+`CoreOperationKind`/`GetOperationStatus` mapping is added for these two kinds), and `apply_vm_desired_state` (generation 1
+creates, including desired state `Paused`; generations ≥ 2 are compute-only
+`UpdateVm` desired-definition updates).
 
 Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
 effector still present for `legacy`: `apply_node_desired_state`,
 `apply_volume_desired_state`, `apply_network_desired_state`,
-`restore_volume`, `pause_vm`,
-`resume_vm`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
+`restore_volume`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
 `resize_disk`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `migrate_vm`, `update_overlay`,
 `send_gratuitous_arp`, and `cancel_migration`.
@@ -83,8 +93,9 @@ is the inverse gate: available only in core-managed mode.
 ### Legacy-to-Core compatibility adapter
 
 - `crates/chv-agent-core/src/legacy_core_adapter.rs` — lossless mapping for
-  the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete`,
-  compute-only `UpdateVm` for VMs; `AttachVolume`/`DetachVolume`; volume
+  the supported subset (`Create` including desired state `Paused`, `Start`,
+  `Stop`, `Reboot`, `Pause`, `Resume`, `Delete`, compute-only `UpdateVm` for
+  VMs; `AttachVolume`/`DetachVolume`; volume
   `Create` (local raw `data` only), `Delete`, `Snapshot`, `DeleteSnapshot`
   (standalone local-carrier `data` only), `Resize` (detached local raw `data`
   growth-only only), `Clone`; VM `Snapshot`, VM `RestoreSnapshot` (row 4:
@@ -226,7 +237,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 6 | Drain semantics / CP-driven re-homing | Legacy reconciler requests migrations and tracks drain; core-managed blocks drain + raises `drain_blocked`, no re-home path implemented | Implement CP-driven re-home/evacuation for core-managed nodes (and its failure/rollback semantics), or record explicit operator procedure and verify no supported deployment relies on auto-evacuation; align docs/tests | **Open** |
 | 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2, direct `resize_vm`) | Implemented: Core `UpdateVm` is a compute-only desired-definition update; legacy desired-state generation ≥ 2 and direct `resize_vm` route to Core; stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge without a VMM side effect; running VMs needing a live compute change are refused typed (`Unsupported`) before any config write/VMM side effect and are never implicitly restarted. Native `PATCH` journals compute-only updates; CP observes `ResizeVm` through `GetOperationStatus` (`CORE_OPERATION_KIND_UPDATE_VM = 6`); NodeCache projection preserves attachment generations and never regresses generation. Live CPU/memory resize is not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`). Evidence: `update_vm_is_compute_only_and_rejects_every_immutable_field`, `update_vm_acceptance_cas_replay_and_topology_preservation`, `update_vm_compute_*`/`legacy_resize_persists_next_boot_compute`, `update_vm_*` runtime tests, `update_vm_projection_preserves_attachment_generations_and_monotonic_generation`, `resize_vm_in_progress_ack_polls_core_update_journal`, `native_update_vm_persists_compute_only_and_rejects_immutable_changes`, `resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance` | Retain evidence; stopped/next-boot compute updates are supported, while running live compute changes remain explicitly rejected typed until create-time hotplug reservation and guest qualification exist | **Closed** |
 | 8 | Network attach/detach and legacy network handlers (`AttachNetwork`/`DetachNetwork`, `add_net`, `remove_device`, `start_network`, `stop_network`, `restart_network`, `apply_network_desired_state`) | Executor returns `Unsupported` for AttachNetwork/DetachNetwork; AgentServer network handlers `unimplemented` in core-managed; legacy reconcile network mutation arms exist. `apply_network_policy` is an explicit core-managed carve-out accepted by #355 M2.2b (pinned by `apply_network_policy_accepted_in_core_managed_mode`) | Implement Core network attachment/operation model or explicitly retire/unsupported-document the affected call paths; confirm no supported network lifecycle depends on them. Retain `apply_network_policy` as shared/core-managed behavior and do not delete it blindly during removal | **Open** |
-| 9 | Other legacy-only AgentServer effectors: `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `resize_disk`, `coredump_vm`, `update_overlay`, `send_gratuitous_arp`, `cancel_migration`, `apply_node_desired_state`, `apply_volume_desired_state` | Fail closed `unimplemented` in core-managed; legacy implementations remain | For each: replace with Core operation/API, or record intentional unsupported disposition and remove the handler/caller before deleting legacy code | **Disposition required** |
+| 9 | Other legacy-only AgentServer effectors: `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `resize_disk`, `coredump_vm`, `update_overlay`, `send_gratuitous_arp`, `cancel_migration`, `apply_node_desired_state`, `apply_volume_desired_state` | Guarded Pause/Resume Core-managed slice (migration `0014_pause_resume_operations.sql`, migration fixture pinned in `tests/fixtures/immutable-migrations.sha256`): `RequestedPowerState::Paused`, `OperationKind::{PauseVm,ResumeVm}`, adapter/executor arms, NodeCache projection (`Paused`/`Running`) and legacy-cache import acceptance for `Paused`; `resume_vm` retains the handler current-epoch authority check, persists an operation-scoped non-clearing resume authorization on the existing fence under the derived Core operation id before submission, and neither mints a start authorization nor lifts the lease fence; the executor consults the durable fence, admits only the matching resume authorization, and clears just that authorization after adapter resume success while retaining the fence; CP acks both through the execution-ack set with bounded dispatch-error retry (no Core observation/durable CP marker, no `CoreOperationKind`/`GetOperationStatus` mapping). The remaining effectors still fail closed `unimplemented` in core-managed; legacy implementations remain | For each remaining effector: replace with Core operation/API, or record intentional unsupported disposition and remove the handler/caller before deleting legacy code. Pause/Resume are not yet a legacy-removal closure claim: no KVM/lab/release qualification or retirement of their legacy implementations is recorded here | **Open — pause/resume Core-routed; remaining effectors disposition required** |
 | 10 | Legacy copy replay / supervised copy lane (`legacy_copy_replay.rs`, `legacy_copy_replay_v1`, CP `SupervisedLegacyCopy`, `[orchestrator.legacy_copy]`) | Still used for copy-operation admission/replay/observation; core-managed copy RPCs submit to Core but the legacy replay/capability lane remains | Move copy dispatch/replay/observation to Core-native operation projection/status; then remove legacy replay fence, capability advertisement, CP lane and metrics; keep wire/schema compatibility per ADR-014 | **Open** |
 | 11 | Legacy `Reconciler` mutation surface (`new_legacy`, `LegacyMutation`, `reconcile_networks/volumes/vms`) | Structurally absent in core-managed (`new_observe_only`); legacy code retained only for opt-in mode | Delete after rows 5–9 no longer require legacy effectors and legacy removal gate passes | **Retained — removal after gate** |
 | 12 | Legacy NodeCache authority + `cellhv-nodecache-migration` import/cutover | Retained compatibility projection/import path; core-native refuses live cache; unsupported fields fail closed | Keep migration path through supported upgrade window; document final legacy-node migration and archive retention/rollback before removing legacy | **Retained — migration gate** |

@@ -241,14 +241,20 @@ degrades to `unknown`.
    fenced VM's guest vCPUs to execution and MUST first verify, against the live
    CP `volume_lease` row for every attached `nfs` volume, that this node holds
    the **current** epoch (owner, exact cached epoch, state `held`, unexpired),
-   failing closed on a control-plane error. `ResumeVm` is legacy-only (Core M1
-   does not model resume). Both authority modes enforce this for
-   start/reboot, and the Core executor itself consults the durable fence before
-   the hypervisor call. The authorization is operation-scoped (the verified
-   start's operation id, persisted before submission), so an enforcement
-   rewrite of the fence invalidates it. A successful explicit start/reboot — or
-   a delete, on every delete path — lifts the fence. A successful resume is
-   epoch-gated but does **not** lift it.
+   failing closed on a control-plane error. Both authority modes enforce this
+   for start/reboot/resume, and the Core executor itself consults the durable
+   fence before the start/reboot/resume hypervisor call. The start/reboot
+   authorization is operation-scoped (the verified operation's derived Core
+   operation id, persisted before submission), so an enforcement rewrite of
+   the fence invalidates it. `PauseVm`/`ResumeVm` are modeled on the Core path
+   (additive migration `0014_pause_resume_operations.sql`): the `resume_vm`
+   handler performs the same current-epoch check and persists a separate,
+   non-clearing, operation-scoped resume authorization under the derived Core
+   operation id before submission; the executor admits only that matching
+   authorization and clears only it after adapter resume success while
+   retaining the fence. A successful explicit start/reboot — or a delete, on
+   every delete path — lifts the fence. A successful resume is epoch-gated but
+   does **not** lift it.
 9. Releasing a lease is idempotent. A missing record on release is success.
 10. Destroying a volume requires: no live session, a released or expired
     lease, and a matching `expected_generation`. This is enforced at three

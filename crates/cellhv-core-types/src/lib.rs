@@ -174,6 +174,7 @@ impl<'de> Deserialize<'de> for ResourceVersion {
 pub enum RequestedPowerState {
     Running,
     Stopped,
+    Paused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +197,8 @@ pub enum OperationKind {
     StartVm,
     StopVm,
     RebootVm,
+    PauseVm,
+    ResumeVm,
     AttachVolume,
     DetachVolume,
     AttachNetwork,

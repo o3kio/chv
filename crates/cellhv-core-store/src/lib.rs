@@ -48,6 +48,8 @@ const RESTORE_VOLUME_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0012_restore_volume_operation.sql");
 const RESTORE_SNAPSHOT_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0013_restore_snapshot_operation.sql");
+const PAUSE_RESUME_OPERATIONS_MIGRATION_SQL: &str =
+    include_str!("../migrations/0014_pause_resume_operations.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -361,6 +363,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 13,
         name: "restore_snapshot_operation",
         sql: RESTORE_SNAPSHOT_OPERATION_MIGRATION_SQL,
+    },
+    Migration {
+        version: 14,
+        name: "pause_resume_operations",
+        sql: PAUSE_RESUME_OPERATIONS_MIGRATION_SQL,
     },
 ];
 
@@ -4010,6 +4017,7 @@ fn requested_text(value: RequestedPowerState) -> &'static str {
     match value {
         RequestedPowerState::Running => "running",
         RequestedPowerState::Stopped => "stopped",
+        RequestedPowerState::Paused => "paused",
     }
 }
 fn observed_text(value: ObservedPowerState) -> &'static str {
@@ -4030,6 +4038,8 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::StartVm => "start_vm",
         OperationKind::StopVm => "stop_vm",
         OperationKind::RebootVm => "reboot_vm",
+        OperationKind::PauseVm => "pause_vm",
+        OperationKind::ResumeVm => "resume_vm",
         OperationKind::AttachVolume => "attach_volume",
         OperationKind::DetachVolume => "detach_volume",
         OperationKind::AttachNetwork => "attach_network",
@@ -4053,6 +4063,8 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "start_vm" => Ok(OperationKind::StartVm),
         "stop_vm" => Ok(OperationKind::StopVm),
         "reboot_vm" => Ok(OperationKind::RebootVm),
+        "pause_vm" => Ok(OperationKind::PauseVm),
+        "resume_vm" => Ok(OperationKind::ResumeVm),
         "attach_volume" => Ok(OperationKind::AttachVolume),
         "detach_volume" => Ok(OperationKind::DetachVolume),
         "attach_network" => Ok(OperationKind::AttachNetwork),
@@ -4514,6 +4526,57 @@ mod tests {
         .unwrap();
         tx.execute_batch(
             "DELETE FROM schema_migrations WHERE version>=13; PRAGMA user_version=12;",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-13
+    /// shape so migration 0014 can be exercised from its real predecessor.
+    fn rewind_to_version_thirteen(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            r#"
+            CREATE TABLE vms_v13 (
+                vm_id TEXT PRIMARY KEY NOT NULL CHECK (length(trim(vm_id)) > 0),
+                definition_json TEXT NOT NULL CHECK (json_valid(definition_json)),
+                requested_power_state TEXT NOT NULL CHECK (requested_power_state IN ('running', 'stopped')),
+                observed_power_state TEXT NOT NULL CHECK (observed_power_state IN ('unknown', 'created', 'running', 'stopped', 'paused', 'failed')),
+                resource_version INTEGER NOT NULL CHECK (resource_version >= 1),
+                deleted_at TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            ) STRICT;
+            INSERT INTO vms_v13 (
+                vm_id, definition_json, requested_power_state, observed_power_state,
+                resource_version, deleted_at, created_at, updated_at
+            )
+            SELECT
+                vm_id, definition_json, requested_power_state, observed_power_state,
+                resource_version, deleted_at, created_at, updated_at
+            FROM vms
+            ORDER BY rowid;
+            DROP TABLE vms;
+            ALTER TABLE vms_v13 RENAME TO vms;
+            "#,
+        )
+        .unwrap();
+        tx.execute_batch(RESTORE_SNAPSHOT_OPERATION_MIGRATION_SQL)
+            .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=13",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.execute_batch(
+            "DELETE FROM schema_migrations WHERE version>=14; PRAGMA user_version=13;",
         )
         .unwrap();
         tx.commit().unwrap();
@@ -8158,7 +8221,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
-        assert_eq!(user_version, 13);
+        assert_eq!(user_version, 14);
 
         let ordered: Vec<(String, String, Option<String>)> = store
             .conn
@@ -8892,7 +8955,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
-        assert_eq!(user_version, 13);
+        assert_eq!(user_version, 14);
 
         let ordered: Vec<String> = store
             .conn
@@ -9132,7 +9195,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
-        assert_eq!(user_version, 13);
+        assert_eq!(user_version, 14);
 
         let ordered: Vec<String> = store
             .conn
@@ -9252,6 +9315,426 @@ mod tests {
         );
         drop(store);
         CoreStore::open_existing(&path).unwrap();
+    }
+
+    #[test]
+    fn migration_0014_preserves_rows_children_indexes_and_checks_pause_resume_kind() {
+        let (_directory, path, store) = new_store();
+        drop(store);
+        rewind_to_version_thirteen(&path);
+
+        let conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        let legacy = vm("vm-legacy", 1);
+        let mut second = vm("vm-second", 1);
+        second.storage.clear();
+        second.networks.clear();
+        for definition in [&legacy, &second] {
+            conn.execute(
+                "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES (?1,?2,'stopped','unknown',1)",
+                params![
+                    definition.id.as_str(),
+                    serde_json::to_string(definition).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        insert_attachments(&conn, &legacy).unwrap();
+        let insert_operation = |id: &str,
+                                kind: &str,
+                                vm_id: Option<&str>,
+                                volume_id: Option<&str>,
+                                accepted_at: &str| {
+            let request = serde_json::json!({"operation": id});
+            conn.execute(
+                "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries,accepted_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3,?7)",
+                params![
+                    id,
+                    kind,
+                    vm_id,
+                    volume_id,
+                    canonical_request_fingerprint(&request).unwrap(),
+                    canonical_json(&request).unwrap(),
+                    accepted_at
+                ],
+            )
+            .unwrap();
+        };
+        insert_operation(
+            "op-v13-vm",
+            "create_vm",
+            Some("vm-legacy"),
+            None,
+            "2026-01-02T00:00:00Z",
+        );
+        insert_operation(
+            "op-v13-restore-volume",
+            "restore_volume",
+            None,
+            Some("vol-restore"),
+            "2026-01-01T00:00:00Z",
+        );
+        insert_operation(
+            "op-v13-restore-snapshot",
+            "restore_snapshot",
+            Some("vm-legacy"),
+            None,
+            "2026-01-03T00:00:00Z",
+        );
+        conn.execute(
+            "INSERT INTO operation_steps (operation_id,step_index,name,status) \
+             VALUES ('op-v13-vm',0,'step','pending')",
+            [],
+        )
+        .unwrap();
+        let vm_fingerprint: String = conn
+            .query_row(
+                "SELECT request_fingerprint FROM operations WHERE operation_id='op-v13-vm'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO idempotency_keys \
+             (scope,idempotency_key,request_fingerprint,operation_id,accepted_resource_version) \
+             VALUES ('scope','key',?1,'op-v13-vm',1)",
+            params![vm_fingerprint],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) \
+             VALUES ('evt-1',1,'op-v13-vm','vm-legacy','test','{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ownership_markers (vm_id,owner_id,ownership,recovery,marker_version) \
+             VALUES ('vm-legacy','owner-1','cell_hv','owned_recoverable',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let store = CoreStore::open_existing(&path).unwrap();
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        assert_eq!(user_version, 14);
+
+        let vm_order: Vec<String> = store
+            .conn
+            .prepare("SELECT vm_id FROM vms ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(vm_order, vec!["vm-legacy", "vm-second"]);
+
+        let ordered: Vec<String> = store
+            .conn
+            .prepare("SELECT operation_id FROM operations ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ordered,
+            vec![
+                "op-v13-vm",
+                "op-v13-restore-volume",
+                "op-v13-restore-snapshot"
+            ]
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM attachments", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM operation_steps", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM idempotency_keys", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM events", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .conn
+                .query_row("SELECT count(*) FROM ownership_markers", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap(),
+            1
+        );
+        let fk_violations: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "the rebuild must keep FK children valid");
+
+        let index_names: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='operations' AND sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec![
+                "operations_listing_idx",
+                "operations_recovery_idx",
+                "operations_vm_id_idx",
+                "operations_volume_id_idx",
+                "operations_volume_recovery_idx",
+            ]
+        );
+
+        let empty_request = serde_json::json!({});
+        let empty_fingerprint = canonical_request_fingerprint(&empty_request).unwrap();
+        let empty_request_json = canonical_json(&empty_request).unwrap();
+        let insert_subject =
+            |op_id: &str, kind: &str, vm_id: Option<&str>, volume_id: Option<&str>| {
+                store.conn.execute(
+                    "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3)",
+                    params![
+                        op_id,
+                        kind,
+                        vm_id,
+                        volume_id,
+                        empty_fingerprint,
+                        empty_request_json
+                    ],
+                )
+            };
+        for kind in ["pause_vm", "resume_vm"] {
+            assert!(
+                insert_subject(&format!("op-{kind}-ok"), kind, Some("vm-legacy"), None).is_ok(),
+                "{kind} with a VM subject must satisfy the 0014 CHECK"
+            );
+            assert!(
+                insert_subject(&format!("op-{kind}-volume"), kind, None, Some("vol-legacy"))
+                    .is_err(),
+                "{kind} with a volume subject must be rejected"
+            );
+            assert!(
+                insert_subject(
+                    &format!("op-{kind}-both"),
+                    kind,
+                    Some("vm-legacy"),
+                    Some("vol-legacy")
+                )
+                .is_err(),
+                "{kind} with both subjects must be rejected"
+            );
+            assert!(
+                insert_subject(&format!("op-{kind}-neither"), kind, None, None).is_err(),
+                "{kind} with neither subject must be rejected"
+            );
+        }
+        assert!(
+            insert_subject(
+                "op-restore-snapshot-still-ok",
+                "restore_snapshot",
+                Some("vm-legacy"),
+                None
+            )
+            .is_ok(),
+            "restore_snapshot from 0013 must remain accepted"
+        );
+        assert!(
+            insert_subject(
+                "op-restore-snapshot-volume",
+                "restore_snapshot",
+                None,
+                Some("vol-legacy")
+            )
+            .is_err(),
+            "restore_snapshot with a volume subject must still be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-restore-volume-still-ok",
+                "restore_volume",
+                None,
+                Some("vol-restore")
+            )
+            .is_ok(),
+            "restore_volume from 0012 must remain accepted"
+        );
+        assert!(
+            insert_subject("op-bogus", "bogus_operation", Some("vm-legacy"), None).is_err(),
+            "an unrecognized operation kind must be rejected"
+        );
+
+        // 0014 extends `vms.requested_power_state` with `paused` while still
+        // rejecting unrecognized values.
+        let mut paused = vm("vm-paused", 1);
+        paused.storage.clear();
+        paused.networks.clear();
+        let mut paused_json = serde_json::to_value(&paused).unwrap();
+        paused_json["requested_power_state"] = serde_json::json!("paused");
+        assert!(store
+            .conn
+            .execute(
+                "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES ('vm-paused',?1,'paused','unknown',1)",
+                params![serde_json::to_string(&paused_json).unwrap()],
+            )
+            .is_ok());
+        assert!(store
+            .conn
+            .execute(
+                "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES ('vm-bogus',?1,'bogus','unknown',1)",
+                params![serde_json::to_string(&paused).unwrap()],
+            )
+            .is_err());
+        drop(store);
+        CoreStore::open_existing(&path).unwrap();
+    }
+
+    #[test]
+    fn pause_resume_operations_roundtrip_claims_and_reopen() {
+        let (_directory, path, mut store) = new_store();
+        let original = vm("vm-pause", 1);
+        store.create_vm(&original).unwrap();
+        let pause_request = serde_json::json!({
+            "command": {
+                "command": "pause_vm",
+                "vm_id": "vm-pause"
+            },
+            "expected_vm_version": 2
+        });
+        let pause_operation = Operation {
+            id: OperationId::new("op-pause-store").unwrap(),
+            kind: OperationKind::PauseVm,
+            subject: OperationSubject::Vm(VmId::new("vm-pause").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&pause_request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let mut paused = vm("vm-pause", 2);
+        paused.requested_power_state = RequestedPowerState::Paused;
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &pause_operation,
+                request: &pause_request,
+                desired_vm: Some(&paused),
+                metadata: &test_metadata(),
+                idempotency_scope: "pause-tests",
+                idempotency_key: &IdempotencyKey::new("pause").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::PauseVm);
+        assert_eq!(store.get_vm(&original.id).unwrap(), paused);
+        store
+            .claim_operation(&pause_operation.id, "pause-attempt")
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &pause_operation.id,
+                "pause-attempt",
+                OperationStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let resume_request = serde_json::json!({
+            "command": {
+                "command": "resume_vm",
+                "vm_id": "vm-pause"
+            },
+            "expected_vm_version": 3
+        });
+        let resume_operation = Operation {
+            id: OperationId::new("op-resume-store").unwrap(),
+            kind: OperationKind::ResumeVm,
+            subject: OperationSubject::Vm(VmId::new("vm-pause").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&resume_request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let mut running = vm("vm-pause", 3);
+        running.requested_power_state = RequestedPowerState::Running;
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &resume_operation,
+                request: &resume_request,
+                desired_vm: Some(&running),
+                metadata: &test_metadata(),
+                idempotency_scope: "resume-tests",
+                idempotency_key: &IdempotencyKey::new("resume").unwrap(),
+                expected_vm_version: Some(version(2)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::ResumeVm);
+        assert_eq!(store.get_vm(&original.id).unwrap(), running);
+        store
+            .claim_operation(&resume_operation.id, "resume-attempt")
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &resume_operation.id,
+                "resume-attempt",
+                OperationStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(reopened.get_vm(&original.id).unwrap(), running);
+        let pause_entry = reopened
+            .operation_entry(&OperationId::new("op-pause-store").unwrap())
+            .unwrap();
+        assert_eq!(pause_entry.operation.kind, OperationKind::PauseVm);
+        assert_eq!(pause_entry.operation.status, OperationStatus::Succeeded);
+        let resume_entry = reopened
+            .operation_entry(&OperationId::new("op-resume-store").unwrap())
+            .unwrap();
+        assert_eq!(resume_entry.operation.kind, OperationKind::ResumeVm);
+        assert_eq!(resume_entry.operation.status, OperationStatus::Succeeded);
     }
 
     #[test]

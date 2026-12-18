@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Core-managed VM pause/resume — row 9 slice.** This post-cut work is on
+  `main` after the rc.23 cut and is **not in `v0.4.0-rc.22` or
+  `v0.4.0-rc.23`**. Exact `core-managed` `pause_vm`/`resume_vm` legacy
+  lifecycle RPCs now submit VM-subject Core operations (`PauseVm`/`ResumeVm`)
+  through additive migration `0014_pause_resume_operations.sql`, extend
+  `RequestedPowerState` with `Paused`, project desired `Paused`/`Running` into
+  NodeCache, accept desired `Paused` on legacy-cache import and create, and
+  treat a desired `Paused` VM as live for volume snapshot/clone copy gates.
+  The agent ack waits for the executor's terminal outcome through re-dispatch
+  replay; `resume_vm` keeps the current-epoch lease-fence authority check,
+  persists an operation-scoped non-clearing resume authorization under the
+  derived Core operation id before submission, and never lifts the fence,
+  while the executor consults the durable fence, admits only the matching
+  resume authorization, and clears just that authorization after adapter
+  resume success. Start/reboot fence authorizations now also record the
+  derived Core operation id so the executor sees the same id the handler
+  minted. CP execution-ack handling includes both kinds while ambiguous
+  dispatch errors keep bounded lifecycle retry semantics (no
+  Core-observation/durable CP marker or
+  `CoreOperationKind`/`GetOperationStatus` mapping). Exact `legacy` behavior is
+  unchanged, the other row 9 effectors still fail closed in core-managed, and
+  this slice claims no KVM/lab/release qualification or legacy-authority
+  removal.
 - **E07 portable NFS export registry/resolver (#1099).** `main` now has the
   admin-owned canonical `(server, export_path)` registry and optional
   `volumes.export_ref` placement/cleanup resolution, with audit-coupled

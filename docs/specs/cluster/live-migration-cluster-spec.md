@@ -205,9 +205,11 @@ lease RPC are introduced: activation stays control-plane internal (D-CL1).
    `write_unfenced` ladder over a non-writable ticket. Enforcement applies only
    to write hints. A prepared hint whose row is `fenced`, `suspect`, released,
    or owned by another node is dropped with a warning; it pauses nothing and
-   starts nothing. Every guest-start path (`StartVm`, `RebootVm`, `ResumeVm`,
-   automatic create/recover) already requires the current **write** epoch, so a
-   VM with a prepared hint cannot be booted.
+   starts nothing. Every guest-start path (`StartVm`, `RebootVm`, `ResumeVm`
+   including the Core-managed Row 9 handler's current-epoch check and the
+   executor's durable resume-fence authorization, automatic create/recover)
+   already requires the current **write** epoch, so a VM with a prepared hint
+   cannot be booted.
 5. **Rollback and failure.** A failure before `send_migration` deletes the
    destination VM, closes the prepared handles (no witness change), and
    releases the tickets (`ReleaseVolumeLease` for the prepared row); the source
