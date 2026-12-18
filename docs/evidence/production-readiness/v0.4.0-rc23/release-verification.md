@@ -86,12 +86,16 @@ checksum sidecar, DEBs, and RPMs.
 - The exact-tag [real-KVM full lane](real-kvm-full-lane.md) passed 6/6 (run
   50303508733) and the exact-tag [fresh-host lane](fresh-host-qualification.md)
   passed 4/4 (run 50313279730) on the rc.23 tag commit. Both are recorded
-  separately; artifact verification does not replace those lanes, and rc.23 is
-  still unqualified until a clean install of the published artifact opens the
-  Stage C window.
+  separately; artifact verification does not replace those lanes. A separate
+  clean install of the published tarball on the nested-KVM test host `dev`
+  began at `2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and
+  opened the rc.23 Stage C window; day 1 is recorded in the
+  [day-1 record](clean-install-day1.md). The window is open, not complete, so
+  rc.23 is still unqualified.
 - The [rc.22 exact-tag real-KVM lane](../v0.4.0-rc22/real-kvm-full-lane.md)
   failed overall (3/6 scenarios passed) and is historical evidence for rc.22
   only. No evidence, qualification, or Stage C window transfers to rc.23.
-- No bare-metal, field, multi-host, or Stage C qualification is claimed. Stage
-  C is **not open**. It may start only from a clean install of a published
-  candidate after that candidate's exact-tag lanes pass.
+- No bare-metal, field, multi-host, or Stage C qualification is claimed. The
+  rc.23 Stage C window is **open** (day 1 recorded, not complete); it opened
+  only from a clean install of the published rc.23 artifact after both
+  exact-tag lanes passed.

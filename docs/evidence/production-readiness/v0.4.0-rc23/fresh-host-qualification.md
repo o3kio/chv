@@ -84,7 +84,10 @@ verified separately in the
 - It does **not** open or complete the rc.23 Stage C window, qualify
   `v0.4.0`, or tag stable `v0.4.0`. Stage C opens only with a clean install of
   the published rc.23 artifact on the qualification/test host after both
-  exact-tag lanes pass; it is not opened by this container lane.
+  exact-tag lanes pass; it is not opened by this container lane. A separate
+  [rc.23 clean install on the nested-KVM test host `dev`](clean-install-day1.md)
+  opened the window at `2026-12-18T15:00:19Z` with day 1 recorded; it remains
+  open and incomplete, so rc.23 is still unqualified.
 - It is not bare-metal or cloud-VM evidence, and it does not run VMs (no
   `/dev/kvm` in the container).
 - It does not qualify multi-host, placement, migration, backup/restore, or

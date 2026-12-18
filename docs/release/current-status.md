@@ -15,11 +15,11 @@
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
 | Latest published candidate | **v0.4.0-rc.23**, published 2026-12-18T00:12:11Z at tag commit `e057da25953f80c39783d9d1cd93594e56cc7300` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.23)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. `v0.4.0-rc.24` is not cut yet. |
-| Candidate qualified? | **No.** v0.4.0-rc.23 is cut and published, but the exact-tag real-KVM 6/6 lane passed and the fresh-host 4/4 lane passed in GitHub Actions. The v0.4.0-rc.23 Stage C window is not open. No qualification is claimed. |
-| Frozen release branch | **Cut.** Policy (#1046) adopted: `release/0.4` was cut from the prepared `v0.4.0-rc.20` candidate commit `6ed50f1b`; rc.21 tag commit `6e65a14b` adds only #1098 and release documentation, and rc.22 tag commit `a353b5ea` adds the #1096/#1095 corrective backports and corrected changelog, while rc.23 tag commit `e057da25` adds #1104 and the #1100 qualification-harness corrections via #1105 plus the corrected changelog. RC/stable tags, `check-rc-drift`, exact-tag lanes, and support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only classified blocker/docs changes are backported with a window-restart decision. rc.20/rc.21 are blocked; rc.22 failed exact-tag real-KVM. rc.23's lanes passed; Stage C opens only with a clean install of the published artifact. |
-| Current support matrix | **[v0.4.0-rc.23](v0.4.0-rc.23-support-matrix.md)** (2026-12-18). It describes the rc.23 artifact only: the published successor carrying #1104 and the #1100 qualification-harness corrections via #1105. Its exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on the immutable tag, but no clean install has opened its Stage C window, so rc.23 cannot supply qualification yet. rc.22 remains non-qualifying after its exact-tag real-KVM failure; rc.20 and rc.21 are blocked. No evidence transfers between candidates. The [v0.4.0-rc.22 matrix](v0.4.0-rc.22-support-matrix.md) remains the historical record for v0.4.0-rc.22. The [v0.4.0-rc.21 matrix](v0.4.0-rc.21-support-matrix.md) remains the historical record for v0.4.0-rc.21. The [v0.4.0-rc.18 matrix](v0.4.0-rc.18-support-matrix.md) remains the historical record for v0.4.0-rc.18. The [v0.4.0-rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for v0.4.0-rc.8. None is a qualification. |
-| Stage C window | v0.4.0-rc.23: **not open**; no Stage C window has opened. The exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on rc.23, but no clean install of the published rc.23 artifact has opened a Stage C window. The schema-required `opened_at` and `ended_on` fields are explicitly `PENDING`, not window-opening facts. Perform a clean install of the published `v0.4.0-rc.23` artifact on the qualification/test host and open the 21–30 day window if it succeeds, then replace these `PENDING` sentinels with the actual window-opening facts. If the clean install fails, cut a successor without moving the rc.23 tag. |
-| Stable `v0.4.0` | **Not tagged.** It requires passing exact-tag real-KVM 6/6 and fresh-host 4/4 on the published rc.23 tag (both passed; or a successor RC if rc.23 fails), its support matrix, a completed 21–30 day Stage C window opened by a clean install of that artifact, and the stable promotion gate (including the second-custodian key recovery). |
+| Candidate qualified? | **No.** v0.4.0-rc.23 is cut and published, but the exact-tag real-KVM 6/6 lane passed and the fresh-host 4/4 lane passed in GitHub Actions. The v0.4.0-rc.23 Stage C window is open. No qualification is claimed. |
+| Frozen release branch | **Cut.** Policy (#1046) adopted: `release/0.4` was cut from the prepared `v0.4.0-rc.20` candidate commit `6ed50f1b`; rc.21 tag commit `6e65a14b` adds only #1098 and release documentation, and rc.22 tag commit `a353b5ea` adds the #1096/#1095 corrective backports and corrected changelog, while rc.23 tag commit `e057da25` adds #1104 and the #1100 qualification-harness corrections via #1105 plus the corrected changelog. RC/stable tags, `check-rc-drift`, exact-tag lanes, and support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only classified blocker/docs changes are backported with a window-restart decision. rc.20/rc.21 are blocked; rc.22 failed exact-tag real-KVM. rc.23's lanes passed and its clean install opened Stage C on 2026-12-18; the window is open and rc.23 remains unqualified until it completes. |
+| Current support matrix | **[v0.4.0-rc.23](v0.4.0-rc.23-support-matrix.md)** (2026-12-18). It describes the rc.23 artifact only: the published successor carrying #1104 and the #1100 qualification-harness corrections via #1105. Its exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on the immutable tag, and a clean install opened its Stage C window on 2026-12-18 (day 1 recorded), but the window is not complete, so rc.23 cannot supply qualification yet. rc.22 remains non-qualifying; rc.20 and rc.21 are blocked. No evidence transfers between candidates. The [v0.4.0-rc.22 matrix](v0.4.0-rc.22-support-matrix.md) remains the historical record for v0.4.0-rc.22. The [v0.4.0-rc.21 matrix](v0.4.0-rc.21-support-matrix.md) remains the historical record for v0.4.0-rc.21. The [v0.4.0-rc.18 matrix](v0.4.0-rc.18-support-matrix.md) remains the historical record for v0.4.0-rc.18. The [v0.4.0-rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for v0.4.0-rc.8. None is a qualification. |
+| Stage C window | v0.4.0-rc.23: opened 2026-12-18T15:00:19Z; **open**. A clean install of the published rc.23 tarball on the nested-KVM test host `dev` began at 2026-12-18T15:00:19Z and reached its completion banner at 15:00:53Z after both exact-tag lanes passed, opening the 21–30 day Stage C window. Day 1's #857 create → start/stop/start → delete drill passed with guest-boot proof and disclosed residuals; the window is not complete and rc.23 remains unqualified. Operate the window for at least 21 days (30 preferred) and record day-2+ evidence; earliest possible close is 2027-01-08. Do not tag stable `v0.4.0` or set `qualified: true` until the window completes with zero blocker-class defects and all stable promotion gates, including second-custodian key recovery, pass. |
+| Stable `v0.4.0` | **Not tagged.** It requires passing exact-tag real-KVM 6/6 and fresh-host 4/4 on the published rc.23 tag (both passed; or a successor RC if rc.23 fails), its support matrix, a completed 21–30 day Stage C window opened by a clean install of that artifact (opened 2026-12-18; open, not complete), and the stable promotion gate (including the second-custodian key recovery). |
 <!-- END GENERATED: current-status-at-a-glance -->
 
 ## Phase 1 status (2026-12-15)
@@ -45,8 +45,10 @@ passed), so rc.22 is **non-qualifying**. `v0.4.0-rc.23` is the published
 successor carrying the #1104 agent-startup orphan reclamation race fix and the
 #1100 qualification-harness corrections via #1105; its exact-tag real-KVM 6/6
 (run 50303508733) and fresh-host 4/4 (run 50313279730) lanes passed on the
-immutable tag, but no clean install has opened a Stage C window, so rc.23 is
-unqualified and Stage C is not open. #974 (remaining reclamation) and #1024
+immutable tag, and a clean install of the published artifact on the nested-KVM
+test host `dev` began at `2026-12-18T15:00:19Z` (completion banner at
+`15:00:53Z`), opening its Stage C window (day 1 recorded; open, not complete). rc.23 remains unqualified and
+Stage C is open, not completed. #974 (remaining reclamation) and #1024
 (`serde-saphyr` 3.x) remain deferred post-stable.
 
 Stage 1.3 is partially exercised: the E01 package-installed three-node
@@ -68,10 +70,12 @@ the corrected changelog, but its exact-tag real-KVM run failed overall (3/6
 scenarios passed) and fresh-host was withheld, so rc.22 is non-qualifying.
 `v0.4.0-rc.23` is the published successor carrying #1104 and the #1100
 qualification-harness corrections via #1105; its exact-tag real-KVM 6/6 and
-fresh-host 4/4 lanes passed on the immutable tag, but no clean install has
-opened its Stage C window and Stage C is not open. No qualification is claimed
-for rc.20, rc.21, rc.22, or rc.23; a candidate must complete its own Stage C
-window opened by a clean install of its published artifact.
+fresh-host 4/4 lanes passed on the immutable tag, and a clean install of the
+published artifact on the nested-KVM test host `dev` began at
+`2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`), opening its Stage C
+window (day 1 recorded; open, not complete). No qualification is claimed for rc.20, rc.21, rc.22, or rc.23; a
+candidate must complete its own Stage C window opened by a clean install of
+its published artifact.
 
 - **Phase 2 pre-lane fixes (#1066, #1070, #1071).** On agent-only nodes,
   `chv-agent` no longer `Wants=` the control plane, and the control-plane unit
@@ -225,7 +229,8 @@ window opened by a clean install of its published artifact.
   remains
   **Open — narrow stopped-VM artifact qualification**.
 - **Release boundary.** This post-cut work does not change the rc.22 or rc.23
-  tags, their tag-tree results, or rc.23's unopened Stage C window. It must not
+  tags, their tag-tree results, or rc.23's open Stage C window; the window has
+  only its day-1 record. It must not
   be inferred from an rc.22 or rc.23 install and does not promote the NFS,
   migration, multi-host, update, or storage tiers. `release/0.4` remains
   frozen; only classified release blocker/lane/docs changes are backported.
@@ -343,6 +348,16 @@ window; day 1 is the #857 delete/drift re-verification
 ([record](../evidence/production-readiness/v0.4.0-rc18/delete-drift-reverification.md)).
 No window completion is claimed.
 
+rc.23 was published once from `e057da25`. The exact-tag real-KVM 6/6 and
+fresh-host 4/4 lanes passed on the immutable tag. A clean install of the
+published tarball on the nested-KVM test host `dev` began at
+`2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and opened its Stage
+C window. Day 1 is the #857
+create → start/stop/start → delete drill with create-path and explicit-start
+guest-boot proof and disclosed residuals
+([record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)).
+No window completion or qualification is claimed.
+
 ## What should I install?
 
 `0.4.0-rc.23` is the latest **published** corrective candidate, but it is
@@ -351,10 +366,14 @@ fix and the #1100 qualification-harness corrections via #1105, on top of
 rc.22's #1096 (Core nodecache acceptance of `node_credential_path`), #1095
 (qualification credential-encryption-key provisioning), and #1098 m4.3
 VMM-wait harness fix. Exact-tag real-KVM 6/6 (run 50303508733) and fresh-host
-4/4 (run 50313279730) passed on rc.23, but no clean install has opened its
-Stage C window, so rc.23 cannot be promoted yet. The pinned rc.23 commands
-below are reproducibility references for the published artifact, not a
-production-readiness claim or qualification evidence.
+4/4 (run 50313279730) passed on rc.23, and a clean install of the published
+tarball on the nested-KVM test host `dev` began at `2026-12-18T15:00:19Z`
+(completion banner at `15:00:53Z`), opening its Stage C window (day 1
+recorded; open, not complete). rc.23 cannot
+be promoted until that 21–30 day window completes and the stable promotion
+gates pass. The pinned rc.23 commands below are reproducibility references for
+the published artifact, not a production-readiness claim or qualification
+evidence.
 
 `v0.4.0-rc.22` is also published but **non-qualifying**: exact-tag run
 50099726769 reached enrollment and `TenantReady` in every scenario, but m4.5,
@@ -432,8 +451,11 @@ Full digests and the evidence boundary are recorded in
 [published release verification](../evidence/production-readiness/v0.4.0-rc23/release-verification.md).
 Artifact verification does not qualify the candidate. The exact-tag real-KVM
 6/6 (run 50303508733) and fresh-host 4/4 (run 50313279730) lanes passed on
-rc.23; a clean install must open and complete its Stage C window before stable
-promotion.
+rc.23, and a clean install of the published tarball opened its Stage C window
+at `2026-12-18T15:00:19Z` with day 1 recorded
+([record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)).
+The window is open, not complete; stable promotion requires its completion and
+the remaining promotion gates.
 
 ## rc.22 artifacts (historical, non-qualifying)
 
@@ -588,11 +610,13 @@ with `prerelease=true`, and `releases/latest` still resolves to `v0.3.0`.
 |---|---|---|
 | Exact-tag real-KVM (m4.3–m4.8) | **Passed 6/6** | Run [50303508733](https://github.com/o3kio/chv/actions/runs/50303508733) on ref `v0.4.0-rc.23`, candidate commit `e057da25`, on the isolated ephemeral runner `chv-kvm-qual-vm-20261218T131823Z`, completed `success`. m4.3 (470 s), m4.4 (419 s), m4.5 (926 s), m4.6 (165 s), m4.7 (439 s), and m4.8 (797 s) all passed with `rc=0`; zero `FAIL`/`FORBIDDEN`. Both uploaded artifacts and their digests were verified ([record](../evidence/production-readiness/v0.4.0-rc23/real-kvm-full-lane.md)). |
 | Exact-tag fresh-host (4/4) | **Passed 4/4** | Run [50313279730](https://github.com/o3kio/chv/actions/runs/50313279730) on ref `v0.4.0-rc.23`, candidate commit `e057da25`, on the isolated ephemeral runner `chv-kvm-qual-vm-20261218T141521Z`, completed `success`. `install-tarball` (74 s), `install-packages` (24 s), `upgrade` from v0.3.0 (78 s), and `quick-install` (35 s) all passed with `LEG_FAILURES=0` and no `WARN` assertion lines; both uploaded artifacts and their digests were verified ([record](../evidence/production-readiness/v0.4.0-rc23/fresh-host-qualification.md)). |
-| Stage C | **Not open** | No rc.23 window has opened. Both exact-tag lanes passed on the immutable tag; a clean install of the published `v0.4.0-rc.23` artifact may open a 21–30 day window. If the clean install fails, a successor RC is required without moving the rc.23 tag. |
+| Stage C | **Open; day 1 recorded** | A clean install of the published rc.23 tarball on the nested-KVM test host `dev` began at `2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and opened the 21–30 day window. Day 1's #857 create → start/stop/start → delete drill passed with create-path and explicit-start guest-boot proof and disclosed residuals ([record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)). The window is not complete; earliest possible close is 2027-01-08. If a later gate fails, a successor RC is required without moving the rc.23 tag. |
 
 The exact-tag lane runs in the dedicated isolated KVM guest using nested
 virtualization; the fresh-host lane uses a debootstrap + `systemd-nspawn`
-container on that guest. Neither is bare-metal or field evidence.
+container on that guest. Neither is bare-metal or field evidence. The clean
+install ran on the nested-KVM test host `dev`, not bare metal; unrelated
+lab/runner VMs share its kernel.
 
 ## Evidence for rc.22
 
@@ -661,15 +685,17 @@ capability.
   cut and `v0.4.0-rc.23` is published with the corrective content; its
   exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on the immutable tag.
   rc.22 failed exact-tag real-KVM and is non-qualifying; rc.20 and rc.21 are
-  blocked and unqualified. No rc.23 Stage C window is open because no clean
-  install of the published rc.23 artifact has opened one. A candidate must
-  complete a new 21–30 day window opened from its clean published install; no
-  stable promotion is claimed.
-- **A clean install of the published rc.23 artifact and its Stage C window.**
-  The exact-tag lanes passed, but they are CI nested-KVM/container evidence,
-  not Stage C evidence. No clean install has opened the window, and no day-1
-  or later Stage C record exists for rc.23. If a clean install or later gate
-  fails, a successor RC is required and the immutable rc.23 tag is never moved.
+  blocked and unqualified. The rc.23 Stage C window is open from its clean
+  install of the published artifact (2026-12-18T15:00:19Z), with only day 1
+  recorded. A candidate must complete a new 21–30 day window opened from its
+  clean published install; no stable promotion is claimed.
+- **Completion of the rc.23 Stage C window (days 2+).** The clean install and
+  day-1 drill are recorded ([day-1 record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)),
+  but the window is not complete and no qualification is claimed. The earliest
+  possible close is 2027-01-08 (21 days); the stable promotion gate also needs
+  zero blocker-class defects and the second-custodian key recovery. If a later
+  gate fails, a successor RC is required and the immutable rc.23 tag is never
+  moved.
 - **Stage 1.3 lab lanes.** E01's package-installed three-node nested-KVM lane
   ran at `e3302e15` and is recorded in
   [its evidence](../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md).
@@ -736,7 +762,7 @@ capability.
 | rc.20 | Published 2026-12-17 from `6ed50f1b`; **blocked and unqualified**. After per-node credential enrollment, the Core-managed agent rejects the node-local `node_credential_path` while importing `cache.json` and exits before reporting observed state, so the tag cannot supply exact-tag evidence. The tag is immutable and was not moved. No Stage C window opened; later published successors carry the corrective fixes. |
 | rc.21 | Published 2026-12-17 from `6e65a14b`; **blocked and unqualified**. Its tag contains only `CHANGELOG.md` and #1098, omits #1096/#1095, and retains the #1054 startup blocker. Exact-tag real-KVM **failed 6/6** at enrollment (run 50093303894) with zero `TenantReady` gates; fresh-host was **not run**; Stage C is **not open**. The tag is immutable and was not moved. |
 | rc.22 | Published `2026-12-17T16:57:58Z` from `a353b5ea`; artifact identity and integrity verified. Exact-tag real-KVM **failed overall (3/6 passed)** in run 50099726769: m4.3/m4.4/m4.8 passed and m4.5/m4.6/m4.7 failed. Fresh-host was **withheld**; Stage C is **not open** and no window may open on this artifact. rc.22 is **non-qualifying** ([evidence](#evidence-for-rc22)). |
-| rc.23 | Published `2026-12-18T00:12:11Z` from `e057da25`; artifact identity and integrity verified. It carries #1104 and the #1100 qualification-harness corrections via #1105 on top of rc.22's fixes. Exact-tag real-KVM **passed 6/6** (run 50303508733) and fresh-host **passed 4/4** (run 50313279730); Stage C is **not open** because no clean install of the published artifact has opened a window. rc.23 is unqualified ([evidence](#evidence-for-rc23)); a successor RC is required without moving the tag if a subsequent gate fails. |
+| rc.23 | Published `2026-12-18T00:12:11Z` from `e057da25`; artifact identity and integrity verified. It carries #1104 and the #1100 qualification-harness corrections via #1105 on top of rc.22's fixes. Exact-tag real-KVM **passed 6/6** (run 50303508733) and fresh-host **passed 4/4** (run 50313279730). A clean install of the published tarball on the nested-KVM test host `dev` began at `2026-12-18T15:00:19Z` (completion banner at `15:00:53Z`) and **opened the Stage C window**; day 1's #857 drill passed with guest-boot proof and disclosed residuals ([record](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md)). The window is open, not complete; rc.23 is unqualified ([evidence](#evidence-for-rc23)), and a successor RC is required without moving the tag if a subsequent gate fails. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
@@ -770,10 +796,11 @@ that the current candidate has completed qualification.
 - [Release process](release-process.md)
 - [Release pipeline reference](PIPELINE.md#frozen-release-branches)
 - [Verify release artifacts](verify-release-artifacts.md)
-- [rc.23 support matrix](v0.4.0-rc.23-support-matrix.md) — current artifact-specific matrix; exact-tag lanes passed, Stage C not open, no qualification claimed
+- [rc.23 support matrix](v0.4.0-rc.23-support-matrix.md) — current artifact-specific matrix; exact-tag lanes passed, Stage C open (day 1 recorded, not complete), no qualification claimed
 - [rc.23 release verification](../evidence/production-readiness/v0.4.0-rc23/release-verification.md) — published artifact identity and integrity
 - [rc.23 real-KVM lane record](../evidence/production-readiness/v0.4.0-rc23/real-kvm-full-lane.md) — exact-tag lane passed 6/6
 - [rc.23 fresh-host lane record](../evidence/production-readiness/v0.4.0-rc23/fresh-host-qualification.md) — exact-tag lane passed 4/4
+- [rc.23 clean install and day-1 drill](../evidence/production-readiness/v0.4.0-rc23/clean-install-day1.md) — opened Stage C at 2026-12-18T15:00:19Z; day 1 recorded, window open not complete
 - [rc.22 support matrix](v0.4.0-rc.22-support-matrix.md) — historical, non-qualifying
 - [rc.22 release verification](../evidence/production-readiness/v0.4.0-rc22/release-verification.md) — published artifact identity and integrity
 - [rc.22 real-KVM lane evidence](../evidence/production-readiness/v0.4.0-rc22/real-kvm-full-lane.md) — exact-tag lane failed (3/6)
