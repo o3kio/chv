@@ -1,4 +1,4 @@
-import { render, screen, cleanup, fireEvent } from '@testing-library/svelte';
+import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import NodeLifecycleDialog from './NodeLifecycleDialog.svelte';
 import type { NodeHostedVm } from '#lib/bff/types.ts';
@@ -31,8 +31,18 @@ describe('NodeLifecycleDialog', () => {
 		cleanup();
 	});
 
-	function renderDialog(action: 'drain' | 'enter_maintenance' | 'remove', opts: { busy?: boolean } = {}) {
-		const onConfirm = vi.fn();
+	function renderDialog(
+		action: 'drain' | 'enter_maintenance' | 'remove',
+		opts: {
+			busy?: boolean;
+			onConfirm?: (opts: {
+				allow_workload_stop: boolean;
+				force: boolean;
+				reason: string;
+			}) => void | boolean | Promise<void | boolean>;
+		} = {}
+	) {
+		const onConfirm = opts.onConfirm ? vi.fn(opts.onConfirm) : vi.fn();
 		const onCancel = vi.fn();
 		render(NodeLifecycleDialog, {
 			props: {
@@ -122,5 +132,63 @@ describe('NodeLifecycleDialog', () => {
 		renderDialog('drain', { busy: true });
 		expect(screen.getByText('Operation in progress; wait for it to finish.')).toBeTruthy();
 		expect((screen.getByRole('button', { name: /^Working…$/ }) as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it('keeps the dialog and operator input open when the handler returns false', async () => {
+		renderDialog('remove', { onConfirm: async () => false });
+		const reasonInput = screen.getByPlaceholderText(/hardware decommission/i) as HTMLInputElement;
+		const nodeIdInput = screen.getByPlaceholderText('node-1') as HTMLInputElement;
+		const optIn = screen.getByLabelText(/Opt in to stopping affected workloads before removal/i) as HTMLInputElement;
+		await fireEvent.input(reasonInput, { target: { value: 'hardware refresh' } });
+		await fireEvent.input(nodeIdInput, { target: { value: 'node-1' } });
+		await fireEvent.click(optIn);
+		const confirm = screen.getByRole('button', { name: /^Remove host$/ }) as HTMLButtonElement;
+		await fireEvent.click(confirm);
+		await waitFor(() => expect(confirm.disabled).toBe(false));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		expect(reasonInput.value).toBe('hardware refresh');
+		expect(nodeIdInput.value).toBe('node-1');
+		expect(optIn.checked).toBe(true);
+	});
+
+	it('keeps the dialog and operator input open when the handler rejects', async () => {
+		renderDialog('remove', {
+			onConfirm: async () => {
+				throw new Error('mutation failed');
+			}
+		});
+		const reasonInput = screen.getByPlaceholderText(/hardware decommission/i) as HTMLInputElement;
+		const nodeIdInput = screen.getByPlaceholderText('node-1') as HTMLInputElement;
+		const optIn = screen.getByLabelText(/Opt in to stopping affected workloads before removal/i) as HTMLInputElement;
+		await fireEvent.input(reasonInput, { target: { value: 'hardware refresh' } });
+		await fireEvent.input(nodeIdInput, { target: { value: 'node-1' } });
+		await fireEvent.click(optIn);
+		const confirm = screen.getByRole('button', { name: /^Remove host$/ }) as HTMLButtonElement;
+		await fireEvent.click(confirm);
+		await waitFor(() => expect(confirm.disabled).toBe(false));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		expect(reasonInput.value).toBe('hardware refresh');
+		expect(nodeIdInput.value).toBe('node-1');
+		expect(optIn.checked).toBe(true);
+	});
+
+	it('blocks Escape, close button, and backdrop dismissal while submitting', async () => {
+		let resolveRequest!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			resolveRequest = resolve;
+		});
+		renderDialog('drain', { onConfirm: () => pending });
+		await fireEvent.click(screen.getByRole('button', { name: /^Drain host$/ }));
+		const closeButton = screen.getByRole('button', { name: /Close modal/i }) as HTMLButtonElement;
+		expect(closeButton.disabled).toBe(true);
+		expect((screen.getByRole('button', { name: /^Cancel$/i }) as HTMLButtonElement).disabled).toBe(true);
+		const dialog = screen.getByRole('dialog');
+		const backdrop = dialog.parentElement!.parentElement!;
+		await fireEvent.click(closeButton);
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await fireEvent.click(backdrop);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(screen.getByRole('dialog')).toBeTruthy();
+		resolveRequest();
 	});
 });

@@ -53,11 +53,22 @@ describe('PowerOffInstanceDialog', () => {
 		const pending = new Promise<boolean>((resolve) => {
 			resolveRequest = resolve;
 		});
-		const { onConfirm } = renderDialog({ onConfirm: () => pending });
+		const { onConfirm, onCancel } = renderDialog({ onConfirm: () => pending });
 		const confirmButton = screen.getByRole('button', { name: /Power Off/i });
 		await fireEvent.click(confirmButton);
 		await fireEvent.click(confirmButton);
 		expect(onConfirm).toHaveBeenCalledTimes(1);
+		const closeButton = screen.getByRole('button', { name: /Close modal/i }) as HTMLButtonElement;
+		expect(closeButton.disabled).toBe(true);
+		expect((screen.getByRole('button', { name: /^Cancel$/i }) as HTMLButtonElement).disabled).toBe(true);
+		const dialog = screen.getByRole('dialog');
+		const backdrop = dialog.parentElement!.parentElement!;
+		await fireEvent.click(closeButton);
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await fireEvent.click(backdrop);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(screen.getByRole('dialog')).toBeTruthy();
 		resolveRequest(true);
 		await pending;
 	});

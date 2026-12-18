@@ -108,7 +108,7 @@
 	}
 </script>
 
-<Modal bind:open {title} {description} closeOnBackdrop={!busy && !submitting} onClose={cancel}>
+<Modal bind:open {title} {description} closeDisabled={busy || submitting} onClose={cancel}>
 	<div class="lifecycle-body">
 		<section class="workloads" aria-label="Affected instances">
 			<p class="workloads-title">Affected instances ({workloads.length})</p>

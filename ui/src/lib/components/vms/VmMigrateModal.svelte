@@ -35,7 +35,7 @@
 	let pauseFirst = $state(true);
 
 	const eligibleNodes = $derived(
-		nodes.filter((n) => n.node_id !== currentNodeId && n.state === 'TenantReady')
+		nodes.filter((n) => n.node_id !== currentNodeId && n.schedulable === true)
 	);
 	const disabledReason = $derived(
 		submitting
@@ -75,9 +75,14 @@
 		if (!selectedNodeId || submitting || loading) return;
 		onmigrate?.(selectedNodeId, pauseFirst);
 	}
+
+	function handleClose() {
+		if (submitting) return;
+		onclose?.();
+	}
 </script>
 
-<Modal bind:open title="Migrate instance" onClose={onclose}>
+<Modal bind:open title="Migrate instance" closeDisabled={submitting} onClose={handleClose}>
 {#snippet children()}
 	<div class="form-fields">
 		<p class="description">
@@ -105,8 +110,8 @@
 			</div>
 		{:else if eligibleNodes.length === 0}
 			<div class="form-error">
-				No eligible target hosts available. Target hosts must be ready to accept tenant workloads
-				and cannot be the current host ({currentNodeId}).
+				No eligible target hosts available. Target hosts must be schedulable and ready to accept
+				tenant workloads, and cannot be the current host ({currentNodeId}).
 			</div>
 		{:else}
 			<div class="field">
@@ -118,7 +123,7 @@
 					{/each}
 				</select>
 				<p class="field-hint">
-					Only hosts ready to accept tenant workloads and other than the current host
+					Only schedulable hosts ready to accept tenant workloads and other than the current host
 					({currentNodeId}) are eligible.
 				</p>
 			</div>
@@ -148,7 +153,7 @@
 	</div>
 {/snippet}
 {#snippet footer()}
-	<Button type="button" onclick={onclose} variant="secondary">Cancel</Button>
+	<Button type="button" onclick={handleClose} disabled={submitting} variant="secondary">Cancel</Button>
 	<Button
 		type="button"
 		onclick={handleMigrate}

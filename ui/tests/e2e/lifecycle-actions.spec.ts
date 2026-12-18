@@ -34,9 +34,9 @@ function vmDetail(overrides: Record<string, unknown> = {}) {
 
 const migrationNodes = {
 	items: [
-		{ ...mockNodes.items[0], node_id: 'node-1', name: 'hv-01', state: 'TenantReady' },
-		{ ...mockNodes.items[0], node_id: 'node-2', name: 'hv-02', state: 'TenantReady' },
-		{ ...mockNodes.items[0], node_id: 'node-3', name: 'hv-03', state: 'Draining' }
+		{ ...mockNodes.items[0], node_id: 'node-1', name: 'hv-01', state: 'TenantReady', schedulable: true },
+		{ ...mockNodes.items[0], node_id: 'node-2', name: 'hv-02', state: 'TenantReady', schedulable: true },
+		{ ...mockNodes.items[0], node_id: 'node-3', name: 'hv-03', state: 'TenantReady', schedulable: false }
 	],
 	page: { page: 1, page_size: 50, total_items: 3 },
 	filters: { applied: {} }
@@ -249,7 +249,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(checkbox).toBeChecked();
 		await expect(checkbox).toBeDisabled();
 		await expect(dialog).toContainText(
-			/Only hosts ready to accept tenant workloads and other than the current host/i
+			/Only schedulable hosts ready to accept tenant workloads and other than the current host/i
 		);
 		const options = dialog.locator('#migrate-target-node option');
 		await expect(options).toHaveCount(2);
@@ -444,6 +444,45 @@ test.describe('Lifecycle action confirmations and copy', () => {
 			reason: 'hardware decommission'
 		});
 		await expect(page).toHaveURL(/\/nodes$/);
+	});
+
+	test('failed host removal keeps the dialog, selected action, and operator input open for retry', async ({
+		page
+	}) => {
+		await baseMocks(page);
+		let attempts = 0;
+		await page.route('**/v1/nodes/mutate', async (route) => {
+			attempts += 1;
+			await route.fulfill({
+				status: 409,
+				contentType: 'application/json',
+				body: JSON.stringify({ error: 'NODE_REMOVAL_REFUSED', message: 'removal refused' })
+			});
+		});
+
+		await page.goto('/nodes/node-1');
+		await expect(page.getByRole('heading', { name: 'hv-01', exact: true })).toBeVisible();
+		await page.getByRole('button', { name: 'Remove host' }).click();
+
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.getByRole('heading', { name: 'Remove host hv-01 (node-1)?' })).toBeVisible();
+		const reason = dialog.getByPlaceholder(/hardware decommission/i);
+		const nodeId = dialog.getByPlaceholder('node-1');
+		const optIn = dialog.getByLabel(/Opt in to stopping affected workloads before removal/i);
+		await reason.fill('hardware decommission');
+		await nodeId.fill('node-1');
+		await optIn.check();
+		const confirm = dialog.getByRole('button', { name: 'Remove host', exact: true });
+		await expect(confirm).toBeEnabled();
+		await confirm.click();
+
+		await expect.poll(() => attempts).toBe(1);
+		await expect(confirm).toBeEnabled();
+		await expect(dialog).toBeVisible();
+		await expect(dialog.getByRole('heading', { name: 'Remove host hv-01 (node-1)?' })).toBeVisible();
+		await expect(reason).toHaveValue('hardware decommission');
+		await expect(nodeId).toHaveValue('node-1');
+		await expect(optIn).toBeChecked();
 	});
 
 	test('viewer role sees disabled host lifecycle controls with a visible reason', async ({

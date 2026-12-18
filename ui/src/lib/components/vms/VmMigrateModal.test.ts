@@ -12,6 +12,7 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 				cluster: 'c1',
 				state: 'TenantReady',
 				health: 'healthy',
+				schedulable: true,
 				cpu: '2/8',
 				memory: '4/32 GiB',
 				storage: '10/100 GiB',
@@ -24,6 +25,7 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 				cluster: 'c1',
 				state: 'TenantReady',
 				health: 'healthy',
+				schedulable: true,
 				cpu: '2/8',
 				memory: '4/32 GiB',
 				storage: '10/100 GiB',
@@ -36,6 +38,32 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 				cluster: 'c1',
 				state: 'Draining',
 				health: 'healthy',
+				schedulable: false,
+				cpu: '2/8',
+				memory: '4/32 GiB',
+				storage: '10/100 GiB',
+				network: 'ok',
+				version: '0.3.0'
+			},
+			{
+				node_id: 'node-d',
+				name: 'node-d',
+				cluster: 'c1',
+				state: 'TenantReady',
+				health: 'healthy',
+				schedulable: false,
+				cpu: '2/8',
+				memory: '4/32 GiB',
+				storage: '10/100 GiB',
+				network: 'ok',
+				version: '0.3.0'
+			},
+			{
+				node_id: 'node-e',
+				name: 'node-e',
+				cluster: 'c1',
+				state: 'TenantReady',
+				health: 'healthy',
 				cpu: '2/8',
 				memory: '4/32 GiB',
 				storage: '10/100 GiB',
@@ -43,7 +71,7 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 				version: '0.3.0'
 			}
 		],
-		page: { page: 1, page_size: 100, total_items: 3 },
+		page: { page: 1, page_size: 100, total_items: 5 },
 		filters: { applied: {} }
 	})
 }));
@@ -57,7 +85,7 @@ describe('VmMigrateModal', () => {
 		cleanup();
 	});
 
-	function renderModal() {
+	function renderModal(opts: { submitting?: boolean } = {}) {
 		const onmigrate = vi.fn();
 		const onclose = vi.fn();
 		const { rerender } = render(VmMigrateModal, {
@@ -66,7 +94,7 @@ describe('VmMigrateModal', () => {
 				vmId: 'vm-test',
 				vmName: 'web-server',
 				currentNodeId: 'node-a',
-				submitting: false,
+				submitting: opts.submitting ?? false,
 				onmigrate,
 				onclose
 			}
@@ -93,19 +121,27 @@ describe('VmMigrateModal', () => {
 		expect(screen.getByText(/stays paused for the full disk and memory transfer/i)).toBeTruthy();
 		expect(screen.getByText(/unreachable until the transfer finishes/i)).toBeTruthy();
 		expect(screen.getByText(/live migration is not available/i)).toBeTruthy();
-		expect(screen.getByText(/Only hosts ready to accept tenant workloads and other than the current host/i)).toBeTruthy();
+		expect(screen.getByText(/Only schedulable hosts ready to accept tenant workloads and other than the current host/i)).toBeTruthy();
 		expect(screen.queryByText(/TenantReady/)).toBeNull();
 		expect(screen.getByRole('link', { name: /Read migration guidance/i })).toBeTruthy();
 		expect(screen.queryByText(/#394/)).toBeNull();
 		expect(screen.queryByText(/will remain running during the migration/i)).toBeNull();
 	});
 
-	it('lists only TenantReady hosts other than the current host', async () => {
+	it('lists only schedulable TenantReady hosts other than the current host', async () => {
 		renderModal();
 		await waitForNodes();
 		expect(screen.getByRole('option', { name: /node-b/i })).toBeTruthy();
 		expect(screen.queryByRole('option', { name: /node-a/i })).toBeNull();
 		expect(screen.queryByRole('option', { name: /node-c/i })).toBeNull();
+	});
+
+	it('excludes schedulable=false and missing schedulable evidence even when state is TenantReady', async () => {
+		renderModal();
+		await waitForNodes();
+		expect(screen.getByRole('option', { name: /node-b/i })).toBeTruthy();
+		expect(screen.queryByRole('option', { name: /node-d/i })).toBeNull();
+		expect(screen.queryByRole('option', { name: /node-e/i })).toBeNull();
 	});
 
 	it('shows a visible reason until a target is selected', async () => {
@@ -122,6 +158,22 @@ describe('VmMigrateModal', () => {
 		fireEvent.click(screen.getByRole('button', { name: /^Migrate instance$/i }));
 		expect(onmigrate).toHaveBeenCalledWith('node-b', true);
 		expect(onmigrate).not.toHaveBeenCalledWith('node-b', false);
+	});
+
+	it('blocks Escape, close button, and backdrop dismissal while submitting', async () => {
+		const { onclose } = renderModal({ submitting: true });
+		await waitForNodes();
+		const closeButton = screen.getByRole('button', { name: /Close modal/i }) as HTMLButtonElement;
+		expect(closeButton.disabled).toBe(true);
+		expect((screen.getByRole('button', { name: /^Cancel$/i }) as HTMLButtonElement).disabled).toBe(true);
+		const dialog = screen.getByRole('dialog');
+		const backdrop = dialog.parentElement!.parentElement!;
+		await fireEvent.click(closeButton);
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await fireEvent.click(backdrop);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(onclose).not.toHaveBeenCalled();
+		expect(screen.getByRole('dialog')).toBeTruthy();
 	});
 
 	it('keeps pause-first mandatory when the modal reopens', async () => {

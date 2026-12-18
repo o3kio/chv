@@ -93,7 +93,7 @@ describe('DeleteInstanceDialog', () => {
 		const pending = new Promise<boolean>((resolve) => {
 			resolveRequest = resolve;
 		});
-		const { onConfirm } = renderDialog({
+		const { onConfirm, onCancel } = renderDialog({
 			instanceName: 'web-server-01',
 			onConfirm: () => pending
 		});
@@ -103,6 +103,17 @@ describe('DeleteInstanceDialog', () => {
 		await fireEvent.click(deleteButton);
 		await fireEvent.click(deleteButton);
 		expect(onConfirm).toHaveBeenCalledTimes(1);
+		const closeButton = screen.getByRole('button', { name: /Close modal/i }) as HTMLButtonElement;
+		expect(closeButton.disabled).toBe(true);
+		expect((screen.getByRole('button', { name: /^Cancel$/i }) as HTMLButtonElement).disabled).toBe(true);
+		const dialog = screen.getByRole('dialog');
+		const backdrop = dialog.parentElement!.parentElement!;
+		await fireEvent.click(closeButton);
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		await fireEvent.click(backdrop);
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(screen.getByRole('dialog')).toBeTruthy();
 		resolveRequest(true);
 		await pending;
 	});

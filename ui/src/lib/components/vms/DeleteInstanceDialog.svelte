@@ -59,7 +59,7 @@
 	});
 </script>
 
-<Modal bind:open closeOnBackdrop={!isDeleting} onClose={handleCancel}>
+<Modal bind:open closeDisabled={isDeleting} onClose={handleCancel}>
 	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			<AlertTriangle class="h-5 w-5 text-danger" aria-hidden="true" />

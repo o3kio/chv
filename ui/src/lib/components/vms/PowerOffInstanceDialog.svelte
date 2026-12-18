@@ -41,7 +41,7 @@
 	});
 </script>
 
-<Modal bind:open closeOnBackdrop={!isProcessing} onClose={handleCancel}>
+<Modal bind:open closeDisabled={isProcessing} onClose={handleCancel}>
 	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			<AlertCircle class="h-5 w-5 text-warning" aria-hidden="true" />

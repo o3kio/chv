@@ -35,6 +35,7 @@ export async function deleteSidebarInstance(inst: InstanceTreeItem): Promise<boo
 			() => deleteVm({ vm_id: inst.id, requested_by: 'webui' }, token),
 			{
 				patterns: ['vms:'],
+				successMessage: `Delete accepted for ${inst.name}`,
 				errorMessage: 'Delete failed',
 				operation: vmOperationContext('delete', { id: inst.id, name: inst.name })
 			}
