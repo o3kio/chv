@@ -141,9 +141,11 @@ refusal through the shared capacity-refusal mapping.
   than inferring success. Executor/backend failure keeps the pending claim
   because the carrier may already have been published; a commit persistence
   failure likewise leaves the pending claim for verified replay. Snapshot
-  names are capped at 255 bytes and volume/owner IDs plus the canonical
-  snapshot name are strict safe ASCII IDs at operation, adapter, runtime,
-  controller, and stord boundaries.
+  names are capped at 255 bytes; volume IDs and the canonical snapshot name
+  are strict safe ASCII IDs at operation, adapter, runtime, controller, and
+  stord boundaries, while owner IDs are validated as strict safe ASCII IDs at
+  CP accept and the operation/adapter/runtime validation boundaries (owner is
+  not carried in the stord restore request).
 - **Backend capability precheck.** The Core handler requires the selected
   backend to advertise `supports_verified_snapshot_restore()` (default
   `false`; the local backend opts in). A backend without that capability is

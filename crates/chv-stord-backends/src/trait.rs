@@ -971,4 +971,15 @@ mod tests {
             Err(ChvError::InvalidArgument { .. })
         ));
     }
+
+    #[test]
+    fn boxed_backend_forwards_verified_snapshot_restore_capability() {
+        // Production erases the selected backend to `Box<dyn StorageBackend>`;
+        // without forwarding, Core restore would always be refused as
+        // unsupported in the field while direct-construction tests passed.
+        let local: Box<dyn StorageBackend> = Box::new(crate::local::LocalFileBackend::new(
+            std::path::PathBuf::from("/tmp/unused-stord-runtime"),
+        ));
+        assert!(local.supports_verified_snapshot_restore());
+    }
 }

@@ -1079,6 +1079,71 @@ impl LegacyCopyTaskContext {
             }
         }
 
+        // Row 3: a restore may sit in the supervised legacy-copy lane after
+        // acceptance (or queueing). Re-check the node authority immediately
+        // before connecting/sending: a Core-managed restore row must never use
+        // the legacy replay lane, and a legacy row must not be sent as a
+        // direct-stord restore after its node flipped to core-managed (or lost
+        // its explicit authority).
+        if row.operation_type == "RestoreVolume" {
+            if is_core_managed_restore_row(row) {
+                return (
+                    Err(ChvError::InvalidArgument {
+                        field: "operation_type".to_string(),
+                        reason: format!(
+                            "Core-managed RestoreVolume operation {} must not use the legacy copy replay lane",
+                            row.operation_id
+                        ),
+                    }),
+                    false,
+                );
+            }
+            let authority_node_id = match NodeId::new(node_id) {
+                Ok(node_id) => node_id,
+                Err(error) => {
+                    return (
+                        Err(ChvError::InvalidArgument {
+                            field: "node_id".to_string(),
+                            reason: format!("invalid node_id {node_id:?}: {error}"),
+                        }),
+                        false,
+                    );
+                }
+            };
+            let authority = match NodeRepository::new(self.pool.clone())
+                .get_authority_mode(&authority_node_id)
+                .await
+            {
+                Ok(authority) => authority,
+                Err(error) => {
+                    return (
+                        Err(ChvError::BackendUnavailable {
+                            backend: "controlplane-store".to_string(),
+                            reason: format!(
+                                "failed to read authority mode for node {}: {error}",
+                                authority_node_id.as_str()
+                            ),
+                        }),
+                        false,
+                    );
+                }
+            };
+            if authority.as_deref() != Some(AUTHORITY_MODE_LEGACY) {
+                return (
+                    Err(ChvError::InvalidArgument {
+                        field: "authority_mode".to_string(),
+                        reason: format!(
+                            "legacy RestoreVolume operation {} requires node {} authority 'legacy', found {}",
+                            row.operation_id,
+                            authority_node_id.as_str(),
+                            authority.as_deref().unwrap_or("<missing>")
+                        ),
+                    }),
+                    false,
+                );
+            }
+        }
+
         let node_repo = NodeRepository::new(self.pool.clone());
         let resolved = match resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await
         {
@@ -1161,7 +1226,8 @@ impl LegacyCopyTaskContext {
             }
             "RestoreVolume" => {
                 if is_core_managed_restore_row(row) {
-                    return Err(ChvError::Internal {
+                    return Err(ChvError::InvalidArgument {
+                        field: "operation_type".to_string(),
                         reason: format!(
                             "Core-managed RestoreVolume operation {} must not use the legacy copy replay lane",
                             row.operation_id
@@ -7139,7 +7205,8 @@ impl Orchestrator {
             }
             "RestoreVolume" => {
                 if is_core_managed_restore_row(row) {
-                    return Err(ChvError::Internal {
+                    return Err(ChvError::InvalidArgument {
+                        field: "operation_type".to_string(),
                         reason: format!(
                             "Core-managed RestoreVolume operation {} must not use the legacy copy replay lane",
                             row.operation_id
@@ -21546,6 +21613,39 @@ mod tests {
         assert!(
             calls.lock().unwrap().is_empty(),
             "the legacy send seam must not issue a direct restore RPC"
+        );
+    }
+
+    /// Row 3: the supervised legacy-copy task re-checks RestoreVolume
+    /// authority before connecting or recording a dispatch attempt, so a
+    /// queued legacy restore cannot be sent after its node flips to
+    /// core-managed (and a Core restore row cannot enter the lane).
+    #[tokio::test]
+    async fn supervised_legacy_copy_refuses_restore_after_authority_flip() {
+        let pool = create_test_pool().await;
+        seed_copy_node(&pool, "node-flipped", "core-managed", true).await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+        let context = orchestrator.legacy_copy_task_context();
+
+        let legacy_row = copy_claim_row("op-legacy-restore-flip", "RestoreVolume", "node-flipped");
+        let (result, send_started) = context.dispatch(&legacy_row, "node-flipped").await;
+        let error = result.expect_err("flipped node must refuse the legacy restore");
+        assert!(!send_started, "authority refusal must be provably pre-send");
+        assert!(
+            error
+                .to_string()
+                .contains("requires node node-flipped authority 'legacy'"),
+            "unexpected refusal: {error}"
+        );
+
+        let mut core_row = copy_claim_row("op-core-restore-lane", "RestoreVolume", "node-flipped");
+        core_row.expected_generation = Some(1);
+        let (result, send_started) = context.dispatch(&core_row, "node-flipped").await;
+        let error = result.expect_err("Core restore row must be refused by the lane task");
+        assert!(!send_started, "Core row refusal must be provably pre-send");
+        assert!(
+            error.to_string().contains("legacy copy replay lane"),
+            "unexpected refusal: {error}"
         );
     }
 
