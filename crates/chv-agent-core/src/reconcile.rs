@@ -7336,6 +7336,7 @@ mod tests {
                     action,
                     at_unix_ms: 1_700_000_000_000,
                     authorized_operation_id: None,
+                    resume_authorized_operation_id: None,
                 },
             );
             let mut rec = Reconciler::new_legacy(
@@ -7375,6 +7376,7 @@ mod tests {
                     action,
                     at_unix_ms: 1_700_000_000_000,
                     authorized_operation_id: None,
+                    resume_authorized_operation_id: None,
                 },
             );
             let mut rec = Reconciler::new_legacy(
@@ -7409,6 +7411,7 @@ mod tests {
                     action,
                     at_unix_ms: 1_700_000_000_000,
                     authorized_operation_id: None,
+                    resume_authorized_operation_id: None,
                 },
             );
             let mut rec = Reconciler::new_legacy(

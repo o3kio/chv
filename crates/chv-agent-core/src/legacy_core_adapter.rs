@@ -1,6 +1,6 @@
 //! Lossless translation from the legacy lifecycle RPC vocabulary to Core mutations.
 //!
-//! This adapter is wired in core-managed authority mode: the five legacy
+//! This adapter is wired in core-managed authority mode: the legacy
 //! lifecycle handlers call [`crate::AgentServer`]'s core-managed mutation path,
 //! which routes through [`adapt_legacy_vm_mutation`]. The caller's audit
 //! metadata (requester, external operation ID, request timestamp, legacy
@@ -63,6 +63,12 @@ pub enum LegacyVmMutation {
     Reboot {
         vm_id: String,
         force: bool,
+    },
+    Pause {
+        vm_id: String,
+    },
+    Resume {
+        vm_id: String,
     },
     Delete {
         vm_id: String,
@@ -235,6 +241,14 @@ pub fn adapt_legacy_vm_mutation(
             reject_force(force, "reboot")?;
             let vm_id = VmId::new(vm_id)?;
             (vm_id.clone(), MutationCommand::RebootVm { vm_id })
+        }
+        LegacyVmMutation::Pause { vm_id } => {
+            let vm_id = VmId::new(vm_id)?;
+            (vm_id.clone(), MutationCommand::PauseVm { vm_id })
+        }
+        LegacyVmMutation::Resume { vm_id } => {
+            let vm_id = VmId::new(vm_id)?;
+            (vm_id.clone(), MutationCommand::ResumeVm { vm_id })
         }
         LegacyVmMutation::Delete { vm_id, force } => {
             reject_force(force, "delete")?;
@@ -1574,7 +1588,8 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
     let requested_power_state = match spec.desired_state.as_str() {
         "Running" => RequestedPowerState::Running,
         "Stopped" => RequestedPowerState::Stopped,
-        _ => return invalid("desired_state", "must be Running or Stopped"),
+        "Paused" => RequestedPowerState::Paused,
+        _ => return invalid("desired_state", "must be Running, Stopped, or Paused"),
     };
     let hypervisor_tuning = spec.hypervisor_overrides.map(tuning_from_legacy);
     // G5 vsock opt-in: the spec marker maps one-to-one onto the Core
@@ -2028,6 +2043,58 @@ mod tests {
                 request_unix_ms: 1_700_000_000_000,
                 legacy_generation: Some(7),
             }
+        );
+    }
+
+    #[test]
+    fn pause_and_resume_map_to_core_vm_mutations() {
+        for (mutation, expected_kind) in [
+            (
+                LegacyVmMutation::Pause {
+                    vm_id: "vm-a".into(),
+                },
+                cellhv_core_types::OperationKind::PauseVm,
+            ),
+            (
+                LegacyVmMutation::Resume {
+                    vm_id: "vm-a".into(),
+                },
+                cellhv_core_types::OperationKind::ResumeVm,
+            ),
+        ] {
+            let intent = adapt_legacy_vm_mutation(&meta(), "node-a", mutation, version(3)).unwrap();
+            assert_eq!(intent.submission.command.kind(), expected_kind);
+            assert_eq!(
+                intent.submission.command.vm_id(),
+                Some(&VmId::new("vm-a").unwrap())
+            );
+            assert_eq!(intent.submission.expected_vm_version, Some(version(3)));
+            assert_eq!(intent.submission.metadata.legacy_generation, Some(7));
+        }
+    }
+
+    #[test]
+    fn create_accepts_paused_desired_state() {
+        let mut create_meta = meta();
+        create_meta.desired_state_version = "1".into();
+        let mut spec = minimal_spec();
+        spec.desired_state = "Paused".into();
+        let intent = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-a",
+            LegacyVmMutation::Create {
+                vm_id: "vm-a".into(),
+                spec: Box::new(spec),
+            },
+            version(1),
+        )
+        .expect("Paused is a Core-modeled requested power state");
+        let MutationCommand::CreateVm { definition } = intent.submission.command else {
+            panic!("expected create command")
+        };
+        assert_eq!(
+            definition.requested_power_state,
+            RequestedPowerState::Paused
         );
     }
 

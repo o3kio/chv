@@ -72,6 +72,16 @@ pub trait LeaseFenceOracle: Send + Sync {
     /// implementation clears the fence only when this operation owns the
     /// recorded authorization.
     async fn start_admitted(&self, vm_id: &str, operation_id: &str);
+
+    /// `Some(reason)` means the executor must refuse this resume before
+    /// touching the hypervisor. An unfenced VM is admitted; a fenced VM is
+    /// admitted only when `operation_id` owns the persisted, non-clearing
+    /// resume authorization.
+    async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String>;
+
+    /// The adapter resume for `operation_id` succeeded. An implementation
+    /// clears only the matching resume authorization and retains the fence.
+    async fn resume_admitted(&self, vm_id: &str, operation_id: &str);
 }
 
 /// E04 M2 safety gate: is the source volume attached to a VM that is
@@ -88,8 +98,8 @@ pub trait LeaseFenceOracle: Send + Sync {
 /// rather than copying a disk it cannot prove is idle.
 #[async_trait::async_trait]
 pub trait VolumeInUseOracle: Send + Sync {
-    /// `Some(vm_id)` means `volume_id` is attached to a running VM. `None`
-    /// means the volume is detached or attached only to stopped VMs.
+    /// `Some(vm_id)` means `volume_id` is attached to a running or paused VM.
+    /// `None` means the volume is detached or attached only to stopped VMs.
     async fn running_attachment(&self, volume_id: &str) -> Option<String>;
 
     /// #1080 delete gate: `Some(owner)` means ANY attachment or live handle
@@ -2085,6 +2095,64 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
+    /// Consult the durable lease fence for an explicit resume.
+    ///
+    /// An unfenced VM needs no resume authorization. A fenced VM is admitted
+    /// only for the operation id whose non-clearing resume authorization the
+    /// handler persisted after its current-epoch check; an enforcement rewrite
+    /// clears that authorization and therefore refuses a stale resume. A
+    /// refusal is a terminal `Conflict` and never reaches the adapter.
+    async fn consult_resume_fence(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+    ) -> std::result::Result<(), RuntimeFailure> {
+        if let Some(oracle) = &self.lease_fence {
+            if let Some(reason) = oracle.resume_refusal(vm_id, op_id).await {
+                warn!(
+                    marker = "NFS_LEASE_FENCED_VM:",
+                    vm_id,
+                    operation_id = op_id,
+                    reason,
+                    "refusing to resume a lease-fenced VM without a matching operation-scoped authorization in the Core executor"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// Report an admitted resume back to the fence. Called only after the
+    /// adapter call succeeded; an implementation clears only the matching
+    /// resume authorization and never lifts the fence.
+    async fn admit_resume(&self, vm_id: &str, op_id: &str) {
+        if let Some(oracle) = &self.lease_fence {
+            oracle.resume_admitted(vm_id, op_id).await;
+        }
+    }
+
+    /// Fence-checked resume for the explicit operation. A refusal or failed
+    /// adapter call never reaches `admit_resume`, and a successful resume
+    /// retains the durable fence.
+    async fn resume_with_fence(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> std::result::Result<(), RuntimeFailure> {
+        let vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?
+            .as_str();
+        self.consult_resume_fence(vm_id, op_id).await?;
+        self.adapter
+            .resume_vm(vm_id, Some(op_id))
+            .await
+            .map_err(Self::map_err)?;
+        self.admit_resume(vm_id, op_id).await;
+        Ok(())
+    }
+
     /// Fence-checked guest boot shared by the explicit `StartVm` path and the
     /// create-time boot (#1036). A refusal or a failed adapter call never
     /// reaches `start_admitted`, so the fence survives.
@@ -3543,6 +3611,24 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             }
             OperationKind::RebootVm => {
                 self.start_with_fence(&operation, op_id).await?;
+                Ok(None)
+            }
+            OperationKind::PauseVm => {
+                self.adapter
+                    .pause_vm(
+                        operation
+                            .operation
+                            .require_vm_id()
+                            .map_err(|_| RuntimeFailure::InvalidRequest)?
+                            .as_str(),
+                        Some(op_id),
+                    )
+                    .await
+                    .map_err(Self::map_err)?;
+                Ok(None)
+            }
+            OperationKind::ResumeVm => {
+                self.resume_with_fence(&operation, op_id).await?;
                 Ok(None)
             }
             // E04 snapshot/clone execute through the Core executor; the

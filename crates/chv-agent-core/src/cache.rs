@@ -590,13 +590,6 @@ impl LeaseFenceAction {
     }
 }
 
-/// A durable per-VM "lease-fenced, do not start" record.
-///
-/// The enforcement ladder (`volume_lease_renewal`) writes one after it
-/// confirms a VM is no longer executing, and legacy `reconcile_vms` refuses to
-/// start or re-create a VM that has one. Only an explicit, successful operator
-/// `StartVm`/`RebootVm` (or a delete) clears it: no automatic path — renewal,
-/// recovery, attach, or reconcile — may resume a lease-fenced VM.
 /// #1080: node-bound authoritative last-observed generation for a volume.
 ///
 /// Kept outside `volume_generations` so a Core-managed `ObserveVolumeGeneration`
@@ -611,6 +604,15 @@ pub struct ObservedVolumeGeneration {
     pub generation: String,
 }
 
+/// A durable per-VM "lease-fenced, do not start" record.
+///
+/// The enforcement ladder (`volume_lease_renewal`) writes one after it
+/// confirms a VM is no longer executing, and legacy `reconcile_vms` refuses to
+/// start or re-create a VM that has one. Only an explicit, successful operator
+/// `StartVm`/`RebootVm` (or a delete) clears it: no automatic path — renewal,
+/// recovery, attach, or reconcile — may resume a lease-fenced VM. An explicit
+/// `ResumeVm` under the current epoch is admitted through a separate,
+/// non-clearing operation-scoped authorization while the fence itself stays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseFence {
     /// Volume whose lost authority fenced this VM.
@@ -628,6 +630,14 @@ pub struct LeaseFence {
     /// concurrent start obtained before the rewrite.
     #[serde(default)]
     pub authorized_operation_id: Option<String>,
+    /// Operation id of an explicit operator `ResumeVm` that the agent verified
+    /// against the CP lease row before submitting the Core operation. The
+    /// executor admits only this operation id and clears just this
+    /// authorization after a successful resume; the fence itself is retained.
+    /// `None` on every fence written by enforcement, and must never be created
+    /// on an unfenced VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_authorized_operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -737,6 +747,7 @@ fn projected_vm_spec(def: &cellhv_core_types::VmDefinition) -> serde_json::Value
     let desired_state = match def.requested_power_state {
         cellhv_core_types::RequestedPowerState::Running => "Running",
         cellhv_core_types::RequestedPowerState::Stopped => "Stopped",
+        cellhv_core_types::RequestedPowerState::Paused => "Paused",
     };
     // The projected legacy spec mirrors every Core-modeled field so a
     // rebuild → re-import round trip is lossless. `to_value` on this plain
@@ -1666,6 +1677,8 @@ impl NodeCache {
     /// rewrites the fence (with `authorized_operation_id = None`) and thereby
     /// invalidates this authorization. A no-op when there is no fence: an
     /// unfenced VM needs no authorization, and this must never create a fence.
+    /// The authorization id is the derived Core operation id that the executor
+    /// sees for the journaled operation.
     pub fn authorize_lease_fence_start(&mut self, vm_id: &str, operation_id: &str) -> bool {
         match self.lease_fenced_vms.get_mut(vm_id) {
             Some(fence) => {
@@ -1686,6 +1699,49 @@ impl NodeCache {
         match self.lease_fenced_vms.get_mut(vm_id) {
             Some(fence) if fence.authorized_operation_id.is_some() => {
                 fence.authorized_operation_id = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Authorize one explicit resume operation against an existing lease
+    /// fence. Returns whether a fence was present and updated.
+    ///
+    /// The Core executor consults the fence before it calls the hypervisor and
+    /// admits only this operation id. Unlike the start authorization, a
+    /// matching resume admission clears only this field; the fence remains
+    /// durable because a successful resume does not lift it. A no-op when
+    /// there is no fence: an unfenced VM needs no authorization, and this must
+    /// never create a fence. A fence rewritten by enforcement never carries
+    /// this authorization.
+    pub fn authorize_lease_fence_resume(&mut self, vm_id: &str, operation_id: &str) -> bool {
+        match self.lease_fenced_vms.get_mut(vm_id) {
+            Some(fence) => {
+                fence.resume_authorized_operation_id = Some(operation_id.to_string());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Withdraw a previously recorded resume authorization for `operation_id`
+    /// while keeping the fence. Returns whether a matching authorization was
+    /// cleared.
+    ///
+    /// Used when the Core submission that minted the authorization fails or
+    /// already identifies a terminal operation replay: the fence must stay,
+    /// and the spent authorization must not admit a later resume.
+    pub fn clear_lease_fence_resume_authorization(
+        &mut self,
+        vm_id: &str,
+        operation_id: &str,
+    ) -> bool {
+        match self.lease_fenced_vms.get_mut(vm_id) {
+            Some(fence)
+                if fence.resume_authorized_operation_id.as_deref() == Some(operation_id) =>
+            {
+                fence.resume_authorized_operation_id = None;
                 true
             }
             _ => false,
@@ -2352,6 +2408,7 @@ mod tests {
                 action: LeaseFenceAction::Paused,
                 at_unix_ms: 1_700_000_000_000,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         cache.record_lease_fence(
@@ -2362,6 +2419,7 @@ mod tests {
                 action: LeaseFenceAction::Stopped,
                 at_unix_ms: 1_700_000_000_001,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         cache.record_lease_fence(
@@ -2372,6 +2430,7 @@ mod tests {
                 action: LeaseFenceAction::Unfenced,
                 at_unix_ms: 1_700_000_000_002,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         cache.save(&path).await.unwrap();
@@ -2674,6 +2733,31 @@ mod tests {
         assert_eq!(spec.nics[0].ip_address, "");
         assert_eq!(spec.nics[0].tap_name, "");
         assert_eq!(spec.nics[0].gateway, "");
+    }
+
+    #[test]
+    fn project_vm_maps_paused_power_state_and_migration_round_trips_it() {
+        use cellhv_core_types::RequestedPowerState;
+        let mut def = projected_definition("vm-paused");
+        def.requested_power_state = RequestedPowerState::Paused;
+        // The migration validates every modeled attachment field; this test
+        // is about the requested power state, so keep the network axis empty.
+        def.networks.clear();
+        let mut cache = NodeCache::new("node-1");
+        cache.project_vm(&def, "1700000000000".to_string(), "requester".to_string());
+
+        let frag = cache.get_fragment("vm", "vm-paused").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!(spec.desired_state, "Paused");
+        assert!(spec.validate().is_ok());
+
+        let bytes = serde_json::to_vec(&cache).unwrap();
+        let plan = cellhv_nodecache_migration::plan(&bytes).unwrap();
+        assert_eq!(
+            plan.definitions()[0].requested_power_state,
+            RequestedPowerState::Paused
+        );
     }
 
     #[test]
@@ -3310,6 +3394,7 @@ mod tests {
                 action: LeaseFenceAction::Stopped,
                 at_unix_ms: 1_700_000_000_000,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         cache.remove_vm_state("vm-1");
@@ -3346,6 +3431,7 @@ mod tests {
                 action: LeaseFenceAction::Paused,
                 at_unix_ms: 1_700_000_000_000,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         assert!(cache.authorize_lease_fence_start("vm-1", "op-start"));
@@ -3374,6 +3460,7 @@ mod tests {
                 action: LeaseFenceAction::Stopped,
                 at_unix_ms: 1_700_000_000_001,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         assert_eq!(
@@ -3393,6 +3480,7 @@ mod tests {
         });
         let legacy_fence: LeaseFence = serde_json::from_value(legacy).expect("old fence loads");
         assert_eq!(legacy_fence.authorized_operation_id, None);
+        assert_eq!(legacy_fence.resume_authorized_operation_id, None);
 
         assert!(!cache.clear_lease_fence_authorization("vm-2"));
         assert!(cache.authorize_lease_fence_start("vm-1", "op-start"));
@@ -3407,6 +3495,84 @@ mod tests {
                 .and_then(|fence| fence.authorized_operation_id.as_deref()),
             None
         );
+    }
+
+    /// Row 9: resume carries its own operation-scoped, non-clearing
+    /// authorization on an existing fence. Enforcement rewrites clear it, a
+    /// matching withdrawal clears only the authorization for that operation id
+    /// while retaining the fence, and an unfenced VM is never given a fence.
+    #[tokio::test]
+    async fn lease_fence_resume_authorization_is_operation_scoped_and_retains_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = NodeCache::new("node-1");
+
+        assert!(
+            !cache.authorize_lease_fence_resume("vm-1", "op-resume"),
+            "authorizing an unfenced VM must not create a fence"
+        );
+        assert!(cache.lease_fence("vm-1").is_none());
+
+        cache.record_lease_fence(
+            "vm-1",
+            LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 7,
+                action: LeaseFenceAction::Paused,
+                at_unix_ms: 1_700_000_000_000,
+                authorized_operation_id: None,
+                resume_authorized_operation_id: None,
+            },
+        );
+        assert!(cache.authorize_lease_fence_resume("vm-1", "op-resume"));
+        cache.save(&path).await.unwrap();
+        let reloaded = NodeCache::load(&path).await.expect("reload cache");
+        assert_eq!(
+            reloaded
+                .lease_fence("vm-1")
+                .and_then(|fence| fence.resume_authorized_operation_id.as_deref()),
+            Some("op-resume"),
+            "the resume authorization must survive a cache round trip"
+        );
+        assert!(
+            reloaded
+                .lease_fence("vm-1")
+                .is_some_and(|fence| fence.authorized_operation_id.is_none()),
+            "resume authorization must remain separate from start authorization"
+        );
+
+        // Enforcement rewrites the fence and always writes `None`.
+        cache.record_lease_fence(
+            "vm-1",
+            LeaseFence {
+                volume_id: "vol-1".to_string(),
+                epoch: 7,
+                action: LeaseFenceAction::Stopped,
+                at_unix_ms: 1_700_000_000_001,
+                authorized_operation_id: None,
+                resume_authorized_operation_id: None,
+            },
+        );
+        assert!(cache
+            .lease_fence("vm-1")
+            .is_some_and(|fence| fence.resume_authorized_operation_id.is_none()));
+
+        assert!(cache.authorize_lease_fence_resume("vm-1", "op-resume"));
+        assert!(
+            !cache.clear_lease_fence_resume_authorization("vm-1", "op-other"),
+            "a different operation id must not clear the authorization"
+        );
+        assert!(
+            cache.clear_lease_fence_resume_authorization("vm-1", "op-resume"),
+            "the matching operation id clears its own authorization"
+        );
+        assert!(
+            cache.lease_fence("vm-1").is_some(),
+            "clearing the resume authorization retains the fence"
+        );
+        assert!(cache
+            .lease_fence("vm-1")
+            .is_some_and(|fence| fence.resume_authorized_operation_id.is_none()));
     }
 
     #[test]
@@ -3758,6 +3924,7 @@ mod tests {
                 action: LeaseFenceAction::Paused,
                 at_unix_ms: 1,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         cache.migration_intents.insert(

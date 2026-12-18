@@ -5401,6 +5401,7 @@ mod tests {
                 action: chv_agent_core::cache::LeaseFenceAction::Paused,
                 at_unix_ms: 1_700_000_000_000,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         saved.save(&hint_path).await.unwrap();
@@ -5442,6 +5443,7 @@ mod tests {
                 action: chv_agent_core::cache::LeaseFenceAction::Stopped,
                 at_unix_ms: 1_700_000_000_000,
                 authorized_operation_id: None,
+                resume_authorized_operation_id: None,
             },
         );
         saved.save(&hint_path).await.unwrap();

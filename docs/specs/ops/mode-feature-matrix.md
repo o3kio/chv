@@ -58,7 +58,7 @@ of performing its legacy side effect.
 | Legacy `Reconciler` provider-mutation surface | Yes, full mutation surface | Observe-only (`Reconciler::new_observe_only`); structurally has no mutation state | **No** |
 | Core journal + executor (`CoreRuntimeOwner`, `JournalExecutor`) | No | Yes; sole provider effector | Yes |
 | Native local HTTP API at `/run/chv/core/core-v1.sock` | **Not started** | Yes | Yes |
-| VM power actions (start/stop/reboot) | Legacy reconciler/AgentServer effectors | Accepted by the legacy lifecycle RPC, submitted to Core, executed by the executor | Native `POST /v1/vms/{id}/actions/{...}` returns structured `422 unsupported`; no legacy surface |
+| VM power actions (start/stop/reboot/pause/resume) | Legacy reconciler/AgentServer effectors | Accepted by the legacy lifecycle RPC, submitted to Core, executed by the executor; pause/resume are the Row 9 Core-managed slice (`Paused` projection/import, resume keeps the current-epoch lease-fence check, persists a non-clearing operation-scoped resume fence authorization checked by the executor, and retains the fence) | Native `POST /v1/vms/{id}/actions/{...}` returns structured `422 unsupported`; no legacy surface |
 | VM create/delete | Legacy effectors | Core executor | Core executor via the native CRUD surface |
 | Standalone volume create (`POST /v1/volumes/create`) | Legacy direct-stord path for all classes | Core executor for backend class `local` only (raw `data`, no NFS export linkage); non-local classes remain refused and legacy-only | No legacy RPC surface; no native volume-create route added by row 1 |
 | Standalone volume snapshot delete (`POST /v1/volumes/delete-snapshot`) | Legacy direct-stord path | Core-journaled `DeleteVolumeSnapshot` for detached standalone `data` volumes on the local carrier family (positive generation, snapshot existence probe, operation-scoped pending/committed delete records); non-local classes, attached volumes, and invalid authority fail closed | No legacy RPC surface; no native standalone volume snapshot-delete route |
@@ -76,10 +76,14 @@ of performing its legacy side effect.
 
 ## Verified behavior notes
 
-- **`core-managed` acceptance is not completion.** The legacy lifecycle RPC
-  returns `status: "ok"` after the Core journal accepts the operation; the
-  executor performs the effect asynchronously. Read
-  `/v1/operations` for the real terminal state. See
+- **`core-managed` acceptance is not completion.** For the execution-acked
+  node-agent lifecycle handlers (including explicit stop/pause/resume and the
+  snapshot/clone/volume/VM execution-acked operation family), the legacy
+  lifecycle RPC reports `status: "in_progress"` while the Core journal
+  operation is non-terminal and replays the terminal outcome on re-dispatch;
+  the executor performs the effect asynchronously. Create/start/reboot/delete
+  handlers still ack `ok` at journal acceptance and execute asynchronously.
+  Read `/v1/operations` for the real terminal state. See
   [VM Operation Failures](../../runbooks/vm-op-failures.md).
 - **The native power endpoints are deliberately not routed through the
   executor in v1.** They always return `422 unsupported`
@@ -93,7 +97,7 @@ of performing its legacy side effect.
   reconciler/console/metrics/supervisor stack, not the absence of execution.
 - **Remaining Core executor gaps.** The Core executor supports
   `AttachVolume` and `DetachVolume` (E07 durable journal + lease/device
-  hot-plug) as well as create/delete/start/stop/reboot, standalone
+  hot-plug) as well as create/delete/start/stop/reboot/pause/resume, standalone
   `CreateVolume` for backend class `local` only (raw `data` volumes with no
   NFS export linkage, provision-only stord path with operation-scoped claims
   and no session/lease), snapshot/clone/delete volume, standalone volume

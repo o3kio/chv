@@ -198,13 +198,17 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// `in_progress` until the Core journal reaches a terminal state. `ResizeVm`
 /// joins the set because a generation >= 2 desired-state update routes through
 /// the Core `UpdateVm` executor and waits for its terminal journal state
-/// instead of claiming success at accept time.
+/// instead of claiming success at accept time. `PauseVm`/`ResumeVm` join the
+/// same wait-for-terminal contract: their core-managed handlers return
+/// `in_progress` until the Core journal reaches a terminal state.
 ///
 /// This set governs ack handling only. Dispatch-error observation stays
 /// scoped to the core-managed async execution kinds: a StopVm whose RPC failed
 /// before the agent could ack keeps the lifecycle family's bounded retry
-/// semantics (and node-removal escalation), while an accepted stop is
-/// observed through journal replay on re-dispatch.
+/// budget (and node-removal escalation), while an accepted stop is observed
+/// through journal replay on re-dispatch. `PauseVm`/`ResumeVm` keep the same
+/// bounded dispatch-error semantics; their accepted acks wait for the Core
+/// terminal outcome through re-dispatch replay.
 ///
 /// `DeleteVolumeSnapshot` is the one type that spans two wire contracts: a
 /// legacy direct-stord accept journals `expected_generation = NULL`, while a
@@ -240,6 +244,8 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
             | "SnapshotVm"
             | "StopVm"
             | "ResizeVm"
+            | "PauseVm"
+            | "ResumeVm"
     )
 }
 
@@ -257,8 +263,9 @@ fn is_core_managed_create_volume(row: &AcceptedOperationRow) -> bool {
 
 /// Operation rows whose ambiguous dispatch errors must be reconciled against
 /// the agent's durable Core execution journal instead of consuming the
-/// lifecycle family's bounded retry budget. `StopVm` is deliberately absent:
-/// its ambiguous sends retain bounded retry/node-removal semantics.
+/// lifecycle family's bounded retry budget. `StopVm`, `PauseVm`, and `ResumeVm`
+/// are deliberately absent: their ambiguous sends retain bounded
+/// retry/node-removal semantics.
 fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
@@ -6397,11 +6404,11 @@ impl Orchestrator {
                             .await
                             .map_err(DispatchAckError::Store);
                     }
-                    // Outside the execution-acked set (the three async
-                    // volume/VM-snapshot kinds plus explicit StopVm)
-                    // `in_progress` is a contract violation. Never silently
-                    // succeed: fall through to the ordinary non-ok (Failed)
-                    // path.
+                    // Outside the execution-acked set (the snapshot/volume/VM
+                    // kinds, managed create/resize/restore rows, and
+                    // StopVm/ResizeVm/PauseVm/ResumeVm) `in_progress` is a
+                    // contract violation. Never silently succeed: fall through
+                    // to the ordinary non-ok (Failed) path.
                     warn!(
                         operation_id = %row.operation_id,
                         operation_type = %row.operation_type,
@@ -10869,6 +10876,96 @@ mod tests {
         assert_eq!(error_code, None);
         assert_eq!(retry_count, 0);
         assert!(completed_at.is_some());
+    }
+
+    /// Row 9: `PauseVm`/`ResumeVm` acks report the Core executor outcome, so
+    /// an `in_progress` reply stays non-terminal, preserves the retry budget,
+    /// and schedules a short replay; the terminal reply then succeeds.
+    #[tokio::test]
+    async fn in_progress_pause_and_resume_acks_poll_then_terminalise_on_replay() {
+        for (operation_type, method) in [("PauseVm", "pause_vm"), ("ResumeVm", "resume_vm")] {
+            let pool = create_test_pool().await;
+            let node = format!("node-row9-{method}");
+            let vm = format!("vm-row9-{method}");
+            let op = format!("{operation_type}-row9-poll");
+            seed_node(&pool, &node).await;
+            seed_vm(&pool, &vm, &node).await;
+            seed_lifecycle_op(&pool, &op, operation_type, &vm, 100, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                method,
+                chv_common::ACK_STATUS_IN_PROGRESS,
+                "",
+                "core operation is Running; the executor has not reached a terminal state",
+            );
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("poll tick");
+
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{operation_type}: an accepted/running operation must not be recorded Succeeded"
+            );
+            assert_eq!(
+                retry_count, 0,
+                "{operation_type}: polling must not burn budget"
+            );
+            assert!(
+                next_retry_at.is_some(),
+                "{operation_type}: a short re-dispatch is scheduled"
+            );
+            assert_eq!(completed_at, None);
+            assert_eq!(error_code, None);
+
+            agent.set_ack(
+                method,
+                chv_common::ACK_STATUS_OK,
+                "",
+                "core operation succeeded",
+            );
+            backdate_next_retry_at(&pool, &op).await;
+            orchestrator.tick().await.expect("terminal replay tick");
+
+            let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, &op).await;
+            assert_eq!(status, "Succeeded", "{operation_type}");
+            assert_eq!(error_code, None, "{operation_type}");
+            assert_eq!(retry_count, 0, "{operation_type}");
+            assert!(completed_at.is_some(), "{operation_type}");
+        }
+    }
+
+    /// Row 9: pause/resume join the execution-ack family but not the
+    /// ambiguous-dispatch observation family; ambiguous sends keep bounded
+    /// retry/node-removal behavior like StopVm.
+    #[test]
+    fn pause_resume_authority_classifies_execution_ack_without_observation() {
+        for operation_type in ["PauseVm", "ResumeVm"] {
+            let row = claimed_lifecycle_row(
+                &format!("{operation_type}-row9"),
+                operation_type,
+                "vm-row9",
+                100,
+            );
+            assert!(
+                is_execution_acked_operation(&row),
+                "{operation_type} must wait for the executor outcome"
+            );
+            assert!(
+                !is_core_execution_observed_operation(&row),
+                "{operation_type} ambiguous dispatch keeps bounded lifecycle retry semantics"
+            );
+        }
     }
 
     /// Row 7: `ResizeVm` dispatches through the generation >= 2
@@ -19806,15 +19903,55 @@ mod tests {
 
         async fn pause_vm(
             &self,
-            _request: tonic::Request<proto::PauseVmRequest>,
+            request: tonic::Request<proto::PauseVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            if let Some(ack) = self.ack_override("pause_vm") {
+                let op_id = request
+                    .into_inner()
+                    .meta
+                    .map(|meta| meta.operation_id)
+                    .unwrap_or_default();
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
+            }
             Err(tonic::Status::unimplemented(""))
         }
 
         async fn resume_vm(
             &self,
-            _request: tonic::Request<proto::ResumeVmRequest>,
+            request: tonic::Request<proto::ResumeVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            if let Some(ack) = self.ack_override("resume_vm") {
+                let op_id = request
+                    .into_inner()
+                    .meta
+                    .map(|meta| meta.operation_id)
+                    .unwrap_or_default();
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
+            }
             Err(tonic::Status::unimplemented(""))
         }
 

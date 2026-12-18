@@ -689,8 +689,9 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
 ///
 /// The cache's VM axis is re-seeded from the Core store before the executor
 /// starts and updated by the Succeeded-outcome projection, so "attached to a
-/// running VM" is a durable answer rather than in-memory executor state. A VM
-/// counts as running when its desired-state fragment says `Running` (a
+/// live VM" is a durable answer rather than in-memory executor state. A VM
+/// counts as live when its desired-state fragment says `Running` or `Paused`
+/// (a paused VMM still holds its disk open and may resume concurrently; only a
 /// stopped/stopping VM is safe to copy). An attachment recorded either in the
 /// observed attachment axis or in the projected disk spec counts, so a lagging
 /// projection cannot make a live disk look detached.
@@ -724,7 +725,9 @@ impl VolumeInUseOracle for NodeCacheVolumeInUse {
                 }
                 continue;
             };
-            if !spec.desired_state.eq_ignore_ascii_case("running") {
+            if !spec.desired_state.eq_ignore_ascii_case("running")
+                && !spec.desired_state.eq_ignore_ascii_case("paused")
+            {
                 continue;
             }
             let observed = cache
@@ -1373,6 +1376,30 @@ mod tests {
             Some("vm-live")
         );
         assert_eq!(oracle.running_attachment("vol-idle").await, None);
+    }
+
+    /// Row 9: a paused VM still holds its disk open in the VMM and may resume
+    /// while a copy runs, so it must block a volume snapshot/clone like a
+    /// running VM (only stopped VMs are idle).
+    #[tokio::test]
+    async fn volume_in_use_oracle_treats_paused_attachments_as_live() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-paused", &["vol-paused".to_string()], &[]);
+        cache.store_fragment(
+            "vm",
+            "vm-paused",
+            fragment(
+                "vm-paused",
+                r#"{"name":"vm-paused","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[],"nics":[],"desired_state":"Paused"}"#,
+            ),
+        );
+        let oracle = NodeCacheVolumeInUse::new(Arc::new(tokio::sync::Mutex::new(cache)));
+        assert_eq!(
+            oracle.running_attachment("vol-paused").await.as_deref(),
+            Some("vm-paused"),
+            "a paused VM is not safe to copy"
+        );
     }
 
     #[tokio::test]

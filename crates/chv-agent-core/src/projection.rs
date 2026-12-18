@@ -260,6 +260,40 @@ impl ProjectingCoreRuntime {
                     true
                 }
             }
+            MutationCommand::PauseVm { .. } => {
+                let mut cache = self.cache.lock().await;
+                if !cache.get_fragment("vm", vm_id).is_some() {
+                    warn!(
+                        vm_id,
+                        kind = ?request.command.kind(),
+                        "projection: no VM fragment to update after pause — was the startup rebuild skipped?"
+                    );
+                    false
+                } else {
+                    if let Some(generation) = legacy_generation {
+                        cache.observe_vm_generation(vm_id, generation);
+                    }
+                    cache.update_vm_desired_state(vm_id, "Paused");
+                    true
+                }
+            }
+            MutationCommand::ResumeVm { .. } => {
+                let mut cache = self.cache.lock().await;
+                if !cache.get_fragment("vm", vm_id).is_some() {
+                    warn!(
+                        vm_id,
+                        kind = ?request.command.kind(),
+                        "projection: no VM fragment to update after resume — was the startup rebuild skipped?"
+                    );
+                    false
+                } else {
+                    if let Some(generation) = legacy_generation {
+                        cache.observe_vm_generation(vm_id, generation);
+                    }
+                    cache.update_vm_desired_state(vm_id, "Running");
+                    true
+                }
+            }
             // E07: a dynamic attach/detach changes the VM's durable topology,
             // so the compatibility projection must apply it to the VM
             // fragment and attachment axis — never leave the cache claiming
@@ -599,6 +633,20 @@ mod tests {
                 },
                 "Running",
             ),
+            (
+                OperationKind::PauseVm,
+                MutationCommand::PauseVm {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                },
+                "Paused",
+            ),
+            (
+                OperationKind::ResumeVm,
+                MutationCommand::ResumeVm {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                },
+                "Running",
+            ),
         ] {
             let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
             let wrapper = Arc::new(ProjectingCoreRuntime::new(
@@ -652,6 +700,22 @@ mod tests {
                 },
                 43_u64,
                 "Stopped",
+            ),
+            (
+                OperationKind::PauseVm,
+                MutationCommand::PauseVm {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                },
+                44_u64,
+                "Paused",
+            ),
+            (
+                OperationKind::ResumeVm,
+                MutationCommand::ResumeVm {
+                    vm_id: VmId::new("vm-a").unwrap(),
+                },
+                45_u64,
+                "Running",
             ),
         ] {
             let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));

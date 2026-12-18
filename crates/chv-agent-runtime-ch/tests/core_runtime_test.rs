@@ -438,6 +438,34 @@ async fn create_vm_with_requested_stopped_does_not_boot() {
     assert_eq!(h.runtime.debug_side_effects_len(), 1);
 }
 
+/// Row 9: a `Paused` create materialises the VMM without booting the guest.
+#[tokio::test]
+async fn create_vm_with_requested_paused_does_not_boot() {
+    let h = harness(None);
+    let vm_id = "vm-paused-on-create";
+    let mut def = definition(vm_id, 1, 0);
+    def.requested_power_state = RequestedPowerState::Paused;
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-paused",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(result.is_ok(), "Paused create must succeed: {result:?}");
+    assert!(
+        h.adapter
+            .start_calls
+            .lock()
+            .expect("start calls")
+            .is_empty(),
+        "a Paused create must not issue a boot"
+    );
+    assert_eq!(h.runtime.debug_side_effects_len(), 1);
+}
+
 /// #1036: a failed boot must fail the create (never a false Succeeded) while
 /// keeping the side-effect entry, so a later delete can still drain the
 /// volumes/NICs the runtime owns. The VM itself is deliberately left for the
@@ -2376,8 +2404,11 @@ async fn start_stop_reboot_passthrough() {
 struct RecordingFenceOracle {
     fence: std::sync::Mutex<bool>,
     authorized: std::sync::Mutex<Option<String>>,
+    resume_authorized: std::sync::Mutex<Option<String>>,
     refusals: std::sync::Mutex<Vec<(String, String)>>,
     admitted: std::sync::Mutex<Vec<(String, String)>>,
+    resume_refusals: std::sync::Mutex<Vec<(String, String)>>,
+    resume_admissions: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl RecordingFenceOracle {
@@ -2388,8 +2419,21 @@ impl RecordingFenceOracle {
         oracle
     }
 
+    fn fenced_with_resume_authorization(operation_id: Option<&str>) -> Arc<Self> {
+        let oracle = Arc::new(Self::default());
+        *oracle.fence.lock().unwrap() = true;
+        *oracle.resume_authorized.lock().unwrap() = operation_id.map(str::to_string);
+        oracle
+    }
+
     fn enforcement_rewrite(&self) {
         *self.authorized.lock().unwrap() = None;
+        *self.resume_authorized.lock().unwrap() = None;
+    }
+
+    fn enforcement_fence(&self) {
+        *self.fence.lock().unwrap() = true;
+        self.enforcement_rewrite();
     }
 
     fn is_fenced(&self) -> bool {
@@ -2422,6 +2466,35 @@ impl chv_agent_runtime_ch::core_runtime::LeaseFenceOracle for RecordingFenceOrac
             *self.fence.lock().unwrap() = false;
         }
         self.admitted
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), operation_id.to_string()));
+    }
+
+    async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+        if !*self.fence.lock().unwrap() {
+            return None;
+        }
+        let authorized = self.resume_authorized.lock().unwrap().clone();
+        if authorized.as_deref() == Some(operation_id) {
+            return None;
+        }
+        self.resume_refusals
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), operation_id.to_string()));
+        Some(format!(
+            "NFS_LEASE_FENCED_VM: {vm_id} is fenced; resume {operation_id} is not authorized"
+        ))
+    }
+
+    async fn resume_admitted(&self, vm_id: &str, operation_id: &str) {
+        let mut authorized = self.resume_authorized.lock().unwrap();
+        if authorized.as_deref() == Some(operation_id) {
+            *authorized = None;
+        }
+        drop(authorized);
+        self.resume_admissions
             .lock()
             .unwrap()
             .push((vm_id.to_string(), operation_id.to_string()));
@@ -2531,6 +2604,181 @@ async fn authorized_start_is_admitted_and_clears_the_fence() {
         matches!(result, Err(RuntimeFailure::Conflict)),
         "the authorization is scoped to one operation id"
     );
+}
+
+/// Row 9: pause is not a start-family effect, so it never consults or admits
+/// the lease fence; a fenced VM can still be paused.
+#[tokio::test]
+async fn pause_does_not_consult_or_admit_the_start_fence() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(None);
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-pause-fenced";
+
+    let pause = runtime
+        .execute(entry(
+            OperationKind::PauseVm,
+            vm_id,
+            "op-pause",
+            envelope(MutationCommand::PauseVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(pause.is_ok(), "pause must succeed: {pause:?}");
+    assert_eq!(h.adapter.pause_calls.lock().unwrap().as_slice(), [vm_id]);
+    assert!(oracle.refusals.lock().unwrap().is_empty());
+    assert!(oracle.resume_refusals.lock().unwrap().is_empty());
+    assert!(oracle.admitted.lock().unwrap().is_empty());
+    assert!(oracle.resume_admissions.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
+}
+
+/// Row 9: a fenced VM's resume is refused by the executor unless the handler
+/// persisted an operation-scoped resume authorization for this exact Core
+/// operation. This is also the crash-restarted `Accepted` replay path where
+/// the handler authority check does not run again.
+#[tokio::test]
+async fn fenced_resume_without_persisted_authorization_is_refused() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(None);
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-resume-unauthorized";
+
+    let result = runtime
+        .execute(entry(
+            OperationKind::ResumeVm,
+            vm_id,
+            "op-resume",
+            envelope(MutationCommand::ResumeVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a fenced resume without resume authorization must be refused, got {result:?}"
+    );
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        oracle.resume_refusals.lock().unwrap().as_slice(),
+        [(vm_id.to_string(), "op-resume".to_string())]
+    );
+    assert!(oracle.resume_admissions.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced(), "a refused resume retains the fence");
+}
+
+/// Row 9: a VM that was unfenced when the handler submitted but became fenced
+/// before execution must not resume without a matching persisted authorization.
+#[tokio::test]
+async fn resume_is_refused_when_a_fence_appears_before_execution() {
+    let h = harness(None);
+    let oracle = Arc::new(RecordingFenceOracle::default());
+    let runtime = fenced_runtime(&h, oracle.clone());
+    oracle.enforcement_fence();
+    let vm_id = "vm-resume-new-fence";
+
+    let result = runtime
+        .execute(entry(
+            OperationKind::ResumeVm,
+            vm_id,
+            "op-resume",
+            envelope(MutationCommand::ResumeVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a resume racing a new enforcement fence must be refused, got {result:?}"
+    );
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
+}
+
+/// Row 9: the executor admits the operation-scoped resume authorization, calls
+/// the adapter once, clears only that authorization, and retains the fence.
+#[tokio::test]
+async fn authorized_resume_is_admitted_clears_authorization_and_keeps_fence() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_resume_authorization(Some("op-resume"));
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-resume-authorized";
+
+    let resume = runtime
+        .execute(entry(
+            OperationKind::ResumeVm,
+            vm_id,
+            "op-resume",
+            envelope(MutationCommand::ResumeVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(resume.is_ok(), "authorized resume must succeed: {resume:?}");
+    assert_eq!(
+        h.adapter.resume_calls.lock().unwrap().as_slice(),
+        [vm_id],
+        "resume reaches the adapter once"
+    );
+    assert_eq!(
+        oracle.resume_admissions.lock().unwrap().as_slice(),
+        [(vm_id.to_string(), "op-resume".to_string())]
+    );
+    assert!(
+        oracle.admitted.lock().unwrap().is_empty(),
+        "resume never reports a start admission"
+    );
+    assert!(
+        oracle.is_fenced(),
+        "a successful resume retains the lease fence"
+    );
+
+    // The authorization is cleared after admission; a replay of the same
+    // operation id is refused rather than resumed again.
+    let replay = runtime
+        .execute(entry(
+            OperationKind::ResumeVm,
+            vm_id,
+            "op-resume",
+            envelope(MutationCommand::ResumeVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(replay, Err(RuntimeFailure::Conflict)),
+        "the resume authorization is single-use, got {replay:?}"
+    );
+    assert_eq!(h.adapter.resume_calls.lock().unwrap().as_slice(), [vm_id]);
+}
+
+/// Row 9: an enforcement rewrite invalidates a persisted resume authorization
+/// even if its operation id matches.
+#[tokio::test]
+async fn enforcement_rewrite_invalidates_a_prior_resume_authorization() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_resume_authorization(Some("op-resume"));
+    oracle.enforcement_rewrite();
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-resume-rewritten";
+
+    let result = runtime
+        .execute(entry(
+            OperationKind::ResumeVm,
+            vm_id,
+            "op-resume",
+            envelope(MutationCommand::ResumeVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a rewritten fence must invalidate the resume authorization, got {result:?}"
+    );
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
 }
 
 #[tokio::test]
