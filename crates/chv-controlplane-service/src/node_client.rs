@@ -1477,6 +1477,46 @@ impl NodeClient {
         result
     }
 
+    /// Read-only snapshot existence/ambiguity probe relayed to the owning
+    /// agent. A transport failure stays retryable and is never an absence.
+    pub async fn stat_volume_snapshot(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+    ) -> Result<proto::StatVolumeSnapshotResponse, ChvError> {
+        let req = proto::StatVolumeSnapshotRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+        };
+        let method = "stat_volume_snapshot";
+        let span = tracing::info_span!("stat_volume_snapshot", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .stat_volume_snapshot(with_operation_id_metadata(req, operation_id, &self.auth))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     /// #947: read one core-managed execution operation's Core journal state
     /// from the owning agent (`GetOperationStatus`).
     ///
@@ -1875,26 +1915,40 @@ impl NodeClient {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn delete_volume_snapshot(
         &mut self,
         node_id: &str,
         volume_id: &str,
         generation: &str,
+        expected_generation: u64,
         snapshot_name: &str,
         operation_id: &str,
         requested_by: Option<&str>,
+        backend_class: &str,
+        volume_spec_json: Vec<u8>,
+        owner_id: &str,
+        volume_kind: &str,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::DeleteVolumeSnapshotRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
                 requested_by: requested_by.unwrap_or("control-plane").to_string(),
                 target_node_id: node_id.to_string(),
+                // `generation` is the auto-reserved dispatch generation;
+                // `expected_generation` is the caller-observed volume
+                // generation and is deliberately carried in its own field.
                 desired_state_version: generation.to_string(),
                 request_unix_ms: now_unix_ms(),
             }),
             node_id: node_id.to_string(),
             volume_id: volume_id.to_string(),
             snapshot_name: snapshot_name.to_string(),
+            expected_generation,
+            backend_class: backend_class.to_string(),
+            volume_spec_json,
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
         };
         let method = "delete_volume_snapshot";
         let span = tracing::info_span!("delete_volume_snapshot", operation_id);
@@ -3144,6 +3198,14 @@ mod tests {
                         &self,
                         _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
                     ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status>
+                    {
+                        Err(tonic::Status::unimplemented("not exercised by this test"))
+                    }
+
+                    async fn stat_volume_snapshot(
+                        &self,
+                        _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
+                    ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status>
                     {
                         Err(tonic::Status::unimplemented("not exercised by this test"))
                     }

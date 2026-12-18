@@ -1,15 +1,17 @@
 use crate::r#trait::{
-    validate_write_bounds, ArtifactStat, BackendHealth, StorageBackend, VolumeExport,
-    WriteCanaryCapability, WriteCanaryFingerprint, DIRTY_TRACKING_BLOCK_SIZE,
+    validate_write_bounds, ArtifactStat, BackendHealth, SnapshotObservation, StorageBackend,
+    VolumeExport, WriteCanaryCapability, WriteCanaryFingerprint, DIRTY_TRACKING_BLOCK_SIZE,
     MAX_DIRTY_TRACKING_VOLUME_SIZE_BYTES,
 };
 use async_trait::async_trait;
 use chv_common::types::{BackendLocator, DevicePolicy};
 use chv_errors::ChvError;
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,6 +19,348 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const DEFAULT_SPARSE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Per-creation identity stored on every local snapshot artifact.
+///
+/// A metadata tuple (dev/inode/size/mtime/ctime) is not unique: inodes are
+/// reused immediately after unlink and timestamp granularity collapses
+/// same-size recreate cycles. This extended attribute is generated randomly
+/// when the snapshot temporary is written, before the atomic publish rename,
+/// and travels with the inode. Core-managed deletion records it durably and
+/// fails closed when it is absent or different, so a same-name replacement is
+/// never deleted by an operation that observed an earlier artifact.
+const SNAPSHOT_IDENTITY_XATTR: &CStr = c"user.chv.snapshot.identity";
+const SNAPSHOT_IDENTITY_PREFIX: &str = "v1:";
+/// Private directory holding verified-delete quarantine entries. A crash
+/// between the quarantine rename and unlink can leave one entry here; pending
+/// Core delete replay sweeps entries whose identity matches its claim.
+const SNAPSHOT_QUARANTINE_DIR: &str = ".chv-snapshot-quarantine";
+
+fn new_snapshot_identity() -> String {
+    format!(
+        "{SNAPSHOT_IDENTITY_PREFIX}{}",
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Attach a fresh per-creation identity to the open snapshot temporary.
+fn bind_snapshot_identity_fd(fd: RawFd) -> std::io::Result<String> {
+    let identity = new_snapshot_identity();
+    let value = identity.as_bytes();
+    // SAFETY: `fd` is a live descriptor for the temporary we own and both
+    // pointers/lengths describe valid buffers for the duration of the call.
+    let rc = unsafe {
+        libc::fsetxattr(
+            fd,
+            SNAPSHOT_IDENTITY_XATTR.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(identity)
+}
+
+/// Read the per-creation identity from an open snapshot descriptor. Missing,
+/// empty, or malformed values yield `None` so the caller fails closed instead
+/// of licensing a name-only delete.
+fn read_snapshot_identity_fd(fd: RawFd) -> std::io::Result<Option<String>> {
+    // SAFETY: a null buffer with size 0 asks Linux for the required length.
+    let len = unsafe {
+        libc::fgetxattr(
+            fd,
+            SNAPSHOT_IDENTITY_XATTR.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if len < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u8; len as usize];
+    // SAFETY: `buffer` is writable for exactly `len` bytes and `fd` is live.
+    let read = unsafe {
+        libc::fgetxattr(
+            fd,
+            SNAPSHOT_IDENTITY_XATTR.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    buffer.truncate(read as usize);
+    let Ok(text) = String::from_utf8(buffer) else {
+        return Ok(None);
+    };
+    let Some(token) = text.strip_prefix(SNAPSHOT_IDENTITY_PREFIX) else {
+        return Ok(None);
+    };
+    if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+fn snapshot_identity_error(
+    volume_id: &str,
+    action: &str,
+    path: &Path,
+    error: &std::io::Error,
+) -> ChvError {
+    if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+        ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: "local".to_string(),
+            reason: format!(
+                "local snapshot artifact identity requires user.* extended attributes on the stord runtime filesystem ({action} {} failed: {error})",
+                path.display()
+            ),
+        }
+    } else {
+        ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!(
+                "{action} {}: {error}; local snapshot artifacts require user.* extended attributes on the stord runtime filesystem",
+                path.display()
+            ),
+        }
+    }
+}
+
+fn snapshot_quarantine_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join(SNAPSHOT_QUARANTINE_DIR)
+}
+
+/// Open the private quarantine directory without following a symlink, verify
+/// it is owned by this service user, and enforce 0700 permissions.
+fn open_snapshot_quarantine_dir(
+    runtime_dir: &Path,
+) -> Result<Option<(PathBuf, std::fs::File)>, ChvError> {
+    let dir = snapshot_quarantine_dir(runtime_dir);
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&dir)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ChvError::Conflict {
+                resource: "snapshot quarantine".to_string(),
+                id: dir.to_string_lossy().into_owned(),
+            })
+        }
+        Err(error) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!(
+                    "failed to open snapshot quarantine directory {}: {error}",
+                    dir.display()
+                ),
+            })
+        }
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!(
+                "failed to stat snapshot quarantine directory {}: {error}",
+                dir.display()
+            ),
+        })?;
+    // SAFETY: geteuid has no preconditions.
+    let effective_uid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir() || metadata.uid() != effective_uid {
+        return Err(ChvError::Conflict {
+            resource: "snapshot quarantine".to_string(),
+            id: dir.to_string_lossy().into_owned(),
+        });
+    }
+    // SAFETY: `file` is an open directory descriptor we own.
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o700) } != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!(
+                "failed to restrict snapshot quarantine directory {}: {error}",
+                dir.display()
+            ),
+        });
+    }
+    Ok(Some((dir, file)))
+}
+
+fn ensure_snapshot_quarantine_dir(
+    runtime_dir: &Path,
+) -> Result<(PathBuf, std::fs::File), ChvError> {
+    if let Some(opened) = open_snapshot_quarantine_dir(runtime_dir)? {
+        return Ok(opened);
+    }
+    let dir = snapshot_quarantine_dir(runtime_dir);
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!(
+                    "failed to create snapshot quarantine directory {}: {error}",
+                    dir.display()
+                ),
+            })
+        }
+    }
+    open_snapshot_quarantine_dir(runtime_dir)?.ok_or_else(|| ChvError::BackendUnavailable {
+        backend: "local".to_string(),
+        reason: format!(
+            "snapshot quarantine directory {} disappeared after creation",
+            dir.display()
+        ),
+    })
+}
+
+/// Atomic no-overwrite rename (`renameat2(RENAME_NOREPLACE)`), used to move a
+/// mismatched quarantine entry back without ever replacing a newer canonical
+/// snapshot created in the meantime.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "source path contains NUL")
+    })?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination path contains NUL",
+        )
+    })?;
+    // SAFETY: both C strings are valid NUL-terminated paths and renameat2 does
+    // not retain either pointer after returning.
+    let rc = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn quarantine_entry_matches(
+    dir_fd: RawFd,
+    name: &CStr,
+    expected: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    // SAFETY: zeroed `stat` is filled only on success by fstatat.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: dir_fd is an open directory, `name` is a valid C string, and
+    // `stat` is a writable out-parameter.
+    if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+        && stat.st_dev as u64 == expected.dev()
+        && stat.st_ino as u64 == expected.ino())
+}
+
+fn unlink_quarantine_entry(dir_fd: RawFd, name: &CStr) -> std::io::Result<()> {
+    // SAFETY: dir_fd is an open directory and `name` is a valid single-entry
+    // C string. No directory fd is retained by the request.
+    if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn local_snapshot_path(
+    runtime_dir: &std::path::Path,
+    volume_id: &str,
+    snapshot_name: &str,
+) -> PathBuf {
+    runtime_dir.join(format!("{volume_id}-{snapshot_name}.img"))
+}
+
+/// Open the canonical snapshot path without following a final-component
+/// symlink and without blocking on a FIFO planted at that name.
+fn open_local_snapshot(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn observe_local_snapshot(
+    runtime_dir: &std::path::Path,
+    volume_id: &str,
+    snapshot_name: &str,
+) -> Result<SnapshotObservation, ChvError> {
+    let snap = local_snapshot_path(runtime_dir, volume_id, snapshot_name);
+    let file = match open_local_snapshot(&snap) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SnapshotObservation {
+                exists: false,
+                identity: None,
+            })
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: snap.to_string_lossy().into_owned(),
+            })
+        }
+        Err(e) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to open snapshot {}: {e}", snap.display()),
+            })
+        }
+    };
+    let metadata = file.metadata().map_err(|e| ChvError::BackendUnavailable {
+        backend: "local".to_string(),
+        reason: format!("failed to stat snapshot {}: {e}", snap.display()),
+    })?;
+    if !metadata.file_type().is_file() {
+        // A directory, FIFO, or device at the canonical snapshot path is not
+        // a safe deletion target. Surface it as ambiguous so Core refuses.
+        return Err(ChvError::Conflict {
+            resource: "snapshot".to_string(),
+            id: snap.to_string_lossy().into_owned(),
+        });
+    }
+    let identity = read_snapshot_identity_fd(file.as_raw_fd()).map_err(|e| {
+        snapshot_identity_error(volume_id, "failed to read snapshot identity", &snap, &e)
+    })?;
+    Ok(SnapshotObservation {
+        exists: true,
+        identity,
+    })
+}
 
 /// Chunk size for the snapshot/clone copy loop. Each awaited read/write is
 /// bounded to this many bytes so a dropped (cancelled) future can have at most
@@ -55,6 +399,81 @@ fn unregister_copy_hook(part: &Path) {
 fn copy_loop_hook(part: &Path) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
     let hooks = COPY_LOOP_HOOKS.lock().ok()?;
     hooks.as_ref()?.get(part).cloned()
+}
+
+/// Test-only rendezvous placed after verified-delete identity proof and
+/// before the quarantine rename. It lets a test publish a replacement at the
+/// canonical name in that exact window.
+#[cfg(test)]
+type DeleteVerifyHook = Arc<(std::sync::Barrier, std::sync::Barrier)>;
+
+#[cfg(test)]
+type DeleteVerifyHookMap = HashMap<PathBuf, DeleteVerifyHook>;
+
+#[cfg(test)]
+static DELETE_VERIFY_HOOKS: std::sync::Mutex<Option<DeleteVerifyHookMap>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only set of canonical snapshot paths for which the next quarantine
+/// unlink is forced to fail, proving the rollback restores the verified
+/// artifact instead of reporting success with the snapshot missing.
+#[cfg(test)]
+static DELETE_UNLINK_FAILURE_HOOKS: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn register_delete_verify_hook(path: &Path, hook: DeleteVerifyHook) {
+    let mut hooks = match DELETE_VERIFY_HOOKS.lock() {
+        Ok(hooks) => hooks,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    hooks
+        .get_or_insert_with(HashMap::new)
+        .insert(path.to_path_buf(), hook);
+}
+
+#[cfg(test)]
+fn unregister_delete_verify_hook(path: &Path) {
+    if let Ok(mut hooks) = DELETE_VERIFY_HOOKS.lock() {
+        if let Some(hooks) = hooks.as_mut() {
+            hooks.remove(path);
+        }
+    }
+}
+
+#[cfg(test)]
+fn delete_verify_hook(path: &Path) -> Option<DeleteVerifyHook> {
+    let hooks = DELETE_VERIFY_HOOKS.lock().ok()?;
+    hooks.as_ref()?.get(path).cloned()
+}
+
+#[cfg(test)]
+fn register_delete_unlink_failure_hook(path: &Path) {
+    let mut hooks = match DELETE_UNLINK_FAILURE_HOOKS.lock() {
+        Ok(hooks) => hooks,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    hooks
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(path.to_path_buf());
+}
+
+#[cfg(test)]
+fn unregister_delete_unlink_failure_hook(path: &Path) {
+    if let Ok(mut hooks) = DELETE_UNLINK_FAILURE_HOOKS.lock() {
+        if let Some(hooks) = hooks.as_mut() {
+            hooks.remove(path);
+        }
+    }
+}
+
+#[cfg(test)]
+fn delete_unlink_failure_hook(path: &Path) -> bool {
+    DELETE_UNLINK_FAILURE_HOOKS
+        .lock()
+        .ok()
+        .and_then(|hooks| hooks.as_ref().map(|hooks| hooks.contains(path)))
+        .unwrap_or(false)
 }
 
 /// `NFS_SUPER_MAGIC` from `linux/magic.h` (`0x6969`). A mount whose
@@ -713,6 +1132,32 @@ async fn copy_file_cancellation_safe(
         .flush()
         .await
         .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to flush copy", &e))?;
+    // Snapshots publish a per-creation identity before the rename commit point
+    // so every canonical snapshot artifact carries an immutable, unique token
+    // for Core-managed deletion fencing. Bind it BEFORE copying source
+    // permissions: Linux requires write permission on the inode for a
+    // `user.*` xattr write, and a read-only source mode (for example 0444)
+    // would otherwise make fsetxattr fail with EACCES after fchmod.
+    if matches!(ctx.op, CopyOp::Snapshot) {
+        bind_snapshot_identity_fd(temp_file.as_raw_fd()).map_err(|error| {
+            if error.raw_os_error() == Some(libc::EOPNOTSUPP) {
+                ChvError::SnapshotUnsupportedBackend {
+                    volume_id: ctx.volume_id.to_string(),
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "local snapshot artifact identity requires user.* extended attributes on the stord runtime filesystem ({} failed: {error})",
+                        temp.display()
+                    ),
+                }
+            } else {
+                LocalFileBackend::copy_error(
+                    ctx,
+                    "failed to bind snapshot identity (local snapshots require user.* extended attributes on the stord runtime filesystem)",
+                    &error,
+                )
+            }
+        })?;
+    }
     // Preserve `std::fs::copy` semantics: publish the source's mode, not the
     // umask-filtered default from OpenOptions. Apply it only after the data is
     // complete in the temp and before the durability barrier and publish, so a
@@ -2216,6 +2661,415 @@ impl StorageBackend for LocalFileBackend {
         Ok(())
     }
 
+    async fn stat_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<bool, ChvError> {
+        Ok(self
+            .observe_snapshot(volume_id, handle, snapshot_name)
+            .await?
+            .exists)
+    }
+
+    async fn observe_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<SnapshotObservation, ChvError> {
+        let prefix = format!("local-{}-", volume_id);
+        if !handle.starts_with(&prefix) {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("handle {} does not belong to this backend", handle),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        Self::require_safe_name(snapshot_name, "snapshot_name")?;
+
+        let runtime_dir = self.runtime_dir.clone();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            observe_local_snapshot(&runtime_dir, &volume_id, &snapshot_name)
+        })
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {e}"),
+        })?
+    }
+
+    async fn delete_snapshot_verified(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        let prefix = format!("local-{}-", volume_id);
+        if !handle.starts_with(&prefix) {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("handle {} does not belong to this backend", handle),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        Self::require_safe_name(snapshot_name, "snapshot_name")?;
+        if expected_identity.is_empty() {
+            return Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: format!("{volume_id}/{snapshot_name}"),
+            });
+        }
+
+        let runtime_dir = self.runtime_dir.clone();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        let expected_identity = expected_identity.to_string();
+        tokio::task::spawn_blocking(move || {
+            let snap = local_snapshot_path(&runtime_dir, &volume_id, &snapshot_name);
+            // Hold the opened object across the quarantine rename and unlink.
+            // Comparing the quarantined path's dev/ino with this still-open
+            // descriptor proves the renamed entry is the exact verified
+            // inode; inode reuse cannot occur while the descriptor is open.
+            let file = match open_local_snapshot(&snap) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ChvError::NotFound {
+                        resource: "snapshot".to_string(),
+                        id: snap.to_string_lossy().into_owned(),
+                    })
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: snap.to_string_lossy().into_owned(),
+                    })
+                }
+                Err(e) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to open snapshot {}: {e}", snap.display()),
+                    })
+                }
+            };
+            let fd_meta = file.metadata().map_err(|e| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to stat snapshot {}: {e}", snap.display()),
+            })?;
+            if !fd_meta.file_type().is_file() {
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: snap.to_string_lossy().into_owned(),
+                });
+            }
+            let current_identity = read_snapshot_identity_fd(file.as_raw_fd())
+                .map_err(|e| snapshot_identity_error(&volume_id, "failed to read snapshot identity", &snap, &e))?;
+            if current_identity.as_deref() != Some(expected_identity.as_str()) {
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{volume_id}/{snapshot_name} artifact identity changed before delete"
+                    ),
+                });
+            }
+
+            #[cfg(test)]
+            if let Some(hook) = delete_verify_hook(&snap) {
+                hook.0.wait();
+                hook.1.wait();
+            }
+
+            // Atomically move the canonical entry into the private quarantine
+            // directory (no overwrite), open it without following symlinks,
+            // and verify the moved inode is the opened/verified artifact. Only
+            // then unlink through the quarantine directory fd. A replacement
+            // published between verification and the rename is displaced and
+            // restored without overwriting a newer canonical entry.
+            let (quarantine_dir, quarantine_dir_file) =
+                ensure_snapshot_quarantine_dir(&runtime_dir)?;
+            let quarantine_name = format!("{}.tmp", uuid::Uuid::new_v4().simple());
+            let quarantine = quarantine_dir.join(&quarantine_name);
+            rename_noreplace(&snap, &quarantine).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ChvError::NotFound {
+                        resource: "snapshot".to_string(),
+                        id: snap.to_string_lossy().into_owned(),
+                    }
+                } else if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: format!(
+                            "{volume_id}/{snapshot_name} quarantine path {} already exists",
+                            quarantine.display()
+                        ),
+                    }
+                } else {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to quarantine snapshot {}: {e}", snap.display()),
+                    }
+                }
+            })?;
+            let moved_file = match open_local_snapshot(&quarantine) {
+                Ok(file) => file,
+                Err(e) => {
+                    // Do not put an unverified object (for example a symlink
+                    // planted in the private directory) back at the canonical
+                    // name. Retain it for reconciliation and fail closed.
+                    return Err(ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: format!(
+                            "{volume_id}/{snapshot_name} failed to verify quarantined artifact {} ({e}); entry retained",
+                            quarantine.display()
+                        ),
+                    });
+                }
+            };
+            let moved_meta = moved_file
+                .metadata()
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to stat quarantined snapshot {}: {e}",
+                        quarantine.display()
+                    ),
+                })?;
+            if !moved_meta.file_type().is_file()
+                || moved_meta.dev() != fd_meta.dev()
+                || moved_meta.ino() != fd_meta.ino()
+            {
+                let restore = rename_noreplace(&quarantine, &snap);
+                let disposition = match restore {
+                    Ok(()) => "restored".to_string(),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        "retained; canonical path already exists".to_string()
+                    }
+                    Err(error) => format!("retained; restore failed: {error}"),
+                };
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{volume_id}/{snapshot_name} artifact changed during delete (quarantine {} {disposition})",
+                        quarantine.display()
+                    ),
+                });
+            }
+
+            let quarantine_name_c = CString::new(quarantine_name.as_bytes()).map_err(|_| {
+                ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: "quarantine file name contains NUL".to_string(),
+                }
+            })?;
+            // Narrow the same-UID swap window: revalidate the directory entry
+            // through the held directory fd immediately before unlinkat.
+            match quarantine_entry_matches(
+                quarantine_dir_file.as_raw_fd(),
+                &quarantine_name_c,
+                &fd_meta,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: format!(
+                            "{volume_id}/{snapshot_name} quarantine entry {} changed before unlink",
+                            quarantine.display()
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: format!(
+                            "{volume_id}/{snapshot_name} failed to revalidate quarantine entry {} ({error}); entry retained",
+                            quarantine.display()
+                        ),
+                    });
+                }
+            }
+            #[cfg(test)]
+            let forced_unlink_failure = delete_unlink_failure_hook(&snap);
+            #[cfg(not(test))]
+            let forced_unlink_failure = false;
+            let unlink_result = if forced_unlink_failure {
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            } else {
+                unlink_quarantine_entry(quarantine_dir_file.as_raw_fd(), &quarantine_name_c)
+            };
+            if let Err(error) = unlink_result {
+                let restore = rename_noreplace(&quarantine, &snap);
+                let disposition = match restore {
+                    Ok(()) => "restored".to_string(),
+                    Err(restore_error)
+                        if restore_error.kind() == std::io::ErrorKind::AlreadyExists =>
+                    {
+                        "retained; canonical path already exists".to_string()
+                    }
+                    Err(restore_error) => format!("retained; restore failed: {restore_error}"),
+                };
+                return Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to delete snapshot: {error} ({} {disposition})",
+                        quarantine.display()
+                    ),
+                });
+            }
+            // Keep the verified objects alive across the unlink so the inode
+            // cannot be reused before the directory entry is gone.
+            drop(moved_file);
+            drop(file);
+            info!(
+                volume_id,
+                snapshot_name,
+                path = %snap.display(),
+                "deleted local snapshot with verified artifact identity"
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {e}"),
+        })?
+    }
+
+    async fn cleanup_snapshot_quarantine(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        let prefix = format!("local-{}-", volume_id);
+        if !handle.starts_with(&prefix) {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("handle {} does not belong to this backend", handle),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        Self::require_safe_name(snapshot_name, "snapshot_name")?;
+        if expected_identity.is_empty() {
+            return Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: format!("{volume_id}/{snapshot_name}"),
+            });
+        }
+
+        let runtime_dir = self.runtime_dir.clone();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        let expected_identity = expected_identity.to_string();
+        tokio::task::spawn_blocking(move || {
+            let Some((quarantine_dir, quarantine_dir_file)) =
+                open_snapshot_quarantine_dir(&runtime_dir)?
+            else {
+                return Ok(());
+            };
+            let entries = std::fs::read_dir(&quarantine_dir).map_err(|error| {
+                ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to list snapshot quarantine directory {}: {error}",
+                        quarantine_dir.display()
+                    ),
+                }
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to read snapshot quarantine entry in {}: {error}",
+                        quarantine_dir.display()
+                    ),
+                })?;
+                let name = entry.file_name();
+                let path = quarantine_dir.join(&name);
+                let file = match open_local_snapshot(&path) {
+                    Ok(file) => file,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            || error.raw_os_error() == Some(libc::ELOOP) =>
+                    {
+                        continue
+                    }
+                    Err(error) => {
+                        return Err(ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!(
+                                "failed to open quarantined snapshot {}: {error}",
+                                path.display()
+                            ),
+                        })
+                    }
+                };
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to stat quarantined snapshot {}: {error}",
+                            path.display()
+                        ),
+                    })?;
+                if !metadata.file_type().is_file() {
+                    continue;
+                }
+                let identity = read_snapshot_identity_fd(file.as_raw_fd()).map_err(|error| {
+                    snapshot_identity_error(
+                        &volume_id,
+                        "failed to read quarantined snapshot identity",
+                        &path,
+                        &error,
+                    )
+                })?;
+                if identity.as_deref() != Some(expected_identity.as_str()) {
+                    continue;
+                }
+                let name_c =
+                    CString::new(name.as_bytes()).map_err(|_| ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("quarantine entry {} contains NUL", path.display()),
+                    })?;
+                match quarantine_entry_matches(quarantine_dir_file.as_raw_fd(), &name_c, &metadata)
+                {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => continue,
+                }
+                match unlink_quarantine_entry(quarantine_dir_file.as_raw_fd(), &name_c) {
+                    Ok(()) => info!(
+                        volume_id,
+                        snapshot_name,
+                        path = %path.display(),
+                        "swept orphaned quarantined snapshot after verified delete replay"
+                    ),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!(
+                                "failed to remove quarantined snapshot {}: {error}",
+                                path.display()
+                            ),
+                        })
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {e}"),
+        })?
+    }
+
     async fn set_device_policy(
         &self,
         volume_id: &str,
@@ -2622,6 +3476,16 @@ mod tests {
         names.sort();
         names.dedup();
         names
+    }
+
+    /// Create a file carrying a valid per-creation snapshot identity token,
+    /// as `prepare_snapshot` publishes it.
+    fn write_token_snapshot(path: &Path, bytes: &[u8]) -> String {
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+        let identity = bind_snapshot_identity_fd(file.as_raw_fd()).unwrap();
+        file.sync_all().unwrap();
+        identity
     }
 
     /// E07.5/#939: the capacity mapping is one helper for every class.
@@ -3871,7 +4735,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalFileBackend::new(dir.path().to_path_buf());
 
-        for mode in [0o640, 0o600] {
+        for mode in [0o640, 0o600, 0o444] {
             let source = dir.path().join(format!("source-{mode:o}.img"));
             std::fs::write(&source, b"payload").unwrap();
             std::fs::set_permissions(&source, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -3889,6 +4753,15 @@ mod tests {
             assert_eq!(
                 published, mode,
                 "the published artifact must keep the source mode {mode:o}, got {published:o}"
+            );
+            // The token must be bound before the source mode is applied: a
+            // non-root service cannot fsetxattr after fchmod(0444).
+            let published_file = open_local_snapshot(&dest).unwrap();
+            assert!(
+                read_snapshot_identity_fd(published_file.as_raw_fd())
+                    .unwrap()
+                    .is_some(),
+                "snapshot copy for source mode {mode:o} must carry an identity token"
             );
         }
     }
@@ -5834,5 +6707,260 @@ mod tests {
         );
         verify_nfs_export_with(&path, &format!("{fsid:016x}"), statfs_export)
             .expect("real export must pass its own identity fence");
+    }
+    #[tokio::test]
+    async fn local_backend_snapshot_identity_is_unique_and_fences_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vol.img");
+        std::fs::write(&source, b"same-size-snapshot-bytes").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let handle = format!("local-vol-1-{}", source.display());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: Some("op-snapshot".to_string()),
+            requester: None,
+        };
+
+        backend
+            .prepare_snapshot("vol-1", &handle, ownership.clone(), "snap1")
+            .await
+            .unwrap();
+        let first = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        assert!(first.exists);
+        let first_identity = first
+            .identity
+            .clone()
+            .expect("prepared snapshot must carry a per-creation identity");
+        assert!(first_identity.starts_with("v1:"));
+
+        // Republish the same name with identical bytes: the per-creation token
+        // must change even if inode/size/timestamp metadata collides.
+        backend
+            .prepare_snapshot("vol-1", &handle, ownership, "snap1")
+            .await
+            .unwrap();
+        let second = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        let second_identity = second
+            .identity
+            .expect("republished snapshot must carry a new identity");
+        assert_ne!(
+            first_identity, second_identity,
+            "a same-name publication must not reuse the prior creation identity"
+        );
+
+        let stale_delete = backend
+            .delete_snapshot_verified("vol-1", &handle, "snap1", &first_identity)
+            .await;
+        assert!(
+            matches!(stale_delete, Err(ChvError::Conflict { .. })),
+            "a stale identity must fail closed without deleting: {stale_delete:?}"
+        );
+        let snap = dir.path().join("vol-1-snap1.img");
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"same-size-snapshot-bytes",
+            "the replacement artifact must survive a stale-identity delete"
+        );
+
+        backend
+            .delete_snapshot_verified("vol-1", &handle, "snap1", &second_identity)
+            .await
+            .expect("matching identity must delete the verified artifact");
+        assert!(!snap.exists());
+        let quarantine_dir = dir.path().join(SNAPSHOT_QUARANTINE_DIR);
+        assert!(
+            !quarantine_dir.exists() || std::fs::read_dir(&quarantine_dir).unwrap().count() == 0,
+            "verified delete must not leave quarantine files behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_backend_snapshot_without_identity_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+        std::fs::write(&snap, b"legacy-snapshot-without-token").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let handle = "local-vol-1-vol.img";
+
+        let observation = backend
+            .observe_snapshot("vol-1", handle, "snap1")
+            .await
+            .unwrap();
+        assert!(observation.exists);
+        assert_eq!(
+            observation.identity, None,
+            "an artifact without a per-creation token cannot prove identity"
+        );
+        let refused = backend
+            .delete_snapshot_verified("vol-1", handle, "snap1", "v1:whatever")
+            .await;
+        assert!(
+            matches!(refused, Err(ChvError::Conflict { .. })),
+            "verified delete must fail closed without a token: {refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"legacy-snapshot-without-token"
+        );
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn local_backend_verified_delete_restores_a_replacement_raced_after_verify() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vol.img");
+        std::fs::write(&source, b"original-snapshot-bytes").unwrap();
+        let backend = Arc::new(LocalFileBackend::new(dir.path().to_path_buf()));
+        let handle = format!("local-vol-1-{}", source.display());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: Some("op-snapshot".to_string()),
+            requester: None,
+        };
+        backend
+            .prepare_snapshot("vol-1", &handle, ownership, "snap1")
+            .await
+            .unwrap();
+        let observed = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        let original_identity = observed.identity.unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+
+        let hook = Arc::new((Barrier::new(2), Barrier::new(2)));
+        register_delete_verify_hook(&snap, Arc::clone(&hook));
+        let backend_for_task = Arc::clone(&backend);
+        let handle_for_task = handle.clone();
+        let identity_for_task = original_identity.clone();
+        let delete_task = tokio::spawn(async move {
+            backend_for_task
+                .delete_snapshot_verified("vol-1", &handle_for_task, "snap1", &identity_for_task)
+                .await
+        });
+
+        let reached_hook = hook.clone();
+        tokio::task::spawn_blocking(move || reached_hook.0.wait())
+            .await
+            .unwrap();
+        // Publish a replacement at the canonical name after delete proved the
+        // old artifact identity but before it quarantined the path.
+        let replacement_tmp = dir.path().join(".replacement.tmp");
+        let replacement_identity = write_token_snapshot(&replacement_tmp, b"newer-same-name-bytes");
+        std::fs::rename(&replacement_tmp, &snap).unwrap();
+        let release_hook = hook.clone();
+        tokio::task::spawn_blocking(move || release_hook.1.wait())
+            .await
+            .unwrap();
+
+        let result = delete_task.await.unwrap();
+        unregister_delete_verify_hook(&snap);
+        assert!(
+            matches!(result, Err(ChvError::Conflict { .. })),
+            "a replacement raced after verify must conflict: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"newer-same-name-bytes",
+            "the displaced replacement must be restored to the canonical name"
+        );
+        let after = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        assert_eq!(
+            after.identity.as_deref(),
+            Some(replacement_identity.as_str())
+        );
+        let quarantine_dir = dir.path().join(SNAPSHOT_QUARANTINE_DIR);
+        if quarantine_dir.exists() {
+            assert_eq!(
+                std::fs::read_dir(&quarantine_dir).unwrap().count(),
+                0,
+                "restored replacement must not leave quarantine residue"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_backend_verified_delete_restores_artifact_when_quarantine_unlink_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vol.img");
+        std::fs::write(&source, b"snapshot-bytes-that-must-survive").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let handle = format!("local-vol-1-{}", source.display());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        backend
+            .prepare_snapshot("vol-1", &handle, ownership, "snap1")
+            .await
+            .unwrap();
+        let identity = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap()
+            .identity
+            .unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+
+        register_delete_unlink_failure_hook(&snap);
+        let result = backend
+            .delete_snapshot_verified("vol-1", &handle, "snap1", &identity)
+            .await;
+        unregister_delete_unlink_failure_hook(&snap);
+        assert!(
+            matches!(result, Err(ChvError::BackendUnavailable { .. })),
+            "an unlink failure must be reported, not hidden: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"snapshot-bytes-that-must-survive",
+            "the verified artifact must be restored when quarantine unlink fails"
+        );
+        let after = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        assert_eq!(after.identity.as_deref(), Some(identity.as_str()));
+        let quarantine_dir = dir.path().join(SNAPSHOT_QUARANTINE_DIR);
+        assert!(
+            !quarantine_dir.exists() || std::fs::read_dir(&quarantine_dir).unwrap().count() == 0,
+            "a restored artifact must not remain in quarantine"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_backend_quarantine_cleanup_sweeps_only_matching_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let handle = "local-vol-1-vol.img";
+        let (quarantine_dir, _) = ensure_snapshot_quarantine_dir(dir.path()).unwrap();
+        let matching = quarantine_dir.join("matching.tmp");
+        let other = quarantine_dir.join("other.tmp");
+        let expected_identity = write_token_snapshot(&matching, b"orphan-from-crashed-delete");
+        let other_identity = write_token_snapshot(&other, b"unrelated-quarantine-entry");
+        assert_ne!(expected_identity, other_identity);
+
+        backend
+            .cleanup_snapshot_quarantine("vol-1", handle, "snap1", &expected_identity)
+            .await
+            .unwrap();
+        assert!(
+            !matching.exists(),
+            "the pending claim's quarantined orphan must be swept"
+        );
+        assert!(
+            other.exists(),
+            "quarantine entries with a different identity must be preserved"
+        );
     }
 }

@@ -123,6 +123,22 @@ pub enum LegacyVolumeMutation {
         owner_id: String,
         volume_kind: String,
     },
+    /// Core-managed deletion of one named snapshot of a detached standalone
+    /// volume. The operation subject is the owning volume; the snapshot name
+    /// remains the canonical correlation payload.
+    ///
+    /// `expected_generation` is the caller-observed volume generation. It is
+    /// deliberately NOT the dispatch generation in
+    /// `meta.desired_state_version`: the command carries both independently.
+    DeleteSnapshot {
+        volume_id: String,
+        snapshot_name: String,
+        expected_generation: u64,
+        backend_class: String,
+        volume_spec_json: Vec<u8>,
+        owner_id: String,
+        volume_kind: String,
+    },
 }
 
 /// Translate a legacy request without executing or persisting it.
@@ -356,6 +372,74 @@ pub fn adapt_legacy_volume_mutation(
                     nfs_fsid,
                     image_type,
                     migratable,
+                    owner_id,
+                    volume_kind,
+                },
+            )
+        }
+        LegacyVolumeMutation::DeleteSnapshot {
+            volume_id,
+            snapshot_name,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            require_non_empty("snapshot_name", &snapshot_name)?;
+            cellhv_core_types::require_safe_id(&snapshot_name, "snapshot_name")?;
+            if snapshot_name.trim() != snapshot_name || snapshot_name.starts_with("snapshot_name=")
+            {
+                return invalid(
+                    "snapshot_name",
+                    "must be canonical (no surrounding whitespace and no 'snapshot_name=' prefix)",
+                );
+            }
+            let expected_generation = ResourceVersion::new(expected_generation)?;
+            if expected_generation.get() == 0 {
+                return invalid("expected_generation", "must be greater than zero");
+            }
+            let backend_class = if backend_class.is_empty() {
+                "local".to_owned()
+            } else {
+                backend_class
+            };
+            if !matches!(backend_class.as_str(), "local" | "local-file" | "localdisk") {
+                return invalid(
+                    "backend_class",
+                    "core-managed snapshot deletion supports only the local carrier family",
+                );
+            }
+            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if volume_kind != "data" {
+                return invalid(
+                    "volume_kind",
+                    "must be 'data' for core-managed snapshot deletion",
+                );
+            }
+            // Parse the durable provenance before journaling. Local carriers
+            // may carry a top-level image_type hint but never an nfs block.
+            let (nfs_mount_path, nfs_fsid, _, _) =
+                parse_delete_volume_spec(&backend_class, &volume_spec_json)?;
+            if nfs_mount_path.is_some() || nfs_fsid.is_some() {
+                return invalid(
+                    "volume_spec_json",
+                    "local snapshot deletion must not carry an nfs export identity",
+                );
+            }
+            (
+                volume_id.clone(),
+                MutationCommand::DeleteVolumeSnapshot {
+                    volume_id,
+                    snapshot_name,
+                    // G: auto-reserved dispatch generation from the meta.
+                    source_generation,
+                    // E: caller-observed destructive precondition.
+                    expected_generation,
+                    backend_class,
+                    volume_spec_json,
                     owner_id,
                     volume_kind,
                 },
@@ -1738,6 +1822,149 @@ mod tests {
             intent, again,
             "re-dispatch must be byte-identical for replay"
         );
+    }
+
+    #[test]
+    fn delete_snapshot_keeps_observed_generation_distinct_from_dispatch_generation() {
+        let mut meta = meta();
+        meta.desired_state_version = "11".into();
+        let intent = adapt_legacy_volume_mutation(
+            &meta,
+            "node-a",
+            LegacyVolumeMutation::DeleteSnapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+                expected_generation: 7,
+                backend_class: "local".into(),
+                volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("core-managed snapshot delete must translate");
+
+        let volume_id = cellhv_core_types::VolumeId::new("vol-a").unwrap();
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::DeleteVolumeSnapshot {
+                volume_id: volume_id.clone(),
+                snapshot_name: "snap-1".into(),
+                source_generation: version(11),
+                expected_generation: version(7),
+                backend_class: "local".into(),
+                volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+            "G must remain the dispatch/journal generation while E remains the destructive precondition"
+        );
+        assert_eq!(
+            intent.submission.command.subject(),
+            cellhv_core_types::OperationSubject::Volume(volume_id)
+        );
+        assert_eq!(
+            intent.submission.metadata.legacy_generation,
+            Some(11),
+            "executor-side dispatch correlation remains bound to G"
+        );
+
+        let again = adapt_legacy_volume_mutation(
+            &meta,
+            "node-a",
+            LegacyVolumeMutation::DeleteSnapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+                expected_generation: 7,
+                backend_class: "local".into(),
+                volume_spec_json: br#"{"image_type":"raw"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(intent, again, "retry must adapt byte-identically");
+    }
+
+    #[test]
+    fn delete_snapshot_rejects_nonlocal_or_malformed_durable_identity() {
+        let valid = || LegacyVolumeMutation::DeleteSnapshot {
+            volume_id: "vol-a".into(),
+            snapshot_name: "snap-1".into(),
+            expected_generation: 7,
+            backend_class: "local".into(),
+            volume_spec_json: Vec::new(),
+            owner_id: "u-operator".into(),
+            volume_kind: "data".into(),
+        };
+        let nfs_spec = || {
+            br#"{"nfs":{"mount_path":"/mnt/shared","fsid":"0x1","image_type":"raw","migratable":false}}"#
+                .to_vec()
+        };
+        let cases: Vec<(&str, LegacyVolumeMutation)> = vec![
+            ("zero observed generation", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot {
+                    expected_generation,
+                    ..
+                } = &mut mutation
+                {
+                    *expected_generation = 0;
+                }
+                mutation
+            }),
+            ("empty snapshot name", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot { snapshot_name, .. } = &mut mutation {
+                    *snapshot_name = String::new();
+                }
+                mutation
+            }),
+            ("prefixed correlation snapshot name", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot { snapshot_name, .. } = &mut mutation {
+                    *snapshot_name = "snapshot_name=snap-1".into();
+                }
+                mutation
+            }),
+            ("non-local backend", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot {
+                    backend_class,
+                    volume_spec_json,
+                    ..
+                } = &mut mutation
+                {
+                    *backend_class = "nfs".into();
+                    *volume_spec_json = nfs_spec();
+                }
+                mutation
+            }),
+            ("local carrier with nfs identity", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot {
+                    volume_spec_json, ..
+                } = &mut mutation
+                {
+                    *volume_spec_json = nfs_spec();
+                }
+                mutation
+            }),
+            ("non-data volume kind", {
+                let mut mutation = valid();
+                if let LegacyVolumeMutation::DeleteSnapshot { volume_kind, .. } = &mut mutation {
+                    *volume_kind = "root".into();
+                }
+                mutation
+            }),
+        ];
+
+        for (label, mutation) in cases {
+            let error = adapt_legacy_volume_mutation(&meta(), "node-a", mutation).expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label}: expected InvalidArgument, got {error:?}"
+            );
+        }
     }
 
     #[test]

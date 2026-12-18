@@ -38,6 +38,8 @@ const SNAPSHOT_CLONE_OPERATIONS_MIGRATION_SQL: &str =
     include_str!("../migrations/0007_snapshot_clone_operations.sql");
 const DELETE_VOLUME_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0008_delete_volume_operation.sql");
+const DELETE_VOLUME_SNAPSHOT_OPERATION_MIGRATION_SQL: &str =
+    include_str!("../migrations/0009_delete_volume_snapshot_operation.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -326,6 +328,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "delete_volume_operation",
         sql: DELETE_VOLUME_OPERATION_MIGRATION_SQL,
+    },
+    Migration {
+        version: 9,
+        name: "delete_volume_snapshot_operation",
+        sql: DELETE_VOLUME_SNAPSHOT_OPERATION_MIGRATION_SQL,
     },
 ];
 
@@ -3392,6 +3399,7 @@ fn persist_accepted_desired_state(
         OperationKind::SnapshotVolume
         | OperationKind::CloneVolume
         | OperationKind::DeleteVolume
+        | OperationKind::DeleteVolumeSnapshot
         | OperationKind::SnapshotVm => {
             if request.desired_vm.is_some() {
                 return Err(StoreError::InvalidDomain(
@@ -3992,6 +4000,7 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::SnapshotVolume => "snapshot_volume",
         OperationKind::CloneVolume => "clone_volume",
         OperationKind::DeleteVolume => "delete_volume",
+        OperationKind::DeleteVolumeSnapshot => "delete_volume_snapshot",
         OperationKind::SnapshotVm => "snapshot_vm",
     }
 }
@@ -4010,6 +4019,7 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "snapshot_volume" => Ok(OperationKind::SnapshotVolume),
         "clone_volume" => Ok(OperationKind::CloneVolume),
         "delete_volume" => Ok(OperationKind::DeleteVolume),
+        "delete_volume_snapshot" => Ok(OperationKind::DeleteVolumeSnapshot),
         "snapshot_vm" => Ok(OperationKind::SnapshotVm),
         _ => Err(StoreError::Schema(format!(
             "unknown operation kind {value}"
@@ -4360,6 +4370,32 @@ mod tests {
         )
         .unwrap();
         tx.execute_batch("DELETE FROM schema_migrations WHERE version>=8; PRAGMA user_version=7;")
+            .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+    }
+
+    /// Rewind a freshly-created latest-schema store to the exact version-8
+    /// shape so migration 0009 can be exercised from its real predecessor.
+    /// The immutable 0008 migration SQL performs the table rebuild, then the
+    /// ledger/user_version are moved back without altering the resulting
+    /// schema fingerprint.
+    fn rewind_to_version_eight(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(DELETE_VOLUME_OPERATION_MIGRATION_SQL)
+            .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=8",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.execute_batch("DELETE FROM schema_migrations WHERE version>=9; PRAGMA user_version=8;")
             .unwrap();
         tx.commit().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
@@ -7756,6 +7792,213 @@ mod tests {
         assert_eq!(stored_volume.as_deref(), Some("vol-delete"));
         drop(store);
         // A second open remains clean after the migration.
+        CoreStore::open_existing(&path).unwrap();
+    }
+
+    #[test]
+    fn migration_0009_preserves_v8_rows_order_indexes_and_checks_delete_snapshot_kind() {
+        let (_directory, path, store) = new_store();
+        drop(store);
+        rewind_to_version_eight(&path);
+
+        let conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        let insert_operation = |id: &str, kind: &str, volume_id: &str, accepted_at: &str| {
+            let request = serde_json::json!({"operation": id});
+            conn.execute(
+                "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries,accepted_at) \
+                 VALUES (?1,?2,NULL,?3,?4,?5,'accepted',0,3,?6)",
+                params![
+                    id,
+                    kind,
+                    volume_id,
+                    canonical_request_fingerprint(&request).unwrap(),
+                    canonical_json(&request).unwrap(),
+                    accepted_at
+                ],
+            )
+            .unwrap();
+        };
+        insert_operation(
+            "op-v8-delete",
+            "delete_volume",
+            "vol-delete",
+            "2026-01-03T00:00:00Z",
+        );
+        insert_operation(
+            "op-v8-snap",
+            "snapshot_volume",
+            "vol-snap",
+            "2026-01-01T00:00:00Z",
+        );
+        insert_operation(
+            "op-v8-clone",
+            "clone_volume",
+            "vol-clone",
+            "2026-01-02T00:00:00Z",
+        );
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let store = CoreStore::open_existing(&path).unwrap();
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, 9);
+
+        let ordered: Vec<(String, String, Option<String>)> = store
+            .conn
+            .prepare("SELECT operation_id,kind,volume_id FROM operations ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ordered,
+            vec![
+                (
+                    "op-v8-delete".to_owned(),
+                    "delete_volume".to_owned(),
+                    Some("vol-delete".to_owned())
+                ),
+                (
+                    "op-v8-snap".to_owned(),
+                    "snapshot_volume".to_owned(),
+                    Some("vol-snap".to_owned())
+                ),
+                (
+                    "op-v8-clone".to_owned(),
+                    "clone_volume".to_owned(),
+                    Some("vol-clone".to_owned())
+                ),
+            ]
+        );
+
+        let index_names: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='operations' AND sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec![
+                "operations_listing_idx",
+                "operations_recovery_idx",
+                "operations_vm_id_idx",
+                "operations_volume_id_idx",
+                "operations_volume_recovery_idx",
+            ]
+        );
+        for (index, expected_columns) in [
+            (
+                "operations_listing_idx",
+                vec!["accepted_at", "operation_id"],
+            ),
+            (
+                "operations_recovery_idx",
+                vec!["status", "accepted_at", "operation_id"],
+            ),
+            ("operations_vm_id_idx", vec!["vm_id"]),
+            ("operations_volume_id_idx", vec!["volume_id"]),
+            (
+                "operations_volume_recovery_idx",
+                vec!["volume_id", "status", "accepted_at", "operation_id"],
+            ),
+        ] {
+            let columns: Vec<String> = store
+                .conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .unwrap()
+                .query_map([], |row| row.get(2))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert_eq!(columns, expected_columns, "columns of {index}");
+        }
+
+        let empty_request = serde_json::json!({});
+        let empty_fingerprint = canonical_request_fingerprint(&empty_request).unwrap();
+        let empty_request_json = canonical_json(&empty_request).unwrap();
+        let insert_subject =
+            |op_id: &str, kind: &str, vm_id: Option<&str>, volume_id: Option<&str>| {
+                store.conn.execute(
+                    "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3)",
+                    params![
+                        op_id,
+                        kind,
+                        vm_id,
+                        volume_id,
+                        empty_fingerprint,
+                        empty_request_json
+                    ],
+                )
+            };
+        assert!(
+            insert_subject(
+                "op-delete-snapshot-ok",
+                "delete_volume_snapshot",
+                None,
+                Some("vol-snap")
+            )
+            .is_ok(),
+            "delete_volume_snapshot with a volume subject must satisfy the 0009 CHECK"
+        );
+        assert!(
+            insert_subject(
+                "op-delete-snapshot-vm",
+                "delete_volume_snapshot",
+                Some("vm-legacy"),
+                None
+            )
+            .is_err(),
+            "delete_volume_snapshot with a VM subject must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-delete-snapshot-both",
+                "delete_volume_snapshot",
+                Some("vm-legacy"),
+                Some("vol-snap")
+            )
+            .is_err(),
+            "delete_volume_snapshot with both subjects must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-delete-snapshot-neither",
+                "delete_volume_snapshot",
+                None,
+                None
+            )
+            .is_err(),
+            "delete_volume_snapshot with neither subject must be rejected"
+        );
+        assert!(
+            insert_subject("op-delete-v8-vm", "delete_volume", Some("vm-legacy"), None).is_err(),
+            "0008's delete_volume subject rules must survive 0009"
+        );
+        let stored_volume: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT volume_id FROM operations \
+                 WHERE operation_id='op-delete-snapshot-ok'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_volume.as_deref(), Some("vol-snap"));
+        drop(store);
         CoreStore::open_existing(&path).unwrap();
     }
 

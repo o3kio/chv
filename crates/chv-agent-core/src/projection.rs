@@ -210,7 +210,8 @@ impl ProjectingCoreRuntime {
             | MutationCommand::SnapshotVm { .. }
             | MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
-            | MutationCommand::DeleteVolume { .. } => false,
+            | MutationCommand::DeleteVolume { .. }
+            | MutationCommand::DeleteVolumeSnapshot { .. } => false,
         }
     }
 }

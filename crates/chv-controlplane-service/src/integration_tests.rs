@@ -1600,6 +1600,13 @@ mod fabric_dispatch {
             Err(tonic::Status::unimplemented(""))
         }
 
+        async fn stat_volume_snapshot(
+            &self,
+            _request: tonic::Request<proto::StatVolumeSnapshotRequest>,
+        ) -> Result<tonic::Response<proto::StatVolumeSnapshotResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented("not exercised by this test"))
+        }
+
         // #522 PR 1: the fabric-agent mock does not drive the volume
         // delete carrier (its coverage is the overlay fan-out).
         async fn delete_volume(

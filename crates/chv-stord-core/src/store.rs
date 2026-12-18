@@ -1,6 +1,6 @@
 use crate::session::Session;
 use chv_errors::ChvError;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -8,6 +8,31 @@ use tokio::sync::Mutex;
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
 }
+
+/// Result of atomically claiming an operation-scoped snapshot deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotDeleteBegin {
+    /// First attempt: the caller must perform and then commit the delete.
+    Started,
+    /// A prior attempt crashed after the side effect but before the commit
+    /// marker. The caller must inspect the artifact and finalize.
+    Pending,
+    /// The same operation already committed; replay is a success.
+    Committed,
+}
+
+/// Durable replay evidence for an operation-scoped snapshot deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotDeleteClaim {
+    pub state: SnapshotDeleteBegin,
+    pub expected_generation: u64,
+    pub snapshot_identity: String,
+}
+
+/// Committed deletion claims are idempotent replay evidence for a bounded
+/// window. They are pruned during later claims so the table cannot grow
+/// without bound.
+const SNAPSHOT_DELETE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 impl SessionStore {
     pub fn new(db_path: &Path) -> Result<Self, ChvError> {
@@ -31,6 +56,76 @@ impl SessionStore {
         .map_err(|e| ChvError::Internal {
             reason: format!("sqlite init failed: {}", e),
         })?;
+        // Core-managed snapshot deletion is destructive. Keep an
+        // operation-scoped record across the filesystem side effect so a
+        // replay of the SAME operation can distinguish an already-completed
+        // delete from a never-existing snapshot. Legacy idempotent deletion
+        // does not write these rows.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS snapshot_deletions (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                volume_id TEXT NOT NULL,
+                snapshot_name TEXT NOT NULL,
+                expected_generation INTEGER NOT NULL,
+                snapshot_identity TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                created_unix_ms INTEGER NOT NULL,
+                updated_unix_ms INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite snapshot_deletions init failed: {}", e),
+        })?;
+        // Upgrade a table created before identity/generation fencing existed.
+        // Missing values default to 0/'' and fail closed on replay instead of
+        // authorizing a name-only destructive re-execution.
+        for (column, ddl) in [
+            (
+                "expected_generation",
+                "ALTER TABLE snapshot_deletions ADD COLUMN expected_generation INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "snapshot_identity",
+                "ALTER TABLE snapshot_deletions ADD COLUMN snapshot_identity TEXT NOT NULL DEFAULT ''",
+            ),
+        ] {
+            let has_column = conn
+                .prepare("PRAGMA table_info(snapshot_deletions)")
+                .and_then(|mut stmt| {
+                    let names = stmt
+                        .query_map([], |row| row.get::<_, String>(1))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(names.iter().any(|name| name == column))
+                })
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot_deletions schema introspection failed: {e}"),
+                })?;
+            if !has_column {
+                let alter_error = conn.execute(ddl, []).err();
+                let upgraded = conn
+                    .prepare("PRAGMA table_info(snapshot_deletions)")
+                    .and_then(|mut stmt| {
+                        let names = stmt
+                            .query_map([], |row| row.get::<_, String>(1))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(names.iter().any(|name| name == column))
+                    })
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "sqlite snapshot_deletions schema introspection failed: {e}"
+                        ),
+                    })?;
+                if !upgraded {
+                    let detail = alter_error
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| format!("column {column} still absent after ALTER"));
+                    return Err(ChvError::Internal {
+                        reason: format!("sqlite snapshot_deletions upgrade failed: {detail}"),
+                    });
+                }
+            }
+        }
         // #946: `CREATE TABLE IF NOT EXISTS` leaves a DB created before the
         // `backend_class` column untouched. Upgrade it in place so a restarted
         // stord can still repopulate the copy-time class registry.
@@ -168,6 +263,275 @@ impl SessionStore {
             reason: format!("spawn_blocking panicked: {}", e),
         })?
     }
+
+    /// Atomically claim an operation-scoped snapshot deletion.
+    ///
+    /// A committed row for the same operation is idempotent success. A
+    /// mismatched reuse of an operation id is a conflict. A missing row is
+    /// inserted as `pending`; the caller performs the destructive step and
+    /// then calls [`Self::commit_snapshot_delete`]. The pending row is the
+    /// crash evidence that lets replay distinguish "I deleted it" from
+    /// "it never existed".
+    pub async fn begin_snapshot_delete(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+        snapshot_identity: &str,
+    ) -> Result<SnapshotDeleteBegin, ChvError> {
+        if expected_generation == 0 || snapshot_identity.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "snapshot_delete".to_string(),
+                reason: "Core snapshot delete requires a positive expected_generation and non-empty artifact identity"
+                    .to_string(),
+            });
+        }
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        let snapshot_identity = snapshot_identity.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let tx = conn.unchecked_transaction().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot delete begin failed: {e}"),
+            })?;
+            let existing: Option<(String, String, i64, String, String)> = tx
+                .query_row(
+                    "SELECT volume_id, snapshot_name, expected_generation, snapshot_identity, \
+                            state FROM snapshot_deletions WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot delete lookup failed: {e}"),
+                })?;
+            let outcome = match existing {
+                Some((
+                    existing_volume,
+                    existing_snapshot,
+                    existing_generation,
+                    existing_identity,
+                    state,
+                )) => {
+                    if existing_volume != volume_id || existing_snapshot != snapshot_name {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot delete operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_snapshot}, \
+                                 not {volume_id}/{snapshot_name}"
+                            ),
+                        });
+                    }
+                    if existing_generation != expected_generation as i64 {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot delete operation".to_string(),
+                            id: format!(
+                                "{operation_id} was claimed with expected_generation \
+                                 {existing_generation}, not {expected_generation}"
+                            ),
+                        });
+                    }
+                    if existing_identity != snapshot_identity {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot".to_string(),
+                            id: format!(
+                                "{volume_id}/{snapshot_name} artifact identity changed since the \
+                                 pending deletion claim"
+                            ),
+                        });
+                    }
+                    if state == "committed" {
+                        SnapshotDeleteBegin::Committed
+                    } else {
+                        SnapshotDeleteBegin::Pending
+                    }
+                }
+                None => {
+                    let now = chv_common::now_unix_ms();
+                    tx.execute(
+                        "DELETE FROM snapshot_deletions \
+                         WHERE state = 'committed' AND updated_unix_ms < ?1",
+                        params![now.saturating_sub(SNAPSHOT_DELETE_RETENTION_MS)],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot delete prune failed: {e}"),
+                    })?;
+                    tx.execute(
+                        "INSERT INTO snapshot_deletions \
+                         (operation_id, volume_id, snapshot_name, expected_generation, \
+                          snapshot_identity, state, created_unix_ms, updated_unix_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
+                        params![
+                            operation_id,
+                            volume_id,
+                            snapshot_name,
+                            expected_generation as i64,
+                            snapshot_identity,
+                            now
+                        ],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot delete insert failed: {e}"),
+                    })?;
+                    SnapshotDeleteBegin::Started
+                }
+            };
+            tx.commit().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot delete begin commit failed: {e}"),
+            })?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Read an existing operation-scoped deletion claim without creating one.
+    ///
+    /// This is the replay fast path: a committed same-operation retry returns
+    /// success before the handler consults mutable session or volume state.
+    /// `None` means no claim exists. A claim that names a different
+    /// volume/snapshot is a conflict, never a reason to mutate either object.
+    pub async fn probe_snapshot_delete(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<Option<SnapshotDeleteClaim>, ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let existing: Option<(String, String, i64, String, String)> = conn
+                .query_row(
+                    "SELECT volume_id, snapshot_name, expected_generation, snapshot_identity, \
+                            state FROM snapshot_deletions WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot delete probe failed: {e}"),
+                })?;
+            match existing {
+                Some((
+                    existing_volume,
+                    existing_snapshot,
+                    existing_generation,
+                    snapshot_identity,
+                    state,
+                )) => {
+                    if existing_volume != volume_id || existing_snapshot != snapshot_name {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot delete operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_snapshot}, \
+                                 not {volume_id}/{snapshot_name}"
+                            ),
+                        });
+                    }
+                    if expected_generation == 0
+                        || existing_generation != expected_generation as i64
+                    {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot delete operation".to_string(),
+                            id: format!(
+                                "{operation_id} was claimed with expected_generation \
+                                 {existing_generation}, not {expected_generation}"
+                            ),
+                        });
+                    }
+                    Ok(Some(SnapshotDeleteClaim {
+                        state: if state == "committed" {
+                            SnapshotDeleteBegin::Committed
+                        } else {
+                            SnapshotDeleteBegin::Pending
+                        },
+                        expected_generation: u64::try_from(existing_generation).map_err(|_| {
+                            ChvError::Internal {
+                                reason: format!(
+                                    "snapshot delete operation {operation_id} has negative \
+                                     expected_generation {existing_generation}"
+                                ),
+                            }
+                        })?,
+                        snapshot_identity,
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Record the committed side effect for an operation-scoped delete.
+    pub async fn commit_snapshot_delete(&self, operation_id: &str) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE snapshot_deletions SET state = 'committed', updated_unix_ms = ?2 \
+                     WHERE operation_id = ?1 AND state = 'pending'",
+                    params![operation_id, now],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot delete commit failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM snapshot_deletions WHERE operation_id = ?1",
+                        params![operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot delete commit recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "snapshot delete operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot transition to committed from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
 }
 
 #[cfg(test)]
@@ -293,5 +657,152 @@ mod tests {
             .collect();
         classes.sort();
         assert_eq!(classes, vec!["local".to_string(), "nfs".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_delete_commit_requires_a_pending_row_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(&dir.path().join("stord.db")).unwrap();
+        assert_eq!(
+            store
+                .begin_snapshot_delete("op-commit", "vol-1", "snap-1", 3, "identity-1")
+                .await
+                .unwrap(),
+            SnapshotDeleteBegin::Started
+        );
+        store.commit_snapshot_delete("op-commit").await.unwrap();
+
+        let duplicate = store.commit_snapshot_delete("op-commit").await;
+        assert!(
+            matches!(duplicate, Err(ChvError::Conflict { .. })),
+            "committing an already committed or missing claim must fail closed: {duplicate:?}"
+        );
+
+        let missing = store.commit_snapshot_delete("op-missing").await;
+        assert!(
+            matches!(missing, Err(ChvError::Conflict { .. })),
+            "committing a missing claim must fail closed: {missing:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_delete_begin_prunes_only_expired_committed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(&dir.path().join("stord.db")).unwrap();
+        store
+            .begin_snapshot_delete("op-old-committed", "vol-1", "snap-a", 3, "identity-a")
+            .await
+            .unwrap();
+        store
+            .commit_snapshot_delete("op-old-committed")
+            .await
+            .unwrap();
+        store
+            .begin_snapshot_delete("op-old-pending", "vol-1", "snap-b", 3, "identity-b")
+            .await
+            .unwrap();
+
+        let cutoff = chv_common::now_unix_ms() - SNAPSHOT_DELETE_RETENTION_MS - 1_000;
+        {
+            let conn = store.conn.lock().await;
+            conn.execute(
+                "UPDATE snapshot_deletions SET updated_unix_ms = ?1 \
+                 WHERE operation_id IN ('op-old-committed', 'op-old-pending')",
+                params![cutoff],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(
+            store
+                .begin_snapshot_delete("op-new", "vol-1", "snap-c", 3, "identity-c")
+                .await
+                .unwrap(),
+            SnapshotDeleteBegin::Started
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-old-committed", "vol-1", "snap-a", 3)
+                .await
+                .unwrap(),
+            None,
+            "expired committed claims are pruned"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-old-pending", "vol-1", "snap-b", 3)
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(SnapshotDeleteBegin::Pending),
+            "pending claims are never pruned because they are unresolved crash evidence"
+        );
+    }
+    #[tokio::test]
+    async fn snapshot_delete_store_upgrades_pre_identity_schema_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old-stord.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "CREATE TABLE snapshot_deletions (
+                    operation_id TEXT PRIMARY KEY NOT NULL,
+                    volume_id TEXT NOT NULL,
+                    snapshot_name TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                    created_unix_ms INTEGER NOT NULL,
+                    updated_unix_ms INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshot_deletions \
+                 (operation_id, volume_id, snapshot_name, state, created_unix_ms, updated_unix_ms) \
+                 VALUES ('op-legacy', 'vol-1', 'snap-a', 'pending', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::new(&db).unwrap();
+        // The upgraded row has generation 0 / empty identity. A replay under
+        // a real generation fails on the generation fence first.
+        let probe = store
+            .probe_snapshot_delete("op-legacy", "vol-1", "snap-a", 3)
+            .await;
+        assert!(
+            matches!(probe, Err(ChvError::Conflict { .. })),
+            "legacy row with default generation must not authorize replay: {probe:?}"
+        );
+        // Pin the empty-identity fence independently: give the legacy row the
+        // requested generation while leaving the upgraded identity empty.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE snapshot_deletions SET expected_generation = 3 \
+                 WHERE operation_id = 'op-legacy'",
+                [],
+            )
+            .unwrap();
+        }
+        let begin = store
+            .begin_snapshot_delete("op-legacy", "vol-1", "snap-a", 3, "v1:fresh-identity")
+            .await;
+        match begin {
+            Err(ChvError::Conflict { ref id, .. }) => assert!(
+                id.contains("artifact identity changed"),
+                "the empty-identity row must be rejected by the identity fence: {id}"
+            ),
+            other => panic!("legacy row with empty identity must not authorize delete: {other:?}"),
+        }
+        // New claims insert and replay normally after the in-place upgrade.
+        assert_eq!(
+            store
+                .begin_snapshot_delete("op-new", "vol-1", "snap-b", 3, "v1:fresh-identity")
+                .await
+                .unwrap(),
+            SnapshotDeleteBegin::Started
+        );
     }
 }

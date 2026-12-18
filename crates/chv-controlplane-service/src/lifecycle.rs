@@ -4,14 +4,16 @@ use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    snapshot_name_from_correlation, AttachPlacementGuard, AutoOperationCreateInput,
-    AutoOperationKey, DesiredStateRepository, EventAppendInput, EventRepository,
-    NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput,
-    NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow,
-    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
-    ReclaimCloneTargetOutcome, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
+    destroy_lease_gate, snapshot_name_from_correlation, AttachPlacementGuard,
+    AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository, DestroyLeaseClearance,
+    DestroyLeaseRow, EventAppendInput, EventRepository, NetworkStatusPatchInput,
+    NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
+    NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
+    OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetOutcome,
+    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
     VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
-    VolumePlacementGuard, VolumeResizePatchInput, DESIRED_GENERATION_AUTO,
+    VolumeLeaseRepository, VolumePlacementGuard, VolumeResizePatchInput,
+    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -406,6 +408,63 @@ pub trait CloneTargetArtifactProbe: Send + Sync {
     ) -> Result<ArtifactProbeFacts, ControlPlaneServiceError>;
 }
 
+/// Read-only snapshot existence proof used by Core-managed delete accept.
+///
+/// Production resolves the volume's node through `node_egress`; tests inject a
+/// deterministic implementation. `Ok(false)` means the volume carrier was
+/// resolved but the named snapshot is absent. Transport, ambiguity, detached
+/// fence, and unsupported observations are errors, never absence.
+#[async_trait]
+pub trait SnapshotExistenceProbe: Send + Sync {
+    async fn snapshot_exists(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+    ) -> Result<bool, ControlPlaneServiceError>;
+}
+
+/// The durable authority class selected for a snapshot-delete request.
+///
+/// Exactly `legacy` retains the historical direct-stord path. Exactly
+/// `core-managed` journals a Core operation. `core-native`, NULL, missing, and
+/// unknown values are refused rather than being collapsed into either path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotDeleteAuthority {
+    Legacy,
+    CoreManaged,
+}
+
+/// Durable provenance and caller-observed generation for a Core-managed
+/// snapshot delete. Every field is derived from `volumes`/node records; none
+/// comes from the caller.
+#[derive(Debug, Clone)]
+struct CoreSnapshotDeletePlan {
+    node_id: NodeId,
+    expected_generation: Generation,
+    backend_class: String,
+    volume_spec_json: Vec<u8>,
+    owner_id: String,
+    volume_kind: String,
+}
+
+/// A previously journaled Core snapshot delete, validated against the replay
+/// request before any mutable accept-time probe or marker write.
+#[derive(Debug, Clone)]
+struct CoreSnapshotDeleteReplay {
+    operation_id: OperationId,
+    idempotency_key: String,
+    status: OperationStatus,
+    dispatch_node_id: NodeId,
+    expected_generation: Generation,
+    /// The dispatch/journal generation reserved by the first accept. A replay
+    /// must return and persist this value, never a generation supplied by the
+    /// retried request.
+    desired_generation: Generation,
+    error_code: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct LifecycleServiceImplementation {
     node_repo: NodeRepository,
@@ -420,6 +479,9 @@ pub struct LifecycleServiceImplementation {
     /// #990: optional deterministic probe for unit tests. Production leaves
     /// this `None` and uses `node_egress`.
     artifact_probe: Option<Arc<dyn CloneTargetArtifactProbe>>,
+    /// Core-managed snapshot-delete accept probe. Production uses
+    /// `node_egress`; unit tests inject a deterministic implementation.
+    snapshot_probe: Option<Arc<dyn SnapshotExistenceProbe>>,
     /// Bounded synchronous wait for `remove_node` to observe every workload
     /// `Stopped` after journaling the stop intents.
     removal_timeout: Duration,
@@ -499,6 +561,7 @@ impl LifecycleServiceImplementation {
             desired_state_repo,
             node_egress: None,
             artifact_probe: None,
+            snapshot_probe: None,
             removal_timeout: Duration::from_secs(60),
             removal_poll_interval: Duration::from_millis(500),
             removal_graceful_timeout: Duration::from_secs(30),
@@ -548,6 +611,12 @@ impl LifecycleServiceImplementation {
     /// #990: override the artifact probe (tests).
     pub fn with_artifact_probe(mut self, probe: Arc<dyn CloneTargetArtifactProbe>) -> Self {
         self.artifact_probe = Some(probe);
+        self
+    }
+
+    /// Override the Core snapshot-delete existence probe (tests).
+    pub fn with_snapshot_existence_probe(mut self, probe: Arc<dyn SnapshotExistenceProbe>) -> Self {
+        self.snapshot_probe = Some(probe);
         self
     }
 
@@ -774,9 +843,9 @@ impl LifecycleServiceImplementation {
     }
 
     /// The mode check itself, on an already-resolved node. It is called only
-    /// via `ensure_volume_snapshot_family_supported` by `restore_volume` and
-    /// `delete_volume_snapshot`; E04 routed snapshot-create and clone to
-    /// Core, so `clone_volume` no longer calls it.
+    /// via `ensure_volume_snapshot_family_supported` by `restore_volume`;
+    /// E04 routed snapshot-create and clone to Core, and this change routes
+    /// snapshot deletion to Core, so those surfaces no longer call it.
     async fn ensure_node_not_core_managed(
         &self,
         node_id: &NodeId,
@@ -789,6 +858,560 @@ impl LifecycleServiceImplementation {
             )));
         }
         Ok(())
+    }
+
+    /// Resolve the volume's durable node and authority for snapshot delete.
+    ///
+    /// The request's node is advisory only: dispatch is driven by
+    /// `volumes.node_id`, so the same durable row must decide whether this is
+    /// the historical direct-stord path or a Core journal operation. Unlike
+    /// the older fail-open mode helper, missing/unknown/`core-native`
+    /// authority is a refusal: silently choosing direct stord could bypass the
+    /// Core journal on a node whose authority is not explicitly legacy.
+    async fn resolve_snapshot_delete_authority(
+        &self,
+        volume_id: &ResourceId,
+    ) -> Result<
+        (
+            SnapshotDeleteAuthority,
+            chv_controlplane_store::VolumeSummaryRow,
+            NodeId,
+        ),
+        ControlPlaneServiceError,
+    > {
+        let summary = self
+            .desired_state_repo
+            .get_volume_summary(volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "volume snapshot deletion requires a durable volume record for {volume_id}"
+                ))
+            })?;
+        let node_id = summary
+            .node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no owning node; snapshot deletion authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let authority = match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => SnapshotDeleteAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => SnapshotDeleteAuthority::CoreManaged,
+            other => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume snapshot deletion on node {node_id} requires an explicit 'legacy' \
+                     or 'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        };
+        Ok((authority, summary, node_id))
+    }
+
+    /// Refuse to let an operation accepted under Core authority fall through
+    /// the explicit-legacy accept path after an authority downgrade.
+    ///
+    /// The legacy path deliberately ignores the caller's generation and
+    /// journals `expected_generation = NULL`. That is safe for a genuinely
+    /// new legacy operation, but replaying a Core row through it would erase
+    /// the durable marker distinguishing the two authorities: the generic
+    /// legacy `create_or_get` would find the same idempotency key, then the
+    /// accept would append an event and rewrite the snapshot intent before
+    /// the orchestrator eventually refused to strip the Core fences.
+    ///
+    /// Detect both stable replay identities before any journal/event/marker
+    /// write: the exact legacy idempotency key (caller operation id, or an
+    /// explicit dispatch generation) and, for an auto/no-operation-id retry,
+    /// the same `(volume, snapshot, caller-observed generation)` natural
+    /// identity the Core path uses. A genuine legacy request carries E = 0
+    /// and retains the historical path.
+    async fn refuse_core_snapshot_delete_replay_on_legacy(
+        &self,
+        meta: &proto::RequestMeta,
+        request_node_id: &NodeId,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let replay_key = if !meta.operation_id.trim().is_empty() {
+            Some(format!("request:{}", meta.operation_id.trim()))
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            None
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            Some(format!(
+                "DeleteVolumeSnapshot:{}:{}:{}:snapshot_name={}",
+                request_node_id, volume_id, dispatch_generation, snapshot_name
+            ))
+        };
+
+        let mut core_record = None;
+        if let Some(key) = replay_key {
+            if let Some(record) = self
+                .operation_repo
+                .find_snapshot_delete_replay_by_key(&key)
+                .await?
+            {
+                if record.operation_type == "DeleteVolumeSnapshot"
+                    && record.resource_id.as_ref() == Some(volume_id)
+                    && record.expected_generation.is_some()
+                {
+                    core_record = Some(record);
+                }
+            }
+        }
+
+        // Auto requests without a caller operation id derive their key from
+        // a generation that cannot be known before allocation. Their stable
+        // cross-authority identity is the caller-observed E, exactly as in
+        // the Core replay lookup. Any match with a durable E is a Core row;
+        // multiple matches are ambiguous and therefore also fail closed.
+        if core_record.is_none() && expected_generation > 0 {
+            let matches = self
+                .operation_repo
+                .find_snapshot_delete_replays_by_observation(
+                    volume_id,
+                    snapshot_name,
+                    Generation::new(expected_generation),
+                )
+                .await?;
+            core_record = matches
+                .into_iter()
+                .find(|record| record.expected_generation.is_some());
+        }
+
+        if let Some(record) = core_record {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was accepted as Core-managed for volume {volume_id} snapshot \
+                 '{snapshot_name}' with expected_generation {}, but the volume node is now \
+                 'legacy'; refusing to replay or downgrade that operation",
+                record.operation_id, expected_generation
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolve an already-journaled Core snapshot delete before mutable accept
+    /// probes run.
+    ///
+    /// There are two replay identities:
+    ///
+    /// * a caller-supplied `meta.operation_id` (or an explicit dispatch
+    ///   generation without one) reconstructs the exact idempotency key;
+    /// * auto-generation BFF requests carry neither, so their natural identity
+    ///   is `(volume, snapshot_name, expected_generation)`. The observation
+    ///   generation is monotonic: after the first accept the volume advances
+    ///   to G, so a genuinely new delete of the same name presents a new E and
+    ///   cannot collide with the old operation.
+    ///
+    /// A fixed-key lookup may find a row belonging to another RPC or to the
+    /// explicit legacy path; validation turns that into a conflict rather than
+    /// replaying or redirecting it. Multiple natural matches are ambiguous and
+    /// fail closed.
+    async fn lookup_core_snapshot_delete_replay(
+        &self,
+        meta: &proto::RequestMeta,
+        volume_node_id: &NodeId,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<Option<CoreSnapshotDeleteReplay>, ControlPlaneServiceError> {
+        // Preserve the established Core refusal ordering: zero is rejected by
+        // `prepare_core_snapshot_delete` before any snapshot probe.
+        if expected_generation == 0 {
+            return Ok(None);
+        }
+
+        let record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("request:{}", meta.operation_id.trim());
+            self.operation_repo
+                .find_snapshot_delete_replay_by_key(&key)
+                .await?
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let mut matches = self
+                .operation_repo
+                .find_snapshot_delete_replays_by_observation(
+                    volume_id,
+                    snapshot_name,
+                    Generation::new(expected_generation),
+                )
+                .await?;
+            if matches.len() > 1 {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "multiple DeleteVolumeSnapshot operations for volume {volume_id} and \
+                     snapshot '{snapshot_name}' were journaled with \
+                     expected_generation {expected_generation}; refusing an ambiguous replay"
+                )));
+            }
+            matches.pop()
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            let key = format!(
+                "DeleteVolumeSnapshot:{}:{}:{}:snapshot_name={}",
+                volume_node_id, volume_id, dispatch_generation, snapshot_name
+            );
+            self.operation_repo
+                .find_snapshot_delete_replay_by_key(&key)
+                .await?
+        };
+
+        record
+            .map(|record| {
+                self.validate_core_snapshot_delete_replay(
+                    record,
+                    meta,
+                    volume_id,
+                    snapshot_name,
+                    expected_generation,
+                )
+            })
+            .transpose()
+    }
+
+    /// Validate that the looked-up row is the same destructive request. The
+    /// `request:<id>` key is type-agnostic, and a Core row may share a volume
+    /// with an explicit-legacy row, so type/resource/name/E must all match. An
+    /// explicitly supplied dispatch generation must also equal the journaled
+    /// G; it is never taken from the retried request.
+    fn validate_core_snapshot_delete_replay(
+        &self,
+        record: SnapshotDeleteReplayRecord,
+        meta: &proto::RequestMeta,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+    ) -> Result<CoreSnapshotDeleteReplay, ControlPlaneServiceError> {
+        if record.operation_type != "DeleteVolumeSnapshot"
+            || record.resource_id.as_ref() != Some(volume_id)
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this \
+                 DeleteVolumeSnapshot on volume {}",
+                record.operation_id,
+                record.operation_type,
+                record
+                    .resource_id
+                    .as_ref()
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>"),
+                volume_id
+            )));
+        }
+        let recorded_name = snapshot_name_from_correlation(record.correlation_id.as_deref());
+        if recorded_name != Some(snapshot_name) {
+            return Err(Self::snapshot_replay_name_conflict(
+                &record.operation_id,
+                "DeleteVolumeSnapshot",
+                volume_id,
+                recorded_name.unwrap_or("<missing>"),
+                snapshot_name,
+            ));
+        }
+        let recorded_expected = record.expected_generation.ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has no Core expected_generation; it cannot be replayed as a \
+                 Core-managed snapshot delete",
+                record.operation_id
+            ))
+        })?;
+        if recorded_expected.get() == 0 || recorded_expected.get() != expected_generation {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled with expected_generation {}, not {}; a replay \
+                 must repeat the original observed generation",
+                record.operation_id, recorded_expected, expected_generation
+            )));
+        }
+        let recorded_desired = record
+            .desired_generation
+            .filter(|generation| generation.get() > 0)
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "Core snapshot-delete operation {} has no positive durable \
+                     desired_generation; replay authority cannot be proven",
+                    record.operation_id
+                ))
+            })?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            let requested_desired = Self::desired_generation_from_meta(meta)?;
+            if requested_desired != recorded_desired {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {}, not {}; a replay \
+                     must repeat the original dispatch generation",
+                    record.operation_id, recorded_desired, requested_desired
+                )));
+            }
+        }
+        let dispatch_node = record
+            .dispatch_node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "Core snapshot-delete operation {} has no durable dispatch node; replay \
+                     authority cannot be proven",
+                    record.operation_id
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "Core snapshot-delete operation {} has an invalid durable dispatch \
+                         node id '{node}'",
+                        record.operation_id
+                    ))
+                })
+            })?;
+
+        Ok(CoreSnapshotDeleteReplay {
+            operation_id: record.operation_id,
+            idempotency_key: record.idempotency_key,
+            status: record.status,
+            dispatch_node_id: dispatch_node,
+            expected_generation: recorded_expected,
+            desired_generation: recorded_desired,
+            error_code: record.error_code,
+        })
+    }
+
+    /// Validate all Core-only accept-time fences and capture the durable
+    /// provenance the agent must independently re-validate. No operation,
+    /// event, audit, or desired-state row is written here.
+    async fn prepare_core_snapshot_delete(
+        &self,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+        expected_generation: u64,
+        summary: &chv_controlplane_store::VolumeSummaryRow,
+        node_id: &NodeId,
+        probe_operation_id: &str,
+    ) -> Result<CoreSnapshotDeletePlan, ControlPlaneServiceError> {
+        if expected_generation == 0 {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "Core-managed snapshot deletion requires a positive expected_generation".into(),
+            ));
+        }
+        if summary.volume_kind.as_deref() != Some("data") {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed snapshot deletion requires a standalone volume_kind 'data' \
+                 (volume {volume_id} has {:?}); VM snapshots are not deletable through this path",
+                summary.volume_kind.as_deref().unwrap_or("unknown")
+            )));
+        }
+        let backend_class = match summary.storage_class.as_deref() {
+            None | Some("") | Some("local") | Some("local-file") | Some("localdisk") => {
+                chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS.to_string()
+            }
+            Some(other) => {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "Core-managed snapshot deletion supports only local carrier volumes; \
+                     volume {volume_id} has backend class '{other}'"
+                )));
+            }
+        };
+        if summary
+            .export_ref
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed local snapshot deletion refuses volume {volume_id} because it \
+                 carries durable export provenance '{}'",
+                summary.export_ref.as_deref().unwrap_or_default()
+            )));
+        }
+        let owner_id = summary
+            .owner_id
+            .as_deref()
+            .filter(|owner| chv_common::is_safe_id(owner))
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no safe durable owner provenance"
+                ))
+            })?
+            .to_string();
+
+        // Any durable attachment row is authoritative, even when the VM is
+        // stopped: only the absence of an attachment is a detached volume.
+        let attached: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read attachment state for volume {volume_id}: {e}"
+            ))
+        })?;
+        match attached {
+            None => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no volume_desired_state row; detachment cannot be proven"
+                )));
+            }
+            Some(Some(vm_id)) => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} is still attached to VM {vm_id}; snapshot deletion requires a detached volume"
+                )));
+            }
+            Some(None) => {}
+        }
+
+        // Reuse destroy's exact lease semantics: an expired `held` row may
+        // proceed; held/handoff/fenced/suspect rows are retryable refusals.
+        let volume_id_for_lease = ResourceId::new(volume_id.as_str()).map_err(|e| {
+            ControlPlaneServiceError::Internal(format!("invalid volume id {volume_id}: {e}"))
+        })?;
+        let lease = VolumeLeaseRepository::new(self.desired_state_repo.pool().clone())
+            .get(&volume_id_for_lease)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read durable lease for volume {volume_id}: {e}"
+                ))
+            })?;
+        if let Some(lease) = lease {
+            match destroy_lease_gate(
+                volume_id.as_str(),
+                Some(DestroyLeaseRow::from(&lease)),
+                chv_common::now_unix_ms(),
+            ) {
+                Ok(DestroyLeaseClearance::Expired) => {}
+                Ok(_) => {}
+                Err(refusal) => {
+                    return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has a live storage lease: {}",
+                        refusal.message
+                    )));
+                }
+            }
+        }
+
+        // Refuse a stale observation before the probe and before journaling.
+        // The store repeats this check inside BEGIN IMMEDIATE with the insert.
+        let current_generation: Option<i64> = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read desired generation for volume {volume_id}: {e}"
+            ))
+        })?;
+        if current_generation != i64::try_from(expected_generation).ok() {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "expected_generation {expected_generation} does not match volume {volume_id} \
+                 current generation {current_generation:?}"
+            )));
+        }
+
+        if !self
+            .probe_snapshot_exists(
+                node_id.as_str(),
+                volume_id.as_str(),
+                snapshot_name,
+                probe_operation_id,
+            )
+            .await?
+        {
+            return Err(ControlPlaneServiceError::NotFound(format!(
+                "snapshot {snapshot_name} does not exist on volume {volume_id}"
+            )));
+        }
+
+        Ok(CoreSnapshotDeletePlan {
+            node_id: node_id.clone(),
+            expected_generation: Generation::new(expected_generation),
+            backend_class,
+            // Local deletion's durable spec is the empty JSON object. The
+            // explicit local class and absence of NFS identity are carried in
+            // their own fields; the agent parses this as a valid empty spec.
+            volume_spec_json: b"{}".to_vec(),
+            owner_id,
+            volume_kind: "data".to_string(),
+        })
+    }
+
+    /// Production snapshot existence probe through the owning agent. An
+    /// unavailable agent is never interpreted as an absent snapshot.
+    async fn probe_snapshot_exists(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        if let Some(probe) = &self.snapshot_probe {
+            return probe
+                .snapshot_exists(node_id, volume_id, snapshot_name, operation_id)
+                .await;
+        }
+        let egress = self.node_egress.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Unsupported(
+                "Core-managed snapshot deletion requires a configured snapshot existence probe"
+                    .into(),
+            )
+        })?;
+        let node = Self::parse_node_id(node_id.to_string())?;
+        let resolved =
+            resolve_node_endpoint(&egress.node_repo, &egress.agent_transport, node.as_str())
+                .await
+                .map_err(|e| ControlPlaneServiceError::InvalidArgument(e.to_string()))?;
+        let mut client = egress
+            .pool
+            .get_or_connect(node.as_str(), &resolved)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::NodeUnavailable(format!(
+                    "cannot reach agent for node {node}: {e}"
+                ))
+            })?;
+        let response = client
+            .stat_volume_snapshot(node.as_str(), volume_id, snapshot_name, operation_id)
+            .await
+            .map_err(|e| match e {
+                ChvError::BackendUnavailable { backend, reason } => {
+                    ControlPlaneServiceError::NodeUnavailable(format!(
+                        "agent snapshot existence probe unavailable ({backend}): {reason}"
+                    ))
+                }
+                other => ControlPlaneServiceError::FailedPrecondition(format!(
+                    "agent snapshot existence probe failed: {other}"
+                )),
+            })?;
+        let result = response.result.ok_or_else(|| {
+            ControlPlaneServiceError::NodeUnavailable(
+                "agent snapshot existence probe returned no result".into(),
+            )
+        })?;
+        if result
+            .status
+            .eq_ignore_ascii_case(chv_common::ACK_STATUS_OK)
+        {
+            Ok(response.exists)
+        } else {
+            Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "snapshot existence probe refused for {volume_id}/{snapshot_name}: {}",
+                if result.human_summary.is_empty() {
+                    result.error_code
+                } else {
+                    result.human_summary
+                }
+            )))
+        }
     }
 
     /// #379 DP4: accept-time storage-class capability check, on an
@@ -1354,6 +1977,9 @@ impl LifecycleServiceImplementation {
             correlation_id_override,
             None,
             None,
+            None,
+            None,
+            None,
         )
         .await
     }
@@ -1364,6 +1990,11 @@ impl LifecycleServiceImplementation {
     /// an attachment operation whose volume row existed at the accept check
     /// passes a placement snapshot. Every other operation keeps the legacy
     /// claim-time resolution and the statement-only admission path.
+    ///
+    /// `replay_generation` is the durable dispatch/journal generation (`G`)
+    /// resolved by a pre-validated snapshot-delete replay. It must match the
+    /// generation on the store receipt and is returned for the marker write;
+    /// a replay must never persist a generation recomputed from its request.
     #[allow(clippy::too_many_arguments)]
     async fn create_operation_and_emit_with_correlation_and_dispatch(
         &self,
@@ -1376,6 +2007,9 @@ impl LifecycleServiceImplementation {
         correlation_id_override: Option<String>,
         dispatch_node_id: Option<&str>,
         placement: Option<&VolumePlacementGuard>,
+        snapshot_delete_expected_generation: Option<Generation>,
+        idempotency_key_override: Option<String>,
+        replay_generation: Option<Generation>,
     ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
         // #1081: a cross-node shareable attach/detach dispatches to the VM's
         // node, so its admission and removed-node guard must be evaluated
@@ -1423,7 +2057,13 @@ impl LifecycleServiceImplementation {
         // the historical behavior (callers that already hold a number).
         let (receipt, desired_generation) = if meta.desired_state_version == DESIRED_GENERATION_AUTO
         {
-            let key = if meta.operation_id.trim().is_empty() {
+            let key = if let Some(key) = idempotency_key_override {
+                // A pre-resolved replay must re-enter the store through the
+                // original key. In particular, an auto request without a
+                // caller operation id cannot reconstruct its generation-derived
+                // key after the fact.
+                AutoOperationKey::Fixed(key)
+            } else if meta.operation_id.trim().is_empty() {
                 let operation_type = operation_type.to_string();
                 let node = node_id.to_string();
                 let resource = resource_id_str;
@@ -1456,7 +2096,22 @@ impl LifecycleServiceImplementation {
             // completed synchronously by the caller and never dispatched.
             // Every other operation is admitted only while the node is
             // live, atomically with the journal INSERT.
-            let result = if Self::operation_allows_removed_node(operation_type) {
+            let result = if let Some(expected_generation) = snapshot_delete_expected_generation {
+                let volume_id = resource_id.as_ref().ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(
+                        "snapshot delete requires a volume subject".to_string(),
+                    )
+                })?;
+                self.operation_repo
+                    .create_or_get_auto_generation_for_delete_volume_snapshot(
+                        &input,
+                        key,
+                        admission_node.as_str(),
+                        volume_id,
+                        expected_generation,
+                    )
+                    .await
+            } else if Self::operation_allows_removed_node(operation_type) {
                 self.operation_repo
                     .create_or_get_auto_generation(&input, key)
                     .await
@@ -1492,7 +2147,9 @@ impl LifecycleServiceImplementation {
             })?
         } else {
             let desired_generation = Self::desired_generation_from_meta(meta)?;
-            let idempotency_key = if meta.operation_id.trim().is_empty() {
+            let idempotency_key = if let Some(key) = idempotency_key_override {
+                key
+            } else if meta.operation_id.trim().is_empty() {
                 let generation = desired_generation.to_string();
                 match idempotency_discriminator {
                     Some(discriminator) => format!(
@@ -1521,7 +2178,21 @@ impl LifecycleServiceImplementation {
                 correlation_id: caller_correlation_id.clone(),
                 requested_unix_ms: now,
             };
-            let receipt = if Self::operation_allows_removed_node(operation_type) {
+            let receipt = if let Some(expected_generation) = snapshot_delete_expected_generation {
+                let volume_id = resource_id.as_ref().ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(
+                        "snapshot delete requires a volume subject".to_string(),
+                    )
+                })?;
+                self.operation_repo
+                    .create_or_get_for_delete_volume_snapshot(
+                        &create_input,
+                        admission_node.as_str(),
+                        volume_id,
+                        expected_generation,
+                    )
+                    .await
+            } else if Self::operation_allows_removed_node(operation_type) {
                 self.operation_repo.create_or_get(&create_input).await
             } else if let Some(placement) = placement {
                 self.operation_repo
@@ -1580,6 +2251,31 @@ impl LifecycleServiceImplementation {
                 )));
             }
         }
+
+        // A recognized replay must return the generation read from the durable
+        // journal, not a value recomputed from the retried request. The
+        // lifecycle replay lookup and the specialized store entry point reject
+        // a mismatched explicit G before this point; this is the final
+        // defence for the auto/fixed-key path and makes the return value
+        // authoritative for the marker write that follows.
+        let desired_generation = match replay_generation {
+            Some(recorded) if receipt.created => {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} replay with durable desired_generation {recorded} attempted \
+                     to create a new operation",
+                    receipt.operation_id
+                )));
+            }
+            Some(recorded) if recorded != desired_generation => {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {recorded}, not \
+                     {desired_generation}; a replay must repeat the original dispatch generation",
+                    receipt.operation_id
+                )));
+            }
+            Some(recorded) => recorded,
+            None => desired_generation,
+        };
 
         self.event_repo
             .append(&EventAppendInput {
@@ -2910,6 +3606,9 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(correlation_id),
                 dispatch_node_id.as_deref(),
                 placement_guard.as_ref(),
+                None,
+                None,
+                None,
             )
             .await?;
 
@@ -3032,6 +3731,9 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("vm={}:force={}", attached_vm_id, request.force)),
                 dispatch_node_id.as_deref(),
                 placement_guard.as_ref(),
+                None,
+                None,
+                None,
             )
             .await?;
 
@@ -3260,28 +3962,228 @@ impl LifecycleService for LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
-        let node_id = Self::parse_node_id(request.node_id)?;
+        let request_node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
         Self::validate_snapshot_name(&request.snapshot_name)?;
 
-        // #378: reject before journaling (same volume-node resolution the
-        // dispatch uses — see snapshot_volume).
-        self.ensure_volume_snapshot_family_supported(&volume_id, "snapshot deletion")
-            .await?;
+        // Resolve the durable authority explicitly. A direct-stord send is
+        // authorized only by an exact `legacy` record; a Core journal is
+        // authorized only by an exact `core-managed` record. Missing, NULL,
+        // `core-native`, and unknown modes must never fall back to the
+        // legacy path.
+        let (authority, volume_summary, volume_node_id) =
+            self.resolve_snapshot_delete_authority(&volume_id).await?;
+        let core_managed = matches!(authority, SnapshotDeleteAuthority::CoreManaged);
+        let mut replay_idempotency_key = None;
+        let mut replay_generation = None;
+        let (journal_node_id, expected_generation) = match authority {
+            SnapshotDeleteAuthority::Legacy => {
+                // Historical direct-stord acceptance remains unchanged for
+                // genuinely new work. A row already accepted under Core
+                // authority must not fall through this path after a
+                // downgrade: doing so would append a fresh event and rewrite
+                // the marker before dispatch refuses to strip its Core
+                // generation/provenance fences.
+                self.refuse_core_snapshot_delete_replay_on_legacy(
+                    &meta,
+                    &request_node_id,
+                    &volume_id,
+                    &request.snapshot_name,
+                    request.expected_generation,
+                )
+                .await?;
+                // The caller's generation field has never fenced the legacy
+                // path and is intentionally ignored (journaled NULL).
+                (request_node_id, None)
+            }
+            SnapshotDeleteAuthority::CoreManaged => {
+                // Replay recognition precedes generation, attachment/lease,
+                // and snapshot-existence probes. After a successful delete the
+                // snapshot is intentionally absent and the marker has advanced
+                // the volume generation, so those probes can no longer describe
+                // the original request. Re-running them would turn an
+                // idempotent retry into a misleading NotFound/Conflict.
+                let replay = self
+                    .lookup_core_snapshot_delete_replay(
+                        &meta,
+                        &volume_node_id,
+                        &volume_id,
+                        &request.snapshot_name,
+                        request.expected_generation,
+                    )
+                    .await?;
+                if let Some(replay) = replay {
+                    match replay.status {
+                        OperationStatus::Succeeded => {
+                            tracing::debug!(
+                                operation_id = %replay.operation_id,
+                                volume_id = %volume_id,
+                                snapshot_name = %request.snapshot_name,
+                                "idempotently replaying a succeeded Core snapshot delete \
+                                 without probes or intent writes"
+                            );
+                            return Ok(Self::ok_ack(
+                                &replay.operation_id,
+                                "delete volume snapshot accepted",
+                            ));
+                        }
+                        OperationStatus::Failed
+                            if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
+                        {
+                            return Err(Self::node_removed_during_admission());
+                        }
+                        OperationStatus::Pending
+                        | OperationStatus::Accepted
+                        | OperationStatus::Running
+                        | OperationStatus::RetryPending
+                        | OperationStatus::AwaitingOperatorInput
+                        | OperationStatus::Failed => {
+                            tracing::debug!(
+                                operation_id = %replay.operation_id,
+                                volume_id = %volume_id,
+                                snapshot_name = %request.snapshot_name,
+                                status = replay.status.as_str(),
+                                "reusing the journaled Core snapshot-delete operation"
+                            );
+                            replay_idempotency_key = Some(replay.idempotency_key.clone());
+                            replay_generation = Some(replay.desired_generation);
+                            (replay.dispatch_node_id, Some(replay.expected_generation))
+                        }
+                        status => {
+                            // A terminal non-success is not a successful
+                            // idempotent replay. Refuse it without probing,
+                            // appending an event, or rewriting the marker; a
+                            // genuinely new delete must present a fresh
+                            // operation id and observation.
+                            return Err(ControlPlaneServiceError::Conflict(format!(
+                                "operation {} is already terminal with status {}; a new \
+                                 snapshot delete requires a new operation id and observation",
+                                replay.operation_id,
+                                status.as_str()
+                            )));
+                        }
+                    }
+                } else {
+                    let plan = self
+                        .prepare_core_snapshot_delete(
+                            &volume_id,
+                            &request.snapshot_name,
+                            request.expected_generation,
+                            &volume_summary,
+                            &volume_node_id,
+                            if meta.operation_id.trim().is_empty() {
+                                "snapshot-delete-accept-probe"
+                            } else {
+                                meta.operation_id.trim()
+                            },
+                        )
+                        .await?;
+                    debug_assert_eq!(plan.node_id, volume_node_id);
+                    debug_assert_eq!(plan.expected_generation.get(), request.expected_generation);
+                    tracing::debug!(
+                        volume_id = %volume_id,
+                        backend_class = %plan.backend_class,
+                        volume_spec_bytes = plan.volume_spec_json.len(),
+                        owner_id = %plan.owner_id,
+                        volume_kind = %plan.volume_kind,
+                        "resolved durable Core snapshot-delete provenance"
+                    );
+                    (plan.node_id, Some(plan.expected_generation))
+                }
+            }
+        };
 
         // E04 live-leg fix: `DeleteVolumeSnapshot` dispatches its snapshot
         // name from `operations.correlation_id` (see `snapshot_volume`).
-        let (operation_id, desired_generation, operation_created) = self
-            .create_operation_and_emit_with_correlation(
+        // Core-managed passes its caller-observed generation into the
+        // specialized store path; explicit legacy passes None, preserving the
+        // historical E=NULL journal. A replayed auto operation also supplies
+        // its original generation-derived idempotency key.
+        let pre_create_replay = replay_idempotency_key.is_some();
+        let (operation_id, mut desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "DeleteVolumeSnapshot",
-                node_id.clone(),
+                journal_node_id,
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
                 Some(format!("snapshot_name={}", request.snapshot_name)),
                 Some(request.snapshot_name.clone()),
+                None,
+                None,
+                expected_generation,
+                replay_idempotency_key,
+                replay_generation,
             )
             .await?;
+
+        // A concurrent first accept can journal the same natural identity
+        // `(volume, snapshot, E)` after this request's pre-create replay
+        // lookup but before its operation INSERT. The specialized store
+        // entry point converges on that row and reports `created=false`;
+        // apply the same replay-status handling as the pre-create path before
+        // touching the marker or acceptance state.
+        if core_managed && !operation_created && !pre_create_replay {
+            let record = self
+                .operation_repo
+                .find_snapshot_delete_replay_by_operation_id(&operation_id)
+                .await?
+                .ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "store reported replay of Core snapshot-delete operation \
+                         {operation_id} but the journal row is missing"
+                    ))
+                })?;
+            let replay = self.validate_core_snapshot_delete_replay(
+                record,
+                &meta,
+                &volume_id,
+                &request.snapshot_name,
+                request.expected_generation,
+            )?;
+            desired_generation = replay.desired_generation;
+            match replay.status {
+                OperationStatus::Succeeded => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        snapshot_name = %request.snapshot_name,
+                        "idempotently replaying a concurrently journaled succeeded Core \
+                         snapshot delete"
+                    );
+                    return Ok(Self::ok_ack(
+                        &replay.operation_id,
+                        "delete volume snapshot accepted",
+                    ));
+                }
+                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
+                    return Err(Self::node_removed_during_admission());
+                }
+                OperationStatus::Pending
+                | OperationStatus::Accepted
+                | OperationStatus::Running
+                | OperationStatus::RetryPending
+                | OperationStatus::AwaitingOperatorInput
+                | OperationStatus::Failed => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        snapshot_name = %request.snapshot_name,
+                        status = replay.status.as_str(),
+                        "reusing the concurrently journaled Core snapshot-delete operation"
+                    );
+                }
+                status => {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation {} is already terminal with status {}; a new \
+                         snapshot delete requires a new operation id and observation",
+                        replay.operation_id,
+                        status.as_str()
+                    )));
+                }
+            }
+        }
+
         self.ensure_snapshot_replay_matches(
             &operation_id,
             operation_created,

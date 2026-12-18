@@ -141,6 +141,50 @@ message DeleteSnapshotRequest {
   Meta meta = 1;
   string volume_id = 2;
   string snapshot_name = 3;
+  // Core-only fences. Legacy callers leave these false, preserving the
+  // historical idempotent direct-stord behavior.
+  //
+  // require_detached: refuse if any stord session exists for the volume,
+  // under the same session-mutation gate that makes the check atomic with
+  // the backend delete.
+  bool require_detached = 4;
+  // require_exists: a new Core operation must not acknowledge deletion of a
+  // snapshot that never existed. The operation-scoped durable tombstone
+  // distinguishes a same-operation replay after a completed/ambiguous send.
+  bool require_exists = 5;
+  // expected_generation: caller-observed volume generation E that fenced the
+  // Core operation. The durable deletion claim records and re-verifies it so
+  // an operation id cannot be replayed under another observation generation.
+  // Legacy callers leave it zero.
+  //
+  // The durable claim is also bound to the snapshot artifact's per-creation
+  // identity token (a `user.*` extended attribute on the local runtime
+  // filesystem); an absent or changed identity fails closed without
+  // unlinking. A pending replay whose canonical artifact is absent sweeps any
+  // matching-identity quarantine orphan left by an interrupted delete.
+  // Committed replay tombstones are retained for 7 days and then pruned while
+  // pending crash evidence is retained indefinitely; a replay presented after
+  // its committed tombstone expired is a new operation and requires fresh
+  // observation.
+  uint64 expected_generation = 6;
+}
+
+// Read-only existence proof for one named snapshot. Unlike DeleteSnapshot,
+// which is intentionally idempotent, this RPC lets a Core-managed caller
+// distinguish a present artifact from an absent one before it dispatches the
+// destructive operation. `require_detached` additionally refuses to resolve
+// the snapshot through an open stord session, so a Core caller cannot
+// accidentally delete through an attached volume's handle.
+message StatSnapshotRequest {
+  Meta meta = 1;
+  string volume_id = 2;
+  string snapshot_name = 3;
+  bool require_detached = 4;
+}
+
+message StatSnapshotResponse {
+  Result result = 1;
+  bool exists = 2;
 }
 
 // #522 (DP3, PR 1 of the decomposition): the physical reclaim primitive
@@ -298,6 +342,9 @@ service StorageService {
   rpc PrepareClone(PrepareCloneRequest) returns (Result);
   rpc RestoreSnapshot(RestoreSnapshotRequest) returns (Result);
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (Result);
+  // Read-only snapshot existence/ambiguity observation. No lease, session,
+  // or artifact is created, modified, or removed.
+  rpc StatSnapshot(StatSnapshotRequest) returns (StatSnapshotResponse);
   rpc DestroyVolume(DestroyVolumeRequest) returns (Result);
   // #990: read-only artifact stat for the operator clone-target reclaim.
   // No lease, no session, no mutation: it never creates, truncates, renames

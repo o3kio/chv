@@ -5885,19 +5885,60 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_volume_snapshot")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy stord volume snapshot delete side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "delete_volume_snapshot is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Core-managed snapshot deletion is journaled and executed by Core
+        // under the volume's single-writer lock. The runtime owns the
+        // provenance/generation/attachment/lease gates and calls the same
+        // typed stord `DeleteSnapshot` effector the legacy path uses.
+        if let Some(ref authority) = self.core_authority {
+            if meta.target_node_id != inner.node_id {
+                return Err(Status::invalid_argument(
+                    "meta.target_node_id must match request node_id",
+                ));
+            }
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &inner.node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::DeleteSnapshot {
+                    volume_id: inner.volume_id.clone(),
+                    snapshot_name: inner.snapshot_name.clone(),
+                    expected_generation: inner.expected_generation,
+                    backend_class: inner.backend_class.clone(),
+                    volume_spec_json: inner.volume_spec_json.clone(),
+                    owner_id: inner.owner_id.clone(),
+                    volume_kind: inner.volume_kind.clone(),
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
+        // Non-core-managed nodes keep the legacy direct-stord path.
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
@@ -6086,6 +6127,66 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         Ok(Response::new(proto::AckResponse {
             result: Some(result),
         }))
+    }
+
+    /// Read-only accept-time snapshot existence proof. This is the agent half
+    /// of the control plane's pre-journal Core-managed delete fence; it never
+    /// writes the cache, a generation, a session, a lease, or an artifact.
+    async fn stat_volume_snapshot(
+        &self,
+        req: Request<proto::StatVolumeSnapshotRequest>,
+    ) -> Result<Response<proto::StatVolumeSnapshotResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "stat_volume_snapshot")
+            .await?;
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if meta.target_node_id != inner.node_id {
+            return Err(Status::invalid_argument(
+                "meta.target_node_id must match request node_id",
+            ));
+        }
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {e}")))?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        match stord
+            .stat_snapshot(
+                &inner.volume_id,
+                &inner.snapshot_name,
+                true,
+                Some(&meta.operation_id),
+            )
+            .await
+        {
+            Ok(exists) => Ok(Response::new(proto::StatVolumeSnapshotResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    node_observed_generation: observed_generation,
+                    error_code: String::new(),
+                    human_summary: if exists {
+                        "snapshot exists".to_string()
+                    } else {
+                        "snapshot does not exist".to_string()
+                    },
+                    receiver_url: String::new(),
+                }),
+                exists,
+            })),
+            Err(error) => match typed_refusal_meta(&meta.operation_id, observed_generation, &error)
+            {
+                Some(result) => Ok(Response::new(proto::StatVolumeSnapshotResponse {
+                    result: Some(result),
+                    exists: false,
+                })),
+                None => Err(Status::unavailable(format!(
+                    "stat_volume_snapshot failed: {error}"
+                ))),
+            },
+        }
     }
 
     /// #990: read-only artifact probe for the operator clone-target reclaim.
@@ -7850,6 +7951,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Volume(volume_id),
                 )
             }
+            proto::CoreOperationKind::DeleteVolumeSnapshot => {
+                let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::DeleteVolumeSnapshot,
+                    cellhv_core_types::OperationSubject::Volume(volume_id),
+                )
+            }
             proto::CoreOperationKind::SnapshotVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -7858,9 +7967,12 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }
-            proto::CoreOperationKind::Unspecified => return Err(Status::invalid_argument(
-                "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, DELETE_VOLUME, or SNAPSHOT_VM)",
-            )),
+            proto::CoreOperationKind::Unspecified => {
+                return Err(Status::invalid_argument(
+                    "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, DELETE_VOLUME, \
+                 DELETE_VOLUME_SNAPSHOT, or SNAPSHOT_VM)",
+                ))
+            }
         };
         if inner.generation == 0 {
             return Err(Status::invalid_argument(
@@ -11295,6 +11407,13 @@ mod tests {
             }))
         }
 
+        async fn stat_snapshot(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatSnapshotRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatSnapshotResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn set_device_policy(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::SetDevicePolicyRequest>,
@@ -11460,6 +11579,13 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::DeleteSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn stat_snapshot(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatSnapshotRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatSnapshotResponse>, Status> {
             Err(Status::unimplemented(""))
         }
 
@@ -13242,6 +13368,11 @@ mod tests {
                 node_id: "node-1".to_string(),
                 volume_id: "vol-delete-refused".to_string(),
                 snapshot_name: "snap-delete-refused".to_string(),
+                expected_generation: 1,
+                backend_class: "local".to_string(),
+                volume_spec_json: Vec::new(),
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
             }),
         )
         .await
@@ -19463,6 +19594,27 @@ mod tests {
                         image_type: None,
                         migratable: None,
                         owner_id: "u-operator".to_owned(),
+                        volume_kind: "data".to_owned(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::DeleteVolumeSnapshot => {
+                let volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::DeleteVolumeSnapshot {
+                        volume_id,
+                        snapshot_name: "snap-status".to_owned(),
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
+                        expected_generation: cellhv_core_types::ResourceVersion::ONE,
+                        backend_class: "local".to_owned(),
+                        volume_spec_json: Vec::new(),
+                        owner_id: "u-status".to_owned(),
                         volume_kind: "data".to_owned(),
                     },
                 )

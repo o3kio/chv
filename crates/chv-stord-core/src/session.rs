@@ -1,5 +1,6 @@
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -18,13 +19,46 @@ pub struct Session {
 #[derive(Debug, Clone, Default)]
 pub struct SessionTable {
     inner: Arc<DashMap<(String, String), Session>>,
+    /// Serializes session-changing operations with Core-managed destructive
+    /// snapshot deletion for the SAME volume. Keying the gate by volume keeps
+    /// one volume's potentially long snapshot/clone/restore copy from blocking
+    /// session traffic for unrelated volumes, while still making the detached
+    /// preflight plus destructive side effect one critical section for the
+    /// target volume.
+    mutation_gates: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 impl SessionTable {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(DashMap::new()),
+            mutation_gates: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Hold across the complete check-and-mutate window of any operation that
+    /// can create, remove, or retarget a session for `volume_id`. Core
+    /// snapshot deletion holds it across detached resolution plus the backend
+    /// delete. Gates are per volume so copy-heavy operations on one volume do
+    /// not stall session traffic for every other volume on the node.
+    pub async fn mutation_guard(&self, volume_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = match self.mutation_gates.lock() {
+                Ok(gates) => gates,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Reclaim entries whose last waiter/guard has dropped. Holding a
+            // Weak here means an idle table stays bounded across volume churn.
+            gates.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = gates.get(volume_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let gate = Arc::new(tokio::sync::Mutex::new(()));
+                gates.insert(volume_id.to_string(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
     }
 
     pub fn upsert(&self, session: Session) {

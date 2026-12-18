@@ -83,6 +83,9 @@ pub struct MockHostResourceController {
     /// `(volume_id, backend_class, locator, options)` passed to
     /// `destroy_volume` (#1080), in call order.
     pub destroy_calls: Arc<Mutex<Vec<RecordedDestroyOptions>>>,
+    /// `(volume_id, snapshot_name)` passed to `delete_volume_snapshot`, in
+    /// call order.
+    pub delete_snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl MockHostResourceController {
@@ -102,6 +105,7 @@ impl MockHostResourceController {
             snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             clone_calls: Arc::new(Mutex::new(Vec::new())),
             destroy_calls: Arc::new(Mutex::new(Vec::new())),
+            delete_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -313,6 +317,22 @@ impl HostResourceController for MockHostResourceController {
         self.begin_step("snapshot")?;
         self.record("snapshot", &format!("{volume_id}:{snapshot_name}"));
         self.snapshot_calls
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), snapshot_name.to_string()));
+        Ok(())
+    }
+
+    async fn delete_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        _operation_id: Option<&str>,
+        _expected_generation: Option<u64>,
+    ) -> Result<(), ChvError> {
+        self.begin_step("delete_snapshot")?;
+        self.record("delete_snapshot", &format!("{volume_id}:{snapshot_name}"));
+        self.delete_snapshot_calls
             .lock()
             .unwrap()
             .push((volume_id.to_string(), snapshot_name.to_string()));
