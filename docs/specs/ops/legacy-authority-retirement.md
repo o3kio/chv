@@ -51,7 +51,7 @@ volumes only; non-local classes fail closed before journaling),
 family; non-local classes fail closed), `resize_volume` (detached local raw
 `data` standalone volumes growth-only with a positive `expected_generation`;
 non-local classes, qcow2/unknown images, and attached volumes fail closed
-before journaling), `snapshot_vm`, `resize_vm`, and `apply_vm_desired_state`
+before side effects), `snapshot_vm`, `resize_vm`, and `apply_vm_desired_state`
 (generation 1 creates; generations ≥ 2 are compute-only `UpdateVm`
 desired-definition updates).
 
