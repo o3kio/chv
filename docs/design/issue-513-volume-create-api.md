@@ -686,7 +686,10 @@ for PR 4.
    surface: standalone volumes are impossible on core-managed nodes
    while VM-embedded LVM disks work. Disclosed, consistent with the
    single-writer boundary; Core modeling standalone volumes is the
-   long-term fix (outside this design).
+   long-term fix (outside this design). *[Updated 2026-12-18: the
+   local-class Core create path has landed (row 1 addendum below);
+   non-local classes remain refused on core-managed nodes and
+   legacy-only.]*
 6. **The UI's phantom `backend` column (§2.2)** is fixed only if
    DP10 is taken; otherwise the create PR ships beside a list page
    that mislabels every volume's driver — flagged as scope-adjacent,
@@ -721,3 +724,59 @@ for PR 4.
 
 *(All five corrections are reflected in the adopted issue body as of
 2026-10-06.)*
+
+---
+
+## Addendum — Row 1 Core-managed standalone create (local-only qualification, 2026-12-18)
+
+Row 1 of the legacy-authority retirement checklist replaces DP7's blanket
+core-managed refusal with a Core-managed create path **qualified for backend
+class `local` only**. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain
+unsupported for core-managed standalone create and stay on the legacy path;
+this is not a claim of all-class retirement.
+
+- **BFF accept:** `POST /v1/volumes/create` requires explicit `legacy` or
+  `core-managed` authority (NULL/missing/unknown/`core-native` fail closed
+  before any row). On `core-managed`, only local (absent/NULL or explicit)
+  raw `data` volume creates with no `export_ref` are accepted; non-local
+  classes, qcow2, and NFS export linkage are refused before journaling. The
+  accepted authority is recorded on the operation's `correlation_id` as
+  `volume-create-authority=<mode>`. Existing quota, node-removal, capability,
+  name, size, and NFS checks remain in force for both modes; legacy behavior
+  is unchanged for all classes. BFF remains the sole create producer (the CP
+  lifecycle create shim stays closed).
+- **CP dispatch:** the `CreateVolume` arm requires the same explicit authority
+  and refuses a replay whose stored authority marker disagrees with the node's
+  current mode. On `core-managed`, provenance (class/owner/kind/size/raw/no
+  export) is derived from durable `volumes` rows and re-validated before any
+  agent RPC; non-qualified facts refuse pre-send. The legacy arm preserves
+  NFS fact resolution and all classes. The Core wire request carries durable
+  `owner_id`/`volume_kind` beside the size/class/image/migratable spec.
+- **Agent/Core:** the legacy adapter validates safe IDs/owner, `data` kind,
+  local class, raw-only image, bounded positive size, and rejects NFS fields
+  before journaling. The agent handler submits to Core and waits for the
+  terminal ack; `GetOperationStatus` maps `CreateVolume` to a volume subject.
+  The runtime validates command/subject agreement and all provenance/class/
+  size/NFS constraints, provisions through `HostResourceController::
+  provision_volume`, records the observed volume generation in projection
+  without touching the VM axis, and leaves no cached handle.
+- **Stord:** a provision-only `CreateVolume` RPC validates class/local/
+  locator/options/size/allowlist/operation identity before side effects,
+  serializes on the per-volume mutation gate, and uses durable
+  `Started`/`Pending`/`Committed` volume-mutation claims keyed by operation,
+  volume, and mutation kind with parameter binding. First attempts require
+  artifact absence; `Pending` recovery probes exact existence/size and fails
+  closed on ambiguity. Replay of a committed claim is an exact-parameter
+  success; changed parameters refuse. Local provisioning creates the exact
+  sized raw `{volume_id}.img` carrier with exclusive/no-follow semantics,
+  syncs both the carrier data and its parent directory entry before reporting
+  success, cleans up a carrier created by a failed attempt, and leaves no open
+  session or lease. A reported provision failure releases the pending claim;
+  any artifact unexpectedly left behind is refused as `AlreadyExists` on replay
+  rather than promoted to success.
+- **Core journal:** additive migration
+  `0010_create_volume_operation.sql` extends the operation kind/subject CHECK
+  for `CreateVolume`; no standalone Core volume table is introduced — the
+  journaled operation is the Core authority record, CP volume/desired-state
+  rows remain cluster metadata/intent, and the agent cache/projection is node
+  observation.

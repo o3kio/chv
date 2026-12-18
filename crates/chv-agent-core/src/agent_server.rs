@@ -4114,24 +4114,65 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "create_volume")
             .await?;
-        // #513 DP7 (the #378/#495 posture): standalone volume
-        // provisioning is a legacy-path stord side effect; on a
-        // core-managed node the single writer is Core, which cannot
-        // express it (its StorageAttachmentRef has no standalone-volume
-        // concept). Fail closed exactly like the sibling legacy volume
-        // RPCs — the orchestrator's Unimplemented fast-fail takes the
-        // refused operation terminal without retry.
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "create_volume is unsupported in core-managed mode",
-            ));
-        }
-
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if meta.target_node_id != inner.node_id {
+            return Err(Status::invalid_argument(
+                "meta.target_node_id must match request node_id",
+            ));
+        }
+        // Row 1: on a core-managed node the standalone volume create is
+        // journaled and executed by Core under the volume's single-writer
+        // lock, qualified for backend class local only. The legacy direct-stord
+        // path below remains unchanged for non-core-managed nodes.
+        if let Some(ref authority) = self.core_authority {
+            let vol = inner
+                .volume
+                .as_ref()
+                .ok_or_else(|| Status::invalid_argument("missing volume"))?;
+            if !vol.vm_id.is_empty() {
+                return Err(Status::invalid_argument(
+                    "standalone volume create must not carry a vm_id",
+                ));
+            }
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &inner.node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::Create {
+                    volume_id: vol.volume_id.clone(),
+                    volume_spec_json: vol.volume_spec_json.clone(),
+                    owner_id: inner.owner_id.clone(),
+                    volume_kind: inner.volume_kind.clone(),
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         let vol = inner
             .volume
             .as_ref()
@@ -8253,6 +8294,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Volume(volume_id),
                 )
             }
+            proto::CoreOperationKind::CreateVolume => {
+                let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::CreateVolume,
+                    cellhv_core_types::OperationSubject::Volume(volume_id),
+                )
+            }
             proto::CoreOperationKind::SnapshotVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -8271,8 +8320,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }
             proto::CoreOperationKind::Unspecified => {
                 return Err(Status::invalid_argument(
-                    "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, DELETE_VOLUME, \
-                 DELETE_VOLUME_SNAPSHOT, SNAPSHOT_VM, or UPDATE_VM)",
+                    "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
+                 DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, SNAPSHOT_VM, or UPDATE_VM)",
                 ))
             }
         };
@@ -11441,6 +11490,12 @@ mod tests {
             ))
         }
 
+        async fn create_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CreateVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CreateVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn close_volume(
             &self,
             req: Request<chv_stord_api::chv_stord_api::CloseVolumeRequest>,
@@ -11783,6 +11838,12 @@ mod tests {
             Err(Status::unimplemented(""))
         }
 
+        async fn create_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CreateVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CreateVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn close_volume(
             &self,
             req: Request<chv_stord_api::chv_stord_api::CloseVolumeRequest>,
@@ -13952,7 +14013,320 @@ mod tests {
                 vm_id: String::new(),
                 volume_spec_json: spec_json.to_vec(),
             }),
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
         }
+    }
+
+    fn core_create_volume_request(
+        operation_id: &str,
+        volume_id: &str,
+        spec_json: &[u8],
+        owner_id: &str,
+        volume_kind: &str,
+    ) -> proto::CreateVolumeRequest {
+        proto::CreateVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "cp".to_string(),
+                target_node_id: "node-1".to_string(),
+                desired_state_version: "1".to_string(),
+                request_unix_ms: 1,
+            }),
+            node_id: "node-1".to_string(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: volume_id.to_string(),
+                vm_id: String::new(),
+                volume_spec_json: spec_json.to_vec(),
+            }),
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn core_managed_create_volume_journals_local_data_create_and_replays() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || {
+            core_create_volume_request(
+                "op-core-create-local",
+                "vol-core-create-local",
+                br#"{"backend_class":"local","size_bytes":4096,"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("qualified core-managed create must be accepted");
+        let ack = resp.into_inner().result.expect("ack result");
+        assert_eq!(
+            ack.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted create is in progress, never ok"
+        );
+
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::CreateVolume)
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one create row journaled");
+        let entry = entries[0];
+        assert_eq!(
+            entry.operation.subject,
+            cellhv_core_types::OperationSubject::Volume(
+                cellhv_core_types::VolumeId::new("vol-core-create-local").unwrap()
+            )
+        );
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+        let cellhv_core_operations::MutationCommand::CreateVolume {
+            volume_id,
+            source_generation,
+            backend_class,
+            size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } = command
+        else {
+            panic!("expected CreateVolume command");
+        };
+        assert_eq!(volume_id.as_str(), "vol-core-create-local");
+        assert_eq!(source_generation, cellhv_core_types::ResourceVersion::ONE);
+        assert_eq!(backend_class, "local");
+        assert_eq!(size_bytes, 4096);
+        assert_eq!(image_type.as_deref(), Some("raw"));
+        assert_eq!(migratable, Some(true));
+        assert_eq!(nfs_mount_path, None);
+        assert_eq!(nfs_fsid, None);
+        assert_eq!(owner_id, "u-operator");
+        assert_eq!(volume_kind, "data");
+
+        // GetOperationStatus maps CreateVolume to its volume subject and kind.
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-core-create-local",
+                    proto::CoreOperationKind::CreateVolume,
+                    "vol-core-create-local",
+                    1,
+                ),
+            )
+            .await
+            .expect("create status readable"),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+        assert_eq!(
+            observation.kind,
+            proto::CoreOperationKind::CreateVolume as i32
+        );
+        assert_eq!(observation.subject_id, "vol-core-create-local");
+
+        // Replay returns the accepted/in-progress ack, then terminal ok once
+        // the executor finishes, without journaling a duplicate row.
+        let replay = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("in-progress replay ack");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let operation_id = entry.operation.id.clone();
+        let token = cellhv_core_operations::AttemptToken::new("core-create-attempt").unwrap();
+        authority
+            .execution_handle()
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim create");
+        authority
+            .execution_handle()
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .expect("finish create");
+        let replay = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal replay ack");
+        let ack = replay.into_inner().result.unwrap();
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+
+        // Reusing the external operation id with different parameters is
+        // refused and never creates a second journal row.
+        let conflict = proto::lifecycle_service_server::LifecycleService::create_volume(
+            &server,
+            Request::new(core_create_volume_request(
+                "op-core-create-local",
+                "vol-core-create-local",
+                br#"{"backend_class":"local","size_bytes":8192,"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )),
+        )
+        .await
+        .expect_err("different parameters must not replay as success");
+        assert!(
+            matches!(
+                conflict.code(),
+                tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+            ),
+            "unexpected conflict code: {}",
+            conflict.code()
+        );
+        let after = authority.operations().await.unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(
+                    |entry| entry.operation.kind == cellhv_core_types::OperationKind::CreateVolume
+                )
+                .count(),
+            1
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_create_volume_refuses_unqualified_requests_before_journal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        let oversized = format!(r#"{{"size_bytes":{max_plus_one}}}"#);
+        let cases: Vec<(&str, String, Vec<u8>, String, String)> = vec![
+            (
+                "unsafe id",
+                "../vol".to_string(),
+                br#"{"size_bytes":4096}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "non-local class",
+                "vol-bad".to_string(),
+                br#"{"backend_class":"lvm","size_bytes":4096}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "nfs export block",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":4096,"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "nfs field",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":4096,"nfs_fsid":"0x1"}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "declared qcow2",
+                "vol-bad".to_string(),
+                br#"{"backend_class":"local","size_bytes":4096,"image_type":"qcow2"}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "zero size",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":0}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "oversized",
+                "vol-bad".to_string(),
+                oversized.into_bytes(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "empty owner",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":4096}"#.to_vec(),
+                "".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "path-like owner",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":4096}"#.to_vec(),
+                "../owner".to_string(),
+                "data".to_string(),
+            ),
+            (
+                "non-data kind",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":4096}"#.to_vec(),
+                "u-operator".to_string(),
+                "root".to_string(),
+            ),
+            (
+                "vm-attached create",
+                "vol-bad".to_string(),
+                br#"{"size_bytes":4096}"#.to_vec(),
+                "u-operator".to_string(),
+                "data".to_string(),
+            ),
+        ];
+        for (index, (label, volume_id, spec, owner, kind)) in cases.into_iter().enumerate() {
+            let mut request = core_create_volume_request(
+                &format!("op-core-bad-{index}"),
+                &volume_id,
+                &spec,
+                &owner,
+                &kind,
+            );
+            if label == "vm-attached create" {
+                request.volume.as_mut().unwrap().vm_id = "vm-1".to_string();
+            }
+            let error = proto::lifecycle_service_server::LifecycleService::create_volume(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{label} must be invalid_argument: {error}"
+            );
+        }
+        assert!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.operation.kind
+                    != cellhv_core_types::OperationKind::CreateVolume),
+            "refused requests must journal nothing"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 
     #[tokio::test]
@@ -18561,29 +18935,16 @@ mod tests {
             }),
         )
         .await;
-        // #513 DP7: the standalone volume-create carrier joins the
-        // storage-plane fail-closed set (provisioning is a legacy-path
-        // stord side effect behind Core's back).
-        let create_vol = proto::lifecycle_service_server::LifecycleService::create_volume(
-            &server,
-            Request::new(proto::CreateVolumeRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
         // E04 moved snapshot_volume (and clone_volume) onto the Core
-        // journal path, and #1080 moved standalone data-volume delete onto
-        // the Core journal too; they are no longer part of this fail-closed
-        // legacy-effector set. Standalone create remains refused in
-        // core-managed mode; dedicated tests pin the Core-accepted paths.
-        for (name, result) in [("resize_volume", resize), ("create_volume", create_vol)] {
-            assert_eq!(
-                result.unwrap_err().code(),
-                tonic::Code::Unimplemented,
-                "{name} must fail closed in core-managed mode"
-            );
-        }
+        // journal path, #1080 moved standalone data-volume delete onto the
+        // Core journal, and row 1 moved standalone create onto the Core
+        // journal too; they are no longer part of this fail-closed
+        // legacy-effector set. Dedicated tests pin the Core-accepted paths.
+        assert_eq!(
+            resize.unwrap_err().code(),
+            tonic::Code::Unimplemented,
+            "resize_volume must fail closed in core-managed mode"
+        );
 
         // VM/hypervisor effectors.
         let pause = proto::lifecycle_service_server::LifecycleService::pause_vm(
@@ -19874,6 +20235,29 @@ mod tests {
                         target_volume_id,
                         snapshot_name: "clone-status".to_owned(),
                         source_generation: cellhv_core_types::ResourceVersion::ONE,
+                    },
+                )
+            }
+            proto::CoreOperationKind::CreateVolume => {
+                let volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::CreateVolume {
+                        volume_id,
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
+                        backend_class: "local".to_owned(),
+                        size_bytes: 1024,
+                        image_type: None,
+                        migratable: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        owner_id: "u-operator".to_owned(),
+                        volume_kind: "data".to_owned(),
                     },
                 )
             }
