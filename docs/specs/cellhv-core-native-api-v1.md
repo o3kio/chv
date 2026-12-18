@@ -107,11 +107,17 @@ replies, preserving authority ordering without blocking Tokio workers. The
 `chv-agent` composition root retains the actor owner for the whole listener
 lifetime and performs ordered shutdown in core-managed and core-native modes.
 
-`vm_definitions=false` currently describes executable production availability:
-the writable definition journal is not an executable VM-definition backend.
-The `JournalExecutor` and a managed Cloud Hypervisor transport are composed in
+`vm_definitions=false` currently describes the remaining unsupported
+definition and power surfaces, not a total absence of executable definition
+handling: compute-only `PATCH /v1/vms/{vm_id}` (`UpdateVm`) is executable for
+stopped/next-boot config convergence and rejects running live compute changes,
+while definition CRUD, power endpoints (`power_start`/`power_stop`/
+`power_reboot`), and live CPU/memory update (`live_update_vcpus`/
+`live_update_memory`) remain unavailable and default to false. The
+`JournalExecutor` and a managed Cloud Hypervisor transport are composed in
 both core-managed and core-native modes, but the native power endpoints
 deliberately return structured `unsupported` and the capability flags default
 to false. The CRUD contract is implemented, tested, and reachable in
-core-managed and core-native modes. The flag must not become true until
-executable definition handling is safely wired.
+core-managed and core-native modes. The flag must not become true until the
+remaining executable definition, power, and live-update surfaces are safely
+wired and qualified.

@@ -549,6 +549,10 @@ pub struct MockCloudHypervisorAdapter {
     /// test inject a post-side-effect ambiguous outcome or a deterministic
     /// refusal while keeping its stable public failure class.
     pub next_update_compute_error: Arc<Mutex<Option<ChvError>>>,
+    /// A typed one-shot legacy `resize_vm` failure. Consumed on use; lets a
+    /// test pin that a post-send ambiguous resize keeps its typed outcome
+    /// through the legacy RPC surface.
+    pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -586,6 +590,11 @@ impl MockCloudHypervisorAdapter {
     /// Arm a one-shot typed `update_vm_compute` failure.
     pub fn fail_next_update_compute_with(&self, error: ChvError) {
         *self.next_update_compute_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot typed legacy `resize_vm` failure.
+    pub fn fail_next_resize_with(&self, error: ChvError) {
+        *self.next_resize_error.lock().unwrap() = Some(error);
     }
 
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
@@ -788,6 +797,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         memory_bytes: Option<u64>,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if let Some(error) = self.next_resize_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let mut map = self.vms.lock().unwrap();
         let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),

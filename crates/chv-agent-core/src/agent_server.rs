@@ -5538,7 +5538,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
-        self.vm_runtime
+        if let Err(error) = self
+            .vm_runtime
             .resize_vm(
                 &inner.vm_id,
                 inner.desired_vcpus,
@@ -5546,7 +5547,19 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 Some(&meta.operation_id),
             )
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+        {
+            // Never flatten a typed failure into an opaque internal status:
+            // `OutcomeUnknown` in particular must keep its error code and
+            // remain a non-terminal dispatch failure so the control plane can
+            // retry the idempotent request instead of recording a definitive
+            // Failed outcome for a resize that may already have applied.
+            return Err(match error {
+                ChvError::NotFound { .. } => {
+                    Status::not_found(format!("{}: {}", error.error_code(), error))
+                }
+                other => legacy_effector_error_status(&other),
+            });
+        }
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
@@ -22203,6 +22216,38 @@ mod tests {
         assert_eq!(
             done.into_inner().result.unwrap().status,
             chv_common::ACK_STATUS_OK
+        );
+    }
+
+    /// Legacy (non-core-authority) `resize_vm` must not flatten a post-send
+    /// `OutcomeUnknown` into an opaque internal status: its error code stays
+    /// legible and it remains a non-terminal dispatch failure for retry.
+    #[tokio::test]
+    async fn legacy_resize_preserves_outcome_unknown_status() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        mock.fail_next_resize_with(ChvError::OutcomeUnknown {
+            operation: "vm.resize for vm vm-legacy-resize".to_string(),
+            reason: "reply lost after send".to_string(),
+        });
+        let error = proto::lifecycle_service_server::LifecycleService::resize_vm(
+            &server,
+            Request::new(proto::ResizeVmRequest {
+                meta: Some(test_meta("2")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-legacy-resize".to_string(),
+                desired_vcpus: Some(4),
+                desired_memory_bytes: None,
+            }),
+        )
+        .await
+        .expect_err("OutcomeUnknown must stay a gRPC error for retry");
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error
+                .message()
+                .contains("OUTCOME_UNKNOWN: outcome unknown for"),
+            "typed outcome-unknown code must survive the legacy handler: {:?}",
+            error.message()
         );
     }
 

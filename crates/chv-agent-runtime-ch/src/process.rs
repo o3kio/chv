@@ -3378,6 +3378,18 @@ impl ProcessCloudHypervisorAdapter {
             .await
     }
 
+    async fn ch_api_request_with_body_post_send_unknown(
+        socket: &Path,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        operation: &str,
+    ) -> Result<(u16, String), ChvError> {
+        CloudHypervisorApiClient::default()
+            .request_with_body_post_send_unknown(socket, method, path, body, operation)
+            .await
+    }
+
     /// Read `vm.info` and return `(state, config.net length)`.
     async fn vm_info_state_and_nics(
         api_socket: &std::path::Path,
@@ -4649,6 +4661,23 @@ fn update_persisted_compute_config(
     cpus: u32,
     memory_bytes: u64,
 ) -> Result<(), ChvError> {
+    update_persisted_compute_config_with_writer(vm_dir, cpus, memory_bytes, |path, payload| {
+        write_vm_config_atomically(path, payload)
+    })
+}
+
+/// Writer-injectable form of [`update_persisted_compute_config`] for tests
+/// that need to model a pre-rename failure or a post-rename durability
+/// failure without a faulty filesystem.
+fn update_persisted_compute_config_with_writer<W>(
+    vm_dir: &Path,
+    cpus: u32,
+    memory_bytes: u64,
+    mut write_config: W,
+) -> Result<(), ChvError>
+where
+    W: FnMut(&Path, &str) -> Result<(), AtomicWriteError>,
+{
     let path = vm_config_file(vm_dir);
     let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
         reason: format!(
@@ -4690,7 +4719,7 @@ fn update_persisted_compute_config(
             ),
         });
     }
-    match write_vm_config_atomically(&path, &serialized) {
+    match write_config(&path, &serialized) {
         Ok(()) => {}
         Err(AtomicWriteError::BeforeRename(error)) => {
             return Err(ChvError::Internal {
@@ -8538,10 +8567,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         memory_bytes: Option<u64>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        // Serialize with the other lifecycle ops for this VM and converge the
-        // persisted next-boot payload after a successful live resize. The
-        // legacy path had previously changed only the running VMM, leaving
-        // vm-config.json stale so a later respawn replayed the old compute.
+        // Serialize with the other lifecycle ops for this VM. The legacy path
+        // converges and verifies the persisted next-boot payload BEFORE the
+        // live resize, derives any absent dimension from live `vm.info` (not
+        // from a possibly stale persisted config), and distinguishes pre-send
+        // failures from a lost reply after the resize request was delivered.
         let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let api_socket = self.get_vm_socket(vm_id).await?;
         let vm_dir = api_socket.parent().ok_or_else(|| ChvError::Internal {
@@ -8550,32 +8580,45 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 api_socket.display()
             ),
         })?;
-        let persisted = {
-            let path = vm_config_file(vm_dir);
-            let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        let (info_status, info_body) =
+            Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await?;
+        if info_status != 200 {
+            return Err(ChvError::Internal {
                 reason: format!(
-                    "cannot resize vm {vm_id}: persisted config {} is unreadable before the live resize: {error}",
-                    path.display()
+                    "cannot resize vm {vm_id}: vm.info returned unexpected status {info_status}: {info_body}"
+                ),
+            });
+        }
+        let info: serde_json::Value =
+            serde_json::from_str(&info_body).map_err(|error| ChvError::Internal {
+                reason: format!("cannot resize vm {vm_id}: vm.info is unparseable: {error}"),
+            })?;
+        let live_cpus = info
+            .pointer("/config/cpus/boot_vcpus")
+            .and_then(|value| value.as_u64())
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "cannot resize vm {vm_id}: vm.info does not report config.cpus.boot_vcpus"
                 ),
             })?;
-            let payload: serde_json::Value =
-                serde_json::from_str(&body).map_err(|error| ChvError::Internal {
-                    reason: format!(
-                        "cannot resize vm {vm_id}: persisted config {} is unparseable before the live resize: {error}",
-                        path.display()
-                    ),
-                })?;
-            persisted_compute_from_payload(&payload).ok_or_else(|| ChvError::Internal {
+        let live_memory = info
+            .pointer("/config/memory/size")
+            .and_then(|value| value.as_u64())
+            .ok_or_else(|| ChvError::Internal {
                 reason: format!(
-                    "cannot resize vm {vm_id}: persisted config {} does not carry a verifiable cpus/memory shape",
-                    path.display()
+                    "cannot resize vm {vm_id}: vm.info does not report config.memory.size"
                 ),
-            })?
-        };
-        let target_cpus = cpus.unwrap_or(persisted.0);
-        let target_memory = memory_bytes.unwrap_or(persisted.1);
+            })?;
+        let target_cpus = cpus.unwrap_or(live_cpus);
+        let target_memory = memory_bytes.unwrap_or(live_memory);
 
         info!(vm_id = %vm_id, ?cpus, ?memory_bytes, op = operation_id.unwrap_or("-"), "resizing vm via ch api");
+
+        // Persist and verify convergence before the live mutation. A pre-rename
+        // failure is definitive and no live request is sent; a post-rename
+        // failure already carries OutcomeUnknown and also stops before sending.
+        update_persisted_compute_config(vm_dir, target_cpus, target_memory)?;
 
         let mut obj = serde_json::Map::new();
         if let Some(c) = cpus {
@@ -8586,18 +8629,20 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         }
         let body = serde_json::Value::Object(obj).to_string();
 
-        let status =
-            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.resize", Some(&body)).await?;
-        Self::expect_status(status, "vm.resize")?;
-        if let Err(error) = update_persisted_compute_config(vm_dir, target_cpus, target_memory) {
-            return Err(match error {
-                ChvError::OutcomeUnknown { .. } => error,
-                other => ChvError::OutcomeUnknown {
-                    operation: "vm.resize".to_string(),
-                    reason: format!(
-                        "live vm.resize succeeded but persisting the next-boot compute for vm {vm_id} failed: {other}"
-                    ),
-                },
+        let operation = format!("vm.resize for vm {vm_id}");
+        let (status, response_body) = Self::ch_api_request_with_body_post_send_unknown(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.resize",
+            Some(&body),
+            &operation,
+        )
+        .await?;
+        if status != 200 && status != 204 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "vm.resize returned unexpected status {status} for vm {vm_id}: {response_body}"
+                ),
             });
         }
         Ok(())
@@ -8610,244 +8655,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         memory_bytes: u64,
         operation_id: Option<&str>,
     ) -> Result<ComputeUpdateOutcome, ChvError> {
-        let mut __guard = VmOpGuard::new("update");
-        // Hold the per-VM lifecycle lock across inspection, persisted-config
-        // convergence, and any VMM teardown so a concurrent start/stop/delete
-        // cannot interleave with the update's observations.
-        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
-        if !is_safe_resource_id(vm_id) {
-            return Err(ChvError::NotFound {
-                resource: "vm".to_string(),
-                id: vm_id.to_string(),
-            });
-        }
-        let tracked_socket = {
-            let vms = self.vms.read().await;
-            vms.get(vm_id).map(|proc| proc.api_socket.clone())
-        };
-        if let Some(api_socket) = tracked_socket {
-            let vm_dir = api_socket
-                .parent()
-                .ok_or_else(|| ChvError::Internal {
-                    reason: format!(
-                        "api socket path has no parent directory for vm {vm_id}: {}",
-                        api_socket.display()
-                    ),
-                })?
-                .to_path_buf();
-            let info =
-                Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await;
-            match info {
-                Ok((200, body)) => {
-                    let response_json: serde_json::Value =
-                        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
-                            reason: format!(
-                                "failed to parse vm.info during compute update for vm {vm_id}: {error}"
-                            ),
-                        })?;
-                    let state = response_json
-                        .get("state")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let observed_cpus = response_json
-                        .pointer("/config/cpus/boot_vcpus")
-                        .and_then(|value| value.as_u64())
-                        .and_then(|value| u32::try_from(value).ok())
-                        .unwrap_or(0);
-                    let observed_memory = response_json
-                        .pointer("/config/memory/size")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(0);
-                    let max_cpus = response_json
-                        .pointer("/config/cpus/max_vcpus")
-                        .and_then(|value| value.as_u64())
-                        .and_then(|value| u32::try_from(value).ok())
-                        .unwrap_or(observed_cpus);
-                    let hotplug_method = response_json
-                        .pointer("/config/memory/hotplug_method")
-                        .and_then(|value| value.as_str())
-                        .map(str::to_string);
-                    let hotplug_size = response_json
-                        .pointer("/config/memory/hotplug_size")
-                        .and_then(|value| value.as_u64())
-                        .unwrap_or(0);
-                    let state_key = state.to_ascii_lowercase();
-                    let running_like =
-                        matches!(state_key.as_str(), "running" | "paused" | "breakpoint");
-                    if running_like {
-                        if observed_cpus == cpus && observed_memory == memory_bytes {
-                            update_persisted_compute_config(&vm_dir, cpus, memory_bytes)?;
-                            __guard.succeeded = true;
-                            return Ok(ComputeUpdateOutcome::AlreadyConverged);
-                        }
-                        // Running VMs cannot be changed live by the current
-                        // create payload (no extra max_vcpus reservation and
-                        // no memory hotplug capacity). Refuse deterministically
-                        // BEFORE any config write or VMM API side effect; do
-                        // not restart the guest implicitly.
-                        return Err(ChvError::Unimplemented {
-                            reason: format!(
-                                "live compute update for running vm {vm_id} is unsupported: state={state}, observed_vcpus={observed_cpus}, target_vcpus={cpus}, max_vcpus={max_cpus}, observed_memory_bytes={observed_memory}, target_memory_bytes={memory_bytes}, memory_hotplug_method={hotplug_method:?}, memory_hotplug_size={hotplug_size}; stop the VM and retry for next-boot application"
-                            ),
-                        });
-                    }
-                    if matches!(state_key.as_str(), "created" | "shutdown") {
-                        // The VMM process is instantiated but the guest is not
-                        // running. It holds the old loaded config in memory, so
-                        // persisted-config convergence alone would let the next
-                        // `/vm.boot` use stale resources. Tear down this
-                        // non-running VMM under the lifecycle lock so the next
-                        // start respawns from the updated payload. The teardown
-                        // guard owns the lifecycle lock until it is dropped; keep
-                        // it alive across the persisted-config write and relay
-                        // cleanup so a concurrent start cannot respawn from the
-                        // stale payload in the gap.
-                        let removed = self.vms.write().await.remove(vm_id);
-                        let mut lifecycle = Some(lifecycle);
-                        let teardown = match removed {
-                            Some(proc) => {
-                                proc.console_fanout.clear_scrollback();
-                                let guard = lifecycle.take().ok_or_else(|| ChvError::Internal {
-                                    reason: format!(
-                                        "lifecycle lock missing during compute update teardown for vm {vm_id}"
-                                    ),
-                                })?;
-                                let mut teardown =
-                                    RemovedVmmTeardown::new(self, vm_id, proc, None, guard);
-                                self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
-                                teardown.complete();
-                                Some(teardown)
-                            }
-                            None => None,
-                        };
-                        update_persisted_compute_config(&vm_dir, cpus, memory_bytes)?;
-                        self.stop_vsock_relay(vm_id).await;
-                        self.clear_boot_liveness_pending(vm_id);
-                        __guard.succeeded = true;
-                        info!(
-                            vm_id = %vm_id,
-                            state = %state,
-                            cpus,
-                            memory_bytes,
-                            op = operation_id.unwrap_or("-"),
-                            "persisted next-boot compute update for non-running vm"
-                        );
-                        drop(teardown);
-                        drop(lifecycle);
-                        return Ok(ComputeUpdateOutcome::PersistedForNextBoot);
-                    }
-                    return Err(ChvError::Internal {
-                        reason: format!(
-                            "cannot apply compute update to vm {vm_id} in state {state:?}"
-                        ),
-                    });
-                }
-                Ok((status, body)) => {
-                    return Err(ChvError::Internal {
-                        reason: format!(
-                            "vm.info returned unexpected status {status} during compute update for vm {vm_id}: {body}"
-                        ),
-                    });
-                }
-                Err(error) => {
-                    // The API socket is unreachable. Only a proven-exited VMM
-                    // may be treated as stopped; an alive or indeterminate
-                    // process must fail closed rather than risk a stale-config
-                    // boot of diverged resources.
-                    let liveness = {
-                        let mut vms = self.vms.write().await;
-                        match vms.get_mut(vm_id) {
-                            Some(proc) => proc.child.prove_exited(&api_socket),
-                            None => {
-                                return Err(ChvError::Internal {
-                                    reason: format!(
-                                        "runtime entry for vm {vm_id} disappeared during compute-update inspection"
-                                    ),
-                                })
-                            }
-                        }
-                    };
-                    match liveness {
-                        Liveness::Exited => {
-                            update_persisted_compute_config(&vm_dir, cpus, memory_bytes)?;
-                            __guard.succeeded = true;
-                            info!(
-                                vm_id = %vm_id,
-                                cpus,
-                                memory_bytes,
-                                op = operation_id.unwrap_or("-"),
-                                "persisted next-boot compute update for exited vm"
-                            );
-                            return Ok(ComputeUpdateOutcome::PersistedForNextBoot);
-                        }
-                        Liveness::Alive => {
-                            return Err(ChvError::Internal {
-                                reason: format!(
-                                    "cannot inspect running vm {vm_id} state during compute update: {error}"
-                                ),
-                            });
-                        }
-                        Liveness::Unknown(probe_error) => {
-                            return Err(ChvError::Internal {
-                                reason: format!(
-                                    "cannot determine vmm liveness for vm {vm_id} during compute update ({probe_error}); refusing to guess: {error}"
-                                ),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        // Untracked path: a stopped VM is known only through the shared
-        // on-disk layout (`<runtime_root>/vms/<vm_id>/vm-config.json`).
-        let Some(vms_root) = self
-            .vms_root
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        else {
-            return Err(ChvError::NotFound {
-                resource: "vm".to_string(),
-                id: vm_id.to_string(),
-            });
-        };
-        let vm_dir = vms_root.join("vms").join(vm_id);
-        if !vm_config_file(&vm_dir).is_file() {
-            return Err(ChvError::NotFound {
-                resource: "vm".to_string(),
-                id: vm_id.to_string(),
-            });
-        }
-        let api_socket = vm_dir.join("vm.sock");
-        match scan_live_vmm_on_socket(&api_socket) {
-            UntrackedVmmScan::None => {}
-            UntrackedVmmScan::Found(pid) => {
-                return Err(ChvError::Internal {
-                    reason: format!(
-                        "cannot update vm {vm_id}: an untracked live cloud-hypervisor process (pid {pid}) still owns its runtime dir; refusing to treat it as stopped"
-                    ),
-                });
-            }
-            UntrackedVmmScan::Unreadable(error) => {
-                return Err(ChvError::Internal {
-                    reason: format!(
-                        "cannot prove vm {vm_id} is stopped before compute update: scanning for a live VMM failed ({error})"
-                    ),
-                });
-            }
-        }
-        update_persisted_compute_config(&vm_dir, cpus, memory_bytes)?;
-        __guard.succeeded = true;
-        info!(
-            vm_id = %vm_id,
+        self.update_vm_compute_with_persist(
+            vm_id,
             cpus,
             memory_bytes,
-            op = operation_id.unwrap_or("-"),
-            "persisted next-boot compute update for stopped vm"
-        );
-        Ok(ComputeUpdateOutcome::PersistedForNextBoot)
+            operation_id,
+            update_persisted_compute_config,
+        )
+        .await
     }
 
     async fn vm_info(&self, vm_id: &str) -> Result<VmInfo, ChvError> {
@@ -9768,6 +9583,308 @@ impl AdoptedVmHandle {
 }
 
 impl ProcessCloudHypervisorAdapter {
+    async fn update_vm_compute_with_persist<F>(
+        &self,
+        vm_id: &str,
+        cpus: u32,
+        memory_bytes: u64,
+        operation_id: Option<&str>,
+        persist: F,
+    ) -> Result<ComputeUpdateOutcome, ChvError>
+    where
+        F: Fn(&Path, u32, u64) -> Result<(), ChvError> + Send + Sync,
+    {
+        let mut __guard = VmOpGuard::new("update");
+        // Hold the per-VM lifecycle lock across inspection, persisted-config
+        // convergence, and any VMM teardown so a concurrent start/stop/delete
+        // cannot interleave with the update's observations.
+        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        if !is_safe_resource_id(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        let tracked_socket = {
+            let vms = self.vms.read().await;
+            vms.get(vm_id).map(|proc| proc.api_socket.clone())
+        };
+        if let Some(api_socket) = tracked_socket {
+            let vm_dir = api_socket
+                .parent()
+                .ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "api socket path has no parent directory for vm {vm_id}: {}",
+                        api_socket.display()
+                    ),
+                })?
+                .to_path_buf();
+            let info =
+                Self::ch_api_request_with_body(&api_socket, "GET", "/api/v1/vm.info", None).await;
+            match info {
+                Ok((200, body)) => {
+                    let response_json: serde_json::Value =
+                        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                            reason: format!(
+                                "failed to parse vm.info during compute update for vm {vm_id}: {error}"
+                            ),
+                        })?;
+                    let state = response_json
+                        .get("state")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let observed_cpus = response_json
+                        .pointer("/config/cpus/boot_vcpus")
+                        .and_then(|value| value.as_u64())
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(0);
+                    let observed_memory = response_json
+                        .pointer("/config/memory/size")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0);
+                    let max_cpus = response_json
+                        .pointer("/config/cpus/max_vcpus")
+                        .and_then(|value| value.as_u64())
+                        .and_then(|value| u32::try_from(value).ok())
+                        .unwrap_or(observed_cpus);
+                    let hotplug_method = response_json
+                        .pointer("/config/memory/hotplug_method")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string);
+                    let hotplug_size = response_json
+                        .pointer("/config/memory/hotplug_size")
+                        .and_then(|value| value.as_u64())
+                        .unwrap_or(0);
+                    let state_key = state.to_ascii_lowercase();
+                    let running_like =
+                        matches!(state_key.as_str(), "running" | "paused" | "breakpoint");
+                    if running_like {
+                        if observed_cpus == cpus && observed_memory == memory_bytes {
+                            persist(&vm_dir, cpus, memory_bytes)?;
+                            __guard.succeeded = true;
+                            return Ok(ComputeUpdateOutcome::AlreadyConverged);
+                        }
+                        // Running VMs cannot be changed live by the current
+                        // create payload (no extra max_vcpus reservation and
+                        // no memory hotplug capacity). Refuse deterministically
+                        // BEFORE any config write or VMM API side effect; do
+                        // not restart the guest implicitly.
+                        return Err(ChvError::Unimplemented {
+                            reason: format!(
+                                "live compute update for running vm {vm_id} is unsupported: state={state}, observed_vcpus={observed_cpus}, target_vcpus={cpus}, max_vcpus={max_cpus}, observed_memory_bytes={observed_memory}, target_memory_bytes={memory_bytes}, memory_hotplug_method={hotplug_method:?}, memory_hotplug_size={hotplug_size}; stop the VM and retry for next-boot application"
+                            ),
+                        });
+                    }
+                    if matches!(state_key.as_str(), "created" | "shutdown") {
+                        // The VMM process is instantiated but the guest is not
+                        // running. It holds the old loaded config in memory, so
+                        // persisted-config convergence alone would let the next
+                        // `/vm.boot` use stale resources. Converge and verify the
+                        // persisted payload FIRST: a pre-rename failure leaves the
+                        // live VMM/entry intact, and a post-rename OutcomeUnknown
+                        // returns without reporting success or tearing the VMM
+                        // down. Only after durable convergence do we tear down the
+                        // non-running VMM under the lifecycle lock so the next
+                        // start respawns from the updated payload. The teardown
+                        // guard owns the lifecycle lock and cancellation cleanup
+                        // until console rotation and relay teardown complete.
+                        persist(&vm_dir, cpus, memory_bytes)?;
+                        let removed = self.vms.write().await.remove(vm_id);
+                        let mut lifecycle = Some(lifecycle);
+                        let mut teardown = match removed {
+                            Some(proc) => {
+                                proc.console_fanout.clear_scrollback();
+                                let guard = lifecycle.take().ok_or_else(|| ChvError::Internal {
+                                    reason: format!(
+                                        "lifecycle lock missing during compute update teardown for vm {vm_id}"
+                                    ),
+                                })?;
+                                let mut teardown = RemovedVmmTeardown::new(
+                                    self,
+                                    vm_id,
+                                    proc,
+                                    Some(CancelledStopCleanup {
+                                        vm_dir: Some(vm_dir.clone()),
+                                        vsock_relay: self.vsock_relay.clone(),
+                                    }),
+                                    guard,
+                                );
+                                self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
+                                Some(teardown)
+                            }
+                            None => None,
+                        };
+                        match rotate_console_log(&vm_dir).await {
+                            Ok(()) => info!(
+                                vm_id = %vm_id,
+                                path = %vm_console_log(&vm_dir).display(),
+                                "rotated console.log → console.log.last on compute update teardown"
+                            ),
+                            Err(e) => warn!(
+                                vm_id = %vm_id,
+                                path = %vm_console_log(&vm_dir).display(),
+                                error = %e,
+                                "failed to rotate console.log on compute update teardown (evidence may be lost)"
+                            ),
+                        }
+                        self.stop_vsock_relay(vm_id).await;
+                        self.clear_boot_liveness_pending(vm_id);
+                        if let Some(teardown) = &mut teardown {
+                            teardown.complete();
+                        }
+                        __guard.succeeded = true;
+                        info!(
+                            vm_id = %vm_id,
+                            state = %state,
+                            cpus,
+                            memory_bytes,
+                            op = operation_id.unwrap_or("-"),
+                            "persisted next-boot compute update for non-running vm"
+                        );
+                        drop(teardown);
+                        drop(lifecycle);
+                        return Ok(ComputeUpdateOutcome::PersistedForNextBoot);
+                    }
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot apply compute update to vm {vm_id} in state {state:?}"
+                        ),
+                    });
+                }
+                Ok((status, body)) => {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "vm.info returned unexpected status {status} during compute update for vm {vm_id}: {body}"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    // The API socket is unreachable. Only a proven-exited VMM
+                    // may be treated as stopped; an alive or indeterminate
+                    // process must fail closed rather than risk a stale-config
+                    // boot of diverged resources.
+                    let liveness = {
+                        let mut vms = self.vms.write().await;
+                        match vms.get_mut(vm_id) {
+                            Some(proc) => proc.child.prove_exited(&api_socket),
+                            None => {
+                                return Err(ChvError::Internal {
+                                    reason: format!(
+                                        "runtime entry for vm {vm_id} disappeared during compute-update inspection"
+                                    ),
+                                })
+                            }
+                        }
+                    };
+                    match liveness {
+                        Liveness::Exited => {
+                            // The VMM is proven gone, but its runtime entry is
+                            // stale (dead VMM, old loaded config). Converge the
+                            // persisted payload first, then retire the same
+                            // host-side state as a stopped VMM: rotate the
+                            // console evidence, stop the relay, clear pending
+                            // boot liveness, and remove the stale entry.
+                            persist(&vm_dir, cpus, memory_bytes)?;
+                            let removed = self.vms.write().await.remove(vm_id);
+                            if let Some(proc) = removed {
+                                proc.console_fanout.clear_scrollback();
+                                drop(proc);
+                            }
+                            match rotate_console_log(&vm_dir).await {
+                                Ok(()) => info!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    "rotated console.log → console.log.last on exited compute update"
+                                ),
+                                Err(e) => warn!(
+                                    vm_id = %vm_id,
+                                    path = %vm_console_log(&vm_dir).display(),
+                                    error = %e,
+                                    "failed to rotate console.log on exited compute update (evidence may be lost)"
+                                ),
+                            }
+                            self.stop_vsock_relay(vm_id).await;
+                            self.clear_boot_liveness_pending(vm_id);
+                            __guard.succeeded = true;
+                            info!(
+                                vm_id = %vm_id,
+                                cpus,
+                                memory_bytes,
+                                op = operation_id.unwrap_or("-"),
+                                "persisted next-boot compute update for exited vm"
+                            );
+                            return Ok(ComputeUpdateOutcome::PersistedForNextBoot);
+                        }
+                        Liveness::Alive => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "cannot inspect running vm {vm_id} state during compute update: {error}"
+                                ),
+                            });
+                        }
+                        Liveness::Unknown(probe_error) => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "cannot determine vmm liveness for vm {vm_id} during compute update ({probe_error}); refusing to guess: {error}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Untracked path: a stopped VM is known only through the shared
+        // on-disk layout (`<runtime_root>/vms/<vm_id>/vm-config.json`).
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        };
+        let vm_dir = vms_root.join("vms").join(vm_id);
+        if !vm_config_file(&vm_dir).is_file() {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        let api_socket = vm_dir.join("vm.sock");
+        match scan_live_vmm_on_socket(&api_socket) {
+            UntrackedVmmScan::None => {}
+            UntrackedVmmScan::Found(pid) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot update vm {vm_id}: an untracked live cloud-hypervisor process (pid {pid}) still owns its runtime dir; refusing to treat it as stopped"
+                    ),
+                });
+            }
+            UntrackedVmmScan::Unreadable(error) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot prove vm {vm_id} is stopped before compute update: scanning for a live VMM failed ({error})"
+                    ),
+                });
+            }
+        }
+        persist(&vm_dir, cpus, memory_bytes)?;
+        __guard.succeeded = true;
+        info!(
+            vm_id = %vm_id,
+            cpus,
+            memory_bytes,
+            op = operation_id.unwrap_or("-"),
+            "persisted next-boot compute update for stopped vm"
+        );
+        Ok(ComputeUpdateOutcome::PersistedForNextBoot)
+    }
+
     /// Post-receive bookkeeping for a migrated destination VM (E09).
     ///
     /// Two things change out from under the standby definition during a
@@ -10455,6 +10572,7 @@ mod tests {
     use super::probe_console_for_boot_banner;
     use super::read_migration_http_response;
     use super::tcp_listener_present;
+    use super::update_persisted_compute_config;
     use super::write_cloud_init_userdata;
     use super::BootBannerScanner;
     use super::BootObservation;
@@ -18254,6 +18372,7 @@ mod tests {
         vm_remove_device_config_only: Arc<std::sync::Mutex<bool>>,
         vm_info_fail_call: Arc<std::sync::Mutex<Option<usize>>>,
         vm_info_state_after_boot: Arc<std::sync::Mutex<Option<String>>>,
+        drop_resize_response: Arc<std::sync::Mutex<bool>>,
         paused: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     }
 
@@ -18283,6 +18402,7 @@ mod tests {
                 vm_remove_device_config_only: Arc::new(std::sync::Mutex::new(false)),
                 vm_info_fail_call: Arc::new(std::sync::Mutex::new(None)),
                 vm_info_state_after_boot: Arc::new(std::sync::Mutex::new(None)),
+                drop_resize_response: Arc::new(std::sync::Mutex::new(false)),
                 paused: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
             };
             let requests = handle.requests.clone();
@@ -18301,6 +18421,7 @@ mod tests {
             let vm_remove_device_config_only = handle.vm_remove_device_config_only.clone();
             let vm_info_fail_call = handle.vm_info_fail_call.clone();
             let vm_info_state_after_boot = handle.vm_info_state_after_boot.clone();
+            let drop_resize_response = handle.drop_resize_response.clone();
             let paused = handle.paused.clone();
             std::thread::spawn(move || {
                 for _ in 0..max_requests {
@@ -18405,6 +18526,13 @@ mod tests {
                     } else if request_line.starts_with("PUT /api/v1/vm.resize")
                         || request_line.starts_with("PUT /api/v1/vm.reboot")
                     {
+                        if request_line.starts_with("PUT /api/v1/vm.resize")
+                            && std::mem::take(&mut *drop_resize_response.lock().unwrap())
+                        {
+                            // Model a reply lost after the VMM received the
+                            // resize request.
+                            continue;
+                        }
                         let _ =
                             conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
                     } else if request_line.starts_with("PUT /api/v1/vm.add-disk") {
@@ -18605,6 +18733,12 @@ mod tests {
 
         fn set_vm_boot_response(&self, status: u16, body: &str) {
             *self.vm_boot.lock().unwrap() = (status, body.to_string());
+        }
+
+        /// Drop the next `PUT /api/v1/vm.resize` connection after receiving
+        /// the request, so the caller observes a lost reply.
+        fn drop_next_resize_response(&self) {
+            *self.drop_resize_response.lock().unwrap() = true;
         }
 
         fn reboot_requests(&self) -> usize {
@@ -20995,18 +21129,21 @@ mod tests {
     }
 
     /// A non-running tracked VMM (`Created`/`Shutdown`) holds the old loaded
-    /// config; the update tears it down under the lifecycle lock before
-    /// rewriting the next-boot payload so a later boot respawns from target.
+    /// config; the update converges the next-boot payload BEFORE tearing it
+    /// down so a pre-rename failure leaves the live VMM intact and a later
+    /// boot respawns from target.
     #[tokio::test]
-    async fn update_vm_compute_created_vm_tears_down_before_persisting_target() {
+    async fn update_vm_compute_created_vm_tears_down_after_persisting_target() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_id = "vm-update-created";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
         let config_path = vm_config_file(&vm_dir);
         std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"created console evidence").unwrap();
         mock.set_vm_info_state("Created");
         mock.set_vm_info_compute(1, 1, 1024, None, 0);
+        adapter.note_boot_liveness_pending(vm_id, Some(123), 5);
 
         let outcome = adapter
             .update_vm_compute(vm_id, 4, 4096, Some("op-update-created"))
@@ -21027,15 +21164,333 @@ mod tests {
             !adapter.vms.read().await.contains_key(vm_id),
             "the stale-config VMM must be torn down so the next boot respawns"
         );
-        assert!(
-            !mock
-                .requests()
-                .iter()
-                .any(|request| request.starts_with("PUT /api/v1/vm.resize")
-                    || request.starts_with("PUT /api/v1/vm.boot")),
-            "teardown must not resize or boot the non-running VMM: {:?}",
-            mock.requests()
+        assert_eq!(
+            std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+            b"created console evidence",
+            "console evidence must be retained across the update teardown"
         );
+        assert!(
+            !vm_console_log(&vm_dir).exists(),
+            "console.log must be rotated to console.log.last"
+        );
+        assert!(
+            !adapter
+                .boot_liveness_pending
+                .lock()
+                .unwrap()
+                .contains_key(vm_id),
+            "pending boot liveness must be cleared after teardown"
+        );
+        let requests = mock.requests();
+        assert!(requests
+            .first()
+            .is_some_and(|r| r.starts_with("GET /api/v1/vm.info")));
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("PUT /api/v1/vmm.shutdown")),
+            "the non-running VMM must be torn down through orderly shutdown or kill: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|request| {
+                request.starts_with("PUT /api/v1/vm.resize")
+                    || request.starts_with("PUT /api/v1/vm.boot")
+            }),
+            "teardown must not resize or boot the non-running VMM: {requests:?}"
+        );
+    }
+
+    /// A pre-rename persistence failure for a `Created`/`Shutdown` VMM is
+    /// definitive and happens before teardown: the old payload is byte
+    /// identical and the live runtime entry is left intact.
+    #[tokio::test]
+    async fn update_vm_compute_pre_rename_persist_failure_keeps_vmm_and_old_config() {
+        for state in ["Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let vm_id = format!("vm-update-pre-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            let original = compute_update_payload(1, 1024).to_string();
+            std::fs::write(&config_path, &original).unwrap();
+            mock.set_vm_info_state(state);
+            mock.set_vm_info_compute(1, 1, 1024, None, 0);
+
+            let error = adapter
+                .update_vm_compute_with_persist(
+                    &vm_id,
+                    4,
+                    4096,
+                    Some("op-update-pre-rename"),
+                    |_vm_dir, _cpus, _memory| {
+                        Err(ChvError::Internal {
+                            reason: "injected pre-rename persistence failure".to_string(),
+                        })
+                    },
+                )
+                .await
+                .expect_err("pre-rename failure must abort before teardown");
+            assert!(
+                matches!(error, ChvError::Internal { .. }),
+                "{state}: expected Internal, got {error:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&config_path).unwrap(),
+                original,
+                "{state}: pre-rename failure must leave the old payload intact"
+            );
+            assert!(
+                adapter.vms.read().await.contains_key(&vm_id),
+                "{state}: the live runtime entry must remain after a pre-rename failure"
+            );
+            let requests = mock.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "{state}: no VMM side effect may follow a pre-rename failure: {requests:?}"
+            );
+            assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    /// A post-rename durability failure already carries `OutcomeUnknown`; the
+    /// update must return it without reporting success or tearing down the
+    /// live VMM, so the caller does not record a false convergence or leave an
+    /// orphaned teardown side effect.
+    #[tokio::test]
+    async fn update_vm_compute_post_rename_outcome_unknown_skips_teardown() {
+        for state in ["Created", "Shutdown"] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let vm_id = format!("vm-update-post-{}", state.to_ascii_lowercase());
+            let (adapter, mock, _console_peer, vm_dir) =
+                hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
+            let config_path = vm_config_file(&vm_dir);
+            std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+            mock.set_vm_info_state(state);
+            mock.set_vm_info_compute(1, 1, 1024, None, 0);
+
+            let error = adapter
+                .update_vm_compute_with_persist(
+                    &vm_id,
+                    4,
+                    4096,
+                    Some("op-update-post-rename"),
+                    |vm_dir: &Path, cpus: u32, memory: u64| -> Result<(), ChvError> {
+                        update_persisted_compute_config(vm_dir, cpus, memory)?;
+                        Err(ChvError::OutcomeUnknown {
+                            operation: "vm.config".to_string(),
+                            reason: "injected post-rename durability failure".to_string(),
+                        })
+                    },
+                )
+                .await
+                .expect_err("post-rename failure must surface as OutcomeUnknown");
+            assert!(
+                matches!(error, ChvError::OutcomeUnknown { .. }),
+                "{state}: expected OutcomeUnknown, got {error:?}"
+            );
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+            assert_eq!(
+                persisted.pointer("/cpus/boot_vcpus").unwrap(),
+                &serde_json::json!(4),
+                "{state}: simulated rename reached disk"
+            );
+            assert!(
+                adapter.vms.read().await.contains_key(&vm_id),
+                "{state}: OutcomeUnknown must not tear down the live VMM"
+            );
+            let requests = mock.requests();
+            assert_eq!(
+                requests.len(),
+                1,
+                "{state}: no teardown or resize may follow OutcomeUnknown: {requests:?}"
+            );
+            assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+            teardown_watchdog_vm(&adapter, &vm_id).await;
+        }
+    }
+
+    /// If the post-convergence VMM teardown cannot prove death (refused kill
+    /// over a live adopted pid), the update fails loudly and the teardown
+    /// guard restores the runtime entry so the VM's live state stays truthful;
+    /// console evidence is not rotated out from under the live VMM.
+    #[tokio::test]
+    async fn update_vm_compute_created_teardown_failure_restores_live_entry() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-update-created-restore";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let mock = MockChApiHandle::spawn(&api_socket, 8);
+        mock.set_vm_info_state("Created");
+        mock.set_vm_info_compute(1, 1, 1024, None, 0);
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, compute_update_payload(1, 1024).to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"live console evidence").unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let console_io = std::fs::File::open("/dev/null").unwrap().into();
+        let mut stand_in = spawn_shell_standin("sleep 30; true", &api_socket);
+        let stand_in_pid = stand_in.id().expect("stand-in pid");
+        wait_for_cmdline_containing(stand_in_pid, &api_socket.to_string_lossy()).await;
+        assert!(
+            !super::pid_is_cloud_hypervisor(
+                stand_in_pid,
+                &api_socket,
+                Some(std::ffi::OsStr::new("chv"))
+            ),
+            "stand-in must fail the exe-strict identity check"
+        );
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: api_socket.clone(),
+                child: VmmChild::Adopted(stand_in_pid),
+                console_io,
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        let error = adapter
+            .update_vm_compute(vm_id, 4, 4096, Some("op-update-created-restore"))
+            .await
+            .expect_err("refused teardown kill must fail the update");
+        assert!(
+            matches!(error, ChvError::Internal { .. }),
+            "expected Internal, got {error:?}"
+        );
+        assert!(
+            super::pid_exists(stand_in_pid),
+            "the refused kill must not signal the live stand-in"
+        );
+        {
+            let vms = adapter.vms.read().await;
+            let proc = vms
+                .get(vm_id)
+                .expect("teardown failure must restore the runtime entry");
+            assert!(
+                matches!(proc.child, VmmChild::Adopted(pid) if pid == stand_in_pid),
+                "restored entry must keep the truthful Adopted handle"
+            );
+        }
+        assert!(
+            vm_console_log(&vm_dir).exists(),
+            "console.log must not be rotated while the VMM is still live"
+        );
+        assert!(
+            !chv_hypervisor_api::resources::vm_console_log_last(&vm_dir).exists(),
+            "no console.log.last may be produced by a failed teardown"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4),
+            "the pre-teardown durable convergence remains recorded"
+        );
+
+        reap_shell_standin(&mut stand_in, stand_in_pid).await;
+        adapter.vms.write().await.remove(vm_id);
+    }
+
+    /// A proven-exited VMM whose API socket is unreachable is treated as a
+    /// stale runtime entry: the next-boot payload converges, console evidence
+    /// rotates, the vsock relay stops, pending boot liveness clears, and the
+    /// dead entry is removed instead of lingering.
+    #[tokio::test]
+    async fn update_vm_compute_exited_vm_cleans_stale_runtime_state() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-update-exited";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let device_socket = vm_dir.join("vsock.sock");
+        let mut payload = compute_update_payload(1, 1024);
+        payload["vsock"] = serde_json::json!({
+            "cid": 1000,
+            "socket": device_socket.to_string_lossy(),
+        });
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, payload.to_string()).unwrap();
+        std::fs::write(vm_console_log(&vm_dir), b"exited console evidence").unwrap();
+
+        let manager =
+            Arc::new(crate::vsock_relay::VsockRelayManager::new("http://127.0.0.1:1").unwrap());
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_vsock_relay(Some(Arc::clone(&manager)));
+        let relay_socket =
+            crate::vsock_relay::relay_socket_path(device_socket.to_string_lossy().as_ref());
+        manager.ensure_started(vm_id, &vm_dir).await;
+        assert!(relay_socket.exists(), "relay fixture must start");
+
+        let mut child = tokio::process::Command::new("true").spawn().unwrap();
+        let _ = child.wait().await;
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let console_io: OwnedFd = nix::unistd::pipe()
+            .map(|(r, d)| {
+                drop(d);
+                r
+            })
+            .expect("pipe");
+        adapter.vms.write().await.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: vm_dir.join("vm.sock"),
+                child: VmmChild::Owned(child),
+                console_io,
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout,
+                broadcaster: BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        adapter.note_boot_liveness_pending(vm_id, Some(42), 7);
+
+        let outcome = adapter
+            .update_vm_compute(vm_id, 4, 4096, Some("op-update-exited"))
+            .await
+            .expect("proven-exited update must converge and clean up");
+        assert_eq!(outcome, ComputeUpdateOutcome::PersistedForNextBoot);
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4)
+        );
+        assert_eq!(
+            persisted.pointer("/memory/size").unwrap(),
+            &serde_json::json!(4096)
+        );
+        assert!(
+            !adapter.vms.read().await.contains_key(vm_id),
+            "the stale dead runtime entry must be removed"
+        );
+        assert!(
+            !relay_socket.exists(),
+            "the vsock relay must stop and remove its endpoint"
+        );
+        assert!(
+            !adapter
+                .boot_liveness_pending
+                .lock()
+                .unwrap()
+                .contains_key(vm_id),
+            "pending boot liveness must be cleared"
+        );
+        assert_eq!(
+            std::fs::read(chv_hypervisor_api::resources::vm_console_log_last(&vm_dir)).unwrap(),
+            b"exited console evidence"
+        );
+        assert!(!vm_console_log(&vm_dir).exists());
     }
 
     /// The update waits on the per-VM lifecycle lock before reading live
@@ -21082,9 +21537,9 @@ mod tests {
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
-    /// Legacy `resize_vm` also persists the target compute under the
-    /// lifecycle lock after a successful `vm.resize`, keeping the next-boot
-    /// payload from diverging from the live VMM.
+    /// Legacy `resize_vm` persists the converged target (including an absent
+    /// dimension derived from live `vm.info`, not a stale persisted value)
+    /// BEFORE issuing the live `PUT /api/v1/vm.resize`.
     #[tokio::test]
     async fn legacy_resize_persists_next_boot_compute() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
@@ -21092,9 +21547,12 @@ mod tests {
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
         let config_path = vm_config_file(&vm_dir);
+        // Stale persisted memory (2048) differs from live memory (3072): an
+        // absent memory dimension must be derived from vm.info, never from the
+        // stale persisted payload.
         std::fs::write(&config_path, compute_update_payload(2, 2048).to_string()).unwrap();
         mock.set_vm_info_state("Running");
-        mock.set_vm_info_compute(2, 2, 2048, None, 0);
+        mock.set_vm_info_compute(3, 3, 3072, None, 0);
 
         adapter
             .resize_vm(vm_id, Some(4), None, Some("op-legacy-resize"))
@@ -21112,9 +21570,89 @@ mod tests {
         );
         assert_eq!(
             persisted.pointer("/memory/size").unwrap(),
-            &serde_json::json!(2048),
-            "absent resize memory keeps the persisted current value"
+            &serde_json::json!(3072),
+            "absent resize memory must keep the LIVE current value, not stale persisted config"
         );
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected vm.info then vm.resize: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.resize"));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A pre-send persistence failure in legacy `resize_vm` aborts before any
+    /// live resize request is delivered.
+    #[tokio::test]
+    async fn legacy_resize_persists_before_live_request() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-legacy-resize-pre";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, "not-json").unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 2, 2048, None, 0);
+
+        let error = adapter
+            .resize_vm(vm_id, Some(4), None, Some("op-legacy-resize-pre"))
+            .await
+            .expect_err("unverifiable persisted config must fail before live resize");
+        assert!(
+            matches!(error, ChvError::Internal { .. }),
+            "expected Internal, got {error:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), "not-json");
+        let requests = mock.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the live resize must not be sent when persistence fails: {requests:?}"
+        );
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A reply lost after the legacy live resize request was delivered is
+    /// reported as `OutcomeUnknown`, not a definitive failure.
+    #[tokio::test]
+    async fn legacy_resize_lost_reply_is_outcome_unknown() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-legacy-resize-unknown";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
+        let config_path = vm_config_file(&vm_dir);
+        std::fs::write(&config_path, compute_update_payload(2, 2048).to_string()).unwrap();
+        mock.set_vm_info_state("Running");
+        mock.set_vm_info_compute(2, 2, 2048, None, 0);
+        mock.drop_next_resize_response();
+
+        let error = adapter
+            .resize_vm(vm_id, Some(4), None, Some("op-legacy-resize-unknown"))
+            .await
+            .expect_err("lost resize reply must be ambiguous");
+        assert!(
+            matches!(
+                error,
+                ChvError::OutcomeUnknown { ref operation, .. }
+                    if operation.contains("vm.resize")
+            ),
+            "expected OutcomeUnknown, got {error:?}"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(
+            persisted.pointer("/cpus/boot_vcpus").unwrap(),
+            &serde_json::json!(4),
+            "persisted config converged before the live resize was sent"
+        );
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.resize"));
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 

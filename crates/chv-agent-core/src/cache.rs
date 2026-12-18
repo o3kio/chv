@@ -1947,10 +1947,15 @@ impl NodeCache {
         updated_by: String,
     ) -> bool {
         let vm_id = def.id.as_str();
-        let effective_generation = match self.vm_generations.get(vm_id) {
-            Some(current) if is_lower_generation(&generation, current) => current.clone(),
-            _ => generation,
-        };
+        if let Some(current) = self.vm_generations.get(vm_id) {
+            if is_lower_generation(&generation, current) {
+                // A stale completion must be a complete no-op: substituting
+                // the newer generation while still storing the older spec or
+                // attachments would corrupt the converged view and attach
+                // state.
+                return false;
+            }
+        }
         let spec = projected_vm_spec(def);
         self.store_fragment(
             "vm",
@@ -1958,14 +1963,14 @@ impl NodeCache {
             DesiredStateFragment {
                 id: vm_id.to_string(),
                 kind: "vm".to_string(),
-                generation: effective_generation.clone(),
+                generation: generation.clone(),
                 spec_json: serde_json::to_vec(&spec).unwrap_or_default(),
                 policy_json: Vec::new(),
                 updated_at,
                 updated_by,
             },
         );
-        self.observe_generation("vm", vm_id, effective_generation);
+        self.observe_generation("vm", vm_id, generation);
         let volume_ids = def
             .storage
             .iter()
@@ -4012,22 +4017,69 @@ mod tests {
             "compute update must preserve the volume attach generation"
         );
 
-        // An out-of-order older completion must not regress the fragment or
-        // map generation.
-        cache.project_vm_update_with_generation(
-            &updated,
-            "4".to_string(),
-            "t3".to_string(),
-            "cp".to_string(),
+        // An out-of-order older completion with a DIFFERENT spec/attachments
+        // must be a complete no-op, not overwrite the newer payload while
+        // substituting the newer generation.
+        let mut stale = updated.clone();
+        stale.compute = cellhv_core_types::ComputeSpec::new(1, 512).unwrap();
+        stale.resource_version = cellhv_core_types::ResourceVersion::new(1).unwrap();
+        stale.storage.push(cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "vol-stale".to_string(),
+            storage_ref: "vol-stale".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        });
+        stale
+            .networks
+            .push(cellhv_core_types::NetworkAttachmentRef {
+                attachment_id: "nic-stale".to_string(),
+                network_ref: "net-stale".to_string(),
+                mac_address: Some("02:00:00:00:00:99".to_string()),
+                addressing: None,
+                firewall_policy_json: None,
+                l2: None,
+            });
+        assert!(
+            !cache.project_vm_update_with_generation(
+                &stale,
+                "4".to_string(),
+                "t3".to_string(),
+                "cp".to_string(),
+            ),
+            "stale generation projection must report a no-op"
         );
         assert_eq!(cache.get_generation("vm", "vm-a"), Some(&"6".to_string()));
-        assert_eq!(cache.get_fragment("vm", "vm-a").unwrap().generation, "6");
+        let stale_frag = cache.get_fragment("vm", "vm-a").unwrap();
+        assert_eq!(stale_frag.generation, "6");
+        let stale_spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&stale_frag.spec_json).unwrap())
+                .unwrap();
         assert_eq!(
-            cache
-                .vm_attachment_state("vm-a")
-                .unwrap()
-                .volume_generations
-                .get("vol-0"),
+            (stale_spec.cpus, stale_spec.memory_bytes),
+            (4, 4096),
+            "stale projection must not overwrite the newer compute spec"
+        );
+        let attachment = cache.vm_attachment_state("vm-a").unwrap();
+        assert!(
+            !attachment.volume_ids.iter().any(|id| id == "vol-stale"),
+            "stale projection must not add stale volumes: {:?}",
+            attachment.volume_ids
+        );
+        assert!(
+            !attachment.nics.iter().any(|nic| nic.nic_id == "nic-stale"),
+            "stale projection must not add stale nics: {:?}",
+            attachment.nics
+        );
+        assert_eq!(
+            attachment.volume_generations.get("vol-0"),
             Some(&"5".to_string())
         );
 

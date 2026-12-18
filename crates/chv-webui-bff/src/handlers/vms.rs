@@ -1799,6 +1799,39 @@ pub async fn resize_vm(
         })));
     }
 
+    // Row 7: compute resize is only safe while the VM is not running. The
+    // gate is inside the same BEGIN IMMEDIATE transaction as the desired-state
+    // write so a concurrent start cannot race between the check and accept.
+    // Missing or unrecognized states fail closed.
+    let power_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        r#"
+        SELECT vds.desired_power_state, vos.runtime_status
+        FROM vm_desired_state vds
+        LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id
+        WHERE vds.vm_id = ?
+        "#,
+    )
+    .bind(&vm_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|e| BffError::Internal(format!("failed to check vm power state: {}", e)))?;
+    let (desired_power_state, observed_runtime_status) = power_state.ok_or_else(|| {
+        BffError::Conflict(format!(
+            "vm {vm_id} has no desired state and cannot be resized"
+        ))
+    })?;
+    let desired_stopped = matches!(desired_power_state.as_deref(), Some("Stopped" | "Created"));
+    let observed_stopped = matches!(
+        observed_runtime_status.as_deref(),
+        None | Some("Stopped" | "Created" | "Shutdown")
+    );
+    if !desired_stopped || !observed_stopped {
+        return Err(BffError::Conflict(format!(
+            "vm {vm_id} must be stopped before resize (desired_power_state={:?}, runtime_status={:?})",
+            desired_power_state, observed_runtime_status
+        )));
+    }
+
     // cluster-1.0 E02: a VM retained on a tombstoned node can only be
     // stopped or deleted. Resize would journal an Accepted operation that the
     // claim query excludes forever. The BEGIN IMMEDIATE transaction makes this
