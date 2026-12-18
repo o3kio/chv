@@ -124,10 +124,11 @@ packaged agents expose both series from the default `127.0.0.1:9901` listener.
      [VM Operation Failures](vm-op-failures.md).
 3. In `legacy`, the reconciler/AgentServer drives the start and the same
    operation journal does not exist. Use the agent logs and VMM state below.
-4. In `core-native`, the native power endpoints return a structured
-   `422 unsupported`; there is no legacy metrics/console stack. A start that
-   is "slow" there is not this alert path — check that the caller is using a
-   supported surface.
+4. In `core-native`, the registered native power routes (`start`/`stop`/
+   `reboot`) return a structured `422 unsupported`, while `/actions/pause` and
+   `/actions/resume` are unregistered (`404 not_found`); there is no legacy
+   metrics/console stack. A start that is "slow" there is not this alert path
+   — check that the caller is using a supported surface.
 
 ## 3. Find where the time went
 

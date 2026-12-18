@@ -34,9 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **E07 portable NFS export registry/resolver (#1099).** `main` now has the
   admin-owned canonical `(server, export_path)` registry and optional
   `volumes.export_ref` placement/cleanup resolution, with audit-coupled
-  registry mutations. This post-cut work is **not in `v0.4.0-rc.22`**.
-  `export_ref` proves canonical identity linkage only, not dataset/fsid
-  lineage; the cross-host/different-mount-path runtime lane remains unrun.
+  registry mutations. This post-cut work is **not in `v0.4.0-rc.22` or
+  `v0.4.0-rc.23`**. `export_ref` proves canonical identity linkage only, not
+  dataset/fsid lineage; the cross-host/different-mount-path runtime lane
+  remains unrun.
 - **Core-managed standalone volume restore — row 3, local detached raw
   qualification.** This post-cut work is on `main` after the rc.23 cut and is
   **not in `v0.4.0-rc.22` or `v0.4.0-rc.23`**. `RestoreVolume`

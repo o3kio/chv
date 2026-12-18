@@ -51,8 +51,13 @@ volumes only; non-local classes fail closed before journaling),
 family; non-local classes fail closed), `resize_volume` (detached local raw
 `data` standalone volumes growth-only with a positive `expected_generation`;
 non-local classes, qcow2/unknown images, and attached volumes fail closed
-before side effects), `snapshot_vm`, `restore_snapshot` (Row 4: stopped-VM
-Core-journaled restore under exact `core-managed` authority with a positive
+before side effects), `restore_volume` (Row 3: detached local raw `data`
+standalone volumes only with a positive matching `expected_generation`;
+non-local classes, qcow2/unknown images, attached volumes, and live/ambiguous
+leases are refused by Core, while the legacy direct-stord path remains only
+when no Core authority is attached), `snapshot_vm`, `restore_snapshot`
+(Row 4: stopped-VM Core-journaled restore under exact `core-managed` authority
+with a positive
 matching `expected_generation`; the legacy direct-CH path is unchanged for
 exact `legacy`), `resize_vm`, `pause_vm`, `resume_vm` (Row 9 pause/resume
 slice: Core-journaled `PauseVm`/`ResumeVm` under additive migration
@@ -69,13 +74,15 @@ fence authorizations also use the derived Core operation id; desired
 creates, including desired state `Paused`; generations ≥ 2 are compute-only
 `UpdateVm` desired-definition updates).
 
-Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
-effector still present for `legacy`: `apply_node_desired_state`,
-`apply_volume_desired_state`, `apply_network_desired_state`,
-`restore_volume`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
-`resize_disk`, `coredump_vm`, `start_network`,
+The remaining 16 Core-gated handlers fail closed as gRPC `unimplemented` in
+`core-managed`, with the legacy effector still present for `legacy`:
+`apply_node_desired_state`, `apply_volume_desired_state`,
+`apply_network_desired_state`, `power_button_vm`, `add_disk`, `remove_device`,
+`add_net`, `resize_disk`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `migrate_vm`, `update_overlay`,
-`send_gratuitous_arp`, and `cancel_migration`.
+`send_gratuitous_arp`, and `cancel_migration`. `remove_node` is also gRPC
+`unimplemented` in every authority mode because node removal is a control-plane
+lifecycle action, not a Core-gated legacy effector.
 
 Explicit core-managed carve-out (accepted, not a legacy-only mutation):
 `apply_network_policy` (`crates/chv-agent-core/src/agent_server.rs`) applies
@@ -551,12 +558,38 @@ after the rc.23 cut, not in rc.22/rc.23):
   `RESTORE_MARKER_RESUMING_DEAD`. Design writeup:
   [`row-4-vm-snapshot-restore.md`](../../design/row-4-vm-snapshot-restore.md).
 
+Row 9 update (2026-12-18, pause/resume Core-managed slice; on `main` after the
+rc.23 cut, not in rc.22/rc.23):
+
+- exact `core-managed` `pause_vm`/`resume_vm` legacy lifecycle RPCs submit
+  VM-subject Core operations (`PauseVm`/`ResumeVm`) through additive migration
+  `0014_pause_resume_operations.sql` (migration fixture pinned). The Core model
+  extends `RequestedPowerState` with `Paused`; NodeCache projection maps
+  `PauseVm`/`ResumeVm` to desired `Paused`/`Running`, legacy-cache import
+  accepts desired `Paused`, and the live-disk copy gate treats a desired
+  `Paused` VM as live for volume snapshot/clone. `resume_vm` retains the handler
+  D-CL1 rule 8 current-epoch lease-fence authority check, persists an
+  operation-scoped, non-clearing resume authorization on the existing fence
+  under the derived Core operation id before submission, mints no start
+  authorization, and never lifts the lease fence; the executor consults the
+  durable fence, admits only the matching resume authorization, and clears just
+  that authorization after adapter resume success while retaining the fence.
+  Start/reboot fence authorizations also record the derived Core operation id.
+  CP treats both as execution-acked operations with terminal outcome replay on
+  re-dispatch and bounded dispatch-error retry, but adds no Core observation or
+  durable CP marker and no `CoreOperationKind`/`GetOperationStatus` mapping for
+  pause/resume. Exact `legacy` implementations remain and the other Row 9
+  effectors still fail closed `unimplemented` in core-managed. No KVM/lab/release
+  qualification or legacy-removal claim is made; Row 9 remains
+  **Open — pause/resume Core-routed; remaining effectors disposition required**.
+
 Not changed (intentionally, because removal is not yet safe):
 
 - no legacy code path, reconciler arm, adapter, copy-replay lane, proto/schema
   field, or `AgentAuthorityMode` variant was deleted;
 - no legacy-authority schema migration was added or modified; the only schema
-  additions are the additive Core operation-kind migrations listed above
-  (`0012_restore_volume_operation.sql`, `0013_restore_snapshot_operation.sql`);
+  additions are the additive Core operation-kind migrations
+  (`0007_snapshot_clone_operations.sql` through
+  `0014_pause_resume_operations.sql`);
 - no qualification or removal claim is made; the target stays `2027-06-30`
   and the gate remains **NO-GO** until the rows above close.

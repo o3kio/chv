@@ -125,11 +125,15 @@ consumers must not treat the bare code as terminal and must not string-match
 messages.
 
 Core operation status observation (#947): `LifecycleService/GetOperationStatus`
-is a read-only, node-scoped view of one Core journal row for the async
-execution kinds `SnapshotVolume`, `CloneVolume`, and `SnapshotVm`. The control
-plane's execution poll uses it to terminalise an operation whose terminal ack
-was lost. The caller passes the persisted dispatch identity (control-plane
-operation id, kind, journal subject, desired generation); the agent derives the
+is a read-only, node-scoped view of one Core journal row for the mapped
+`CoreOperationKind` values 1–10: volume kinds `SnapshotVolume`, `CloneVolume`,
+`DeleteVolume`, `DeleteVolumeSnapshot`, `CreateVolume`, `ResizeVolume`, and
+`RestoreVolume`; and VM kinds `SnapshotVm`, `UpdateVm`, and `RestoreSnapshot`.
+`PauseVm`/`ResumeVm` have no `CoreOperationKind`/`GetOperationStatus` mapping.
+The control plane's execution poll uses it to terminalise an operation whose
+terminal ack was lost. The caller passes the persisted dispatch identity
+(control-plane operation id, kind, journal subject, desired generation); the
+agent derives the
 Core operation id with the same helpers the dispatch uses (the clone subject is
 the TARGET volume) and never accepts a caller-supplied Core id. The journal row
 must match the derived id, external operation id, kind, subject, and legacy
