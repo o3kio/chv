@@ -564,16 +564,18 @@ pub async fn create_volume(
         return Err(BffError::BadRequest(reason));
     }
 
-    // Row 1 authority resolution: this surface recognizes exactly
-    // `legacy` and `core-managed`. NULL/missing/unknown/`core-native`
-    // fail closed rather than silently choosing the direct-stord path.
+    // Row 1 authority resolution: explicit `core-managed` enters the
+    // local-qualified Core create path; `legacy` keeps the direct-stord
+    // path. Missing/NULL authority fails OPEN as legacy to preserve the
+    // pre-#378 contract for existing deployments whose inventory has not
+    // reported a mode. Explicit `core-native`/unknown values fail closed.
     // Core-managed create is qualified for backend class `local` only
     // (which includes an absent/NULL class) and raw format only; every
     // non-local class (`lvm`, `ceph`, `iscsi`, `nfs`) remains
     // legacy-only and is refused before any journal/desired-state row.
     let mode = state.node_repo.get_authority_mode(&node).await?;
     let authority = match mode.as_deref() {
-        Some(chv_controlplane_store::AUTHORITY_MODE_LEGACY) => {
+        None | Some(chv_controlplane_store::AUTHORITY_MODE_LEGACY) => {
             chv_controlplane_store::AUTHORITY_MODE_LEGACY
         }
         Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) => {
@@ -613,11 +615,11 @@ pub async fn create_volume(
             tracing::warn!(
                 %node_id,
                 authority = ?other,
-                "create_volume: rejecting node without explicit legacy/core-managed authority"
+                "create_volume: rejecting unsupported node authority"
             );
             return Err(BffError::BadRequest(format!(
-                "volume create on node {node_id} requires an explicit 'legacy' or \
-                 'core-managed' authority, found {}",
+                "volume create on node {node_id} requires 'legacy' or 'core-managed' \
+                 authority (missing/NULL fails open to legacy), found {}",
                 other.unwrap_or("<missing>")
             )));
         }

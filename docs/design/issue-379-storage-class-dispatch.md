@@ -764,11 +764,12 @@ New tests per piece:
 ## Addendum — Row 1 class qualification (2026-12-18)
 
 Core-managed standalone volume create qualifies **only backend class
-`local`** end to end. The BFF and CP require explicit `legacy` or
-`core-managed` authority; on core-managed nodes non-local classes (`lvm`,
-`ceph`, `iscsi`, `nfs`), qcow2, and NFS export linkage are refused before
-journaling/dispatch. Legacy nodes retain the unchanged multi-class create
-path, including NFS export resolution. The qualified local path uses the
+`local`** end to end. The BFF and CP treat missing/NULL authority fail-open as
+`legacy` (pre-#378 compatibility), recognize explicit `legacy`/`core-managed`,
+and reject explicit unknown/`core-native` authority; on core-managed nodes
+non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2, and NFS export
+linkage are refused before journaling/dispatch. Legacy nodes retain the
+unchanged multi-class create path, including NFS export resolution. The qualified local path uses the
 canonical `{volume_id}.img` carrier through a provision-only stord RPC with
 operation-scoped durable claims and no session/lease; non-local core-managed
 create remains unsupported and legacy-only until each backend has

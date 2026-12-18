@@ -233,7 +233,8 @@ fn token_for(state: &AppState, sub: &str, role: &str) -> String {
 
 /// Seed one enrolled node whose inventory advertises explicit `legacy`
 /// authority and has no reported storage classes (the class check fails open).
-/// Row 1 requires an explicit `legacy`/`core-managed` authority on create.
+/// Row 1 treats missing/NULL authority as legacy fail-open, so this helper
+/// models the documented legacy default.
 async fn seed_node(state: &AppState, node_id: &str) {
     sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'h', 'h')")
         .bind(node_id)
@@ -252,7 +253,7 @@ async fn seed_node(state: &AppState, node_id: &str) {
 
 /// Seed one enrolled node plus an inventory row advertising exactly
 /// these storage classes (JSON array) and an authority mode (including
-/// NULL to exercise strict-authority refusal).
+/// NULL to exercise fail-open legacy compatibility and explicit rejection).
 async fn seed_node_inventory(
     state: &AppState,
     node_id: &str,
@@ -719,8 +720,32 @@ async fn rejects_core_managed_qcow2_and_nfs_export_with_zero_journaling() {
 }
 
 #[tokio::test]
-async fn rejects_missing_unknown_and_core_native_authority_with_zero_journaling() {
-    for authority in [None, Some("core-native"), Some("unexpected")] {
+async fn treats_missing_authority_as_legacy_fail_open() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-null", &["local", "lvm"], None).await;
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-null","node_id":"n-null","capacity_bytes":1024,"storage_class":"lvm"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "NULL authority keeps historical legacy create behavior: {body}"
+    );
+    let volume_id = body["volume_id"].as_str().unwrap();
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE resource_id = ?")
+            .bind(volume_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("volume-create-authority=legacy"));
+}
+
+#[tokio::test]
+async fn rejects_explicit_unknown_and_core_native_authority_with_zero_journaling() {
+    for authority in [Some("core-native"), Some("unexpected")] {
         let state = build_state().await;
         seed_node_inventory(&state, "n-other", &["local"], authority).await;
         let (status, body) = create(

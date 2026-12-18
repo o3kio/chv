@@ -143,11 +143,15 @@ is the inverse gate: available only in core-managed mode.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — core-managed
   `ForceStopVm` fast-fail and authority-aware `CreateVolume` dispatch, plus
   the core-managed async execution/observation paths that coexist with legacy
-  dispatch. Create dispatch requires an explicit `legacy` or `core-managed`
-  authority (NULL/missing/unknown/`core-native` and a replay mode mismatch
-  refuse pre-send); the Core-managed arm derives all provenance from durable
-  volume rows and qualifies only local raw `data` volumes with no NFS export
-  linkage, while the legacy arm preserves all classes and NFS resolution.
+  dispatch. Create dispatch resolves authority fail-open: missing/NULL is
+  treated as `legacy` (preserving pre-#378 nodes and pre-marker rows), explicit
+  `core-managed` enters the Core lane, explicit `core-native`/unknown values
+  and a replay mode mismatch refuse pre-send; the Core-managed arm derives all
+  provenance from durable volume rows and qualifies only local raw `data`
+  volumes with no NFS export linkage, while the legacy arm preserves all
+  classes and NFS resolution. Only a core-managed-marked `CreateVolume`
+  participates in Core ack/observation; legacy and pre-marker rows keep the
+  bounded lifecycle retry path.
   `ResizeVolume` accept/journaling is not gated by authority mode, while the
   agent's `resize_volume` fails closed as `unimplemented` in core-managed
   mode.
@@ -156,11 +160,12 @@ is the inverse gate: available only in core-managed mode.
   control-plane's journaled `ResizeVolume` accept (`bff_mutations.rs`), with
   no core-managed rejection; the agent's `unimplemented` response is the
   current fail-closed backstop. The same file's standalone create route is
-  authority-aware: it requires explicit `legacy`/`core-managed` authority,
-  accepts Core-managed local raw creates with no NFS export_ref (recording the
-  accepted authority on the operation row), and refuses non-local classes,
-  qcow2, NFS export linkage, and missing/unknown/`core-native` authority before
-  journaling anything. Legacy create behavior is unchanged for all classes.
+  authority-aware: it treats missing/NULL authority as `legacy` (pre-#378
+  fail-open compatibility), accepts Core-managed local raw creates with no NFS
+  export_ref (recording the accepted authority on the operation row), and
+  refuses explicit unknown/`core-native` authority, non-local classes on
+  core-managed nodes, qcow2, and NFS export linkage before journaling anything.
+  Legacy create behavior is unchanged for all classes.
 - Proto/schema carriers retained for compatibility (not removed here):
   `proto/controlplane/control-plane-node.proto` `AuthorityMode` and
   `legacy_copy_replay_v1`, migration `0057_node_authority_mode.sql`, and
@@ -245,9 +250,12 @@ Row 1 update (2026-12-18, local-only qualification):
 
 - standalone `CreateVolume` now has a Core-managed path for backend class
   `local` only (raw `data`, no NFS export linkage, safe IDs/owner, bounded
-  positive size). BFF/CP require explicit `legacy`/`core-managed` authority and
-  refuse a replay after a mode change; CP derives provenance from durable rows
-  and refuses non-local/qcow2/export facts before dispatch. The Core operation
+  positive size). BFF/CP resolve missing/NULL authority fail-open as `legacy`
+  (pre-#378 compatibility), recognize explicit `legacy`/`core-managed`, refuse
+  explicit unknown/`core-native` authority, and refuse a replay after a mode
+  change; legacy and pre-marker rows keep bounded retry rather than Core
+  observation. CP derives provenance from durable rows and refuses non-local/
+  qcow2/export facts before dispatch. The Core operation
   (additive migration `0010_create_volume_operation.sql`) is projected without
   VM-axis mutation, and stord provisions through a provision-only RPC with a
   durable operation-scoped claim and per-volume mutation gate, leaving no open

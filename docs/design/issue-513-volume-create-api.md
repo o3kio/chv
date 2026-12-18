@@ -735,22 +735,30 @@ class `local` only**. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain
 unsupported for core-managed standalone create and stay on the legacy path;
 this is not a claim of all-class retirement.
 
-- **BFF accept:** `POST /v1/volumes/create` requires explicit `legacy` or
-  `core-managed` authority (NULL/missing/unknown/`core-native` fail closed
-  before any row). On `core-managed`, only local (absent/NULL or explicit)
-  raw `data` volume creates with no `export_ref` are accepted; non-local
-  classes, qcow2, and NFS export linkage are refused before journaling. The
-  accepted authority is recorded on the operation's `correlation_id` as
-  `volume-create-authority=<mode>`. Existing quota, node-removal, capability,
-  name, size, and NFS checks remain in force for both modes; legacy behavior
-  is unchanged for all classes. BFF remains the sole create producer (the CP
-  lifecycle create shim stays closed).
-- **CP dispatch:** the `CreateVolume` arm requires the same explicit authority
-  and refuses a replay whose stored authority marker disagrees with the node's
-  current mode. On `core-managed`, provenance (class/owner/kind/size/raw/no
-  export) is derived from durable `volumes` rows and re-validated before any
-  agent RPC; non-qualified facts refuse pre-send. The legacy arm preserves
-  NFS fact resolution and all classes. The Core wire request carries durable
+- **BFF accept:** `POST /v1/volumes/create` resolves node authority
+  fail-open: missing/NULL authority is treated as `legacy` (the pre-#378
+  compatibility contract), explicit `legacy` keeps the direct-stord path,
+  explicit `core-managed` enters the qualified Core path, and explicit
+  `core-native`/unknown values fail closed before any row. On `core-managed`,
+  only local (absent/NULL or explicit) raw `data` volume creates with no
+  `export_ref` are accepted; non-local classes, qcow2, and NFS export linkage
+  are refused before journaling. The accepted authority is recorded on the
+  operation's `correlation_id` as `volume-create-authority=<mode>`. Existing
+  quota, node-removal, capability, name, size, and NFS checks remain in force
+  for both modes; legacy behavior is unchanged for all classes. BFF remains
+  the sole create producer (the CP lifecycle create shim stays closed).
+- **CP dispatch:** the `CreateVolume` arm resolves authority the same way
+  (NULL/missing fails open to `legacy`, explicit `core-managed` enters the
+  Core lane, explicit `core-native`/unknown refuses pre-send, and pre-marker
+  rows retain historical dispatch), and refuses a replay whose stored
+  authority marker disagrees with the node's current mode. On `core-managed`,
+  provenance (class/owner/kind/size/raw/no export) is derived from durable
+  `volumes` rows and re-validated before any agent RPC; non-qualified facts
+  refuse pre-send. The legacy arm preserves NFS fact resolution and all
+  classes. Only rows carrying `volume-create-authority=core-managed` use Core
+  ack/observation; legacy and pre-marker rows keep the bounded lifecycle
+  retry path (pre-send refusals, including NFS `AccessDenied`, never enter
+  Core observation). The Core wire request carries durable
   `owner_id`/`volume_kind` beside the size/class/image/migratable spec.
 - **Agent/Core:** the legacy adapter validates safe IDs/owner, `data` kind,
   local class, raw-only image, bounded positive size, and rejects NFS fields

@@ -39,16 +39,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounds). **Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain
   unsupported on core-managed nodes and legacy-only** — this is not all-class
   retirement. The BFF keeps sole create-producer ownership (the CP lifecycle
-  create shim stays closed) and requires explicit `legacy`/`core-managed`
-  authority: missing/NULL/unknown/`core-native` authority fails closed before
-  journaling, Core-managed creates persist an authority marker on the operation
-  row, and non-local/qcow2/NFS-export linkage is refused before any
-  `volumes`/desired-state/operation insert; legacy create behavior for all
-  classes is unchanged. The CP `CreateVolume` arm requires explicit authority,
-  refuses a replay after a mode change, derives owner/kind/class/size/image/
-  migratable provenance from durable `volumes` rows, re-validates local/raw/
-  no-export/data qualification before dispatch, and preserves legacy NFS fact
-  resolution. The agent adapter validates and translates to Core
+  create shim stays closed) and resolves node authority fail-open: missing/NULL
+  authority is treated as `legacy` to preserve pre-#378 nodes, explicit
+  `legacy` keeps the direct-stord path, explicit `core-managed` enters the
+  qualified Core create, and explicit `core-native`/unknown values fail closed
+  before journaling. Core-managed and legacy creates persist an authority
+  marker on the operation row; Core-managed non-local/qcow2/NFS-export linkage
+  is refused before any `volumes`/desired-state/operation insert; legacy create
+  behavior for all classes is unchanged. The CP `CreateVolume` arm resolves
+  authority the same way (NULL as legacy, pre-marker rows retain historical
+  dispatch), refuses a replay after a mode change, derives owner/kind/class/
+  size/image/migratable provenance from durable `volumes` rows for
+  core-managed creates, re-validates local/raw/no-export/data qualification
+  before dispatch, and preserves legacy NFS fact resolution. Only a
+  core-managed-marked `CreateVolume` participates in Core ack/observation;
+  legacy and pre-marker rows keep the bounded lifecycle retry path, including
+  pre-send NFS `AccessDenied` (`NFS_UID_MISMATCH`). The agent adapter validates and translates to Core
   `MutationCommand::CreateVolume` before journaling and submits/waits for the
   terminal ack; `GetOperationStatus` maps the new operation to a volume subject;
   projection records the observed volume generation and clears any cached

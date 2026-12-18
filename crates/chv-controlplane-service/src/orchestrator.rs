@@ -210,9 +210,17 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// legacy direct-stord accept journals `expected_generation = NULL`, while a
 /// Core-managed accept journals positive E. Ack handling may treat only the
 /// latter as a Core executor result.
+///
+/// Row 1 `CreateVolume` likewise spans two contracts: only a create accepted
+/// with the durable `volume-create-authority=core-managed` marker is executed
+/// by the Core journal. Legacy and pre-marker create rows keep the historical
+/// direct-stord lifecycle/RPC semantics (bounded retry, no Core observation).
 fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
+    }
+    if row.operation_type == "CreateVolume" {
+        return is_core_managed_create_volume(row);
     }
     matches!(
         row.operation_type.as_str(),
@@ -220,11 +228,22 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
             | "CloneVolume"
             | "DeleteVolume"
             | "DeleteVolumeSnapshot"
-            | "CreateVolume"
             | "SnapshotVm"
             | "StopVm"
             | "ResizeVm"
     )
+}
+
+/// Whether a `CreateVolume` row was accepted with the durable Core-managed
+/// authority marker. Legacy and pre-marker rows must not enter the Core
+/// ack/observation contract because their agent has no Core journal entry.
+fn is_core_managed_create_volume(row: &AcceptedOperationRow) -> bool {
+    row.operation_type == "CreateVolume"
+        && row
+            .correlation_id
+            .as_deref()
+            .and_then(|payload| payload.strip_prefix(VOLUME_CREATE_AUTHORITY_PREFIX))
+            == Some(AUTHORITY_MODE_CORE_MANAGED)
 }
 
 /// Operation rows whose ambiguous dispatch errors must be reconciled against
@@ -235,14 +254,12 @@ fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
     }
+    if row.operation_type == "CreateVolume" {
+        return is_core_managed_create_volume(row);
+    }
     matches!(
         row.operation_type.as_str(),
-        "SnapshotVolume"
-            | "CloneVolume"
-            | "DeleteVolume"
-            | "DeleteVolumeSnapshot"
-            | "CreateVolume"
-            | "SnapshotVm"
+        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "DeleteVolumeSnapshot" | "SnapshotVm"
     )
 }
 
@@ -1771,6 +1788,7 @@ impl Orchestrator {
                     | ChvError::Conflict { .. }
                     | ChvError::Precondition { .. }
                     | ChvError::ResourceExhausted { .. }
+                    | ChvError::AccessDenied { .. }
             );
         // A Core-managed snapshot delete has durable E and may have reached
         // the agent before an ambiguous transport failure, so keep observing
@@ -1789,7 +1807,7 @@ impl Orchestrator {
         let snapshot_delete_observation =
             core_snapshot_delete_observation && !delete_volume_pre_send_refusal;
         let create_volume_observation =
-            row.operation_type == "CreateVolume" && !create_volume_pre_send_refusal;
+            is_core_managed_create_volume(row) && !create_volume_pre_send_refusal;
         if !lane.is_supervised()
             && (existing_core_observation_family
                 || delete_volume_observation
@@ -4553,12 +4571,14 @@ impl Orchestrator {
                         ),
                     });
                 }
-                // Row 1 authority resolution: the durable node authority must
-                // be explicitly `legacy` or `core-managed` for this surface.
-                // NULL/missing/unknown/`core-native` fail closed rather than
-                // silently falling back to the direct-stord path. A CreateVolume
-                // accepted under one authority class may not be replayed or
-                // dispatched after the node switched class (downgrade/upgrade).
+                // Row 1 authority resolution: explicit `core-managed` routes
+                // the local-qualified Core create; `legacy` stays direct-stord.
+                // Missing/NULL authority fails OPEN as legacy to preserve the
+                // pre-#378 contract for deployments whose inventory has not
+                // reported a mode (and for pre-marker CreateVolume rows).
+                // Explicit `core-native`/unknown values fail closed. A
+                // CreateVolume accepted under one authority class may not be
+                // replayed or dispatched after the node switched class.
                 let node_domain =
                     NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
                         reason: format!("invalid node_id {node_id:?}: {e}"),
@@ -4570,14 +4590,15 @@ impl Orchestrator {
                         reason: format!("failed to read authority mode for node {node_id}: {e}"),
                     })?;
                 let authority = match mode.as_deref() {
-                    Some(AUTHORITY_MODE_LEGACY) => AUTHORITY_MODE_LEGACY,
+                    None | Some(AUTHORITY_MODE_LEGACY) => AUTHORITY_MODE_LEGACY,
                     Some(AUTHORITY_MODE_CORE_MANAGED) => AUTHORITY_MODE_CORE_MANAGED,
                     other => {
                         return Err(ChvError::InvalidArgument {
                             field: "authority_mode".to_string(),
                             reason: format!(
-                                "CreateVolume dispatch for {} requires an explicit 'legacy' or \
-                                 'core-managed' node authority, found {}",
+                                "CreateVolume dispatch for {} requires 'legacy' or \
+                                 'core-managed' node authority (missing/NULL fails open to \
+                                 legacy), found {}",
                                 row.resource_id,
                                 other.unwrap_or("<missing>")
                             ),
@@ -14331,22 +14352,22 @@ mod tests {
         }
     }
 
-    /// Row 1: dispatch refuses NULL/unknown/core-native authority and a mode
-    /// downgrade/upgrade on replay before any agent RPC.
+    /// Row 1: dispatch refuses explicit unknown/core-native authority and a
+    /// mode downgrade/upgrade on replay before any agent RPC.
     #[tokio::test]
-    async fn create_volume_dispatch_refuses_missing_or_mismatched_authority() {
+    async fn create_volume_dispatch_refuses_unknown_or_mismatched_authority() {
         for (node, authority, marker, expected) in [
-            (
-                "node-cr-null",
-                None::<&str>,
-                None::<&str>,
-                "explicit 'legacy' or 'core-managed'",
-            ),
             (
                 "node-cr-native",
                 Some("core-native"),
                 None,
-                "explicit 'legacy' or 'core-managed'",
+                "'legacy' or 'core-managed'",
+            ),
+            (
+                "node-cr-unknown",
+                Some("unexpected"),
+                None,
+                "'legacy' or 'core-managed'",
             ),
             (
                 "node-cr-downgrade",
@@ -14418,6 +14439,272 @@ mod tests {
                 "{node} refusal must carry {expected:?}"
             );
         }
+    }
+
+    /// Row 1: NULL/missing node authority fails OPEN as legacy (the pre-#378
+    /// contract), and pre-marker CreateVolume rows retain historical direct-
+    /// stord dispatch on all classes.
+    #[tokio::test]
+    async fn create_volume_dispatch_null_authority_and_pre_marker_rows_use_legacy() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-null-legacy").await;
+        seed_node_tenant_ready(&pool, "node-cr-null-legacy").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+             VALUES ('vol-cr-null-lvm', 'node-cr-null-legacy', 'LVM', 4096, 'lvm'), \
+                    ('vol-cr-null-bare', 'node-cr-null-legacy', 'Bare', 2048, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed legacy volumes");
+        for (op_id, volume_id, marker) in [
+            (
+                "op-cr-null-lvm",
+                "vol-cr-null-lvm",
+                Some("volume-create-authority=legacy"),
+            ),
+            ("op-cr-null-bare", "vol-cr-null-bare", None),
+        ] {
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+                  desired_generation, requested_at, updated_at, correlation_id) \
+                 VALUES (?, ?, 'Volume', ?, 'CreateVolume', 'Accepted', 1, \
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+            )
+            .bind(op_id)
+            .bind(format!("idem-{op_id}"))
+            .bind(volume_id)
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .expect("seed create op");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-null-legacy", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert_eq!(
+            agent.create_calls.lock().unwrap().len(),
+            2,
+            "NULL authority and pre-marker rows must still dispatch via legacy"
+        );
+        for op_id in ["op-cr-null-lvm", "op-cr-null-bare"] {
+            let (status, _, _, _, _, _) = op_row(&pool, op_id).await;
+            assert_eq!(status, "Succeeded", "{op_id}");
+        }
+    }
+
+    /// Row 1 review: a legacy CreateVolume (and pre-marker row) whose agent
+    /// RPC fails must stay on the bounded lifecycle retry path and exhaust to
+    /// Failed/DISPATCH_FAILED; it must never poll a Core journal it never
+    /// wrote.
+    #[tokio::test]
+    async fn legacy_create_volume_dispatch_error_retries_bounded_to_failed() {
+        for (suffix, marker) in [
+            ("marker", Some("volume-create-authority=legacy")),
+            ("premarker", None),
+        ] {
+            let pool = create_test_pool().await;
+            let node = format!("node-cr-legacy-err-{suffix}");
+            let op_id = format!("op-cr-legacy-err-{suffix}");
+            seed_legacy_create_node(&pool, &node).await;
+            sqlx::query(
+                "INSERT INTO volumes \
+                 (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind) \
+                 VALUES (?, ?, 'Vol', 'u-owner', 1024, 'data')",
+            )
+            .bind(format!("vol-cr-legacy-err-{suffix}"))
+            .bind(&node)
+            .execute(&pool)
+            .await
+            .expect("seed volume");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+                  desired_generation, requested_at, updated_at, correlation_id) \
+                 VALUES (?, ?, 'Volume', ?, 'CreateVolume', 'Accepted', 1, \
+                  '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', ?)",
+            )
+            .bind(&op_id)
+            .bind(format!("idem-{op_id}"))
+            .bind(format!("vol-cr-legacy-err-{suffix}"))
+            .bind(marker)
+            .execute(&pool)
+            .await
+            .expect("seed create op");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let mut agent = mock_lifecycle_agent();
+            agent.create_status = tonic::Status::unavailable("agent restarting");
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+            let orchestrator = test_orchestrator(&pool, &pattern);
+
+            orchestrator.tick().await.expect("first tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(status, "RetryPending", "{suffix} first attempt");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("AGENT_REJECTED"),
+                "{suffix} first attempt"
+            );
+            assert_eq!(retry_count, 1, "{suffix}");
+            assert!(next_retry_at.is_some(), "{suffix}");
+            assert_eq!(completed_at, None, "{suffix}");
+
+            for attempt in 2..=4 {
+                backdate_next_retry_at(&pool, &op_id).await;
+                orchestrator.tick().await.expect("retry tick");
+                let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                    op_row(&pool, &op_id).await;
+                if attempt <= 3 {
+                    assert_eq!(status, "RetryPending", "{suffix} attempt {attempt}");
+                    assert_eq!(
+                        error_code.as_deref(),
+                        Some("AGENT_REJECTED"),
+                        "{suffix} attempt {attempt}"
+                    );
+                    assert_eq!(retry_count, attempt, "{suffix} attempt {attempt}");
+                    assert!(next_retry_at.is_some(), "{suffix} attempt {attempt}");
+                    assert_eq!(completed_at, None, "{suffix} attempt {attempt}");
+                } else {
+                    assert_eq!(status, "Failed", "{suffix} exhaustion");
+                    assert_eq!(
+                        error_code.as_deref(),
+                        Some("DISPATCH_FAILED"),
+                        "{suffix} exhaustion"
+                    );
+                    assert_eq!(retry_count, 3, "{suffix} exhaustion");
+                    let _ = next_retry_at;
+                    assert!(completed_at.is_some(), "{suffix} exhaustion");
+                }
+            }
+            assert_eq!(
+                agent.create_calls.lock().unwrap().len(),
+                4,
+                "{suffix}: one initial dispatch plus three bounded retries"
+            );
+        }
+    }
+
+    /// Row 1 review: a deterministic pre-send legacy NFS UID mismatch
+    /// (`AccessDenied`) never reaches the agent and keeps the bounded retry
+    /// path with its greppable code instead of entering Core observation.
+    #[tokio::test]
+    async fn legacy_create_volume_nfs_uid_mismatch_is_bounded_pre_send_refusal() {
+        let pool = create_test_pool().await;
+        seed_legacy_create_node(&pool, "node-cr-nfs-uid").await;
+        seed_node(&pool, "node-cr-nfs-peer").await;
+        sqlx::query(
+            "UPDATE node_inventory SET storage_classes = '[\"nfs\"]' WHERE node_id = 'node-cr-nfs-uid'",
+        )
+        .execute(&pool)
+        .await
+        .expect("advertise nfs inventory");
+        let now = chv_common::now_unix_ms();
+        for (node, uid, gid) in [
+            ("node-cr-nfs-uid", 9_001, 9_002),
+            ("node-cr-nfs-peer", 9_101, 9_102),
+        ] {
+            NfsMountRepository::new(pool.clone())
+                .upsert(&NfsMountInput {
+                    node_id: NodeId::new(node).unwrap(),
+                    mount_path: "/mnt/chv-shared".into(),
+                    export_source: "10.0.0.5:/export/chv".into(),
+                    fsid: "00000000000000ab".into(),
+                    fstype: "nfs4".into(),
+                    version: "4.1".into(),
+                    options: Some("rw,vers=4.1,hard".into()),
+                    writable: true,
+                    sparse_capable: true,
+                    uid: Some(uid),
+                    gid: Some(gid),
+                    capacity_bytes: 10_000,
+                    available_bytes: 10_000,
+                    validated_unix_ms: now,
+                    status: NfsMountStatus::Ok,
+                    detail: None,
+                })
+                .await
+                .expect("seed nfs facts");
+        }
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
+             VALUES ('vol-cr-nfs-uid', 'node-cr-nfs-uid', 'UID', 1024, 'nfs', 'raw', 1)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs volume");
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, requested_at, updated_at, correlation_id) \
+             VALUES ('op-cr-nfs-uid', 'idem-op-cr-nfs-uid', 'Volume', 'vol-cr-nfs-uid', \
+              'CreateVolume', 'Accepted', 1, '2026-01-01T00:00:00Z', \
+              '2026-01-01T00:00:00Z', 'volume-create-authority=legacy')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs op");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-nfs-uid", agent.clone());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        orchestrator.tick().await.expect("tick");
+        let (status, _, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-cr-nfs-uid").await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(retry_count, 1, "pre-send refusal consumes one retry");
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_UID_MISMATCH"),
+            "the refusal must carry the greppable code: {error_message:?}"
+        );
+        assert!(
+            agent.create_calls.lock().unwrap().is_empty(),
+            "a pre-send NFS UID mismatch must not call the agent"
+        );
+
+        for _ in 0..3 {
+            backdate_next_retry_at(&pool, "op-cr-nfs-uid").await;
+            orchestrator.tick().await.expect("retry tick");
+        }
+        let (status, error_code, _, _, _, _) = op_row(&pool, "op-cr-nfs-uid").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        assert!(agent.create_calls.lock().unwrap().is_empty());
     }
 
     /// Row 1: Core-managed create is local-only end to end at dispatch too:
