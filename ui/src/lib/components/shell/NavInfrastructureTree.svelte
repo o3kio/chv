@@ -19,6 +19,7 @@
 		openGroups: Record<string, boolean>;
 		searchOverrides: Record<string, boolean>;
 		searchQuery: string;
+		openMenuVmId: string | null;
 		onToggleGroup: (key: string) => void;
 		onSelectVm: (vmId: string, vmName: string) => void;
 		onContextMenu: (event: MouseEvent, instance: InstanceTreeItem) => void;
@@ -29,6 +30,7 @@
 		openGroups,
 		searchOverrides,
 		searchQuery,
+		openMenuVmId,
 		onToggleGroup,
 		onSelectVm,
 		onContextMenu,
@@ -162,6 +164,7 @@
 												)}
 												toggleKey={getHostExpansionKey(branch.host.id)}
 												onToggle={onToggleGroup}
+												{openMenuVmId}
 												{onSelectVm}
 												{onContextMenu}
 												{onKebabClick}
@@ -199,6 +202,7 @@
 										{#each tree.unassigned.vms as vm (vm.id)}
 											<NavInstanceRow
 												instance={vm}
+												menuOpen={openMenuVmId === vm.id}
 												onSelect={onSelectVm}
 												{onContextMenu}
 												{onKebabClick}

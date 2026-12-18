@@ -141,6 +141,72 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		await expect(nav.getByRole('link', { name: /web-01/ })).toBeVisible();
 	});
 
+	test('search-time collapse overrides reset when the query changes or is cleared', async ({
+		page
+	}) => {
+		await setupFleet(page);
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		const search = page.getByPlaceholder('Search resources...');
+
+		await search.fill('database');
+		await expect(
+			nav.getByRole('button', { name: 'Collapse host hv-01' })
+		).toHaveAttribute('aria-expanded', 'true');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+
+		// Collapsing during search is a temporary override, not a normal mutation.
+		await nav.getByRole('button', { name: 'Collapse host hv-01' }).click();
+		await expect(
+			nav.getByRole('button', { name: 'Expand host hv-01' })
+		).toHaveAttribute('aria-expanded', 'false');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toHaveCount(0);
+
+		// Whitespace changes that normalize to the same query keep the override.
+		await search.fill('  database  ');
+		await expect(
+			nav.getByRole('button', { name: 'Expand host hv-01' })
+		).toHaveAttribute('aria-expanded', 'false');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toHaveCount(0);
+
+		// Changing the query resets overrides so the new matching host is expanded.
+		await search.fill('hv-01');
+		await expect(
+			nav.getByRole('button', { name: 'Collapse host hv-01' })
+		).toHaveAttribute('aria-expanded', 'true');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+
+		// A fresh search-time collapse also resets when search is cleared.
+		await nav.getByRole('button', { name: 'Collapse host hv-01' }).click();
+		await expect(nav.getByRole('link', { name: /database-01/ })).toHaveCount(0);
+		await search.fill('');
+		await expect(
+			nav.getByRole('button', { name: 'Collapse host hv-01' })
+		).toHaveAttribute('aria-expanded', 'true');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+		await expect(nav.getByRole('link', { name: 'hv-02' })).toBeVisible();
+	});
+
+	test('Design group still toggles while infrastructure search is active', async ({ page }) => {
+		await setupFleet(page);
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		const designToggle = nav.getByRole('button', { name: 'Design' });
+		const designerLink = nav.getByTestId('nav-architecture-designer');
+
+		await page.getByPlaceholder('Search resources...').fill('database');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+		await expect(designToggle).toHaveAttribute('aria-expanded', 'true');
+		await expect(designerLink).toBeVisible();
+
+		await designToggle.click();
+		await expect(designToggle).toHaveAttribute('aria-expanded', 'false');
+		await expect(designerLink).toHaveCount(0);
+		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+
+		await designToggle.click();
+		await expect(designToggle).toHaveAttribute('aria-expanded', 'true');
+		await expect(designerLink).toBeVisible();
+	});
+
 	test('unassigned branch renders only from real unassigned inventory', async ({ page }) => {
 		await setupFleet(page);
 		const nav = page.getByRole('navigation', { name: 'Primary' });
@@ -265,31 +331,56 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		await setupFleet(page);
 		const nav = page.getByRole('navigation', { name: 'Primary' });
 		const kebab = nav.getByRole('button', { name: 'Actions for instance database-01' });
+		await expect(kebab).toHaveAttribute('aria-expanded', 'false');
 
 		await kebab.focus();
 		await page.keyboard.press('Enter');
 
 		const menu = page.getByRole('menu', { name: 'Actions for instance database-01' });
 		await expect(menu).toBeVisible();
-		await expect(menu.getByRole('menuitem', { name: 'Open' })).toBeFocused();
+		await expect(kebab).toHaveAttribute('aria-expanded', 'true');
+		const openItem = menu.getByRole('menuitem', { name: 'Open' });
+		const consoleItem = menu.getByRole('menuitem', { name: 'Console' });
+		const shutdownItem = menu.getByRole('menuitem', { name: 'Shutdown' });
+		const deleteItem = menu.getByRole('menuitem', { name: 'Delete' });
+		await expect(openItem).toBeFocused();
+
+		await page.keyboard.press('ArrowDown');
+		await expect(consoleItem).toBeFocused();
+		// Disabled actions are skipped.
+		await page.keyboard.press('ArrowDown');
+		await expect(shutdownItem).toBeFocused();
+		await page.keyboard.press('End');
+		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('ArrowDown');
+		await expect(openItem).toBeFocused();
+		await page.keyboard.press('ArrowUp');
+		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('Home');
+		await expect(openItem).toBeFocused();
+		await page.keyboard.press('ArrowUp');
+		await expect(deleteItem).toBeFocused();
+
 		await page.keyboard.press('Escape');
 		await expect(menu).toHaveCount(0);
+		await expect(kebab).toHaveAttribute('aria-expanded', 'false');
 		await expect(kebab).toBeFocused();
 
-		await nav.getByRole('button', { name: 'Actions for instance web-01' }).click();
+		const webKebab = nav.getByRole('button', { name: 'Actions for instance web-01' });
+		await expect(webKebab).toHaveAttribute('aria-expanded', 'false');
+		await webKebab.click();
 		await expect(page.getByRole('menu', { name: 'Actions for instance web-01' })).toBeVisible();
+		await expect(webKebab).toHaveAttribute('aria-expanded', 'true');
 	});
 
-	test('refresh keeps focus and the expanded selected branch while surfacing errors', async ({
+	test('failed refresh keeps focus and expansion state while surfacing an error', async ({
 		page
 	}) => {
-		let nodesRequests = 0;
 		let failRefresh = false;
 		await loginAsAdmin(page);
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
 		await mockApiResponse(page, '**/v1/nodes/get', mockNodeDetail);
 		await page.route('**/v1/nodes', async (route) => {
-			nodesRequests += 1;
 			if (failRefresh) {
 				await route.fulfill({
 					status: 500,
@@ -326,24 +417,95 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 
 		await nav.getByRole('link', { name: 'hv-01' }).click();
 		await expect(page).toHaveURL(/\/nodes\/node-1$/);
+		await nav.getByRole('button', { name: 'Collapse host hv-02' }).click();
 		const hostLink = nav.getByRole('link', { name: 'hv-01' });
 		await hostLink.focus();
 		await expect(hostLink).toBeFocused();
 
-		// Advance to the polling refresh and make that refresh fail.
+		// Every request from here on fails; wait for the actual failed refresh
+		// state rather than racing a request counter.
 		failRefresh = true;
-		await expect.poll(() => nodesRequests, { timeout: 15000 }).toBeGreaterThanOrEqual(2);
-		await expect(page.getByTestId('nav-refresh-error')).toBeVisible();
-		await expect(page.getByTestId('nav-refresh-error')).toContainText('refresh failed');
+		const refreshError = page.getByTestId('nav-refresh-error');
+		await expect(refreshError).toBeVisible({ timeout: 15000 });
+		await expect(refreshError).toContainText('refresh failed');
 		await expect(hostLink).toBeFocused();
 		await expect(hostLink).toHaveAttribute('aria-current', 'page');
 		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+		await expect(
+			nav.getByRole('button', { name: 'Expand host hv-02' })
+		).toHaveAttribute('aria-expanded', 'false');
 		await expect(page.getByText('No hosts enrolled.')).toHaveCount(0);
 
 		failRefresh = false;
-		await page.getByTestId('nav-refresh-error').getByRole('button', { name: 'Retry' }).click();
-		await expect(page.getByTestId('nav-refresh-error')).toHaveCount(0);
+		await refreshError.getByRole('button', { name: 'Retry' }).click();
+		await expect(refreshError).toHaveCount(0);
 		await expect(hostLink).toBeVisible();
 		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+		await expect(
+			nav.getByRole('button', { name: 'Expand host hv-02' })
+		).toHaveAttribute('aria-expanded', 'false');
+	});
+
+	test('successful refresh keeps focus and user expansion state', async ({ page }) => {
+		const refreshedVms = {
+			items: [...multiHostVms.items, vm('vm-db-2', 'database-02', 'node-1')],
+			page: { page: 1, page_size: 100, total_items: 4 },
+			filters: { applied: {} }
+		};
+		let vmsRequests = 0;
+		let refreshArmed = false;
+		let releaseRefresh = () => {};
+		await loginAsAdmin(page);
+		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/nodes/get', mockNodeDetail);
+		await mockApiResponse(page, '**/v1/nodes', multiHostNodes);
+		await page.route('**/v1/vms', async (route) => {
+			vmsRequests += 1;
+			if (vmsRequests === 1) {
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify(multiHostVms)
+				});
+				return;
+			}
+			if (!refreshArmed) {
+				await new Promise<void>((resolve) => {
+					releaseRefresh = resolve;
+				});
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(refreshedVms)
+			});
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		await expect(nav.getByRole('link', { name: 'hv-01' })).toBeVisible();
+		await expect(nav.getByRole('link', { name: /database-02/ })).toHaveCount(0);
+
+		await nav.getByRole('button', { name: 'Collapse host hv-02' }).click();
+		await nav.getByRole('link', { name: 'hv-01' }).click();
+		await expect(page).toHaveURL(/\/nodes\/node-1$/);
+		const hostLink = nav.getByRole('link', { name: 'hv-01' });
+		await hostLink.focus();
+		await expect(hostLink).toBeFocused();
+
+		// Let the polling refresh complete with updated inventory and verify
+		// the focused link and user-collapsed branch survive reconciliation.
+		refreshArmed = true;
+		releaseRefresh();
+		await expect(nav.getByRole('link', { name: /database-02/ })).toBeVisible({
+			timeout: 15000
+		});
+		await expect(hostLink).toBeFocused();
+		await expect(hostLink).toHaveAttribute('aria-current', 'page');
+		await expect(nav.getByRole('link', { name: /database-01/ })).toBeVisible();
+		await expect(
+			nav.getByRole('button', { name: 'Expand host hv-02' })
+		).toHaveAttribute('aria-expanded', 'false');
+		await expect(nav.getByRole('link', { name: /web-01/ })).toHaveCount(0);
 	});
 });

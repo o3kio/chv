@@ -6,12 +6,13 @@
 
 	interface Props {
 		instance: InstanceTreeItem;
+		menuOpen?: boolean;
 		onSelect: (vmId: string, vmName: string) => void;
 		onContextMenu: (event: MouseEvent, instance: InstanceTreeItem) => void;
 		onKebabClick: (event: MouseEvent, instance: InstanceTreeItem) => void;
 	}
 
-	let { instance, onSelect, onContextMenu, onKebabClick }: Props = $props();
+	let { instance, menuOpen = false, onSelect, onContextMenu, onKebabClick }: Props = $props();
 
 	const active = $derived(
 		page.url.pathname === `/vms/${instance.id}` ||
@@ -54,6 +55,7 @@
 		class="app-nav__instance-action"
 		aria-label="Actions for instance {instance.name}"
 		aria-haspopup="menu"
+		aria-expanded={menuOpen}
 		onclick={(event) => onKebabClick(event, instance)}
 	>
 		<MoreVertical size={12} aria-hidden="true" />

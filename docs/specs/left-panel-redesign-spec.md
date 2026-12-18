@@ -97,14 +97,14 @@ Host-scoped Networks/Storage/Images navigate to the global page with a host filt
 ### Search and Empty States (#1120)
 - Infrastructure search matches host and instance names case-insensitively after trimming.
 - A matching host exposes all of its children; a matching instance retains its (possibly differently named) host ancestor with only the matching children; unrelated branches are filtered out.
-- While search is active, retained ancestor branches default to expanded so matches are visible. Search-time collapse is an explicit override and does not mutate normal expansion; clearing search restores the user's normal expansion state.
+- While search is active, retained ancestor branches default to expanded so matches are visible. Search-time collapse is an explicit override for the current normalized query and does not mutate normal expansion; changing or clearing the query restores the user's normal expansion state.
 - An Unassigned / Placement pending branch renders only when real unassigned inventory exists (missing or unknown placement); it is not synthesized for empty or failed inventories.
 - Loading, failed inventory refresh, genuinely empty inventory, and no search matches are distinct states. "No hosts enrolled." is reserved for a successful, genuinely empty inventory; refresh failures keep the last loaded inventory visible with an error banner and retry action.
 
 ### Context Menu
 - Right-click on an instance row opens a context menu at cursor position.
-- Clicking the kebab (⋮) button on an instance row opens the same context menu; the kebab is keyboard-focusable and opens the menu with Enter/Space.
-- The menu moves focus to its first enabled action when opened and returns focus to the trigger when closed with Escape; instance actions are reachable by keyboard and pointer, not context-menu-only.
+- Clicking the kebab (⋮) button on an instance row opens the same context menu; the kebab is keyboard-focusable, opens the menu with Enter/Space, and exposes `aria-expanded`.
+- The menu moves focus to its first enabled action when opened and returns focus to the trigger when closed with Escape; ArrowUp/ArrowDown wrap across enabled actions (skipping disabled ones), Home/End jump to the first/last enabled action, and instance actions are reachable by keyboard and pointer, not context-menu-only.
 - The menu closes on: click outside, Escape key, or selecting an action that navigates.
 
 ### Keyboard Navigation

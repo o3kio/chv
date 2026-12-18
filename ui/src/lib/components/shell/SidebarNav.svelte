@@ -33,13 +33,16 @@
 	});
 	let searchQuery = $state('');
 	let searchExpansionOverrides = $state<Record<string, boolean>>({});
-	const isSearching = $derived(searchQuery.trim().length > 0);
+	const normalizedSearchQuery = $derived(searchQuery.trim());
+	const isSearching = $derived(normalizedSearchQuery.length > 0);
 	let contextMenuInstance = $state<InstanceTreeItem | null>(null);
+	let contextMenuOpen = $state(false);
 	let deleteDialogInstance = $state<InstanceTreeItem | null>(null);
 	let poweroffDialogInstance = $state<InstanceTreeItem | null>(null);
 	let pendingAction = $state<string | null>(null);
 
 	let contextMenuRef = $state<InstanceContextMenu | null>(null);
+	const openMenuVmId = $derived(contextMenuOpen ? (contextMenuInstance?.id ?? null) : null);
 
 	onMount(() => {
 		liveState.fetchInventory();
@@ -52,11 +55,17 @@
 		};
 	});
 
-	$effect(() => {
-		if (!isSearching && Object.keys(searchExpansionOverrides).length > 0) {
+	function handleSearchInput(event: Event) {
+		const nextQuery = (event.currentTarget as HTMLInputElement).value;
+		if (nextQuery.trim() !== normalizedSearchQuery) {
 			searchExpansionOverrides = {};
 		}
-	});
+		searchQuery = nextQuery;
+	}
+
+	function toggleTopGroup(key: string) {
+		openGroups[key] = !(openGroups[key] ?? true);
+	}
 
 	function toggleGroup(key: string) {
 		if (isSearching) {
@@ -69,7 +78,7 @@
 			searchExpansionOverrides = { ...searchExpansionOverrides, [key]: !expanded };
 			return;
 		}
-		openGroups[key] = !(openGroups[key] ?? true);
+		toggleTopGroup(key);
 	}
 
 	function handleSelection(type: any, id: string, label: string) {
@@ -209,6 +218,7 @@
 		bind:this={contextMenuRef}
 		actions={buildInstanceActions(contextMenuInstance.status)}
 		onAction={handleInstanceAction}
+		onOpenChange={(open) => { contextMenuOpen = open; }}
 		instanceName={contextMenuInstance.name}
 	/>
 {/if}
@@ -251,19 +261,21 @@
 			type="search"
 			placeholder="Search resources..."
 			class="min-w-0 flex-1 border-0 bg-transparent py-[0.35rem] px-0 text-(length:--chv-text-xs) text-(--sidebar-text-strong) placeholder:text-(--sidebar-text-muted) focus-visible:outline-hidden"
-			bind:value={searchQuery}
+			value={searchQuery}
+			oninput={handleSearchInput}
 			aria-label="Search fleet resources"
 		/>
 	</div>
 
 	<!-- Scrollable content -->
 	<div class="flex-1 flex flex-col gap-6 overflow-y-auto pr-2 app-nav__scrollbox">
-		<SidebarTopSections {openGroups} onToggleGroup={toggleGroup} />
+		<SidebarTopSections {openGroups} onToggleGroup={toggleTopGroup} />
 
 		<NavInfrastructureTree
 			{openGroups}
 			searchOverrides={searchExpansionOverrides}
 			{searchQuery}
+			{openMenuVmId}
 			onToggleGroup={toggleGroup}
 			onSelectVm={handleSelectVm}
 			onContextMenu={handleInstanceContextMenu}

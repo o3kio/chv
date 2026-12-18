@@ -10,6 +10,7 @@
 		vms: InstanceTreeItem[];
 		expanded: boolean;
 		toggleKey: string;
+		openMenuVmId: string | null;
 		onToggle: (key: string) => void;
 		onSelectVm: (vmId: string, vmName: string) => void;
 		onContextMenu: (event: MouseEvent, instance: InstanceTreeItem) => void;
@@ -21,6 +22,7 @@
 		vms,
 		expanded,
 		toggleKey,
+		openMenuVmId,
 		onToggle,
 		onSelectVm,
 		onContextMenu,
@@ -73,6 +75,7 @@
 				{#each vms as vm (vm.id)}
 					<NavInstanceRow
 						instance={vm}
+						menuOpen={openMenuVmId === vm.id}
 						onSelect={onSelectVm}
 						{onContextMenu}
 						{onKebabClick}

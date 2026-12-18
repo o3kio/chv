@@ -83,6 +83,20 @@
 		onAction(actionId);
 	}
 
+	function getEnabledMenuItems(): HTMLButtonElement[] {
+		if (!menuElement) return [];
+		return Array.from(
+			menuElement.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+		);
+	}
+
+	function focusMenuItem(index: number) {
+		const items = getEnabledMenuItems();
+		if (items.length === 0) return;
+		const wrapped = ((index % items.length) + items.length) % items.length;
+		items[wrapped]?.focus();
+	}
+
 	function handleKeyDown(event: KeyboardEvent) {
 		if (!menuOpen) return;
 		switch (event.key) {
