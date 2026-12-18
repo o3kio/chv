@@ -379,6 +379,7 @@ export type MutateVolumeRequest = {
 	action: string;
 	force: boolean;
 	resize_bytes?: number;
+	expected_generation?: number;
 	vm_id?: string;
 };
 

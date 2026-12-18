@@ -304,8 +304,9 @@ Row 16 update (2026-12-18, local detached raw growth-only qualification):
   operation kind/subject constraints for `ResizeVolume`; no standalone Core
   volume table is introduced.
 - stord reuses durable `volume_mutation_claims` kind `resize` with a
-  per-volume mutation gate and a parameter digest binding operation + volume +
-  locator + expected old size + new size + canonical options. It rejects open
+  per-volume mutation gate and an operation-keyed parameter digest binding
+  volume + backend class + locator + expected old size + new size + canonical
+  options. It rejects open
   or ambiguous sessions, requires a canonical local `{volume_id}.img` locator
   with no-follow validation, probes exact old size on first attempt, grows
   only to exactly the requested size with file+parent sync/durability, commits

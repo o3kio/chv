@@ -276,8 +276,9 @@ derived from Core execution** — never an independent authority.
   generation oracles/durable attachment and calls
   `HostResourceController::resize_volume` without creating a session or VM
   projection. Stord reuses durable `volume_mutation_claims` kind `resize` with
-  a per-volume gate and parameter digest (operation + volume + locator +
-  expected old size + new size + canonical options), rejects open/ambiguous
+  a per-volume gate and an operation-keyed parameter digest (volume + backend
+  class + locator + expected old size + new size + canonical options), rejects
+  open/ambiguous
   sessions, canonicalizes the local `{volume_id}.img` no-follow locator,
   probes exact old size on first attempt, grows only to exactly the requested
   size with file+parent sync/durability, commits pending recovery only on an

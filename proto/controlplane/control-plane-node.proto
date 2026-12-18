@@ -1208,10 +1208,10 @@ message ResolveInspectRequiredOperationRequest {
 //
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
-// `CreateVolume`/`DeleteVolume`/`DeleteVolumeSnapshot`/`SnapshotVm`, or a
-// legacy desired-state VM update (`ResizeVm`) operation non-terminal
-// indefinitely. `GetOperationStatus` closes that observation gap for exactly
-// these operation kinds.
+// `CreateVolume`/`ResizeVolume`/`DeleteVolume`/`DeleteVolumeSnapshot`/
+// `SnapshotVm`, or a legacy desired-state VM update (`ResizeVm`) operation
+// non-terminal indefinitely. `GetOperationStatus` closes that observation gap
+// for exactly these operation kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1235,7 +1235,7 @@ enum CoreOperationKind {
   // Standalone local-class volume create (`MutationCommand::CreateVolume`),
   // qualified for Core-managed authority only on the local backend class.
   CORE_OPERATION_KIND_CREATE_VOLUME = 7;
-  // Standalone detached local raw standalone volume resize
+  // Standalone detached local raw volume resize
   // (`MutationCommand::ResizeVolume`), qualified only under the
   // local-detached-raw-growth conditions.
   CORE_OPERATION_KIND_RESIZE_VOLUME = 8;
@@ -1281,8 +1281,9 @@ message GetOperationStatusRequest {
   // Journal subject, matching the dispatch's journaling subject exactly: the
   // SOURCE volume for `SNAPSHOT_VOLUME`, the TARGET volume for
   // `CLONE_VOLUME` (never the clone source), the created volume for
-  // `CREATE_VOLUME`, the deleted volume for `DELETE_VOLUME` and
-  // `DELETE_VOLUME_SNAPSHOT`, and the VM for `SNAPSHOT_VM` and `UPDATE_VM`.
+  // `CREATE_VOLUME`, the resized volume for `RESIZE_VOLUME`, the deleted volume
+  // for `DELETE_VOLUME` and `DELETE_VOLUME_SNAPSHOT`, and the VM for
+  // `SNAPSHOT_VM` and `UPDATE_VM`.
   // The Core operation id is derived from it in the agent; it is never
   // accepted from the caller.
   string subject_id = 3;

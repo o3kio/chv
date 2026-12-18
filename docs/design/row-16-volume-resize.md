@@ -103,9 +103,11 @@ into a detached Core operation.
   runs byte-for-byte unchanged.
 - **Per-volume serialization and durable claims.** The Core path holds the
   per-volume mutation gate and reuses durable `volume_mutation_claims` kind
-  `resize`. The parameter digest binds operation ID + volume ID + locator +
-  expected old size + new size + canonical options. Committed replay succeeds
-  only for identical parameters; changed options/volume/operation conflict.
+  `resize`. The parameter digest binds volume ID + backend class + locator +
+  expected old size + new size + canonical options; the operation ID is
+  separately bound as the durable claim key. Committed replay succeeds only for
+  the same operation and identical parameters; changed parameters for that
+  operation conflict.
 - **Session-free safety.** Any open or ambiguous session refuses the Core
   path. The locator must be the canonical local `{volume_id}.img` carrier with
   no-follow/symlink-safe validation and an allowlisted raw option set; NFS
