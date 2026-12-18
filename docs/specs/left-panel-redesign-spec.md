@@ -91,11 +91,20 @@ Host-scoped Networks/Storage/Images navigate to the global page with a host filt
 
 ### Selection
 - Single click on a tree node selects it and navigates to its summary route.
+- Host rows expose a host-detail link (`/nodes/{hostId}`) separately from their expand/collapse button (#1120).
 - Selected row has a left accent marker (2px solid `--color-primary`) and a tinted background (`rgba(var(--color-primary-rgb), 0.12)`).
+
+### Search and Empty States (#1120)
+- Infrastructure search matches host and instance names case-insensitively after trimming.
+- A matching host exposes all of its children; a matching instance retains its (possibly differently named) host ancestor with only the matching children; unrelated branches are filtered out.
+- While search is active, retained ancestor branches default to expanded so matches are visible. Search-time collapse is an explicit override and does not mutate normal expansion; clearing search restores the user's normal expansion state.
+- An Unassigned / Placement pending branch renders only when real unassigned inventory exists (missing or unknown placement); it is not synthesized for empty or failed inventories.
+- Loading, failed inventory refresh, genuinely empty inventory, and no search matches are distinct states. "No hosts enrolled." is reserved for a successful, genuinely empty inventory; refresh failures keep the last loaded inventory visible with an error banner and retry action.
 
 ### Context Menu
 - Right-click on an instance row opens a context menu at cursor position.
-- Clicking the kebab (⋮) button on an instance row opens the same context menu.
+- Clicking the kebab (⋮) button on an instance row opens the same context menu; the kebab is keyboard-focusable and opens the menu with Enter/Space.
+- The menu moves focus to its first enabled action when opened and returns focus to the trigger when closed with Escape; instance actions are reachable by keyboard and pointer, not context-menu-only.
 - The menu closes on: click outside, Escape key, or selecting an action that navigates.
 
 ### Keyboard Navigation
@@ -108,10 +117,10 @@ Host-scoped Networks/Storage/Images navigate to the global page with a host filt
 - Instance rows show a kebab button on hover/focus.
 
 ### Expand/Collapse Behavior
-- Tree sections (Cloud → Hosts → Host → Instances) are individually expandable/collapsible.
+- Tree sections (Cloud → Hosts → Host → Instances) are individually expandable/collapsible via a dedicated control; host name links navigate without toggling.
 - Chevron icon rotates to indicate state.
-- Expansion state is local to the component (not persisted across sessions for MVP).
-- Default expansion: Cloud expanded, Hosts expanded, first host expanded, Instances expanded.
+- Expansion state is local to the component (not persisted across sessions for MVP) and keyed by stable resource IDs so inventory refreshes do not collapse branches or lose focus.
+- Default expansion: Cloud expanded, Hosts expanded, host branches expanded, Instances expanded.
 
 ## 3. Instance Operation Model
 
