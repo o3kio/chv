@@ -62,6 +62,7 @@ of performing its legacy side effect.
 | VM create/delete | Legacy effectors | Core executor | Core executor via the native CRUD surface |
 | Standalone volume create (`POST /v1/volumes/create`) | Legacy direct-stord path for all classes | Core executor for backend class `local` only (raw `data`, no NFS export linkage); non-local classes remain refused and legacy-only | No legacy RPC surface; no native volume-create route added by row 1 |
 | Standalone volume snapshot delete (`POST /v1/volumes/delete-snapshot`) | Legacy direct-stord path | Core-journaled `DeleteVolumeSnapshot` for detached standalone `data` volumes on the local carrier family (positive generation, snapshot existence probe, operation-scoped pending/committed delete records); non-local classes, attached volumes, and invalid authority fail closed | No legacy RPC surface; no native standalone volume snapshot-delete route |
+| Standalone volume resize (`mutate_volume` `action = "resize"` / `ResizeVolume`) | Legacy path for all classes and attached volumes | Missing/NULL authority resolves fail-open as `legacy`; explicit `legacy`/`core-managed` authority supported. Core executor qualified only for detached local raw `data` standalone volumes with no NFS export linkage, positive growth-only sizes, and positive `expected_generation` (operation-scoped stord path, no session/lease); non-local classes, qcow2/unknown images, and attached volumes remain refused and legacy-only; status **Open — local detached raw growth-only qualification** | No legacy RPC surface; no native volume-resize route added by row 16 |
 | VM spec update / resize (`UpdateVm`) | Legacy path supports resize | Core `UpdateVm` is compute-only: stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge; running VMs needing a live compute change fail typed `Unsupported` before side effects (no implicit restart). Legacy desired-state gen ≥ 2 and direct `resize_vm` route to Core; native `PATCH` journals compute-only updates | Same compute-only `UpdateVm` semantics through native `PATCH`; no legacy surface. Live resize is not implemented or advertised |
 | NodeCache | Legacy authoritative cache | Compatibility projection: rebuilt from the Core store at startup and projected after successful Core execution | **No** legacy cache; a present legacy NodeCache fails closed during activation |
 | Console WebSocket / legacy console server (`127.0.0.1:8444` default) | Yes | Yes | **No** — no legacy console server (the Core adapter still owns VMM process/console cleanup) |
@@ -94,20 +95,25 @@ of performing its legacy side effect.
   `CreateVolume` for backend class `local` only (raw `data` volumes with no
   NFS export linkage, provision-only stord path with operation-scoped claims
   and no session/lease), snapshot/clone/delete volume, standalone volume
-  snapshot delete for detached local-carrier `data` volumes, VM snapshot, and
-  compute-only `UpdateVm`. `UpdateVm` supports stopped/non-running next-boot
-  config persistence and refuses running live compute changes typed before any
-  VMM side effect; it does not advertise live resize. It still returns
-  `Unsupported` for `AttachNetwork` and `DetachNetwork`
+  snapshot delete for detached local-carrier `data` volumes, standalone
+  `ResizeVolume` for detached local raw `data` standalone volumes growth-only
+  with no NFS export linkage and a positive `expected_generation`
+  (operation-scoped stord path, durable claims and no session/lease), snapshot
+  VM, and compute-only `UpdateVm`. `UpdateVm` supports stopped/non-running
+  next-boot config persistence and refuses running live compute changes typed
+  before any VMM side effect; it does not advertise live resize. It still
+  returns `Unsupported` for `AttachNetwork` and `DetachNetwork`
   ([`crates/chv-agent-runtime-ch/src/core_runtime.rs`](../../../crates/chv-agent-runtime-ch/src/core_runtime.rs)).
   Network hot-plug is deferred; **non-local** standalone volume create (`lvm`,
   `ceph`, `iscsi`, `nfs`) remains unsupported for core-managed nodes and
   legacy-only, non-local standalone volume snapshot delete is likewise refused
-  on core-managed nodes, standalone volume resize (`mutate_volume`
-  `action = "resize"` is accepted by the BFF/control plane and journaled, then
-  refused by the agent), volume restore, VM snapshot restore, and live
-  migration also fail closed in `core-managed` and are tracked as open parity
-  gaps in [`legacy-authority-retirement.md`](legacy-authority-retirement.md).
+  on core-managed nodes, and standalone volume resize for non-local classes
+  (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, or attached volumes
+  remains refused on core-managed nodes and legacy-only (row 16 status:
+  **Open — local detached raw growth-only qualification**). Volume restore, VM
+  snapshot restore, and live migration also fail closed in `core-managed` and
+  are tracked as open parity gaps in
+  [`legacy-authority-retirement.md`](legacy-authority-retirement.md).
 - **`core-native` refuses a legacy cache.** Activation fails closed before
   migration/creation when a legacy `NodeCache` is present; this prevents a
   silent second source of truth
@@ -177,8 +183,11 @@ evidence is recorded (in this document or a linked decision record):
 4. The remaining Core executor gaps (network attach/detach) and the other
    open core-managed lifecycle parity gaps (non-local standalone volume create
    or snapshot delete — local classes are Core-routed but `lvm`/`ceph`/`iscsi`/
-   `nfs` remain legacy-only and refused by the Core snapshot-delete path,
-   standalone volume resize, volume restore, VM snapshot restore, live
+   `nfs` remain legacy-only and refused by the Core snapshot-delete path;
+   standalone volume resize — detached local raw growth-only is qualified with
+   status **Open — local detached raw growth-only qualification**, while
+   non-local/attached classes remain legacy-only; volume restore, VM snapshot
+   restore, live
    migration and control-plane-driven re-homing) are either implemented or
    explicitly out of scope for the supported lifecycle.
 5. A deprecation announcement and migration guidance have shipped in the

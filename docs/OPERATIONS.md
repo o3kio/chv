@@ -1070,6 +1070,63 @@ requires restoring a pre-0008 control-plane DB backup. Restoring rows does not
 restore already-reclaimed artifacts. Re-verify node storage state before
 retrying or cleaning up manually.
 
+### Standalone Volume Resize on Core-Managed Nodes (Row 16)
+
+`POST /v1/volumes/mutate` with `action = "resize"` (and the legacy lifecycle
+`ResizeVolume` RPC behind it) resizes a standalone volume. There is no
+`chvctl volume resize` command; direct API callers use the mutate route. On a
+core-managed node the Core-journaled `ResizeVolume` operation is qualified
+**only** for detached local raw `data` standalone volumes with no NFS export
+linkage, safe volume/owner IDs, positive bounded growth-only sizes
+(`new_size_bytes > current capacity_bytes`), and a positive
+`expected_generation`. The operation status is **Open — local detached raw growth-only qualification**; this is not all-class/all-case retirement.
+
+Missing/NULL node authority resolves fail-open as `legacy` (pre-#378
+compatibility). Refused before any journal/side effect: explicit
+unknown/`core-native` or changed authority, non-local classes (`lvm`, `ceph`,
+`iscsi`, `nfs`), qcow2/unknown images, NFS export linkage/fields, attached
+volumes, unsafe IDs, shrink or equal-size requests, stale/missing
+`expected_generation` on core-managed nodes, and a resize already owned by
+another operation.
+Those classes and attached volumes remain on the legacy path unchanged. The
+control plane persists `expected_generation` and an owner-guarded
+`resize_operation_id` marker in `volume_desired_state` (migration `0102`);
+stale or other-operation terminal acks cannot clear or overwrite a newer
+marker or capacity, and capacity only moves monotonically on a matching
+success. A failed resize releases only its owned marker without changing
+capacity.
+
+On the node the operation travels as a volume-subject Core command (migration
+`0011`, no standalone Core volume table) after the adapter/runtime re-check
+provenance, class, raw image, size/growth, generation oracles, and durable
+attachment. Stord serializes the resize with other volume mutations on a
+per-volume gate, rejects any open or ambiguous session, requires the canonical
+local `{volume_id}.img` carrier with no-follow validation, probes the exact old
+size, and grows the carrier only to exactly the requested size with file and
+parent-directory sync before reporting success. Durable mutation claims bind
+operation ID + volume ID + locator + old/new size + options; crash recovery
+commits pending work only when the artifact has exactly the new size and no
+`.part` sibling remains, otherwise it fails closed as ambiguous. A reported
+backend failure aborts the pending claim so replay cannot promote a false
+success. Detached resize creates no open session or lease and projects only the
+observed volume generation, never the VM axis.
+
+Operational checks:
+
+```bash
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT operation_id, status, error_code, expected_generation \
+   FROM operations WHERE operation_type='ResizeVolume' AND resource_id='<volume_id>';"
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT desired_generation, resize_to_bytes, resize_operation_id \
+   FROM volume_desired_state WHERE volume_id='<volume_id>';"
+```
+
+Both migrations are additive/roll-forward only; older binaries should not be
+run against a database carrying the new columns/operation kind. Retry a
+terminal failure after re-reading the volume's current generation and size;
+never reuse a stale `expected_generation`.
+
 ### Stale Agent VM Fragment Retired at Startup (#1070)
 
 A core-managed agent no longer keeps re-reporting a VM fragment that exists only
@@ -1776,9 +1833,9 @@ was observed and how it was verified — it is recorded in the journal.
 
 ### Lost Terminal Ack (automatic Core journal reconciliation, #947)
 
-`SnapshotVolume`, `CloneVolume`, `DeleteVolume` (#1080), and `SnapshotVm`
-execute asynchronously in the node's Core executor, so the dispatch ack only
-reports `in_progress`. If the
+`SnapshotVolume`, `CloneVolume`, `DeleteVolume` (#1080), `SnapshotVm`, and
+qualified Core `ResizeVolume` execute asynchronously in the node's Core
+executor, so the dispatch ack only reports `in_progress`. If the
 terminal ack is lost (agent crash, dropped connection, control-plane restart),
 the operation used to stay `RetryPending` with its `snapshot_op` marker set
 forever. The execution poll now reads the node's journal through the read-only
@@ -1788,7 +1845,9 @@ forever. The execution poll now reads the node's journal through the read-only
   the control-plane operation is terminalised with the same status, error code,
   and side effects as a terminal ack (volume topology, clone target
   discard/retention, `DeleteVolume` tombstone/observed-state convergence,
-  `snapshot_op` cleared only at the matching ownership, resized capacity). Both the ack and the status read use the guarded
+  `snapshot_op` cleared only at the matching ownership, and resized capacity
+  plus the `resize_operation_id` marker cleared/updated only at the matching
+  operation ownership). Both the ack and the status read use the guarded
   (`ActiveOnly`) transition, so a late ack cannot overwrite an already
   terminal row (`NODE_REMOVED`, `Stale`, or a status the observation applied)
   and only the writer that wins the transition applies the destructive side

@@ -833,6 +833,14 @@ pub async fn mutate_volume(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let resize_bytes = payload.get("resize_bytes").and_then(|v| v.as_u64());
+    let expected_generation = match payload.get("expected_generation") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().filter(|value| *value > 0).ok_or_else(|| {
+            BffError::BadRequest(
+                "expected_generation must be a positive integer for volume resize".into(),
+            )
+        })?),
+    };
     let vm_id = payload
         .get("vm_id")
         .and_then(|v| v.as_str())
@@ -845,6 +853,7 @@ pub async fn mutate_volume(
             action,
             force,
             resize_bytes,
+            expected_generation,
             vm_id,
             claims.sub,
             ticket.as_ref(),

@@ -143,6 +143,43 @@ impl ProjectingCoreRuntime {
             cache.forget_volume(volume_id.as_str());
             return true;
         }
+        // Row 16: detached standalone volume resize is volume-subject and has
+        // no VM axis to converge. The compatibility cache records the new
+        // observed volume generation without inventing an open handle or
+        // attachment; attached resize remains legacy-only and never reaches
+        // the Core journal.
+        if let MutationCommand::ResizeVolume {
+            volume_id,
+            source_generation,
+            ..
+        } = &request.command
+        {
+            let Some(operation_volume) = entry.operation.volume_id() else {
+                warn!(
+                    operation_id = %entry.operation.id,
+                    "projection: ResizeVolume operation has no volume subject; skipping volume projection"
+                );
+                return false;
+            };
+            if operation_volume.as_str() != volume_id.as_str() {
+                warn!(
+                    operation_id = %entry.operation.id,
+                    command_volume_id = %volume_id.as_str(),
+                    operation_volume_id = %operation_volume.as_str(),
+                    "projection: canonical ResizeVolume volume id disagrees with the durable operation; skipping projection"
+                );
+                return false;
+            }
+            let generation = entry
+                .request_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.legacy_generation)
+                .map(|generation| generation.to_string())
+                .unwrap_or_else(|| source_generation.get().to_string());
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation("volume", volume_id.as_str(), generation);
+            return true;
+        }
         // Only VM-subject operations project onto the VM axis. A volume-subject
         // snapshot/clone has no VM to converge and must never call
         // `command.vm_id()` unconditionally.
@@ -257,7 +294,8 @@ impl ProjectingCoreRuntime {
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
             | MutationCommand::DeleteVolumeSnapshot { .. }
-            | MutationCommand::CreateVolume { .. } => false,
+            | MutationCommand::CreateVolume { .. }
+            | MutationCommand::ResizeVolume { .. } => false,
         }
     }
 }
@@ -1525,5 +1563,138 @@ mod tests {
             Some("4")
         );
         assert!(cache.volume_handles.contains_key("vol-del"));
+    }
+
+    fn resize_volume_command(volume_id: &str) -> MutationCommand {
+        MutationCommand::ResizeVolume {
+            volume_id: cellhv_core_types::VolumeId::new(volume_id).unwrap(),
+            source_generation: ResourceVersion::new(3).unwrap(),
+            expected_generation: ResourceVersion::new(3).unwrap(),
+            backend_class: "local".to_string(),
+            size_bytes: 8192,
+            current_size_bytes: 4096,
+            image_type: Some("raw".to_string()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_volume_projection_updates_generation_without_vm_or_handle_changes() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache
+                .volume_handles
+                .insert("vol-resize".to_string(), "handle-keep".to_string());
+            cache.store_fragment("volume", "vol-resize", volume_fragment("vol-resize", "2"));
+            cache.observe_generation("volume", "vol-resize", "2");
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        // Without legacy metadata the direction observes the command's
+        // source generation.
+        let outcome = wrapper
+            .execute(volume_entry(
+                OperationKind::ResizeVolume,
+                "vol-resize",
+                volume_envelope(resize_volume_command("vol-resize")),
+            ))
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        {
+            let cache = f.cache.lock().await;
+            assert_eq!(
+                cache
+                    .get_generation("volume", "vol-resize")
+                    .map(String::as_str),
+                Some("3")
+            );
+            assert_eq!(
+                cache.volume_handles.get("vol-resize").map(String::as_str),
+                Some("handle-keep"),
+                "resize must not alter attachment handles"
+            );
+            assert_eq!(
+                cache
+                    .get_fragment("volume", "vol-resize")
+                    .map(|fragment| fragment.generation.as_str()),
+                Some("2"),
+                "resize preserves the volume fragment"
+            );
+            assert!(cache.get_fragment("vm", "vol-resize").is_none());
+            assert!(cache.vm_attachment_state("vol-resize").is_none());
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted
+                .get_generation("volume", "vol-resize")
+                .map(String::as_str),
+            Some("3")
+        );
+
+        // Carry legacy_generation from request metadata (the CP dispatch
+        // generation) and project that instead.
+        let mut with_metadata = volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-resize",
+            volume_envelope(resize_volume_command("vol-resize")),
+        );
+        with_metadata
+            .request_metadata
+            .as_mut()
+            .unwrap()
+            .legacy_generation = Some(5);
+        wrapper.execute(with_metadata).await.unwrap();
+        let cache = f.cache.lock().await;
+        assert_eq!(
+            cache
+                .get_generation("volume", "vol-resize")
+                .map(String::as_str),
+            Some("5")
+        );
+    }
+
+    #[tokio::test]
+    async fn resize_volume_projection_skips_subject_mismatch_and_non_volume_subject() {
+        let f = fixture();
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .execute(volume_entry(
+                OperationKind::ResizeVolume,
+                "vol-other",
+                volume_envelope(resize_volume_command("vol-resize")),
+            ))
+            .await
+            .unwrap();
+        wrapper
+            .execute(entry(
+                OperationKind::ResizeVolume,
+                "vm-a",
+                volume_envelope(resize_volume_command("vol-resize")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stub.calls(), 2);
+        assert!(!f.cache_path.exists());
+        assert!(f
+            .cache
+            .lock()
+            .await
+            .get_generation("volume", "vol-resize")
+            .is_none());
     }
 }

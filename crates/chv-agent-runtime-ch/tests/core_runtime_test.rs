@@ -5933,3 +5933,346 @@ async fn delete_volume_snapshot_refuses_invalid_subject_and_provenance() {
     );
     assert!(calls(&h.controller).is_empty());
 }
+
+fn resize_volume_command(volume_id: &str) -> MutationCommand {
+    MutationCommand::ResizeVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(3).expect("version"),
+        expected_generation: ResourceVersion::new(3).expect("version"),
+        backend_class: "local".to_string(),
+        size_bytes: 8192,
+        current_size_bytes: 4096,
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    }
+}
+
+async fn execute_resize(
+    h: &Harness,
+    volume_id: &str,
+    command: MutationCommand,
+) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+    h.runtime
+        .execute(volume_entry(
+            OperationKind::ResizeVolume,
+            volume_id,
+            "op-resize-16",
+            envelope(command),
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn resize_volume_local_executes_without_session_or_vm_projection() {
+    let h = harness(None);
+    let volume_id = "vol-resize-local";
+    let result = execute_resize(&h, volume_id, resize_volume_command(volume_id)).await;
+    assert!(
+        result.is_ok(),
+        "detached local raw data volume resize must succeed: {result:?}"
+    );
+    assert_eq!(result.unwrap(), None, "no VM desired state is projected");
+    let resize_calls = h.controller.resize_calls.lock().unwrap().clone();
+    assert_eq!(resize_calls.len(), 1);
+    let call = &resize_calls[0];
+    assert_eq!(call.volume_id, volume_id);
+    assert_eq!(call.backend_class, "local");
+    assert_eq!(call.locator, format!("{volume_id}.img"));
+    assert_eq!(call.expected_old_size_bytes, 4096);
+    assert_eq!(call.new_size_bytes, 8192);
+    assert_eq!(call.expected_generation, 3);
+    assert_eq!(call.owner_id, "u-operator");
+    assert_eq!(call.volume_kind, "data");
+    assert_eq!(call.image_type.as_deref(), Some("raw"));
+    assert_eq!(call.operation_id, "op-resize-16");
+    assert_eq!(
+        call.options.get("image_type").map(String::as_str),
+        Some("raw")
+    );
+    assert_eq!(
+        call.options.get("migratable").map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(call.options.len(), 2);
+    assert_eq!(
+        calls(&h.controller),
+        vec![format!("resize:{volume_id}")],
+        "standalone resize must not open a session, touch a VM, or destroy"
+    );
+    assert!(h.adapter.vms.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resize_volume_refuses_attachment_and_surviving_session() {
+    let attached = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
+    });
+    let result = execute_resize(
+        &attached,
+        "vol-resize-attached",
+        resize_volume_command("vol-resize-attached"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "any durable attachment must refuse resize with VolumeInUse, got {result:?}"
+    );
+    assert!(attached.controller.resize_calls.lock().unwrap().is_empty());
+    assert!(calls(&attached.controller).is_empty());
+
+    let in_memory = harness(None);
+    in_memory
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            "vm-resize-owned",
+            "op-create-resize-owned",
+            envelope(MutationCommand::CreateVm {
+                definition: definition("vm-resize-owned", 1, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+    // The created VM owns `vol-0`; resizing it must fail closed.
+    let result = execute_resize(&in_memory, "vol-0", resize_volume_command("vol-0")).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "in-memory VM side-effect entry must refuse resize, got {result:?}"
+    );
+    assert!(in_memory.controller.resize_calls.lock().unwrap().is_empty());
+
+    let session = harness(None);
+    session
+        .controller
+        .add_volume_session("vol-resize-session", "vm-live", "handle-live");
+    let result = execute_resize(
+        &session,
+        "vol-resize-session",
+        resize_volume_command("vol-resize-session"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "stord's surviving-session refusal must map to VolumeInUse, got {result:?}"
+    );
+    assert!(!session.controller.resize_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resize_volume_generation_oracles_fail_closed_before_side_effects() {
+    let mismatch =
+        harness_with(|rt| rt.with_volume_generation(Arc::new(StaticVolumeGeneration(Some(4)))));
+    let result = execute_resize(
+        &mismatch,
+        "vol-resize-mismatch",
+        resize_volume_command("vol-resize-mismatch"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch)),
+        "a mismatched expected_generation must fail closed, got {result:?}"
+    );
+    assert!(calls(&mismatch.controller).is_empty());
+    assert!(mismatch.controller.resize_calls.lock().unwrap().is_empty());
+
+    let unobserved =
+        harness_with(|rt| rt.with_volume_generation(Arc::new(StaticVolumeGeneration(None))));
+    let result = execute_resize(
+        &unobserved,
+        "vol-resize-unobserved",
+        resize_volume_command("vol-resize-unobserved"),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(RuntimeFailure::VolumeGenerationMismatch)
+    ));
+    assert!(calls(&unobserved.controller).is_empty());
+
+    let default_dir = tempfile::tempdir().expect("tempdir");
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(CloudHypervisorCoreRuntime::new(
+        Arc::new(MockCloudHypervisorAdapter::default()),
+        controller.clone(),
+        default_dir.path().join("runtime"),
+    ));
+    let result = runtime
+        .execute(volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-resize-default",
+            "op-resize-default",
+            envelope(resize_volume_command("vol-resize-default")),
+        ))
+        .await;
+    assert!(matches!(
+        result,
+        Err(RuntimeFailure::VolumeGenerationMismatch)
+    ));
+    assert!(calls(&controller).is_empty());
+}
+
+#[tokio::test]
+async fn resize_volume_refuses_mismatched_subject_and_provenance() {
+    let h = harness(None);
+    let command = resize_volume_command("vol-command-target");
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-journal-subject",
+            "op-resize-mismatch",
+            envelope(command),
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+
+    let cases: Vec<(&str, MutationCommand, Option<RuntimeFailure>)> = vec![
+        (
+            "non-data volume kind",
+            {
+                let mut command = resize_volume_command("vol-bad-kind");
+                if let MutationCommand::ResizeVolume { volume_kind, .. } = &mut command {
+                    *volume_kind = "root".to_string();
+                }
+                command
+            },
+            None,
+        ),
+        (
+            "path-like owner",
+            {
+                let mut command = resize_volume_command("vol-bad-owner");
+                if let MutationCommand::ResizeVolume { owner_id, .. } = &mut command {
+                    *owner_id = "../operator".to_string();
+                }
+                command
+            },
+            None,
+        ),
+        (
+            "non-local backend class",
+            {
+                let mut command = resize_volume_command("vol-bad-class");
+                if let MutationCommand::ResizeVolume { backend_class, .. } = &mut command {
+                    *backend_class = "lvm".to_string();
+                }
+                command
+            },
+            Some(RuntimeFailure::Unsupported),
+        ),
+        (
+            "local carrying nfs mount",
+            {
+                let mut command = resize_volume_command("vol-bad-mix");
+                if let MutationCommand::ResizeVolume { nfs_mount_path, .. } = &mut command {
+                    *nfs_mount_path = Some("/mnt/chv-shared".to_string());
+                }
+                command
+            },
+            None,
+        ),
+        (
+            "zero current size",
+            {
+                let mut command = resize_volume_command("vol-bad-old");
+                if let MutationCommand::ResizeVolume {
+                    current_size_bytes, ..
+                } = &mut command
+                {
+                    *current_size_bytes = 0;
+                }
+                command
+            },
+            None,
+        ),
+        (
+            "equal size",
+            {
+                let mut command = resize_volume_command("vol-bad-equal");
+                if let MutationCommand::ResizeVolume {
+                    current_size_bytes,
+                    size_bytes,
+                    ..
+                } = &mut command
+                {
+                    *size_bytes = *current_size_bytes;
+                }
+                command
+            },
+            None,
+        ),
+        (
+            "oversized",
+            {
+                let mut command = resize_volume_command("vol-bad-big");
+                if let MutationCommand::ResizeVolume { size_bytes, .. } = &mut command {
+                    *size_bytes = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+                }
+                command
+            },
+            None,
+        ),
+        (
+            "declared qcow2",
+            {
+                let mut command = resize_volume_command("vol-bad-qcow2");
+                if let MutationCommand::ResizeVolume { image_type, .. } = &mut command {
+                    *image_type = Some("qcow2".to_string());
+                }
+                command
+            },
+            None,
+        ),
+    ];
+    for (label, command, expected) in cases {
+        let volume_id = match &command {
+            MutationCommand::ResizeVolume { volume_id, .. } => volume_id.as_str().to_string(),
+            _ => unreachable!("test only constructs ResizeVolume"),
+        };
+        let result = execute_resize(&h, &volume_id, command).await;
+        let expected = expected.unwrap_or(RuntimeFailure::InvalidRequest);
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label} must be refused as {expected:?}, got {result:?}"
+        );
+    }
+    assert!(
+        h.controller.resize_calls.lock().unwrap().is_empty(),
+        "no invalid resize may reach the storage seam"
+    );
+
+    // Zero expected_generation is rejected: growth/validation sees 0.
+    let mut request = envelope(resize_volume_command("vol-zero-gen"));
+    request["command"]["expected_generation"] = serde_json::json!(0);
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::ResizeVolume,
+            "vol-zero-gen",
+            "op-resize-zero-gen",
+            request,
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(h.controller.resize_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn resize_volume_maps_backend_failure_without_projection() {
+    let h = harness(None);
+    *h.controller.fail_next.lock().unwrap() = Some("resize:1".to_string());
+    let volume_id = "vol-resize-fail";
+    let result = execute_resize(&h, volume_id, resize_volume_command(volume_id)).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "injected backend failure must surface as Internal, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "the failed resize records no successful side effect"
+    );
+}

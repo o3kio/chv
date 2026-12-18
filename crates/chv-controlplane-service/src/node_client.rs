@@ -1617,6 +1617,12 @@ impl NodeClient {
         result
     }
 
+    /// Row 16: `ResizeVolume` dispatch. Legacy callers pass zero/empty/`None`
+    /// additive fields, keeping the pre-Row-16 wire request unchanged. The
+    /// Core-managed path forwards the durable provenance the agent/runtime
+    /// revalidates (local/raw/growth-only/detached) and the caller-observed
+    /// `expected_generation` precondition.
+    #[allow(clippy::too_many_arguments)]
     pub async fn resize_volume(
         &mut self,
         node_id: &str,
@@ -1625,6 +1631,13 @@ impl NodeClient {
         new_size_bytes: u64,
         operation_id: &str,
         requested_by: Option<&str>,
+        expected_generation: u64,
+        backend_class: Option<&str>,
+        image_type: Option<&str>,
+        migratable: Option<bool>,
+        owner_id: &str,
+        volume_kind: &str,
+        current_size_bytes: u64,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::ResizeVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1637,6 +1650,12 @@ impl NodeClient {
             node_id: node_id.to_string(),
             volume_id: volume_id.to_string(),
             new_size_bytes,
+            expected_generation,
+            backend_class: backend_class.unwrap_or("").to_string(),
+            volume_spec_json: volume_resize_spec_json(image_type, migratable),
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
+            current_size_bytes,
         };
         let method = "resize_volume";
         let span = tracing::info_span!("resize_volume", operation_id);
@@ -3035,6 +3054,28 @@ pub(crate) fn volume_create_spec_json_with_migratable(
 /// the agent's empty-means-no-block rule is the single discriminator. A
 /// serialization failure also yields empty bytes: the agent's `nfs`
 /// delete then refuses the missing identity rather than guessing a path.
+/// Row 16: build the `ResizeVolume` carrier's `volume_spec_json` from the
+/// durable row facts (`image_type`/`migratable`). Empty bytes when neither is
+/// supplied, preserving the legacy wire request; Core-managed dispatch always
+/// supplies both facts so the agent/runtime revalidates the same qualification
+/// the CP checked.
+pub(crate) fn volume_resize_spec_json(
+    image_type: Option<&str>,
+    migratable: Option<bool>,
+) -> Vec<u8> {
+    if image_type.is_none() && migratable.is_none() {
+        return Vec::new();
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(declared) = image_type {
+        payload.insert("image_type".to_string(), serde_json::json!(declared));
+    }
+    if let Some(migratable) = migratable {
+        payload.insert("migratable".to_string(), serde_json::json!(migratable));
+    }
+    serde_json::to_vec(&serde_json::Value::Object(payload)).unwrap_or_default()
+}
+
 pub(crate) fn volume_delete_spec_json(nfs: Option<&NfsSpec>) -> Vec<u8> {
     let Some(nfs) = nfs else {
         return Vec::new();

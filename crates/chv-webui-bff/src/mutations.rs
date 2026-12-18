@@ -236,6 +236,7 @@ pub trait MutationService: Send + Sync {
         action: String,
         force: bool,
         resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
         vm_id: Option<String>,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError>;
@@ -247,12 +248,21 @@ pub trait MutationService: Send + Sync {
         action: String,
         force: bool,
         resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
         vm_id: Option<String>,
         requested_by: String,
         _audit: Option<&crate::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
-        self.mutate_volume(volume_id, action, force, resize_bytes, vm_id, requested_by)
-            .await
+        self.mutate_volume(
+            volume_id,
+            action,
+            force,
+            resize_bytes,
+            expected_generation,
+            vm_id,
+            requested_by,
+        )
+        .await
     }
 
     async fn snapshot_volume(

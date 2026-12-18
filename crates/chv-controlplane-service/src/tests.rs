@@ -8901,8 +8901,7 @@ async fn test_detach_volume_clears_attached_vm_id() {
 async fn test_resize_volume_persists_resize_to_bytes() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-resize', 'host', 'host')")
-        .execute(&pool).await.unwrap();
+    seed_node_with_authority_mode(&pool, "node-resize", Some("legacy")).await;
     sqlx::query(
         "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) VALUES ('vol-resize', 'node-resize', 'vol-resize', 1024)",
     )
@@ -8927,6 +8926,12 @@ async fn test_resize_volume_persists_resize_to_bytes() {
         node_id: "node-resize".into(),
         volume_id: "vol-resize".into(),
         new_size_bytes: 21474836480,
+        expected_generation: 0,
+        backend_class: String::new(),
+        volume_spec_json: Vec::new(),
+        owner_id: String::new(),
+        volume_kind: String::new(),
+        current_size_bytes: 0,
     };
 
     service.resize_volume(req, None).await.unwrap();
@@ -8944,12 +8949,7 @@ async fn test_resize_volume_persists_resize_to_bytes() {
 async fn test_resize_volume_preserves_existing_volume_shape() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    sqlx::query(
-        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-vol-preserve', 'host', 'host')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    seed_node_with_authority_mode(&pool, "node-vol-preserve", Some("legacy")).await;
     sqlx::query(
         "INSERT INTO vms (vm_id, display_name) VALUES ('vm-preserve-attach', 'vm-preserve-attach')",
     )
@@ -8987,6 +8987,12 @@ async fn test_resize_volume_preserves_existing_volume_shape() {
         node_id: "node-vol-preserve".into(),
         volume_id: "vol-preserve".into(),
         new_size_bytes: 16384,
+        expected_generation: 0,
+        backend_class: String::new(),
+        volume_spec_json: Vec::new(),
+        owner_id: String::new(),
+        volume_kind: String::new(),
+        current_size_bytes: 0,
     };
 
     service.resize_volume(req, None).await.unwrap();
@@ -9406,12 +9412,7 @@ async fn test_lifecycle_operation_accepted_after_intent_persisted() {
 async fn test_resize_volume_payload_changes_affect_idempotency() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    sqlx::query(
-        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-idem-resize', 'host', 'host')",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    seed_node_with_authority_mode(&pool, "node-idem-resize", Some("legacy")).await;
     sqlx::query(
         "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) VALUES ('vol-idem-resize', 'node-idem-resize', 'vol-idem-resize', 1024)",
     )
@@ -9437,6 +9438,12 @@ async fn test_resize_volume_payload_changes_affect_idempotency() {
         node_id: "node-idem-resize".into(),
         volume_id: "vol-idem-resize".into(),
         new_size_bytes: 2048,
+        expected_generation: 0,
+        backend_class: String::new(),
+        volume_spec_json: Vec::new(),
+        owner_id: String::new(),
+        volume_kind: String::new(),
+        current_size_bytes: 0,
     };
 
     let req_two = proto::ResizeVolumeRequest {
@@ -9526,6 +9533,12 @@ async fn test_resize_volume_rejects_missing_volume() {
         node_id: "node-missing-vol".into(),
         volume_id: "vol-missing".into(),
         new_size_bytes: 4096,
+        expected_generation: 0,
+        backend_class: String::new(),
+        volume_spec_json: Vec::new(),
+        owner_id: String::new(),
+        volume_kind: String::new(),
+        current_size_bytes: 0,
     };
 
     match service.resize_volume(req, None).await {
@@ -12415,6 +12428,12 @@ async fn same_rpc_replay_on_a_different_resource_is_refused() {
         node_id: "node-leg".into(),
         volume_id: volume.into(),
         new_size_bytes: 2048,
+        expected_generation: 0,
+        backend_class: String::new(),
+        volume_spec_json: Vec::new(),
+        owner_id: String::new(),
+        volume_kind: String::new(),
+        current_size_bytes: 0,
     };
     service
         .resize_volume(resize("vol-leg-1"), None)
@@ -21883,4 +21902,986 @@ async fn lifecycle_start_vm_linked_export_requires_placement() {
             .await
             .unwrap();
     assert_eq!(ops, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Row 16: Core-managed standalone volume resize lifecycle tests
+// ---------------------------------------------------------------------------
+
+async fn seed_core_resize_volume(
+    pool: &StorePool,
+    node_id: &str,
+    mode: Option<&str>,
+    volume_id: &str,
+) {
+    seed_node_with_authority_mode(pool, node_id, mode).await;
+    seed_volume_on_node(pool, volume_id, node_id).await;
+    sqlx::query(
+        "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
+         storage_class = 'local', owner_id = 'owner-core', image_type = 'raw', \
+         migratable = 1, export_ref = NULL WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn core_resize_request(
+    node_id: &str,
+    volume_id: &str,
+    operation_id: &str,
+    desired_state_version: &str,
+    new_size_bytes: u64,
+    expected_generation: u64,
+) -> proto::ResizeVolumeRequest {
+    proto::ResizeVolumeRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: operation_id.into(),
+            requested_by: "test-user".into(),
+            target_node_id: node_id.into(),
+            desired_state_version: desired_state_version.into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: node_id.into(),
+        volume_id: volume_id.into(),
+        new_size_bytes,
+        expected_generation,
+        backend_class: "local".into(),
+        volume_spec_json: br#"{"image_type":"raw","migratable":true}"#.to_vec(),
+        owner_id: "owner-core".into(),
+        volume_kind: "data".into(),
+        current_size_bytes: 1024,
+    }
+}
+
+async fn assert_core_resize_refused_without_side_effects(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    pool: &StorePool,
+    request: proto::ResizeVolumeRequest,
+    volume_id: &str,
+    context: &str,
+    expected_variant: &str,
+    expected_needle: &str,
+) {
+    let before: (Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let capacity_before: i64 =
+        sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+            .bind(volume_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let error = service
+        .resize_volume(request, None)
+        .await
+        .expect_err(context);
+    let rendered = error.to_string();
+    let variant_matches = match expected_variant {
+        "InvalidArgument" => matches!(error, ControlPlaneServiceError::InvalidArgument(_)),
+        "FailedPrecondition" => {
+            matches!(error, ControlPlaneServiceError::FailedPrecondition(_))
+        }
+        "Conflict" => matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "NotFound" => matches!(error, ControlPlaneServiceError::NotFound(_)),
+        other => panic!("unknown expected variant {other}"),
+    };
+    assert!(
+        variant_matches,
+        "{context}: expected {expected_variant}, got {error:?}"
+    );
+    assert!(
+        rendered.contains(expected_needle),
+        "{context}: expected message to contain {expected_needle:?}, got {rendered:?}"
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "{context}: refusal must journal no operation");
+    let after: (Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after, "{context}: refusal must not write intent");
+    let capacity: i64 =
+        sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+            .bind(volume_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        capacity, capacity_before,
+        "{context}: refusal must not change capacity"
+    );
+}
+
+#[tokio::test]
+async fn core_resize_volume_accepts_qualified_detached_local_and_replays() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-r", Some("core-managed"), "vol-core-r").await;
+
+    let request = core_resize_request(
+        "node-core-r",
+        "vol-core-r",
+        "req-core-resize-accept",
+        "auto",
+        2048,
+        1,
+    );
+    let ack = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("qualified Core resize must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert_eq!(
+        operation_id,
+        operation_id_for_request_key(&pool, "req-core-resize-accept").await
+    );
+
+    let (operation_type, expected_generation, correlation_id, status, key, desired_generation): (
+        String,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT operation_type, expected_generation, correlation_id, status, idempotency_key, \
+                desired_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "ResizeVolume");
+    assert_eq!(expected_generation, Some(1));
+    assert_eq!(
+        correlation_id.as_deref(),
+        Some("size=2048;volume-resize-authority=core-managed")
+    );
+    assert_eq!(status, "Accepted");
+    assert_eq!(key, "request:req-core-resize-accept");
+    let recorded_desired = desired_generation.expect("positive operation generation");
+    assert!(
+        recorded_desired > 1,
+        "auto generation must reserve a fresh generation, got {recorded_desired}"
+    );
+
+    let (resize_to_bytes, resize_operation_id, vds_generation): (Option<i64>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-core-r'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(resize_to_bytes, Some(2048));
+    assert_eq!(resize_operation_id.as_deref(), Some(operation_id.as_str()));
+    assert_eq!(vds_generation, recorded_desired);
+    let capacity: i64 =
+        sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-core-r'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(capacity, 1024, "accept must not apply capacity");
+
+    // Same fixed request key + exact body replays without allocating a
+    // second operation or rewriting the marker generation.
+    let replay_ack = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("idempotent Core replay must accept");
+    assert_eq!(
+        replay_ack.result.expect("ack result").operation_id,
+        operation_id
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1, "replay must not journal a second operation");
+    let (replay_resize, replay_owner, replay_generation): (Option<i64>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-core-r'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(replay_resize, Some(2048));
+    assert_eq!(replay_owner.as_deref(), Some(operation_id.as_str()));
+    assert_eq!(replay_generation, recorded_desired);
+
+    // Changed payload on the same key conflicts before any write.
+    let mut changed_size = request.clone();
+    changed_size.new_size_bytes = 4096;
+    assert_replay_conflict(
+        service.resize_volume(changed_size, None).await,
+        "changed-size Core replay",
+        &["2048", "4096"],
+    );
+    let mut changed_generation = request.clone();
+    changed_generation.expected_generation = 2;
+    assert_replay_conflict(
+        service.resize_volume(changed_generation, None).await,
+        "changed-expected-generation Core replay",
+        &["expected_generation"],
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1, "refused replays must not journal operations");
+    let (resize_after, owner_after, generation_after): (Option<i64>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-core-r'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(resize_after, Some(2048));
+    assert_eq!(owner_after.as_deref(), Some(operation_id.as_str()));
+    assert_eq!(generation_after, recorded_desired);
+}
+
+#[tokio::test]
+async fn core_resize_volume_natural_replay_and_competing_resize_conflict() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-n", Some("core-managed"), "vol-core-n").await;
+
+    let first = core_resize_request("node-core-n", "vol-core-n", "", "auto", 2048, 1);
+    let ack = service
+        .resize_volume(first.clone(), None)
+        .await
+        .expect("first natural Core resize");
+    let operation_id = ack.result.expect("ack result").operation_id;
+
+    let replay = service
+        .resize_volume(first, None)
+        .await
+        .expect("natural replay by (volume, size, expected generation)");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    let op_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(op_count, 1, "natural replay must reuse the journal row");
+
+    // A second resize with the current generation is refused because the
+    // volume already has a pending marker owned by the first operation.
+    let current_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-core-n'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let competing = core_resize_request(
+        "node-core-n",
+        "vol-core-n",
+        "",
+        "auto",
+        4096,
+        current_generation as u64,
+    );
+    let error = service
+        .resize_volume(competing, None)
+        .await
+        .expect_err("competing resize while marker pending must conflict");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("in-flight resize operation"),
+        "unexpected conflict message: {error:?}"
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        op_count, 1,
+        "competing resize must not journal an operation"
+    );
+    let (resize_to_bytes, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-core-n'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resize_to_bytes, Some(2048));
+    assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+}
+
+#[tokio::test]
+async fn core_resize_volume_requires_positive_matching_expected_generation() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-g", Some("core-managed"), "vol-core-g").await;
+
+    let zero = core_resize_request("node-core-g", "vol-core-g", "req-g0", "auto", 2048, 0);
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        zero,
+        "vol-core-g",
+        "zero expected_generation",
+        "InvalidArgument",
+        "expected_generation",
+    )
+    .await;
+
+    let stale = core_resize_request("node-core-g", "vol-core-g", "req-g2", "auto", 2048, 2);
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        stale,
+        "vol-core-g",
+        "stale expected_generation",
+        "Conflict",
+        "does not match volume vol-core-g current generation 1",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn core_resize_volume_authority_fails_closed_on_unknown_and_core_native() {
+    for (idx, mode) in [Some("unknown-mode"), Some("core-native")]
+        .into_iter()
+        .enumerate()
+    {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = format!("node-core-badm{idx}");
+        let volume = format!("vol-core-badm{idx}");
+        seed_core_resize_volume(&pool, &node, mode, &volume).await;
+        let request = core_resize_request(&node, &volume, "req-badmode", "auto", 2048, 1);
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            &volume,
+            &format!("mode {mode:?}"),
+            "FailedPrecondition",
+            "requires 'legacy' or 'core-managed'",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn core_resize_volume_null_authority_uses_legacy_path() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-null", None, "vol-core-null").await;
+    let mut request = core_resize_request(
+        "node-core-null",
+        "vol-core-null",
+        "req-null",
+        "auto",
+        2048,
+        0,
+    );
+    request.backend_class.clear();
+    request.volume_spec_json.clear();
+    request.owner_id.clear();
+    request.volume_kind.clear();
+    request.current_size_bytes = 0;
+    service
+        .resize_volume(request, None)
+        .await
+        .expect("NULL authority keeps the fail-open legacy resize path");
+    let (correlation, expected, owner): (Option<String>, Option<i64>, Option<String>) =
+        sqlx::query_as(
+            "SELECT o.correlation_id, o.expected_generation, vds.resize_operation_id \
+             FROM operations o JOIN volume_desired_state vds ON vds.volume_id = o.resource_id \
+             WHERE o.operation_type = 'ResizeVolume' AND o.resource_id = 'vol-core-null'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(correlation.as_deref(), Some("size=2048"));
+    assert_eq!(expected, None);
+    assert_eq!(owner, None);
+}
+
+#[tokio::test]
+async fn core_resize_volume_refuses_core_to_legacy_replay_and_downgrade() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(
+        &pool,
+        "node-core-down",
+        Some("core-managed"),
+        "vol-core-down",
+    )
+    .await;
+
+    let request = core_resize_request(
+        "node-core-down",
+        "vol-core-down",
+        "req-core-down",
+        "auto",
+        2048,
+        1,
+    );
+    service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("Core accept");
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = ?")
+        .bind("node-core-down")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let error = service
+        .resize_volume(request, None)
+        .await
+        .expect_err("Core replay after downgrade to legacy must refuse");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Conflict(_)),
+        "expected Conflict, got {error:?}"
+    );
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("Core-managed") && rendered.contains("legacy"),
+        "unexpected downgrade refusal: {rendered}"
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        op_count, 1,
+        "downgrade replay must not journal an operation"
+    );
+    let (resize_to_bytes, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-core-down'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resize_to_bytes, Some(2048));
+    assert!(owner.is_some());
+}
+
+#[tokio::test]
+async fn core_resize_volume_refuses_legacy_to_core_replay_after_upgrade() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-leg-up", Some("legacy"), "vol-leg-up").await;
+    // Legacy accepts even an attached/non-local shape.
+    sqlx::query("UPDATE volumes SET storage_class = 'lvm' WHERE volume_id = 'vol-leg-up'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-leg-up', 'vm-leg-up')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-leg-up' \
+         WHERE volume_id = 'vol-leg-up'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut legacy =
+        core_resize_request("node-leg-up", "vol-leg-up", "req-leg-up", "auto", 2048, 0);
+    legacy.backend_class.clear();
+    legacy.volume_spec_json.clear();
+    legacy.owner_id.clear();
+    legacy.volume_kind.clear();
+    legacy.current_size_bytes = 0;
+    service
+        .resize_volume(legacy, None)
+        .await
+        .expect("legacy attached/non-local resize must still accept");
+
+    let (correlation, expected): (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT correlation_id, expected_generation FROM operations \
+         WHERE operation_type = 'ResizeVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(correlation.as_deref(), Some("size=2048"));
+    assert_eq!(expected, None, "legacy rows keep NULL expected_generation");
+
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'core-managed' WHERE node_id = ?")
+        .bind("node-leg-up")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let core_request =
+        core_resize_request("node-leg-up", "vol-leg-up", "req-leg-up", "auto", 2048, 1);
+    assert_replay_conflict(
+        service.resize_volume(core_request, None).await,
+        "legacy operation replayed as Core",
+        &["Core-managed", "marker"],
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1, "upgrade replay must not journal an operation");
+    let (resize_to_bytes, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-leg-up'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resize_to_bytes, Some(2048), "legacy marker is untouched");
+    assert_eq!(owner, None, "legacy marker keeps NULL owner");
+}
+
+#[tokio::test]
+async fn core_resize_volume_qualification_refuses_unqualified_without_side_effects() {
+    struct Case {
+        name: &'static str,
+        setup_sql: &'static str,
+        extra_setup: Option<&'static str>,
+        new_size: u64,
+        expected_variant: &'static str,
+        needle: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "attached volume",
+            setup_sql: "UPDATE volume_desired_state SET attached_vm_id = 'vm-core-q' \
+                        WHERE volume_id = 'vol-core-q'",
+            extra_setup: Some("INSERT INTO vms (vm_id, display_name) VALUES ('vm-core-q', 'vm')"),
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "requires a detached volume",
+        },
+        Case {
+            name: "lvm class",
+            setup_sql: "UPDATE volumes SET storage_class = 'lvm' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "ceph class",
+            setup_sql: "UPDATE volumes SET storage_class = 'ceph' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "iscsi class",
+            setup_sql: "UPDATE volumes SET storage_class = 'iscsi' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "nfs class",
+            setup_sql: "UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "export linked",
+            setup_sql: "UPDATE volumes SET export_ref = 'exp-core-q' \
+                        WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "carries durable export provenance",
+        },
+        Case {
+            name: "qcow2 image",
+            setup_sql: "UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "only qualifies image_type 'raw'",
+        },
+        Case {
+            name: "unknown image",
+            setup_sql: "UPDATE volumes SET image_type = 'vmdk' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "invalid durable image_type",
+        },
+        Case {
+            name: "boot kind",
+            setup_sql: "UPDATE volumes SET volume_kind = 'boot' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "standalone volume_kind 'data'",
+        },
+        Case {
+            name: "missing kind",
+            setup_sql: "UPDATE volumes SET volume_kind = NULL WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "standalone volume_kind 'data'",
+        },
+        Case {
+            name: "null owner",
+            setup_sql: "UPDATE volumes SET owner_id = NULL WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "FailedPrecondition",
+            needle: "no safe durable owner provenance",
+        },
+        Case {
+            name: "unsafe owner",
+            setup_sql: "UPDATE volumes SET owner_id = 'bad owner!' WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "FailedPrecondition",
+            needle: "no safe durable owner provenance",
+        },
+        Case {
+            name: "zero capacity",
+            setup_sql: "UPDATE volumes SET capacity_bytes = 0 WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "current_size_bytes 0 must be between 1",
+        },
+        Case {
+            name: "oversized capacity",
+            setup_sql: "UPDATE volumes SET capacity_bytes = 1125899906842625 \
+                        WHERE volume_id = 'vol-core-q'",
+            extra_setup: None,
+            new_size: 2048,
+            expected_variant: "InvalidArgument",
+            needle: "current_size_bytes 1125899906842625 must be between 1",
+        },
+        Case {
+            name: "equal size",
+            setup_sql: "SELECT 1",
+            extra_setup: None,
+            new_size: 1024,
+            expected_variant: "InvalidArgument",
+            needle: "growth-only",
+        },
+        Case {
+            name: "shrink",
+            setup_sql: "SELECT 1",
+            extra_setup: None,
+            new_size: 512,
+            expected_variant: "InvalidArgument",
+            needle: "growth-only",
+        },
+        Case {
+            name: "zero new size",
+            setup_sql: "SELECT 1",
+            extra_setup: None,
+            new_size: 0,
+            expected_variant: "InvalidArgument",
+            needle: "must be between 1 and",
+        },
+        Case {
+            name: "oversized new size",
+            setup_sql: "SELECT 1",
+            extra_setup: None,
+            new_size: 1_125_899_906_842_625,
+            expected_variant: "InvalidArgument",
+            needle: "must be between 1 and",
+        },
+    ];
+    for case in cases {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_core_resize_volume(&pool, "node-core-q", Some("core-managed"), "vol-core-q").await;
+        if let Some(extra) = case.extra_setup {
+            sqlx::query(extra).execute(&pool).await.unwrap();
+        }
+        sqlx::query(case.setup_sql).execute(&pool).await.unwrap();
+        let request = core_resize_request(
+            "node-core-q",
+            "vol-core-q",
+            "req-core-q",
+            "auto",
+            case.new_size,
+            1,
+        );
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-core-q",
+            case.name,
+            case.expected_variant,
+            case.needle,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn core_resize_volume_refuses_unsafe_volume_id() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-id", Some("core-managed"), "vol bad id").await;
+    let request = core_resize_request("node-core-id", "vol bad id", "req-core-id", "auto", 2048, 1);
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "vol bad id",
+        "unsafe volume id",
+        "InvalidArgument",
+        "safe volume id",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn core_resize_volume_refuses_request_row_contradictions_and_nfs_spec() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-c", Some("core-managed"), "vol-core-c").await;
+
+    let base = core_resize_request("node-core-c", "vol-core-c", "req-core-c", "auto", 2048, 1);
+    let mut cases: Vec<(&str, proto::ResizeVolumeRequest, &str)> = Vec::new();
+    let mut backend = base.clone();
+    backend.backend_class = "lvm".into();
+    cases.push((
+        "backend mismatch",
+        backend,
+        "does not match durable class 'local'",
+    ));
+    let mut owner = base.clone();
+    owner.owner_id = "owner-other".into();
+    cases.push((
+        "owner mismatch",
+        owner,
+        "does not match durable owner provenance",
+    ));
+    let mut kind = base.clone();
+    kind.volume_kind = "boot".into();
+    cases.push(("kind mismatch", kind, "does not match durable 'data'"));
+    let mut current = base.clone();
+    current.current_size_bytes = 2048;
+    cases.push((
+        "current size mismatch",
+        current,
+        "does not match durable capacity_bytes",
+    ));
+    let mut qcow2 = base.clone();
+    qcow2.volume_spec_json = br#"{"image_type":"qcow2"}"#.to_vec();
+    cases.push((
+        "spec qcow2",
+        qcow2,
+        "does not match durable image_type 'raw'",
+    ));
+    let mut migratable = base.clone();
+    migratable.volume_spec_json = br#"{"migratable":false}"#.to_vec();
+    cases.push(("spec migratable", migratable, "does not match durable true"));
+    let mut unknown = base.clone();
+    unknown.volume_spec_json = br#"{"backend_class":"local"}"#.to_vec();
+    cases.push((
+        "spec unknown key",
+        unknown,
+        "does not accept spec field 'backend_class'",
+    ));
+    let mut nfs = base.clone();
+    nfs.volume_spec_json = br#"{"nfs":{"mount_path":"/mnt/x","fsid":"1"}}"#.to_vec();
+    cases.push(("spec nfs", nfs, "refuses NFS/export spec field 'nfs'"));
+    let mut mount = base.clone();
+    mount.volume_spec_json = br#"{"mount_path":"/mnt/x"}"#.to_vec();
+    cases.push((
+        "spec mount_path",
+        mount,
+        "refuses NFS/export spec field 'mount_path'",
+    ));
+    let mut invalid_json = base.clone();
+    invalid_json.volume_spec_json = b"not-json".to_vec();
+    cases.push(("spec invalid json", invalid_json, "not valid JSON"));
+    let mut non_string_image = base.clone();
+    non_string_image.volume_spec_json = br#"{"image_type":42}"#.to_vec();
+    cases.push((
+        "spec non-string image",
+        non_string_image,
+        "image_type must be a string",
+    ));
+    let mut non_bool_migratable = base.clone();
+    non_bool_migratable.volume_spec_json = br#"{"migratable":"yes"}"#.to_vec();
+    cases.push((
+        "spec non-bool migratable",
+        non_bool_migratable,
+        "migratable must be a boolean",
+    ));
+
+    for (name, request, needle) in cases {
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-core-c",
+            name,
+            "InvalidArgument",
+            needle,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn core_resize_volume_refuses_pending_marker_owners_and_attached_state() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-core-m", Some("core-managed"), "vol-core-m").await;
+    let next_generation: u64 = 2;
+    sqlx::query(
+        "UPDATE volume_desired_state SET desired_generation = ? WHERE volume_id = 'vol-core-m'",
+    )
+    .bind(next_generation as i64)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let request = core_resize_request(
+        "node-core-m",
+        "vol-core-m",
+        "req-core-m",
+        "auto",
+        2048,
+        next_generation,
+    );
+
+    sqlx::query(
+        "UPDATE volume_desired_state SET resize_to_bytes = 2048, \
+         resize_operation_id = 'op-existing-resize' WHERE volume_id = 'vol-core-m'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        request.clone(),
+        "vol-core-m",
+        "owned pending marker",
+        "Conflict",
+        "already has an in-flight resize operation",
+    )
+    .await;
+
+    sqlx::query(
+        "UPDATE volume_desired_state SET resize_to_bytes = 2048, resize_operation_id = NULL \
+         WHERE volume_id = 'vol-core-m'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        request.clone(),
+        "vol-core-m",
+        "pending legacy marker",
+        "Conflict",
+        "already has a pending resize marker",
+    )
+    .await;
+
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-core-m', 'vm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE volume_desired_state SET resize_to_bytes = NULL, resize_operation_id = NULL, \
+         attached_vm_id = 'vm-core-m' WHERE volume_id = 'vol-core-m'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_core_resize_refused_without_side_effects(
+        &service,
+        &pool,
+        request,
+        "vol-core-m",
+        "attached durable state",
+        "InvalidArgument",
+        "requires a detached volume",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_resize_remains_available_for_attached_and_non_local_volumes() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_resize_volume(&pool, "node-legacy-r", Some("legacy"), "vol-legacy-r").await;
+    sqlx::query("UPDATE volumes SET storage_class = 'ceph' WHERE volume_id = 'vol-legacy-r'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-legacy-r', 'vm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-legacy-r' \
+         WHERE volume_id = 'vol-legacy-r'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut request = core_resize_request(
+        "node-legacy-r",
+        "vol-legacy-r",
+        "req-legacy-r",
+        "auto",
+        2048,
+        0,
+    );
+    request.backend_class.clear();
+    request.volume_spec_json.clear();
+    request.owner_id.clear();
+    request.volume_kind.clear();
+    request.current_size_bytes = 0;
+    let ack = service
+        .resize_volume(request, None)
+        .await
+        .expect("legacy resize keeps working for attached non-local volumes");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+    let (correlation, expected, owner): (Option<String>, Option<i64>, Option<String>) =
+        sqlx::query_as(
+            "SELECT o.correlation_id, o.expected_generation, vds.resize_operation_id \
+             FROM operations o JOIN volume_desired_state vds \
+               ON vds.volume_id = o.resource_id \
+             WHERE o.operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(correlation.as_deref(), Some("size=2048"));
+    assert_eq!(expected, None);
+    assert_eq!(owner, None);
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-legacy-r'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-legacy-r"));
 }

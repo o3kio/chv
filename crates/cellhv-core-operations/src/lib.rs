@@ -24,6 +24,11 @@ use std::path::Path;
 use thiserror::Error;
 
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+/// Mirror of the shared volume-capacity bound in
+/// `chv-hypervisor-api::resources::MAX_VOLUME_BYTES` (64 TiB). The Core
+/// operations crate is deliberately dependency-isolated from hypervisor API
+/// types, so the literal is mirrored here and kept byte-identical by tests.
+const MAX_VOLUME_BYTES: i64 = 64 * 1024 * 1024 * 1024 * 1024;
 /// Cap for journal listing replies (the listing returns the NEWEST
 /// operations, not all history): bounded memory and latency on long-lived
 /// nodes that retain terminal operations. Mirrors the /v1/events cap.
@@ -179,6 +184,34 @@ pub enum MutationCommand {
         /// create-only for standalone `data` volumes.
         volume_kind: String,
     },
+    ResizeVolume {
+        volume_id: VolumeId,
+        /// Dispatch/journal target generation (`meta.desired_state_version`).
+        source_generation: ResourceVersion,
+        /// Caller-observed pre-resize generation (`operations.expected_generation`).
+        /// Must be positive and match the durable/node observed generation.
+        expected_generation: ResourceVersion,
+        /// Core-managed standalone resize is local-only. Other classes remain
+        /// legacy-only and are refused before journaling.
+        backend_class: String,
+        /// Requested new capacity in bytes (growth-only, positive, bounded).
+        size_bytes: u64,
+        /// Durable `volumes.capacity_bytes` at accept time. The resize must
+        /// strictly grow beyond this size and the backend probes this exact
+        /// old size before mutating.
+        current_size_bytes: u64,
+        image_type: Option<String>,
+        migratable: Option<bool>,
+        /// NFS export identity is rejected for the local-qualified Core
+        /// resize; carried so malformed journals fail closed in the runtime.
+        nfs_mount_path: Option<String>,
+        nfs_fsid: Option<String>,
+        /// Durable `volumes.owner_id` provenance.
+        owner_id: String,
+        /// Durable `volumes.volume_kind` provenance. Core-managed resize is
+        /// for standalone `data` volumes only.
+        volume_kind: String,
+    },
     SnapshotVm {
         vm_id: VmId,
         snapshot_name: String,
@@ -208,7 +241,8 @@ impl MutationCommand {
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
-            | Self::CreateVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
+            | Self::CreateVolume { volume_id, .. }
+            | Self::ResizeVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
             Self::CloneVolume {
                 target_volume_id, ..
             } => OperationSubject::Volume(target_volume_id.clone()),
@@ -233,7 +267,8 @@ impl MutationCommand {
             | Self::CloneVolume { .. }
             | Self::DeleteVolume { .. }
             | Self::DeleteVolumeSnapshot { .. }
-            | Self::CreateVolume { .. } => None,
+            | Self::CreateVolume { .. }
+            | Self::ResizeVolume { .. } => None,
         }
     }
 
@@ -253,6 +288,9 @@ impl MutationCommand {
                 source_generation, ..
             }
             | Self::CreateVolume {
+                source_generation, ..
+            }
+            | Self::ResizeVolume {
                 source_generation, ..
             } => Some(*source_generation),
             _ => None,
@@ -286,7 +324,8 @@ impl MutationCommand {
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
-            | Self::CreateVolume { volume_id, .. } => {
+            | Self::CreateVolume { volume_id, .. }
+            | Self::ResizeVolume { volume_id, .. } => {
                 vec![OperationSubject::Volume(volume_id.clone())]
             }
             Self::AttachVolume { vm_id, attachment } => {
@@ -329,6 +368,7 @@ impl MutationCommand {
             Self::DeleteVolume { .. } => OperationKind::DeleteVolume,
             Self::DeleteVolumeSnapshot { .. } => OperationKind::DeleteVolumeSnapshot,
             Self::CreateVolume { .. } => OperationKind::CreateVolume,
+            Self::ResizeVolume { .. } => OperationKind::ResizeVolume,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
         }
     }
@@ -1179,7 +1219,8 @@ impl OperationService {
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
             | MutationCommand::DeleteVolumeSnapshot { .. }
-            | MutationCommand::CreateVolume { .. } => {
+            | MutationCommand::CreateVolume { .. }
+            | MutationCommand::ResizeVolume { .. } => {
                 // Volume commands are validated and accepted without any
                 // desired VM (see the early subject branch above).
                 Ok(None)
@@ -1432,6 +1473,85 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             let _ = migratable;
             Ok(())
         }
+        MutationCommand::ResizeVolume {
+            volume_id,
+            source_generation,
+            expected_generation,
+            backend_class,
+            size_bytes,
+            current_size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            cellhv_core_types::require_safe_id(owner_id, "owner_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            if volume_kind != "data" {
+                return Err(OperationServiceError::Invalid(format!(
+                    "volume_kind must be 'data' for core-managed resize_volume, got '{volume_kind}'"
+                )));
+            }
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if expected_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "expected_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if !RESIZE_VOLUME_BACKEND_CLASSES.contains(&backend_class.as_str()) {
+                return Err(OperationServiceError::Invalid(format!(
+                    "core-managed resize_volume only qualifies backend_class local, got '{backend_class}'"
+                )));
+            }
+            if nfs_mount_path.is_some() || nfs_fsid.is_some() {
+                return Err(OperationServiceError::Invalid(
+                    "local resize_volume must not carry nfs export identity fields".to_owned(),
+                ));
+            }
+            if *current_size_bytes == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "current_size_bytes must be greater than zero".to_owned(),
+                ));
+            }
+            if *size_bytes == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "size_bytes must be greater than zero".to_owned(),
+                ));
+            }
+            for (field, value) in [
+                ("current_size_bytes", *current_size_bytes),
+                ("size_bytes", *size_bytes),
+            ] {
+                if value > MAX_VOLUME_BYTES as u64 || i64::try_from(value).is_err() {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "{field} must be at most {MAX_VOLUME_BYTES} bytes"
+                    )));
+                }
+            }
+            if *size_bytes <= *current_size_bytes {
+                return Err(OperationServiceError::Invalid(
+                    "core-managed resize_volume is growth-only: size_bytes must be greater than current_size_bytes"
+                        .to_owned(),
+                ));
+            }
+            if let Some(image_type) = image_type {
+                if image_type != "raw" {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "core-managed local resize_volume only qualifies raw artifacts, got image_type '{image_type}'"
+                    )));
+                }
+            }
+            let _ = migratable;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1442,13 +1562,7 @@ const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm"
 /// explicitly legacy path, whose behavior is unchanged.
 const DELETE_SNAPSHOT_BACKEND_CLASSES: &[&str] = &["local", "local-file", "localdisk"];
 const CREATE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
-
-/// Mirrors `chv_hypervisor_api::resources::MAX_VOLUME_BYTES` (the shared
-/// volume-capacity ceiling). `cellhv-core-operations` must stay free of a
-/// `chv-hypervisor-api` dependency (enforced by
-/// `scripts/check-cellhv-core-architecture.py`), so this bound is duplicated
-/// here deliberately; keep the two values in lockstep.
-const MAX_VOLUME_BYTES: i64 = 64 * 1024 * 1024 * 1024 * 1024;
+const RESIZE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {
@@ -4002,6 +4116,301 @@ mod tests {
         ];
         for (index, (label, command)) in invalid.into_iter().enumerate() {
             let key = format!("create-invalid-{index}");
+            let error = service
+                .submit(volume_submission(command, &format!("op-{key}"), &key))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must fail validation, got {error:?}"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resize_volume_command(
+        volume_id: &str,
+        owner_id: &str,
+        volume_kind: &str,
+        backend_class: &str,
+        source_generation: u64,
+        expected_generation: u64,
+        current_size_bytes: u64,
+        size_bytes: u64,
+        image_type: Option<&str>,
+        migratable: Option<bool>,
+    ) -> MutationCommand {
+        MutationCommand::ResizeVolume {
+            volume_id: VolumeId::new(volume_id).unwrap(),
+            source_generation: version(source_generation),
+            expected_generation: version(expected_generation),
+            backend_class: backend_class.to_owned(),
+            size_bytes,
+            current_size_bytes,
+            image_type: image_type.map(str::to_owned),
+            migratable,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: owner_id.to_owned(),
+            volume_kind: volume_kind.to_owned(),
+        }
+    }
+
+    #[test]
+    fn resize_volume_command_is_volume_subject_and_validates_qualification() {
+        let (_dir, _path, mut service) = service();
+        let command = resize_volume_command(
+            "vol-resize",
+            "u-operator",
+            "data",
+            "local",
+            3,
+            2,
+            4096,
+            8192,
+            Some("raw"),
+            Some(true),
+        );
+        assert_eq!(
+            command.subject(),
+            OperationSubject::Volume(VolumeId::new("vol-resize").unwrap())
+        );
+        assert!(command.vm_id().is_none());
+        assert_eq!(command.kind(), OperationKind::ResizeVolume);
+        assert_eq!(command.source_generation(), Some(version(3)));
+        assert_eq!(
+            command.lock_subjects(),
+            vec![OperationSubject::Volume(
+                VolumeId::new("vol-resize").unwrap()
+            )]
+        );
+
+        let accepted = service
+            .submit(volume_submission(command.clone(), "resize-1", "resize-key"))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::ResizeVolume);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-resize").unwrap())
+        );
+        let entry = service
+            .operation(&OperationId::new("resize-1").unwrap())
+            .unwrap();
+        let envelope = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("canonical resize envelope");
+        assert_eq!(envelope.command, command);
+        assert_eq!(envelope.expected_vm_version, serde_json::json!(null));
+
+        let replay = service
+            .submit(volume_submission(command.clone(), "resize-2", "resize-key"))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "resize-1");
+
+        let changed_size = resize_volume_command(
+            "vol-resize",
+            "u-operator",
+            "data",
+            "local",
+            3,
+            2,
+            4096,
+            12288,
+            Some("raw"),
+            Some(true),
+        );
+        assert!(matches!(
+            service.submit(volume_submission(changed_size, "resize-3", "resize-key")),
+            Err(OperationServiceError::Store(
+                StoreError::IdempotencyConflict { .. }
+            ))
+        ));
+
+        let mut with_vm_version =
+            volume_submission(command.clone(), "resize-vm-version", "resize-vm-key");
+        with_vm_version.expected_vm_version = Some(version(1));
+        assert!(matches!(
+            service.submit(with_vm_version),
+            Err(OperationServiceError::Invalid(_))
+        ));
+
+        for field in ["source_generation", "expected_generation"] {
+            let mut zero = serde_json::to_value(&command).unwrap();
+            zero[field] = serde_json::json!(0);
+            assert!(
+                serde_json::from_value::<MutationCommand>(zero).is_err(),
+                "zero {field} cannot deserialize as a ResourceVersion"
+            );
+        }
+
+        let max_size = resize_volume_command(
+            "vol-max",
+            "u-operator",
+            "data",
+            "local",
+            3,
+            2,
+            MAX_VOLUME_BYTES as u64 - 1,
+            MAX_VOLUME_BYTES as u64,
+            None,
+            None,
+        );
+        service
+            .submit(volume_submission(max_size, "resize-max", "resize-max-key"))
+            .expect("MAX_VOLUME_BYTES must be a valid resize size");
+
+        let mut with_nfs = resize_volume_command(
+            "vol-nfs-field",
+            "u-operator",
+            "data",
+            "local",
+            3,
+            2,
+            4096,
+            8192,
+            None,
+            None,
+        );
+        if let MutationCommand::ResizeVolume {
+            nfs_mount_path,
+            nfs_fsid,
+            ..
+        } = &mut with_nfs
+        {
+            *nfs_mount_path = Some("/mnt/chv-shared".to_owned());
+            *nfs_fsid = Some("0x1".to_owned());
+        }
+
+        let invalid = [
+            (
+                "unsafe owner",
+                resize_volume_command(
+                    "vol-bad", "../u", "data", "local", 3, 2, 4096, 8192, None, None,
+                ),
+            ),
+            (
+                "empty owner",
+                resize_volume_command("vol-bad", "", "data", "local", 3, 2, 4096, 8192, None, None),
+            ),
+            (
+                "unsafe volume id",
+                resize_volume_command("../vol", "u", "data", "local", 3, 2, 4096, 8192, None, None),
+            ),
+            (
+                "non-data kind",
+                resize_volume_command(
+                    "vol-bad", "u", "root", "local", 3, 2, 4096, 8192, None, None,
+                ),
+            ),
+            (
+                "lvm class",
+                resize_volume_command("vol-bad", "u", "data", "lvm", 3, 2, 4096, 8192, None, None),
+            ),
+            (
+                "nfs class",
+                resize_volume_command("vol-bad", "u", "data", "nfs", 3, 2, 4096, 8192, None, None),
+            ),
+            (
+                "ceph class",
+                resize_volume_command("vol-bad", "u", "data", "ceph", 3, 2, 4096, 8192, None, None),
+            ),
+            (
+                "iscsi class",
+                resize_volume_command(
+                    "vol-bad", "u", "data", "iscsi", 3, 2, 4096, 8192, None, None,
+                ),
+            ),
+            (
+                "unknown class",
+                resize_volume_command(
+                    "vol-bad", "u", "data", "bogus", 3, 2, 4096, 8192, None, None,
+                ),
+            ),
+            (
+                "zero current size",
+                resize_volume_command("vol-bad", "u", "data", "local", 3, 2, 0, 8192, None, None),
+            ),
+            (
+                "zero new size",
+                resize_volume_command("vol-bad", "u", "data", "local", 3, 2, 4096, 0, None, None),
+            ),
+            (
+                "shrink",
+                resize_volume_command(
+                    "vol-bad", "u", "data", "local", 3, 2, 8192, 4096, None, None,
+                ),
+            ),
+            (
+                "equal size",
+                resize_volume_command(
+                    "vol-bad", "u", "data", "local", 3, 2, 4096, 4096, None, None,
+                ),
+            ),
+            (
+                "oversized",
+                resize_volume_command(
+                    "vol-bad",
+                    "u",
+                    "data",
+                    "local",
+                    3,
+                    2,
+                    4096,
+                    MAX_VOLUME_BYTES as u64 + 1,
+                    None,
+                    None,
+                ),
+            ),
+            (
+                "oversized current",
+                resize_volume_command(
+                    "vol-bad",
+                    "u",
+                    "data",
+                    "local",
+                    3,
+                    2,
+                    MAX_VOLUME_BYTES as u64 + 1,
+                    MAX_VOLUME_BYTES as u64 + 2,
+                    None,
+                    None,
+                ),
+            ),
+            ("nfs fields on local", with_nfs),
+            (
+                "qcow2 image",
+                resize_volume_command(
+                    "vol-bad",
+                    "u",
+                    "data",
+                    "local",
+                    3,
+                    2,
+                    4096,
+                    8192,
+                    Some("qcow2"),
+                    None,
+                ),
+            ),
+            (
+                "unknown image",
+                resize_volume_command(
+                    "vol-bad",
+                    "u",
+                    "data",
+                    "local",
+                    3,
+                    2,
+                    4096,
+                    8192,
+                    Some("vmdk"),
+                    None,
+                ),
+            ),
+        ];
+        for (index, (label, command)) in invalid.into_iter().enumerate() {
+            let key = format!("resize-invalid-{index}");
             let error = service
                 .submit(volume_submission(command, &format!("op-{key}"), &key))
                 .expect_err(label);

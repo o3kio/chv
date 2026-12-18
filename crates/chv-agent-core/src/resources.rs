@@ -28,11 +28,11 @@ use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE, REASON_VO
 use async_trait::async_trait;
 use chv_agent_runtime_ch::core_runtime::{VolumeGenerationOracle, VolumeInUseOracle};
 use chv_errors::ChvError;
-use chv_hypervisor_api::resources::HostResourceController;
 use chv_hypervisor_api::resources::NetworkL2Spec;
 use chv_hypervisor_api::resources::ObservedAttachmentSource;
 use chv_hypervisor_api::resources::ObservedVmAttachments;
 use chv_hypervisor_api::resources::VmNicAttachmentRef;
+use chv_hypervisor_api::resources::{HostResourceController, VolumeResizeRequest};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -120,6 +120,12 @@ impl HostResourceController for AgentResourceController {
                 operation_id,
             )
             .await
+    }
+
+    async fn resize_volume(&self, request: VolumeResizeRequest) -> Result<(), ChvError> {
+        validate_resize_volume_request(&request)?;
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        client.resize_volume_scoped(&request).await
     }
 
     async fn open_volume(
@@ -824,6 +830,143 @@ fn validate_provision_volume_request(
         }
     }
     if let Some(migratable) = options.get("migratable") {
+        if !matches!(migratable.as_str(), "true" | "false") {
+            return Err(ChvError::InvalidArgument {
+                field: "migratable".to_string(),
+                reason: "migratable must be 'true' or 'false'".to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Re-validate the row-16 detached local raw resize contract at the
+/// production controller boundary (defense in depth; the Core runtime owns
+/// the journaled validation). Only canonical local, raw, detached,
+/// growth-only requests with safe provenance and a positive generation may
+/// reach stord.
+fn validate_resize_volume_request(request: &VolumeResizeRequest) -> Result<(), ChvError> {
+    use chv_hypervisor_api::resources::{normalize_declared_image_type, MAX_VOLUME_BYTES};
+    if !chv_common::is_safe_id(&request.volume_id) {
+        return Err(ChvError::InvalidArgument {
+            field: "volume_id".to_string(),
+            reason: format!(
+                "'{}' is not a safe volume id (must be a single path component)",
+                request.volume_id
+            ),
+        });
+    }
+    if !chv_common::is_safe_id(&request.owner_id) {
+        return Err(ChvError::InvalidArgument {
+            field: "owner_id".to_string(),
+            reason: format!("'{}' is not a safe owner id", request.owner_id),
+        });
+    }
+    if request.volume_kind != "data" {
+        return Err(ChvError::InvalidArgument {
+            field: "volume_kind".to_string(),
+            reason: format!(
+                "volume_kind must be 'data' for core-managed resize, got '{}'",
+                request.volume_kind
+            ),
+        });
+    }
+    if request.backend_class != "local" {
+        return Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: format!(
+                "core-managed volume resize is only qualified for backend class 'local', got '{}'",
+                request.backend_class
+            ),
+        });
+    }
+    let expected_locator = format!("{}.img", request.volume_id);
+    if request.locator != expected_locator {
+        return Err(ChvError::InvalidArgument {
+            field: "locator".to_string(),
+            reason: format!(
+                "local volume resize requires the canonical carrier locator '{expected_locator}', got '{}'",
+                request.locator
+            ),
+        });
+    }
+    if request.expected_generation == 0 {
+        return Err(ChvError::InvalidArgument {
+            field: "expected_generation".to_string(),
+            reason: "core-managed volume resize requires a positive expected_generation"
+                .to_string(),
+        });
+    }
+    if request.operation_id.trim().is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "operation_id".to_string(),
+            reason: "core-managed volume resize requires a non-empty operation id".to_string(),
+        });
+    }
+    let max = MAX_VOLUME_BYTES as u64;
+    for (field, value) in [
+        ("expected_old_size_bytes", request.expected_old_size_bytes),
+        ("new_size_bytes", request.new_size_bytes),
+    ] {
+        if value == 0 || value > max || i64::try_from(value).is_err() {
+            return Err(ChvError::InvalidArgument {
+                field: field.to_string(),
+                reason: format!("{field} must be between 1 and {max} bytes"),
+            });
+        }
+    }
+    if request.new_size_bytes <= request.expected_old_size_bytes {
+        return Err(ChvError::InvalidArgument {
+            field: "new_size_bytes".to_string(),
+            reason: "core-managed volume resize is growth-only: new_size_bytes must be greater than expected_old_size_bytes"
+                .to_string(),
+        });
+    }
+    for key in request.options.keys() {
+        if key.contains("nfs") || key.starts_with("nfs_") {
+            return Err(ChvError::InvalidArgument {
+                field: key.clone(),
+                reason: "local volume resize must not carry NFS export fields".to_string(),
+            });
+        }
+        if !matches!(key.as_str(), "image_type" | "migratable") {
+            return Err(ChvError::InvalidArgument {
+                field: key.clone(),
+                reason: format!(
+                    "local volume resize does not accept option '{key}' (only image_type and migratable)"
+                ),
+            });
+        }
+    }
+    if let Some(image_type) = request.options.get("image_type") {
+        let normalized = normalize_declared_image_type(image_type.trim()).map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason,
+            }
+        })?;
+        if normalized != "raw" {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: "core-managed local resize only qualifies raw artifacts".to_string(),
+            });
+        }
+    }
+    if let Some(image_type) = request.image_type.as_deref() {
+        let normalized = normalize_declared_image_type(image_type.trim()).map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason,
+            }
+        })?;
+        if normalized != "raw" {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: "core-managed local resize only qualifies raw artifacts".to_string(),
+            });
+        }
+    }
+    if let Some(migratable) = request.options.get("migratable") {
         if !matches!(migratable.as_str(), "true" | "false") {
             return Err(ChvError::InvalidArgument {
                 field: "migratable".to_string(),
@@ -2820,5 +2963,141 @@ mod tests {
         }
         assert_eq!(oracle.observed_generation("vol-zero").await, None);
         assert_eq!(oracle.observed_generation("vol-bad").await, None);
+    }
+
+    fn valid_resize_request() -> VolumeResizeRequest {
+        VolumeResizeRequest {
+            volume_id: "vol-resize".to_string(),
+            backend_class: "local".to_string(),
+            locator: "vol-resize.img".to_string(),
+            options: HashMap::from([
+                ("image_type".to_string(), "raw".to_string()),
+                ("migratable".to_string(), "true".to_string()),
+            ]),
+            expected_old_size_bytes: 4096,
+            new_size_bytes: 8192,
+            expected_generation: 3,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+            image_type: Some("raw".to_string()),
+            operation_id: "op-resize-1".to_string(),
+        }
+    }
+
+    #[test]
+    fn resize_volume_request_validation_accepts_qualified_local_raw_growth_only() {
+        validate_resize_volume_request(&valid_resize_request()).expect("valid resize");
+        let mut bare = valid_resize_request();
+        bare.options.clear();
+        bare.image_type = None;
+        validate_resize_volume_request(&bare).expect("absent image type defaults raw");
+    }
+
+    #[test]
+    fn resize_volume_request_validation_refuses_unqualified_shapes_before_stord() {
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        type ResizeMutator = Box<dyn Fn(&mut VolumeResizeRequest)>;
+        let cases: Vec<(&str, ResizeMutator)> = vec![
+            (
+                "unsafe volume id",
+                Box::new(|r| r.volume_id = "../vol".into()),
+            ),
+            ("unsafe owner", Box::new(|r| r.owner_id = "../owner".into())),
+            ("non-data kind", Box::new(|r| r.volume_kind = "root".into())),
+            (
+                "non-local class",
+                Box::new(|r| r.backend_class = "lvm".into()),
+            ),
+            (
+                "canonical locator",
+                Box::new(|r| r.locator = "other.img".into()),
+            ),
+            ("zero generation", Box::new(|r| r.expected_generation = 0)),
+            (
+                "empty operation id",
+                Box::new(|r| r.operation_id = "  ".into()),
+            ),
+            ("zero old size", Box::new(|r| r.expected_old_size_bytes = 0)),
+            ("zero new size", Box::new(|r| r.new_size_bytes = 0)),
+            ("equal size", Box::new(|r| r.new_size_bytes = 4096)),
+            ("shrink", Box::new(|r| r.new_size_bytes = 2048)),
+            (
+                "oversized old",
+                Box::new(move |r| {
+                    r.expected_old_size_bytes = max_plus_one;
+                    r.new_size_bytes = max_plus_one + 1;
+                }),
+            ),
+            (
+                "oversized new",
+                Box::new(move |r| r.new_size_bytes = max_plus_one),
+            ),
+            (
+                "nfs option",
+                Box::new(|r| {
+                    r.options.insert("nfs_mount_path".into(), "/mnt/x".into());
+                }),
+            ),
+            (
+                "unknown option",
+                Box::new(|r| {
+                    r.options.insert("unexpected".into(), "1".into());
+                }),
+            ),
+            (
+                "qcow2 option",
+                Box::new(|r| {
+                    r.options.insert("image_type".into(), "qcow2".into());
+                }),
+            ),
+            (
+                "unknown image option",
+                Box::new(|r| {
+                    r.options.insert("image_type".into(), "vmdk".into());
+                }),
+            ),
+            (
+                "qcow2 field",
+                Box::new(|r| r.image_type = Some("qcow2".into())),
+            ),
+            (
+                "invalid migratable option",
+                Box::new(|r| {
+                    r.options.insert("migratable".into(), "yes".into());
+                }),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut request = valid_resize_request();
+            mutate(&mut request);
+            let error = validate_resize_volume_request(&request)
+                .expect_err(&format!("{label} must be refused"));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_volume_forwards_validated_local_request_to_stord() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"));
+        // RecordingStord answers resize_volume with Unimplemented; the
+        // transport error proves the controller's validation passed and
+        // forwarded the request to stord.
+        let result = controller.resize_volume(valid_resize_request()).await;
+        match result {
+            Err(ChvError::BackendUnavailable { backend, reason }) => {
+                assert_eq!(backend, "stord");
+                assert!(
+                    reason.contains("not implemented"),
+                    "expected stord unimplemented probe, got {reason}"
+                );
+            }
+            other => panic!("validated resize must reach stord: {other:?}"),
+        }
     }
 }

@@ -979,6 +979,52 @@ impl StordClient {
         })
     }
 
+    /// Row 16: operation-scoped, session-free resize of a detached local
+    /// raw volume. All fields are forwarded explicitly to stord; the in-band
+    /// result is checked so a backend refusal is never mistaken for success.
+    pub async fn resize_volume_scoped(
+        &mut self,
+        request: &chv_hypervisor_api::resources::VolumeResizeRequest,
+    ) -> Result<(), ChvError> {
+        let req = ResizeVolumeRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: request.operation_id.clone(),
+                request_unix_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64,
+            }),
+            volume_id: request.volume_id.clone(),
+            new_size_bytes: request.new_size_bytes,
+            backend: Some(chv_stord_api::chv_stord_api::BackendLocator {
+                backend_class: request.backend_class.clone(),
+                locator: request.locator.clone(),
+                options: request.options.clone(),
+            }),
+            expected_old_size_bytes: request.expected_old_size_bytes,
+            expected_generation: request.expected_generation,
+            owner_id: request.owner_id.clone(),
+            volume_kind: request.volume_kind.clone(),
+            image_type: request.image_type.clone().unwrap_or_default(),
+        };
+        let span = tracing::info_span!(
+            "resize_volume_scoped",
+            operation_id = %request.operation_id
+        );
+        let resp = self
+            .client_for(StordMethod::ResizeVolume)
+            .resize_volume(with_operation_id(req, Some(&request.operation_id)))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        map_prepare_result(&resp, "resize_volume", &request.volume_id)?;
+        Ok(())
+    }
+
     pub async fn resize_volume(
         &mut self,
         volume_id: &str,
@@ -995,6 +1041,12 @@ impl StordClient {
             }),
             volume_id: volume_id.to_string(),
             new_size_bytes,
+            backend: None,
+            expected_old_size_bytes: 0,
+            expected_generation: 0,
+            owner_id: String::new(),
+            volume_kind: String::new(),
+            image_type: String::new(),
         };
         let span = tracing::info_span!("resize_volume", operation_id = operation_id.unwrap_or(""));
         self.client_for(StordMethod::ResizeVolume)

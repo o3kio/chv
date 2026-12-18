@@ -64,11 +64,16 @@ use tower::ServiceExt;
 #[derive(Default)]
 struct RecordingMutations {
     calls: Mutex<Vec<String>>,
+    resize_expected_generations: Mutex<Vec<Option<u64>>>,
 }
 
 impl RecordingMutations {
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn resize_expected_generations(&self) -> Vec<Option<u64>> {
+        self.resize_expected_generations.lock().unwrap().clone()
     }
 }
 
@@ -132,6 +137,7 @@ impl MutationService for RecordingMutations {
         action: String,
         _force: bool,
         _resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
         _vm_id: Option<String>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
@@ -139,6 +145,10 @@ impl MutationService for RecordingMutations {
             .lock()
             .unwrap()
             .push(format!("{volume_id}:{action}"));
+        self.resize_expected_generations
+            .lock()
+            .unwrap()
+            .push(expected_generation);
         Ok(volume_response(&volume_id))
     }
     async fn snapshot_volume(
@@ -606,5 +616,75 @@ async fn admin_can_still_mutate_an_operator_created_volume() {
         mutations.calls(),
         vec![format!("{volume_id}:detach")],
         "the admin mutation must reach the mutation service"
+    );
+}
+
+#[tokio::test]
+async fn volume_resize_validates_expected_generation_at_the_route_boundary() {
+    let mutations = Arc::new(RecordingMutations::default());
+    let state = build_state(mutations.clone(), "/nonexistent-agent-runtime").await;
+    seed_healthy_node(&state).await;
+    let operator = seed_jwt_for(&state, "u-op-resize", "operator").await;
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, owner_id) \
+         VALUES ('vol-route-resize', 'n-1', 'vol-route-resize', 1024, 'u-op-resize')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed owned volume");
+
+    for (expected_literal, label) in [
+        ("0", "zero expected_generation"),
+        ("\"1\"", "string expected_generation"),
+        ("1.5", "fractional expected_generation"),
+        ("-1", "negative expected_generation"),
+    ] {
+        let (status, body) = post_json_with_token(
+            state.clone(),
+            "/v1/volumes/mutate",
+            &operator,
+            &format!(
+                r#"{{"volume_id":"vol-route-resize","action":"resize","resize_bytes":2048,"expected_generation":{expected_literal}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{label} must be refused before dispatch: {body}"
+        );
+        assert!(mutations.calls().is_empty(), "{label} must not dispatch");
+    }
+
+    for (body, label) in [
+        (
+            r#"{"volume_id":"vol-route-resize","action":"resize","resize_bytes":2048}"#,
+            "absent expected_generation",
+        ),
+        (
+            r#"{"volume_id":"vol-route-resize","action":"resize","resize_bytes":2048,"expected_generation":null}"#,
+            "null expected_generation",
+        ),
+        (
+            r#"{"volume_id":"vol-route-resize","action":"resize","resize_bytes":2048,"expected_generation":7}"#,
+            "positive expected_generation",
+        ),
+    ] {
+        let (status, response) =
+            post_json_with_token(state.clone(), "/v1/volumes/mutate", &operator, body).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {response}");
+    }
+    assert_eq!(
+        mutations.calls(),
+        vec![
+            "vol-route-resize:resize".to_string(),
+            "vol-route-resize:resize".to_string(),
+            "vol-route-resize:resize".to_string(),
+        ]
+    );
+    assert_eq!(
+        mutations.resize_expected_generations(),
+        vec![None, None, Some(7)],
+        "absent/null stay None for legacy callers and positive values are forwarded"
     );
 }

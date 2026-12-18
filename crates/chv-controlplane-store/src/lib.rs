@@ -121,6 +121,7 @@ pub use nodes::{
     NodeSchedulingPatchInput, NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput,
     NodeVersionInput, NodeWorkloadRow, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE,
     AUTHORITY_MODE_LEGACY, PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS, VOLUME_CREATE_AUTHORITY_PREFIX,
+    VOLUME_RESIZE_AUTHORITY_PREFIX,
 };
 pub use notification_outbox::{
     enqueue_on_tx, NotificationEventInput, NotificationOutboxRepository, OutboxEventRow,
@@ -137,9 +138,10 @@ pub use operations::{
     AdoptedAcceptance, AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey,
     CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion,
     OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
-    ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, SnapshotDeleteReplayRecord,
-    SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard, VmTeardownOperation,
-    VolumePlacementGuard, VolumeTopologyRevert, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, ResizeVolumeReplayRecord,
+    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard,
+    VmTeardownOperation, VolumePlacementGuard, VolumeTopologyRevert,
+    BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

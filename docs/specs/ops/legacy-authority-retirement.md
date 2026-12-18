@@ -141,33 +141,34 @@ is the inverse gate: available only in core-managed mode.
   authority fails closed). The node-removal stop/force-stop branch uses the
   reported `authority_mode` to avoid `ForceStopVm` on core-managed nodes.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — core-managed
-  `ForceStopVm` fast-fail and authority-aware `CreateVolume` dispatch, plus
-  the core-managed async execution/observation paths that coexist with legacy
-  dispatch. Create dispatch resolves authority fail-open: missing/NULL is
-  treated as `legacy` (preserving pre-#378 nodes), explicit `core-managed`
-  enters the Core lane, explicit `core-native`/unknown values and a replay
-  mode mismatch refuse pre-send (pre-marker rows are implicitly
-  legacy-accepted, dispatch on legacy/NULL nodes, and refuse on core-managed
-  nodes); the Core-managed arm derives all
-  provenance from durable volume rows and qualifies only local raw `data`
-  volumes with no NFS export linkage, while the legacy arm preserves all
-  classes and NFS resolution. Only a core-managed-marked `CreateVolume`
-  participates in Core ack/observation; legacy and pre-marker rows keep the
-  bounded lifecycle retry path.
-  `ResizeVolume` accept/journaling is not gated by authority mode, while the
-  agent's `resize_volume` fails closed as `unimplemented` in core-managed
-  mode.
+  `ForceStopVm` fast-fail and authority-aware `CreateVolume`/`ResizeVolume`
+  dispatch, plus the core-managed async execution/observation paths that
+  coexist with legacy dispatch. Create and resize dispatch resolve authority
+  fail-open: missing/NULL is treated as `legacy` (preserving pre-#378 nodes),
+  explicit `core-managed` enters the Core lane, explicit `core-native`/unknown
+  values and a replay mode mismatch refuse pre-send (pre-marker rows are
+  implicitly legacy-accepted, dispatch on legacy/NULL nodes, and refuse on
+  core-managed nodes); the Core-managed arms derive all provenance from durable
+  volume rows. Create qualifies only local raw `data` volumes with no NFS export
+  linkage; resize qualifies only detached local raw `data` standalone volumes
+  with no NFS export linkage, positive bounded growth-only sizes, and a positive
+  caller `expected_generation`. The legacy arms preserve all classes, NFS
+  resolution, and attached resize behavior. Only core-managed-marked
+  `CreateVolume`/`ResizeVolume` rows participate in Core ack/observation;
+  legacy and pre-marker rows keep the bounded lifecycle retry path.
 - `crates/chv-webui-bff/src/handlers/volumes.rs` (`mutate_volume`) — accepts
-  the explicit `action = "resize"` payload and routes it to the
-  control-plane's journaled `ResizeVolume` accept (`bff_mutations.rs`), with
-  no core-managed rejection; the agent's `unimplemented` response is the
-  current fail-closed backstop. The same file's standalone create route is
-  authority-aware: it treats missing/NULL authority as `legacy` (pre-#378
-  fail-open compatibility), accepts Core-managed local raw creates with no NFS
-  export_ref (recording the accepted authority on the operation row), and
-  refuses explicit unknown/`core-native` authority, non-local classes on
-  core-managed nodes, qcow2, and NFS export linkage before journaling anything.
-  Legacy create behavior is unchanged for all classes.
+  the explicit `action = "resize"` payload and routes it to the control-plane's
+  journaled `ResizeVolume` accept (`bff_mutations.rs`). The create and resize
+  routes are authority-aware: both treat missing/NULL authority as `legacy`
+  (pre-#378 fail-open compatibility), accept explicit `legacy`/`core-managed`
+  authority, and refuse explicit unknown/`core-native` authority before
+  journaling anything. On `core-managed`, create requires local/raw/data/no-NFS
+  qualification and resize requires provenance/class/raw/detached/no-export/
+  data/growth qualification plus a positive `expected_generation`, refusing
+  unqualified or stale requests before any journal/marker side effect; legacy
+  create and resize preserve all classes and attached behavior. The agent's
+  `resize_volume` routes only qualified core-managed requests to Core
+  submit/wait-ack and fails closed otherwise.
 - Proto/schema carriers retained for compatibility (not removed here):
   `proto/controlplane/control-plane-node.proto` `AuthorityMode` and
   `legacy_copy_replay_v1`, migration `0057_node_authority_mode.sql`, and
@@ -196,7 +197,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 13 | Shared Controller-facing stack in core-managed (legacy gRPC `AgentServer`, enrollment/inventory, console server, metrics listener, stord/nwd supervisor, `apply_network_policy` carve-out) | Still composed in core-managed; some are not authority-specific. `apply_network_policy` is accepted by #355 M2.2b as a shared policy carrier, not a legacy mutation blocker | Decouple/keep product-required surfaces; retire only authority-specific legacy parts in the removal change; do not delete still-supported console/metrics/supervisor behavior or `apply_network_policy` blindly | **Retained — decouple at removal** |
 | 14 | Authority-mode branching in CP/BFF/agent (`legacy` vs `core-managed` special cases, config enum, inventory mapping) | Code branches exist for accept-time guards and mode reporting | Delete legacy branches with mode collapse; stale `legacy` config must fail closed with migration error; historical rows retained | **Retained — removal after gate** |
 | 15 | Release/rollback/migration gate (mode-matrix exit criteria 5–7) | v0.4.0 deprecation announcement planned/added in this change (see CHANGELOG); no published removal release; compatibility matrix lacks removal-era row; no maintainer removal record | Ship deprecation/migration guidance in released notes; update compatibility/rollback matrix to drop `legacy` rollback target; record maintainer removal decision/date and go/no-go evidence | **Open** |
-| 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | BFF accepts the resize action and control-plane `resize_volume` journals/dispatches `ResizeVolume` with no authority-mode guard; agent `resize_volume` returns `unimplemented` in core-managed (legacy stord + hypervisor disk resize remains legacy-only). Distinct from VM resize row 7 | Add Core-journaled volume-resize story (command/executor/projection plus CP/BFF mode handling and qualification) or explicitly remove the supported resize surface and its handlers/routes; do not leave an accepted-then-unimplemented core-managed path | **Open** |
+| 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | Legacy path unchanged for all classes and attached volumes. Core-managed resize is qualified **only** for detached local raw `data` standalone volumes with no NFS export linkage, safe IDs/owner, positive bounded growth-only size, and a positive caller `expected_generation`: fail-open missing/NULL authority as `legacy` plus explicit `legacy`/`core-managed` authority (explicit unknown/`core-native` and mode changes refuse pre-journal/pre-send) and durable-row provenance resolution, Core-journaled `ResizeVolume` (additive migration `0011_resize_volume_operation.sql`; CP migration `0102` persists `resize_operation_id`), executor/projection, and stord operation-scoped detached resize with durable claims and no session/lease. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, and attached volumes remain refused on core-managed nodes and legacy-only; no claim of all-class/all-case retirement is made. Distinct from VM resize row 7 | Non-local and attached core-managed resize still need backend-qualified Core implementations or an explicit unsupported disposition/removal before the legacy `resize_volume` handler can be deleted | **Open — local detached raw growth-only qualification** |
 | 17 | Standalone volume snapshot delete (`DeleteVolumeSnapshot`) | Core-routed in core-managed mode (#1103, additive migration `0009_delete_volume_snapshot_operation.sql`) for detached, lease-clean standalone `data` volumes on the local carrier family: accept-time existence/ambiguity probe via read-only `StatVolumeSnapshot`, generation fencing/replay, authority/provenance checks, executor runtime, and stord operation-scoped pending/committed deletion records. Legacy direct-stord deletion is preserved; non-local classes, attached volumes, and invalid authority fail closed | Retain evidence; non-local carrier classes remain refused on core-managed nodes and legacy-only, consistent with their unqualified storage-class status | **Closed for local carrier family — #1103** |
 
 ## 3. Exit criteria traceability
@@ -210,13 +211,15 @@ map to this checklist as follows:
    until recorded.
 2. No supported deployment depends on legacy mutation/AgentServer-only RPCs —
    blocked by checklist rows 1 (non-local classes remain legacy-only),
-   3–6, 8–10, 13, and 16.
+   3–6, 8–10, 13, and 16 (non-local classes remain legacy-only; row 16
+   non-local/attached resize remains legacy-only).
 3. Compatibility adapter paths have replacement or documented intentionally
-   unsupported status — blocked by rows 1 (non-local classes), 3–6, 8–10,
-   and 16.
+   unsupported status — blocked by rows 1 (non-local classes), 3–6, 8–10, 13,
+   and 16 (non-local and attached resize).
 4. Remaining Core executor gaps implemented or explicitly out of scope —
-   blocked by row 8 (network attach/detach), the standalone volume-resize gap
-   in row 16, and the other open lifecycle parity gaps.
+   blocked by row 8 (network attach/detach), the non-local/attached
+   volume-resize qualification gap in row 16, and the other open lifecycle
+   parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
    release notes for at least one published minor release — #1050 adds the
    unreleased announcement; a released minor still must ship it.
@@ -268,6 +271,53 @@ Row 1 update (2026-12-18, local-only qualification):
   Open until those classes are implemented/qualified or explicitly dispositioned
   and the legacy handler is removed; this change does not claim full row 1
   retirement.
+
+Row 16 update (2026-12-18, local detached raw growth-only qualification):
+
+- standalone volume resize now has a Core-managed path **only** for detached
+  local raw `data` standalone volumes without NFS export linkage, safe
+  IDs/owner, positive bounded growth-only sizes (`new_size_bytes > current
+  capacity_bytes`), and a positive caller-supplied `expected_generation`.
+  **Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images,
+  and attached volumes remain refused on core-managed nodes and legacy-only**;
+  the legacy path preserves all classes and attached behavior byte-for-byte.
+  No claim of all-class/all-case retirement is made.
+- BFF/CP resolve missing/NULL authority fail-open as `legacy` (pre-#378
+  compatibility), recognize explicit `legacy`/`core-managed` authority, and
+  refuse explicit unknown/`core-native` authority or a replay after mode change
+  before journaling; provenance is derived only from durable `volumes`/
+  desired-state/node facts and contradicted/NFS/unsafe facts refuse
+  pre-journal/pre-send.
+  CP migration `0102_volume_resize_operation_identity.sql` adds
+  `resize_operation_id` to `volume_desired_state`; `set_volume_resize` and
+  PATCH guards prevent stale/other-operation acks from clearing or overwriting
+  a newer marker/capacity, and owner-guarded completion persists expected
+  generation and idempotent replay.
+- the agent adapter validates and translates the legacy RPC into Core
+  `MutationCommand::ResizeVolume` before journaling and the handler
+  submits/waits for the terminal ack; `GetOperationStatus` maps the new
+  operation to a volume subject. The Core runtime re-validates subject,
+  provenance, class, raw image, size/growth, generation oracles, and durable
+  attachment before calling `HostResourceController::resize_volume`; no
+  VM-axis projection/session is created for detached resize.
+- additive Core migration `0011_resize_volume_operation.sql` extends the
+  operation kind/subject constraints for `ResizeVolume`; no standalone Core
+  volume table is introduced.
+- stord reuses durable `volume_mutation_claims` kind `resize` with a
+  per-volume mutation gate and a parameter digest binding operation + volume +
+  locator + expected old size + new size + canonical options. It rejects open
+  or ambiguous sessions, requires a canonical local `{volume_id}.img` locator
+  with no-follow validation, probes exact old size on first attempt, grows
+  only to exactly the requested size with file+parent sync/durability, commits
+  pending recovery only on an exact new-size artifact with no `.part` sibling
+  (otherwise failing closed), and aborts the pending claim on a reported
+  backend failure. The legacy session-first attached resize path is unchanged
+  when the additive Core fields are absent.
+- Row 16 remains **Open — local detached raw growth-only qualification** until
+  non-local/attached classes are implemented/qualified or explicitly
+  dispositioned and the legacy handler is removed; this change does not claim
+  full row 16 retirement. Design writeup:
+  [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
 
 Not changed (intentionally, because removal is not yet safe):
 

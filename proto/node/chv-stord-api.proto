@@ -147,10 +147,33 @@ message DetachVolumeFromVmRequest {
   bool force = 4;
 }
 
+// Row 16: standalone volume resize. When the additive operation-scoped fields
+// (backend, expected_old_size_bytes, expected_generation, owner_id,
+// volume_kind, image_type) are all absent/zero, the legacy session-first
+// behavior is preserved byte-for-byte. A Core-managed request supplies
+// `backend` and `expected_old_size_bytes` and MUST carry a non-empty
+// meta.operation_id; it is qualified for detached local raw data volumes only,
+// requires `new_size_bytes > expected_old_size_bytes`, rejects any open or
+// ambiguous session, and is serialized/claimed durably by operation id.
 message ResizeVolumeRequest {
   Meta meta = 1;
   string volume_id = 2;
   uint64 new_size_bytes = 3;
+  // Additive (row 16): explicit canonical backend locator/class/options for a
+  // detached, session-free resize. Absent = legacy session-first path.
+  BackendLocator backend = 4;
+  // Additive (row 16): exact current artifact size the resize must observe
+  // before mutating and on crash recovery. Required (> 0) on the Core path.
+  uint64 expected_old_size_bytes = 5;
+  // Additive (row 16): positive caller-observed generation for Core requests;
+  // 0 means legacy/absent and preserves legacy behavior.
+  uint64 expected_generation = 6;
+  // Additive (row 16): durable ownership/kind/format provenance. Core requires
+  // owner_id safe/non-empty, volume_kind == "data", and image_type raw (or
+  // absent, defaulting to raw).
+  string owner_id = 7;
+  string volume_kind = 8;
+  string image_type = 9;
 }
 
 message PrepareSnapshotRequest {

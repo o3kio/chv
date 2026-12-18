@@ -449,6 +449,27 @@ pub struct ProvisionedVolume {
     pub size_bytes: u64,
 }
 
+/// Row 16: explicit, operation-scoped detached volume resize request.
+///
+/// The qualified Core path is a local raw standalone data volume that is not
+/// attached to any VM and has no live stord session. Every provenance field
+/// is validated both by the runtime and by the resource controller (defense
+/// in depth); nothing is inferred from an ephemeral session or handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeResizeRequest {
+    pub volume_id: String,
+    pub backend_class: String,
+    pub locator: String,
+    pub options: HashMap<String, String>,
+    pub expected_old_size_bytes: u64,
+    pub new_size_bytes: u64,
+    pub expected_generation: u64,
+    pub owner_id: String,
+    pub volume_kind: String,
+    pub image_type: Option<String>,
+    pub operation_id: String,
+}
+
 #[async_trait]
 pub trait HostResourceController: Send + Sync + 'static {
     /// Provision a standalone volume carrier without creating a stord session.
@@ -468,6 +489,21 @@ pub trait HostResourceController: Send + Sync + 'static {
         size_bytes: u64,
         operation_id: Option<&str>,
     ) -> Result<ProvisionedVolume, ChvError>;
+    /// Row 16: resize a detached, session-free standalone volume at an
+    /// explicit canonical backend locator.
+    ///
+    /// Implementations MUST validate the safe volume id, safe owner id,
+    /// `data` volume kind, local-only class, canonical `{volume_id}.img`
+    /// locator, option allowlist (raw format only, no NFS fields), positive
+    /// bounded sizes, growth-only bound (`new_size_bytes >
+    /// expected_old_size_bytes`), positive expected generation, and a
+    /// non-empty operation id before contacting stord. They MUST NOT create
+    /// an open session, handle, or lease. The backend must probe the exact
+    /// old size before mutating and return an error on any mismatch; a
+    /// successful return means the carrier is durably grown to exactly
+    /// `new_size_bytes`.
+    async fn resize_volume(&self, request: VolumeResizeRequest) -> Result<(), ChvError>;
+
     /// Open a volume in the local backend and receive a live attachment handle
     /// plus the export path to attach to the VM.
     ///

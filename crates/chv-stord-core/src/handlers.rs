@@ -330,6 +330,144 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         out
     }
 
+    /// Row 16: canonical parameter digest binding an operation-scoped resize
+    /// claim to the exact volume id, backend class, locator, options,
+    /// expected old size, and new size.
+    fn resize_volume_parameter_digest(
+        volume_id: &str,
+        locator: &BackendLocator,
+        expected_old_size_bytes: u64,
+        new_size_bytes: u64,
+    ) -> String {
+        fn feed(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let mut hasher = Sha256::new();
+        feed(&mut hasher, b"resize");
+        feed(&mut hasher, volume_id.as_bytes());
+        feed(&mut hasher, locator.backend_class.as_bytes());
+        feed(&mut hasher, locator.locator.as_bytes());
+        feed(&mut hasher, &expected_old_size_bytes.to_le_bytes());
+        feed(&mut hasher, &new_size_bytes.to_le_bytes());
+        let mut options: Vec<_> = locator.options.iter().collect();
+        options.sort_by_key(|(left, _)| *left);
+        for (key, value) in options {
+            feed(&mut hasher, key.as_bytes());
+            feed(&mut hasher, value.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn is_core_resize_request(req: &proto::ResizeVolumeRequest) -> bool {
+        req.backend.is_some()
+            || req.expected_old_size_bytes != 0
+            || req.expected_generation != 0
+            || !req.owner_id.is_empty()
+            || !req.volume_kind.is_empty()
+            || !req.image_type.is_empty()
+    }
+
+    fn validate_core_resize_locator(
+        volume_id: &str,
+        locator: &BackendLocator,
+        old_size_bytes: u64,
+        new_size_bytes: u64,
+    ) -> Result<(), ChvError> {
+        if !chv_common::is_safe_id(volume_id) {
+            return Err(ChvError::InvalidArgument {
+                field: "volume_id".to_string(),
+                reason: format!(
+                    "'{volume_id}' is not a safe volume id (must be a single path component)"
+                ),
+            });
+        }
+        let max = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64;
+        for (field, value) in [
+            ("expected_old_size_bytes", old_size_bytes),
+            ("new_size_bytes", new_size_bytes),
+        ] {
+            if value == 0 || value > max || i64::try_from(value).is_err() {
+                return Err(ChvError::InvalidArgument {
+                    field: field.to_string(),
+                    reason: format!("{field} must be between 1 and {max} bytes"),
+                });
+            }
+        }
+        if new_size_bytes <= old_size_bytes {
+            return Err(ChvError::InvalidArgument {
+                field: "new_size_bytes".to_string(),
+                reason: "core-managed volume resize is growth-only: new_size_bytes must be greater than expected_old_size_bytes"
+                    .to_string(),
+            });
+        }
+        if locator.backend_class != "local" {
+            return Err(ChvError::InvalidArgument {
+                field: "backend.backend_class".to_string(),
+                reason: format!(
+                    "core-managed volume resize only qualifies backend class local, got '{}'",
+                    locator.backend_class
+                ),
+            });
+        }
+        let expected_locator = format!("{volume_id}.img");
+        if locator.locator != expected_locator {
+            return Err(ChvError::InvalidArgument {
+                field: "backend.locator".to_string(),
+                reason: format!(
+                    "core-managed local volume resize requires canonical locator '{expected_locator}', got '{}'",
+                    locator.locator
+                ),
+            });
+        }
+        for key in locator.options.keys() {
+            if key.contains("nfs") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: "local volume resize must not carry NFS export fields".to_string(),
+                });
+            }
+            if !matches!(key.as_str(), "image_type" | "migratable") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: format!(
+                        "core-managed local volume resize does not accept option '{key}' (only image_type and migratable)"
+                    ),
+                });
+            }
+        }
+        let image_type = match locator.options.get("image_type").map(|raw| raw.trim()) {
+            None => "raw",
+            Some(raw) => chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason,
+                })?,
+        };
+        if image_type != "raw" {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: "core-managed local volume resize only qualifies raw artifacts".to_string(),
+            });
+        }
+        match locator.options.get("migratable").map(|raw| raw.trim()) {
+            None | Some("true") | Some("false") => {}
+            Some(_) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "migratable".to_string(),
+                    reason: "migratable must be 'true' or 'false'".to_string(),
+                })
+            }
+        }
+        Ok(())
+    }
+
     fn create_volume_export_path(&self, locator: &str) -> String {
         let path = std::path::Path::new(locator);
         if path.is_absolute() {
@@ -705,6 +843,275 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             resource: "volume".to_string(),
             id: format!("{volume_id}.img"),
         }
+    }
+
+    /// Row 16 Core-managed operation-scoped resize body (caller holds the
+    /// per-volume mutation gate). Qualified for detached local raw data
+    /// volumes, growth-only, with durable operation claim replay.
+    async fn resize_volume_core_locked(
+        &self,
+        req: &proto::ResizeVolumeRequest,
+    ) -> Result<Response<proto::Result>, Status> {
+        if !chv_common::is_safe_id(&req.volume_id) {
+            return Ok(Response::new(
+                ChvError::InvalidArgument {
+                    field: "volume_id".to_string(),
+                    reason: format!(
+                        "'{}' is not a safe id (must be a single path component)",
+                        req.volume_id
+                    ),
+                }
+                .to_proto_result(),
+            ));
+        }
+        let operation_id = match req
+            .meta
+            .as_ref()
+            .map(|meta| meta.operation_id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => {
+                return Ok(Response::new(
+                    ChvError::InvalidArgument {
+                        field: "meta.operation_id".to_string(),
+                        reason: "Core volume resize requires a non-empty operation_id for durable idempotency"
+                            .to_string(),
+                    }
+                    .to_proto_result(),
+                ));
+            }
+        };
+        if let Err(error) = Self::validate_core_resize_provenance(req) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        let locator = match Self::map_backend_locator(req.backend.clone()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(error.to_proto_result())),
+        };
+        if let Err(error) = self.check_allowlist(&locator.backend_class) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        if let Err(error) = Self::validate_core_resize_locator(
+            &req.volume_id,
+            &locator,
+            req.expected_old_size_bytes,
+            req.new_size_bytes,
+        ) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        if let Err(error) = self.check_path_allowlist(&locator.locator) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        if !self.backend.supports_locator_resize("local") {
+            let error = ChvError::Unimplemented {
+                reason: format!(
+                    "backend {} cannot resize local volumes at a detached locator",
+                    self.backend.backend_id()
+                ),
+            };
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        let store = self.store.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "Core volume resize requires durable stord operation storage",
+            )
+        })?;
+        let parameter_digest = Self::resize_volume_parameter_digest(
+            &req.volume_id,
+            &locator,
+            req.expected_old_size_bytes,
+            req.new_size_bytes,
+        );
+
+        let prior = match store
+            .probe_volume_mutation(
+                &operation_id,
+                &req.volume_id,
+                crate::store::VOLUME_MUTATION_RESIZE,
+                &parameter_digest,
+            )
+            .await
+        {
+            Ok(claim) => claim,
+            Err(error) => return Ok(Response::new(error.to_proto_result())),
+        };
+        let mut pending_size = None;
+        if let Some(claim) = prior {
+            if claim.state == crate::store::VolumeMutationBegin::Committed {
+                return Ok(Response::new(Self::ok_result()));
+            }
+            pending_size = Some(claim.requested_size_bytes);
+        }
+
+        if let Err(error) = self.ensure_no_session_for_core_resize(&req.volume_id) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+
+        if pending_size.is_none() {
+            let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
+                Ok(stat) => stat,
+                Err(error) => return Ok(Response::new(error.to_proto_result())),
+            };
+            if !stat.exists {
+                let error = ChvError::NotFound {
+                    resource: "volume carrier".to_string(),
+                    id: format!("{}.img", req.volume_id),
+                };
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            if stat.part_in_flight {
+                let error = ChvError::Conflict {
+                    resource: "volume carrier".to_string(),
+                    id: format!("{}.img has an in-flight publish temp", req.volume_id),
+                };
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            if stat.size_bytes != req.expected_old_size_bytes {
+                let error = ChvError::Conflict {
+                    resource: "volume resize operation".to_string(),
+                    id: format!(
+                        "carrier for {} has size {}, expected old size {}",
+                        req.volume_id, stat.size_bytes, req.expected_old_size_bytes
+                    ),
+                };
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            match store
+                .begin_volume_mutation(
+                    &operation_id,
+                    &req.volume_id,
+                    crate::store::VOLUME_MUTATION_RESIZE,
+                    &parameter_digest,
+                    req.new_size_bytes,
+                )
+                .await
+            {
+                Ok(crate::store::VolumeMutationBegin::Started) => {}
+                Ok(crate::store::VolumeMutationBegin::Committed) => {
+                    return Ok(Response::new(Self::ok_result()));
+                }
+                Ok(crate::store::VolumeMutationBegin::Pending) => {
+                    pending_size = Some(req.new_size_bytes);
+                }
+                Err(error) => return Ok(Response::new(error.to_proto_result())),
+            }
+        }
+
+        if let Some(expected_new_size) = pending_size {
+            // Pending crash recovery: the side effect is only provable when
+            // the carrier is present, no publish temp exists, and its size is
+            // exactly the requested new size. Anything else (including the
+            // unchanged old size, i.e. crash before mutation) is ambiguous and
+            // fails closed rather than mutating twice.
+            if let Err(error) = self.ensure_no_session_for_core_resize(&req.volume_id) {
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
+                Ok(stat) => stat,
+                Err(error) => return Ok(Response::new(error.to_proto_result())),
+            };
+            if !stat.exists || stat.part_in_flight || stat.size_bytes != expected_new_size {
+                let error = ChvError::Conflict {
+                    resource: "volume resize operation".to_string(),
+                    id: format!(
+                        "{operation_id} is pending and the carrier for {} does not prove the exact resized size {expected_new_size} (exists={}, part_in_flight={}, size={})",
+                        req.volume_id, stat.exists, stat.part_in_flight, stat.size_bytes
+                    ),
+                };
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            if let Err(error) = store.commit_volume_mutation(&operation_id).await {
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            return Ok(Response::new(Self::ok_result()));
+        }
+
+        if let Err(error) = self
+            .backend
+            .resize_at_locator(
+                &req.volume_id,
+                &locator,
+                req.expected_old_size_bytes,
+                req.new_size_bytes,
+            )
+            .await
+        {
+            // Reported backend failure: release the pending claim so a
+            // replay/retry cannot later observe an unrelated size and promote
+            // this failed operation to committed success.
+            if let Err(abort_error) = store.abort_volume_mutation(&operation_id).await {
+                tracing::warn!(
+                    operation_id = %operation_id,
+                    error = %abort_error,
+                    "failed to release resize claim after backend failure"
+                );
+            }
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        if let Err(error) = store.commit_volume_mutation(&operation_id).await {
+            // The carrier is already resized and the pending claim remains;
+            // replay probes the exact new size and finalizes instead of
+            // resizing twice.
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        Ok(Response::new(Self::ok_result()))
+    }
+
+    fn validate_core_resize_provenance(req: &proto::ResizeVolumeRequest) -> Result<(), ChvError> {
+        if req.expected_generation == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "core-managed volume resize requires a positive expected_generation"
+                    .to_string(),
+            });
+        }
+        if !chv_common::is_safe_id(&req.owner_id) {
+            return Err(ChvError::InvalidArgument {
+                field: "owner_id".to_string(),
+                reason: format!("'{}' is not a safe owner id", req.owner_id),
+            });
+        }
+        if req.volume_kind != "data" {
+            return Err(ChvError::InvalidArgument {
+                field: "volume_kind".to_string(),
+                reason: format!(
+                    "volume_kind must be 'data' for core-managed resize, got '{}'",
+                    req.volume_kind
+                ),
+            });
+        }
+        if !req.image_type.is_empty() {
+            let image_type =
+                chv_hypervisor_api::resources::normalize_declared_image_type(req.image_type.trim())
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "image_type".to_string(),
+                        reason,
+                    })?;
+            if image_type != "raw" {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: "core-managed local resize only qualifies raw artifacts".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_no_session_for_core_resize(&self, volume_id: &str) -> Result<(), ChvError> {
+        if self
+            .sessions
+            .list()
+            .iter()
+            .any(|session| session.volume_id == volume_id)
+        {
+            return Err(ChvError::VolumeInUse {
+                volume_id: volume_id.to_string(),
+                reason: "an open stord session exists; core-managed resize qualifies detached volumes only"
+                    .to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -1732,6 +2139,13 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
+
+        // Row 16: Core-managed operation-scoped resize. Legacy callers send
+        // none of the additive fields and keep the session-first path below
+        // byte-for-byte.
+        if Self::is_core_resize_request(&req) {
+            return self.resize_volume_core_locked(&req).await;
+        }
 
         if req.new_size_bytes == 0 {
             return Ok(Response::new(

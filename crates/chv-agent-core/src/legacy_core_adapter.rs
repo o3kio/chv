@@ -150,6 +150,21 @@ pub enum LegacyVolumeMutation {
         owner_id: String,
         volume_kind: String,
     },
+    /// Row 16: detached standalone data-volume resize. Only the local class,
+    /// raw image format, and growth-only sizes are qualified; NFS/export
+    /// fields and unknown spec fields are refused before any journal row.
+    Resize {
+        volume_id: String,
+        /// Caller-observed pre-resize generation, distinct from
+        /// `meta.desired_state_version` (the dispatch target generation).
+        expected_generation: u64,
+        backend_class: String,
+        volume_spec_json: Vec<u8>,
+        owner_id: String,
+        volume_kind: String,
+        current_size_bytes: u64,
+        new_size_bytes: u64,
+    },
 }
 
 /// Translate a legacy request without executing or persisting it.
@@ -503,6 +518,82 @@ pub fn adapt_legacy_volume_mutation(
                     source_generation,
                     backend_class: spec.backend_class,
                     size_bytes: spec.size_bytes,
+                    image_type: spec.image_type,
+                    migratable: spec.migratable,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    owner_id,
+                    volume_kind,
+                },
+            )
+        }
+        LegacyVolumeMutation::Resize {
+            volume_id,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+            current_size_bytes,
+            new_size_bytes,
+        } => {
+            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            if expected_generation == 0 {
+                return invalid("expected_generation", "must be greater than zero");
+            }
+            let expected_generation = ResourceVersion::new(expected_generation)?;
+            let backend_class = if backend_class.is_empty() {
+                "local".to_owned()
+            } else {
+                backend_class
+            };
+            if !chv_hypervisor_api::resources::is_known_backend_class(&backend_class) {
+                return invalid(
+                    "backend_class",
+                    "must be one of local, iscsi, ceph, lvm, nfs",
+                );
+            }
+            if backend_class != "local" {
+                return invalid(
+                    "backend_class",
+                    &format!(
+                        "core-managed resize_volume only qualifies backend class local, got '{backend_class}'"
+                    ),
+                );
+            }
+            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if volume_kind != "data" {
+                return invalid(
+                    "volume_kind",
+                    "must be 'data' for core-managed resize_volume",
+                );
+            }
+            let max = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64;
+            for (field, value) in [
+                ("current_size_bytes", current_size_bytes),
+                ("new_size_bytes", new_size_bytes),
+            ] {
+                if value == 0 || value > max || i64::try_from(value).is_err() {
+                    return invalid(field, &format!("{field} must be between 1 and {max} bytes"));
+                }
+            }
+            if new_size_bytes <= current_size_bytes {
+                return invalid(
+                    "new_size_bytes",
+                    "core-managed resize_volume is growth-only: new_size_bytes must be greater than current_size_bytes",
+                );
+            }
+            let spec = parse_resize_volume_spec(&volume_spec_json)?;
+            (
+                volume_id.clone(),
+                MutationCommand::ResizeVolume {
+                    volume_id,
+                    source_generation,
+                    expected_generation,
+                    backend_class,
+                    size_bytes: new_size_bytes,
+                    current_size_bytes,
                     image_type: spec.image_type,
                     migratable: spec.migratable,
                     nfs_mount_path: None,
@@ -1084,6 +1175,79 @@ fn parse_create_volume_spec(spec_json: &[u8]) -> Result<ParsedCreateVolumeSpec, 
     Ok(ParsedCreateVolumeSpec {
         backend_class,
         size_bytes,
+        image_type,
+        migratable,
+    })
+}
+
+/// Parsed durable row facts for a Core-managed resize carrier.
+struct ParsedResizeVolumeSpec {
+    image_type: Option<String>,
+    migratable: Option<bool>,
+}
+
+/// Parse the resize carrier's `volume_spec_json`: only the durable row facts
+/// `image_type` and `migratable` are accepted. NFS/export or unrecognized
+/// fields are refused rather than silently dropped. Only raw (or absent,
+/// defaulting to raw) is qualified for local detached growth-only resize.
+fn parse_resize_volume_spec(spec_json: &[u8]) -> Result<ParsedResizeVolumeSpec, ChvError> {
+    if spec_json.is_empty() {
+        return Ok(ParsedResizeVolumeSpec {
+            image_type: None,
+            migratable: None,
+        });
+    }
+    let spec: serde_json::Value =
+        serde_json::from_slice(spec_json).map_err(|error| ChvError::InvalidArgument {
+            field: "volume_spec_json".to_owned(),
+            reason: format!("is not valid JSON: {error}"),
+        })?;
+    let object = spec.as_object().ok_or_else(|| ChvError::InvalidArgument {
+        field: "volume_spec_json".to_owned(),
+        reason: "must be a JSON object".to_owned(),
+    })?;
+    for key in object.keys() {
+        if key == "nfs"
+            || key.contains("nfs")
+            || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+        {
+            return invalid(key, "local volume resize must not carry nfs export fields");
+        }
+        if !matches!(key.as_str(), "image_type" | "migratable") {
+            return invalid(
+                key,
+                &format!(
+                    "local volume resize does not accept spec field '{key}' (only image_type and migratable)"
+                ),
+            );
+        }
+    }
+    let image_type = match object.get("image_type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(raw)) => {
+            let normalized = chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_owned(),
+                    reason,
+                })?;
+            if normalized != "raw" {
+                return invalid(
+                    "image_type",
+                    &format!(
+                        "core-managed resize_volume only qualifies image_type raw, got '{normalized}'"
+                    ),
+                );
+            }
+            Some(normalized.to_owned())
+        }
+        Some(_) => return invalid("image_type", "must be a string"),
+    };
+    let migratable = match object.get("migratable") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(value)) => Some(*value),
+        Some(_) => return invalid("migratable", "must be a boolean"),
+    };
+    Ok(ParsedResizeVolumeSpec {
         image_type,
         migratable,
     })
@@ -3162,6 +3326,177 @@ mod tests {
         for (label, volume_id, spec, owner, kind) in cases {
             let error = adapt(volume_id, &spec, owner, kind)
                 .expect_err(&format!("{label} must be refused before journaling"));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors the resize carrier fields
+    fn adapt_resize(
+        volume_id: &str,
+        expected_generation: u64,
+        backend_class: &str,
+        spec: &[u8],
+        owner: &str,
+        kind: &str,
+        current: u64,
+        new: u64,
+    ) -> Result<LegacyMutationIntent, ChvError> {
+        let meta = meta();
+        adapt_legacy_volume_mutation(
+            &meta,
+            "node-a",
+            LegacyVolumeMutation::Resize {
+                volume_id: volume_id.into(),
+                expected_generation,
+                backend_class: backend_class.into(),
+                volume_spec_json: spec.to_vec(),
+                owner_id: owner.into(),
+                volume_kind: kind.into(),
+                current_size_bytes: current,
+                new_size_bytes: new,
+            },
+        )
+    }
+
+    #[test]
+    fn resize_volume_carrier_adapts_only_qualified_local_raw_detached_growth() {
+        let result = adapt_resize(
+            "vol-core-resize",
+            4,
+            "local",
+            br#"{"image_type":"raw","migratable":true}"#,
+            "u-operator",
+            "data",
+            4096,
+            8192,
+        )
+        .expect("qualified local raw resize must adapt");
+        assert_eq!(result.external_operation_id, "op-42");
+        assert_eq!(
+            result.submission.operation_id,
+            legacy_volume_operation_id(
+                "node-a",
+                &cellhv_core_types::VolumeId::new("vol-core-resize").unwrap(),
+                "op-42",
+            )
+            .unwrap()
+        );
+        assert_eq!(result.version.desired_generation, 7);
+        let MutationCommand::ResizeVolume {
+            volume_id,
+            source_generation,
+            expected_generation,
+            backend_class,
+            size_bytes,
+            current_size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } = result.submission.command
+        else {
+            panic!("expected ResizeVolume");
+        };
+        assert_eq!(volume_id.as_str(), "vol-core-resize");
+        assert_eq!(source_generation, version(7));
+        assert_eq!(expected_generation, version(4));
+        assert_eq!(backend_class, "local");
+        assert_eq!(size_bytes, 8192);
+        assert_eq!(current_size_bytes, 4096);
+        assert_eq!(image_type.as_deref(), Some("raw"));
+        assert_eq!(migratable, Some(true));
+        assert!(nfs_mount_path.is_none());
+        assert!(nfs_fsid.is_none());
+        assert_eq!(owner_id, "u-operator");
+        assert_eq!(volume_kind, "data");
+
+        // Absent class/image/migratable default to local/absent; absent spec
+        // is accepted as raw.
+        let bare = adapt_resize(
+            "vol-core-bare",
+            1,
+            "",
+            &[],
+            "u-operator",
+            "data",
+            1024,
+            2048,
+        )
+        .expect("bare local resize spec must adapt");
+        let MutationCommand::ResizeVolume {
+            backend_class,
+            image_type,
+            migratable,
+            ..
+        } = bare.submission.command
+        else {
+            panic!("expected ResizeVolume");
+        };
+        assert_eq!(backend_class, "local");
+        assert_eq!(image_type, None);
+        assert_eq!(migratable, None);
+    }
+
+    #[test]
+    fn resize_volume_carrier_refuses_unqualified_requests_pre_journal() {
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        let oversized = r#"{"image_type":"raw"}"#.to_string();
+        type ResizeCase<'a> = (
+            &'a str,
+            &'a str,
+            u64,
+            &'a str,
+            Vec<u8>,
+            &'a str,
+            &'a str,
+            u64,
+            u64,
+        );
+        let cases: Vec<ResizeCase<'_>> = vec![
+            ("unsafe id", "../vol", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", 4096, 8192),
+            ("empty owner", "vol-bad", 1, "local", oversized.clone().into_bytes(), "", "data", 4096, 8192),
+            ("path owner", "vol-bad", 1, "local", oversized.clone().into_bytes(), "../owner", "data", 4096, 8192),
+            ("non-data kind", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "root", 4096, 8192),
+            ("unknown class", "vol-bad", 1, "bogus", oversized.clone().into_bytes(), "u-operator", "data", 4096, 8192),
+            ("lvm class", "vol-bad", 1, "lvm", oversized.clone().into_bytes(), "u-operator", "data", 4096, 8192),
+            ("ceph class", "vol-bad", 1, "ceph", oversized.clone().into_bytes(), "u-operator", "data", 4096, 8192),
+            ("nfs class", "vol-bad", 1, "nfs", oversized.clone().into_bytes(), "u-operator", "data", 4096, 8192),
+            ("zero expected generation", "vol-bad", 0, "local", oversized.clone().into_bytes(), "u-operator", "data", 4096, 8192),
+            ("zero current", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", 0, 8192),
+            ("zero new", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", 4096, 0),
+            ("equal", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", 4096, 4096),
+            ("shrink", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", 4096, 2048),
+            ("oversized current", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", max_plus_one, max_plus_one + 1),
+            ("oversized new", "vol-bad", 1, "local", oversized.clone().into_bytes(), "u-operator", "data", 4096, max_plus_one),
+            ("nfs block", "vol-bad", 1, "local", br#"{"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("nfs key", "vol-bad", 1, "local", br#"{"image_type":"raw","nfs_fsid":"0x1"}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("export_ref", "vol-bad", 1, "local", br#"{"export_ref":"exp-1"}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("mount_path", "vol-bad", 1, "local", br#"{"mount_path":"/mnt/x"}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("unknown field", "vol-bad", 1, "local", br#"{"image_type":"raw","unexpected":true}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("qcow2", "vol-bad", 1, "local", br#"{"image_type":"qcow2"}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("unknown image", "vol-bad", 1, "local", br#"{"image_type":"vmdk"}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("non-string image", "vol-bad", 1, "local", br#"{"image_type":1}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("migratable non-bool", "vol-bad", 1, "local", br#"{"migratable":"yes"}"#.to_vec(), "u-operator", "data", 4096, 8192),
+            ("invalid json", "vol-bad", 1, "local", b"{".to_vec(), "u-operator", "data", 4096, 8192),
+        ];
+        for (label, volume_id, expected_generation, class, spec, owner, kind, current, new) in cases
+        {
+            let error = adapt_resize(
+                volume_id,
+                expected_generation,
+                class,
+                &spec,
+                owner,
+                kind,
+                current,
+                new,
+            )
+            .expect_err(&format!("{label} must be refused before journaling"));
             assert!(
                 matches!(error, ChvError::InvalidArgument { .. }),
                 "{label} must be InvalidArgument, got {error:?}"
