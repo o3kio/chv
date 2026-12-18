@@ -446,9 +446,10 @@ impl SessionStore {
         })?
     }
 
-    /// Release a pending claim after a typed failure proven to occur before
-    /// any backend side effect (for example AlreadyExists/InvalidArgument from
-    /// provision). Committed claims are never removed.
+    /// Release a pending claim after `provision` returned a reported error.
+    /// Any artifact left behind is still refused by the handler's first-attempt
+    /// absence check, so a failed provision can never be replayed into a
+    /// committed success. Committed claims are never removed.
     pub async fn abort_volume_mutation(&self, operation_id: &str) -> Result<(), ChvError> {
         let conn = self.conn.clone();
         let operation_id = operation_id.to_string();

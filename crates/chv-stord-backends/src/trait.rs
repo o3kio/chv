@@ -288,7 +288,11 @@ pub trait StorageBackend: Send + Sync + 'static {
     ///   qualified (non-local classes, NFS option fields, declared qcow2);
     /// - refuse to overwrite, truncate, or reuse an existing path/artifact
     ///   (use no-overwrite creation);
-    /// - materialize exactly `size_bytes` and leave no session/lease behind;
+    /// - materialize exactly `size_bytes`, sync the carrier data and its
+    ///   parent directory entry before returning success, and leave no
+    ///   session/lease behind;
+    /// - remove/refuse any carrier created by a failed attempt so a pending
+    ///   claim recovery cannot mistake a failed durability barrier for success;
     /// - fail closed on unsafe ids, paths, symlinks, or non-regular carriers.
     ///
     /// The default is a typed capability refusal so a backend that cannot

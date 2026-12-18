@@ -746,6 +746,138 @@ async fn copy_file_cancellation_safe(
     Ok(())
 }
 
+/// Sync the directory entry created for a fresh carrier so a later committed
+/// stord claim cannot survive a crash while the carrier path is missing.
+fn sync_carrier_parent(parent: &Path) -> std::io::Result<()> {
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// Best-effort cleanup of a carrier this provisioning attempt created. A
+/// failed durability barrier must not leave an exact-sized artifact behind
+/// that pending-claim recovery could later mistake for a completed provision.
+fn remove_created_carrier(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            warn!(
+                path = %path.display(),
+                error = %error,
+                "failed to remove newly created carrier after provision durability failure"
+            );
+        }
+    }
+}
+
+/// Create a new exclusive local carrier, set its size, sync the file data,
+/// and sync the parent directory entry. Any failure after creation attempts
+/// to remove the carrier before returning a typed error.
+fn create_local_carrier_with<SyncFile, SyncParent>(
+    path: &Path,
+    size_bytes: u64,
+    class: &str,
+    sync_file: SyncFile,
+    sync_parent: SyncParent,
+) -> Result<(), ChvError>
+where
+    SyncFile: FnOnce(&std::fs::File) -> std::io::Result<()>,
+    SyncParent: FnOnce(&Path) -> std::io::Result<()>,
+{
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            return Err(ChvError::AlreadyExists {
+                resource: "volume carrier".to_string(),
+                id: path.to_string_lossy().into_owned(),
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!(
+                    "failed to inspect volume carrier {}: {error}",
+                    path.display()
+                ),
+            });
+        }
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).map_err(|error| {
+            capacity_exhausted_error(class, "failed to create parent directory", &error)
+                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to create parent directory: {error}"),
+                })
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return ChvError::AlreadyExists {
+                    resource: "volume carrier".to_string(),
+                    id: path.to_string_lossy().into_owned(),
+                };
+            }
+            capacity_exhausted_error(class, "failed to create volume file", &error).unwrap_or_else(
+                || ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to create volume file: {error}"),
+                },
+            )
+        })?;
+    if let Err(error) = file.set_len(size_bytes) {
+        drop(file);
+        remove_created_carrier(path);
+        return Err(
+            capacity_exhausted_error(class, "failed to set volume file size", &error)
+                .unwrap_or_else(|| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to set volume file size: {error}"),
+                }),
+        );
+    }
+    if let Err(error) = sync_file(&file) {
+        drop(file);
+        remove_created_carrier(path);
+        return Err(ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("failed to sync new volume file: {error}"),
+        });
+    }
+    drop(file);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Err(error) = sync_parent(parent) {
+            remove_created_carrier(path);
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!(
+                    "failed to sync volume carrier directory {}: {error}",
+                    parent.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn create_local_carrier(path: &Path, size_bytes: u64, class: &str) -> Result<(), ChvError> {
+    create_local_carrier_with(
+        path,
+        size_bytes,
+        class,
+        |file| file.sync_all(),
+        sync_carrier_parent,
+    )
+}
+
 pub struct LocalFileBackend {
     runtime_dir: PathBuf,
     dirty_trackers: Arc<RwLock<HashMap<String, DirtyTracker>>>,
@@ -1731,70 +1863,7 @@ impl StorageBackend for LocalFileBackend {
         let class = locator.backend_class.clone();
         let path_for_task = path.clone();
         tokio::task::spawn_blocking(move || {
-            match std::fs::symlink_metadata(&path_for_task) {
-                Ok(_) => {
-                    return Err(ChvError::AlreadyExists {
-                        resource: "volume carrier".to_string(),
-                        id: path_for_task.to_string_lossy().into_owned(),
-                    });
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(ChvError::BackendUnavailable {
-                        backend: "local".to_string(),
-                        reason: format!(
-                            "failed to inspect volume carrier {}: {error}",
-                            path_for_task.display()
-                        ),
-                    });
-                }
-            }
-            if let Some(parent) = path_for_task.parent() {
-                std::fs::create_dir_all(parent).map_err(|error| {
-                    capacity_exhausted_error(&class, "failed to create parent directory", &error)
-                        .unwrap_or_else(|| ChvError::BackendUnavailable {
-                            backend: "local".to_string(),
-                            reason: format!("failed to create parent directory: {error}"),
-                        })
-                })?;
-            }
-            let file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&path_for_task)
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        return ChvError::AlreadyExists {
-                            resource: "volume carrier".to_string(),
-                            id: path_for_task.to_string_lossy().into_owned(),
-                        };
-                    }
-                    capacity_exhausted_error(&class, "failed to create volume file", &error)
-                        .unwrap_or_else(|| ChvError::BackendUnavailable {
-                            backend: "local".to_string(),
-                            reason: format!("failed to create volume file: {error}"),
-                        })
-                })?;
-            if let Err(error) = file.set_len(size_bytes) {
-                drop(file);
-                let _ = std::fs::remove_file(&path_for_task);
-                return Err(capacity_exhausted_error(
-                    &class,
-                    "failed to set volume file size",
-                    &error,
-                )
-                .unwrap_or_else(|| ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to set volume file size: {error}"),
-                }));
-            }
-            file.sync_all()
-                .map_err(|error| ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!("failed to sync new volume file: {error}"),
-                })?;
-            Ok::<(), ChvError>(())
+            create_local_carrier(&path_for_task, size_bytes, &class)
         })
         .await
         .map_err(|error| ChvError::BackendUnavailable {
@@ -5934,6 +6003,114 @@ mod tests {
             .expect_err("existing carrier must refuse");
         assert!(matches!(error, ChvError::AlreadyExists { .. }), "{error:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"provenance");
+    }
+
+    #[test]
+    fn provision_durability_syncs_file_then_parent_before_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol-sync-ok.img");
+        let file_synced = std::cell::Cell::new(false);
+        let parent_synced = std::cell::Cell::new(false);
+        create_local_carrier_with(
+            &path,
+            4096,
+            "local",
+            |file| {
+                assert!(!parent_synced.get(), "file sync must precede parent sync");
+                assert_eq!(file.metadata().unwrap().len(), 4096);
+                file_synced.set(true);
+                Ok(())
+            },
+            |parent| {
+                assert!(file_synced.get(), "parent sync must follow file sync");
+                assert_eq!(parent, dir.path());
+                parent_synced.set(true);
+                Ok(())
+            },
+        )
+        .expect("carrier creation with durability barriers");
+        assert!(file_synced.get());
+        assert!(parent_synced.get());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+        assert_eq!(dir_entries(dir.path()), vec!["vol-sync-ok.img".to_string()]);
+    }
+
+    #[test]
+    fn provision_file_sync_failure_removes_exact_sized_carrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol-file-sync-fail.img");
+        let error = create_local_carrier_with(
+            &path,
+            4096,
+            "local",
+            |file| {
+                assert_eq!(
+                    file.metadata().unwrap().len(),
+                    4096,
+                    "the carrier is already exact-sized before the failed sync barrier"
+                );
+                Err(std::io::Error::other("injected file sync failure"))
+            },
+            |_| panic!("parent sync must not run after a failed file sync"),
+        )
+        .expect_err("file sync failure must fail provisioning");
+        match error {
+            ChvError::BackendUnavailable { backend, reason } => {
+                assert_eq!(backend, "local");
+                assert!(
+                    reason.contains("failed to sync new volume file"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+        assert!(
+            !path.exists(),
+            "a failed file durability barrier must remove the exact-sized carrier"
+        );
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "a failed provision must leave no artifact behind"
+        );
+    }
+
+    #[test]
+    fn provision_parent_sync_failure_removes_carrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol-parent-sync-fail.img");
+        let error = create_local_carrier_with(
+            &path,
+            4096,
+            "local",
+            |file| file.sync_all(),
+            |parent| {
+                assert_eq!(parent, dir.path());
+                assert!(
+                    path.exists(),
+                    "the carrier exists before the failed parent directory sync"
+                );
+                Err(std::io::Error::other("injected parent sync failure"))
+            },
+        )
+        .expect_err("parent directory sync failure must fail provisioning");
+        match error {
+            ChvError::BackendUnavailable { backend, reason } => {
+                assert_eq!(backend, "local");
+                assert!(
+                    reason.contains("failed to sync volume carrier directory"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected BackendUnavailable, got {other:?}"),
+        }
+        assert!(
+            !path.exists(),
+            "a failed parent directory durability barrier must remove the carrier"
+        );
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "a failed provision must leave no artifact behind"
+        );
     }
 
     #[tokio::test]

@@ -768,8 +768,12 @@ this is not a claim of all-class retirement.
   artifact absence; `Pending` recovery probes exact existence/size and fails
   closed on ambiguity. Replay of a committed claim is an exact-parameter
   success; changed parameters refuse. Local provisioning creates the exact
-  sized raw `{volume_id}.img` carrier with exclusive/no-follow semantics and
-  leaves no open session or lease.
+  sized raw `{volume_id}.img` carrier with exclusive/no-follow semantics,
+  syncs both the carrier data and its parent directory entry before reporting
+  success, cleans up a carrier created by a failed attempt, and leaves no open
+  session or lease. A reported provision failure releases the pending claim;
+  any artifact unexpectedly left behind is refused as `AlreadyExists` on replay
+  rather than promoted to success.
 - **Core journal:** additive migration
   `0009_create_volume_operation.sql` extends the operation kind/subject CHECK
   for `CreateVolume`; no standalone Core volume table is introduced — the

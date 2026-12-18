@@ -1314,19 +1314,18 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         {
             Ok(export) => export,
             Err(error) => {
-                // Some failures are proven pre-side-effect; release the claim
-                // so a later rejection does not masquerade as crash evidence.
-                if matches!(
-                    error,
-                    ChvError::AlreadyExists { .. } | ChvError::InvalidArgument { .. }
-                ) {
-                    if let Err(abort_error) = store.abort_volume_mutation(&operation_id).await {
-                        tracing::warn!(
-                            operation_id = %operation_id,
-                            error = %abort_error,
-                            "failed to release pre-side-effect create claim"
-                        );
-                    }
+                // Provision returned a reported failure (not a cancelled
+                // future), so release the pending claim. If a backend error
+                // left an artifact behind despite failing, a same-operation
+                // replay hits the first-attempt absence check and refuses
+                // AlreadyExists rather than promoting the failed operation to
+                // success; if no artifact remains, a retry can provision.
+                if let Err(abort_error) = store.abort_volume_mutation(&operation_id).await {
+                    tracing::warn!(
+                        operation_id = %operation_id,
+                        error = %abort_error,
+                        "failed to release create claim after provision failure"
+                    );
                 }
                 return Ok(Response::new(Self::create_volume_error_response(
                     &req.volume_id,
@@ -3895,11 +3894,21 @@ mod tests {
     #[derive(Default)]
     struct WitnessMockBackend {
         opens: AtomicUsize,
+        provision_calls: AtomicUsize,
+        /// When set, this mock advertises local provisioning and deliberately
+        /// writes an exact-sized carrier before returning a typed failure.
+        provision_failure_dir: Option<std::path::PathBuf>,
+        provision_failure_leave_artifact: bool,
+        provision_failure_resource_exhausted: bool,
     }
 
     impl WitnessMockBackend {
         fn opens(&self) -> usize {
             self.opens.load(Ordering::SeqCst)
+        }
+
+        fn provision_calls(&self) -> usize {
+            self.provision_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -4055,6 +4064,85 @@ mod tests {
             _format: &str,
         ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
             panic!("not needed for witness handler tests")
+        }
+
+        fn supports_provision(&self, backend_class: &str) -> bool {
+            self.provision_failure_dir.is_some() && backend_class == "local"
+        }
+
+        async fn provision(
+            &self,
+            _volume_id: &str,
+            locator: &BackendLocator,
+            size_bytes: u64,
+        ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
+            self.provision_calls.fetch_add(1, Ordering::SeqCst);
+            let Some(dir) = &self.provision_failure_dir else {
+                return Err(ChvError::InvalidArgument {
+                    field: "backend_class".to_string(),
+                    reason: "mock provisioning is not enabled".to_string(),
+                });
+            };
+            if self.provision_failure_leave_artifact {
+                let path = dir.join(&locator.locator);
+                std::fs::write(&path, vec![0u8; size_bytes as usize]).map_err(|error| {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to write mock carrier: {error}"),
+                    }
+                })?;
+            }
+            if self.provision_failure_resource_exhausted {
+                Err(ChvError::ResourceExhausted {
+                    reason: "injected pre-side-effect capacity refusal".to_string(),
+                })
+            } else {
+                Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: "injected provision failure after writing carrier".to_string(),
+                })
+            }
+        }
+
+        fn supports_artifact_stat(&self, backend_class: &str) -> bool {
+            backend_class == "local" && self.provision_failure_dir.is_some()
+        }
+
+        async fn stat_artifact(
+            &self,
+            _volume_id: &str,
+            locator: &BackendLocator,
+        ) -> Result<chv_stord_backends::r#trait::ArtifactStat, ChvError> {
+            let Some(dir) = &self.provision_failure_dir else {
+                return Err(ChvError::InvalidArgument {
+                    field: "backend_class".to_string(),
+                    reason: "mock artifact stat is not enabled".to_string(),
+                });
+            };
+            let path = dir.join(&locator.locator);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => Ok(chv_stord_backends::r#trait::ArtifactStat {
+                    exists: true,
+                    part_in_flight: false,
+                    size_bytes: meta.len(),
+                }),
+                Ok(_) => Ok(chv_stord_backends::r#trait::ArtifactStat {
+                    exists: false,
+                    part_in_flight: false,
+                    size_bytes: 0,
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(chv_stord_backends::r#trait::ArtifactStat {
+                        exists: false,
+                        part_in_flight: false,
+                        size_bytes: 0,
+                    })
+                }
+                Err(error) => Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to stat mock carrier {}: {error}", path.display()),
+                }),
+            }
         }
     }
 
@@ -4500,6 +4588,150 @@ mod tests {
         );
         assert!(!dir.path().join("vol-open.img").exists());
         assert_eq!(claim_count(&db_path), 0);
+    }
+
+    #[tokio::test]
+    async fn create_volume_failed_provision_releases_claim_and_refuses_leftover_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let backend = Arc::new(WitnessMockBackend {
+            provision_failure_dir: Some(dir.path().to_path_buf()),
+            provision_failure_leave_artifact: true,
+            ..Default::default()
+        });
+        let mut svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec!["local".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        svc.set_store(store);
+        let options = [("image_type", "raw")];
+        let request = || {
+            create_volume_request(
+                "op-provision-failure",
+                "vol-provision-failure",
+                "local",
+                "vol-provision-failure.img",
+                4096,
+                &options,
+            )
+        };
+
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_ne!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::OK.to_string(),
+            "the injected provision failure must be reported"
+        );
+        assert_eq!(
+            backend.provision_calls(),
+            1,
+            "the handler must have attempted provisioning once"
+        );
+        assert_eq!(
+            claim_count(&db_path),
+            0,
+            "a reported provision failure must release its pending claim"
+        );
+        let carrier = dir.path().join("vol-provision-failure.img");
+        assert_eq!(
+            std::fs::metadata(&carrier).unwrap().len(),
+            4096,
+            "the mock deliberately leaves a failed exact-sized carrier"
+        );
+
+        // Same-operation replay must fail closed on the leftover artifact and
+        // must never promote the earlier reported failure to success.
+        let replay = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            replay.result.as_ref().unwrap().error_code,
+            ErrorCode::ALREADY_EXISTS.to_string(),
+            "leftover carrier must be refused: {}",
+            replay.result.as_ref().unwrap().human_summary
+        );
+        assert_eq!(backend.provision_calls(), 1);
+        assert_eq!(claim_count(&db_path), 0);
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 4096);
+    }
+
+    #[tokio::test]
+    async fn create_volume_pre_side_effect_failure_releases_claim_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let backend = Arc::new(WitnessMockBackend {
+            provision_failure_dir: Some(dir.path().to_path_buf()),
+            provision_failure_leave_artifact: false,
+            provision_failure_resource_exhausted: true,
+            ..Default::default()
+        });
+        let mut svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec!["local".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        svc.set_store(store);
+        let request = || {
+            create_volume_request(
+                "op-capacity-failure",
+                "vol-capacity-failure",
+                "local",
+                "vol-capacity-failure.img",
+                4096,
+                &[],
+            )
+        };
+
+        for attempt in 1..=2 {
+            let resp = proto::storage_service_server::StorageService::create_volume(
+                &svc,
+                Request::new(request()),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                resp.result.as_ref().unwrap().error_code,
+                ErrorCode::RESOURCE_EXHAUSTED.to_string(),
+                "attempt {attempt}: {}",
+                resp.result.as_ref().unwrap().human_summary
+            );
+            assert_eq!(
+                backend.provision_calls(),
+                attempt,
+                "a pre-side-effect failure must release the claim so the same operation can retry"
+            );
+            assert_eq!(claim_count(&db_path), 0);
+            assert!(
+                !dir.path().join("vol-capacity-failure.img").exists(),
+                "the failed pre-side-effect provision must leave no carrier"
+            );
+        }
     }
 
     #[tokio::test]
