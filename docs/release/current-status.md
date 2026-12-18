@@ -242,6 +242,14 @@ its published artifact.
   `CoreOperationKind`/`GetOperationStatus` mapping is added, no KVM/lab/release
   qualification is claimed, the legacy implementations remain, and the other
   Row 9 effectors still fail closed as `unimplemented`.
+- **Row 8/9 legacy-authority disposition audit.** Post-cut, behavior-neutral
+  test/documentation audit on `main` (not part of rc.22 or rc.23): the
+  executable disposition matrix and tests pin the 16 fail-closed legacy-only
+  RPCs, 20 Core-routed compatibility RPCs, `AttachNetwork`/`DetachNetwork`
+  executor `Unsupported`, the `apply_network_policy` carve-out, and the
+  observation/control-plane-only gates, while recording remaining caller/
+  admission disposition gaps. Rows 8 and 9 remain **Open**; #1050 stays
+  **NO-GO**; no qualification or legacy-removal claim is made.
 - **Release boundary.** This post-cut work does not change the rc.22 or rc.23
   tags, their tag-tree results, or rc.23's open Stage C window; the window has
   only its day-1 record. It must not

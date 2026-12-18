@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Row 8/9 legacy-authority disposition audit.** Post-cut test/documentation
+  audit on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`): adds
+  an executable disposition table for the 42 legacy `AgentServer`/Core-executor
+  surfaces audited for Row 8/9 disposition, including Core-routed compatibility
+  handlers owned by other rows and explicit gate/contract surfaces
+  (16 fail-closed legacy-only RPCs, 20 Core-routed compatibility RPCs,
+  2 Core executor-only network commands, and 4 explicit carve-out/gate/
+  observation/control-plane-only contracts), proto RPC inventory coverage with
+  an explicit 10-RPC out-of-scope allowlist, and evidence-test existence
+  checks. Tests cover all 16 core-managed fail-closed refusals, legacy
+  reachability, request-entry non-gating for all 20 Core-routed handlers
+  (qualified Core submission remains covered by the per-slice tests),
+  `AttachNetwork`/`DetachNetwork` executor `Unsupported` with a seeded VM
+  unchanged and empty adapter/controller call logs, shared carve-out/gate
+  contracts, and control-plane-only `remove_node`. This is behavior-neutral
+  test/documentation evidence only: no runtime behavior, migration, proto,
+  qualification, or legacy-removal claim changes; rows 8/9 and #1050 remain
+  open/NO-GO.
 - **Core-managed VM pause/resume — row 9 slice.** This post-cut work is on
   `main` after the rc.23 cut and is **not in `v0.4.0-rc.22` or
   `v0.4.0-rc.23`**. Exact `core-managed` `pause_vm`/`resume_vm` legacy
