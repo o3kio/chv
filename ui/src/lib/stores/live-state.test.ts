@@ -102,9 +102,24 @@ describe('liveState', () => {
 					volume_count: 0,
 					nic_count: 0,
 					last_task: ''
-				}
-			],
-			page: { page: 1, page_size: 100, total_items: 2 },
+				},
+			{
+				vm_id: 'vm-authority-failed',
+				name: 'authority-failed',
+				node_id: 'n-1',
+				power_state: 'Failed',
+				desired_power_state: 'Running',
+				observed_power_state: null,
+				power_state_source: 'authority',
+				health: 'critical',
+				cpu: '2',
+				memory: '4 GiB',
+				volume_count: 0,
+				nic_count: 0,
+				last_task: ''
+			}
+		],
+		page: { page: 1, page_size: 100, total_items: 3 },
 			filters: { applied: {} }
 		} as any);
 
@@ -115,6 +130,8 @@ describe('liveState', () => {
 		// The CP projection is never promoted to an observation.
 		expect(liveState.vms[1].desired_state).toBe('running');
 		expect(liveState.vms[1].actual_state).toBe('unknown');
+		// An authority Failed signal stays Failed (unlike a desired projection).
+		expect(liveState.vms[2].actual_state).toBe('failed');
 	});
 
 	it('keeps loaded inventory and records the error on a failed refresh (#1120)', async () => {

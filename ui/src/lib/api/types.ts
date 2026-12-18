@@ -239,8 +239,28 @@ export type InstanceActionId =
   | 'shutdown'
   | 'poweroff'
   | 'restart'
+  | 'migrate'
   | 'rename'
   | 'delete';
+
+export type InstanceActionPlacement = 'toolbar' | 'menu';
+
+export interface InstanceActionCapabilities {
+  /** Whether the current session may invoke lifecycle mutations. */
+  manage?: boolean;
+  /** Whether a console connection is currently available. */
+  console?: boolean;
+  /** Whether a migration target is currently available for this instance. */
+  migrate?: boolean;
+}
+
+export interface InstanceActionContext {
+  status?: InstanceStatus | string | null;
+  /** Non-credential role hint; backend remains authoritative. */
+  role?: string | null;
+  capabilities?: InstanceActionCapabilities;
+  pendingAction?: string | null;
+}
 
 export interface InstanceActionDefinition {
   id: InstanceActionId;
@@ -248,6 +268,8 @@ export interface InstanceActionDefinition {
   enabled: boolean;
   dangerous: boolean;
   requiresConfirmation: boolean;
+  /** Common actions are exposed inline; dangerous/rare actions live in a menu. */
+  placement: InstanceActionPlacement;
   disabledReason?: string;
 }
 

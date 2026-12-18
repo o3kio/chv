@@ -9,6 +9,7 @@
 	interface Props {
 		open: boolean;
 		vmId: string;
+		vmName?: string;
 		currentNodeId: string;
 		submitting?: boolean;
 		onmigrate?: (targetNodeId: string, pauseFirst: boolean) => void;
@@ -18,6 +19,7 @@
 	let {
 		open = $bindable(false),
 		vmId,
+		vmName,
 		currentNodeId,
 		submitting = false,
 		onmigrate,
@@ -28,12 +30,21 @@
 	let loading = $state(false);
 	let error = $state<string | null>(null);
 	let selectedNodeId = $state('');
-	// Issue #656: live/concurrent-write migration is disabled until #394
-	// is proven, so pause-first is mandatory, not an opt-in toggle.
+	// Live/concurrent-write migration is not offered in this release:
+	// pause-first (stop-the-world) is mandatory, not an opt-in toggle.
 	let pauseFirst = $state(true);
 
 	const eligibleNodes = $derived(
 		nodes.filter((n) => n.node_id !== currentNodeId && n.state === 'TenantReady')
+	);
+	const disabledReason = $derived(
+		submitting
+			? 'Migration request is in progress.'
+			: loading
+				? 'Loading eligible target hosts.'
+				: !selectedNodeId
+					? 'Select a target host to enable Migrate.'
+					: null
 	);
 
 	$effect(() => {
@@ -61,7 +72,7 @@
 	}
 
 	function handleMigrate() {
-		if (!selectedNodeId || submitting) return;
+		if (!selectedNodeId || submitting || loading) return;
 		onmigrate?.(selectedNodeId, pauseFirst);
 	}
 </script>
@@ -70,9 +81,19 @@
 {#snippet children()}
 	<div class="form-fields">
 		<p class="description">
-			Migrate instance <strong>{vmId}</strong> to a target host. The instance is paused before any data
-			is copied and stays paused for the full disk and memory transfer. Live migration is disabled
-			until #394 is proven.
+			Migrate instance <strong>{vmName ? `${vmName} (${vmId})` : vmId}</strong> from host
+			<code>{currentNodeId}</code> to another host. The instance is paused first and stays paused
+			for the full disk and memory transfer, so it is unreachable until the transfer finishes.
+			Stop-the-world migration is the only mode available in this release; live migration is not
+			available.
+		</p>
+		<p class="docs-hint">
+			Operator guidance: <code>docs/OPERATIONS.md</code> → Maintenance Windows.
+			<a
+				href="https://github.com/o3kio/chv/blob/main/docs/OPERATIONS.md#maintenance-windows"
+				target="_blank"
+				rel="noopener noreferrer">Read migration guidance</a
+			>
 		</p>
 
 		{#if loading}
@@ -84,17 +105,22 @@
 			</div>
 		{:else if eligibleNodes.length === 0}
 			<div class="form-error">
-				No eligible target hosts available. Hosts must be in TenantReady state.
+				No eligible target hosts available. Target hosts must be ready to accept tenant workloads
+				and cannot be the current host ({currentNodeId}).
 			</div>
 		{:else}
 			<div class="field">
 				<label for="migrate-target-node">Target host</label>
 				<select id="migrate-target-node" bind:value={selectedNodeId}>
 					<option value="" disabled>Select a host…</option>
-					{#each eligibleNodes as node (node.node_id)}
-						<option value={node.node_id}>{node.name} ({node.node_id})</option>
+					{#each eligibleNodes as host (host.node_id)}
+						<option value={host.node_id}>{host.name} ({host.node_id})</option>
 					{/each}
 				</select>
+				<p class="field-hint">
+					Only hosts ready to accept tenant workloads and other than the current host
+					({currentNodeId}) are eligible.
+				</p>
 			</div>
 			<div class="field">
 				<label for="migrate-pause-first" class="checkbox-label">
@@ -110,11 +136,14 @@
 				<div class="downtime-warning" id="migrate-pause-first-warning" role="alert">
 					<AlertCircle size={14} />
 					<span>
-						Stop-the-world migration: the instance is paused for the full disk and memory transfer
-						and is unreachable for the entire migration.
+						Full-transfer downtime: during migration the instance is paused for the full disk
+						and memory transfer and is unreachable for the entire migration.
 					</span>
 				</div>
 			</div>
+		{/if}
+		{#if disabledReason}
+			<p class="action-hint" role="status">{disabledReason}</p>
 		{/if}
 	</div>
 {/snippet}
@@ -143,6 +172,18 @@
 		color: var(--shell-text-muted);
 		line-height: 1.5;
 		margin: 0;
+	}
+
+	.docs-hint,
+	.field-hint,
+	.action-hint {
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
+		margin: 0;
+	}
+
+	.docs-hint a {
+		color: var(--shell-accent);
 	}
 
 	.field {

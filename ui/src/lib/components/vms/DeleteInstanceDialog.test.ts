@@ -7,8 +7,13 @@ describe('DeleteInstanceDialog', () => {
 		cleanup();
 	});
 
-	function renderDialog(props: { open?: boolean; instanceName?: string; instanceId?: string }) {
-		const onConfirm = vi.fn();
+	function renderDialog(props: {
+		open?: boolean;
+		instanceName?: string;
+		instanceId?: string;
+		onConfirm?: () => void | boolean | Promise<void | boolean>;
+	}) {
+		const onConfirm = props.onConfirm ? vi.fn(props.onConfirm) : vi.fn();
 		const onCancel = vi.fn();
 		render(DeleteInstanceDialog, {
 			props: {
@@ -22,23 +27,31 @@ describe('DeleteInstanceDialog', () => {
 		return { onConfirm, onCancel };
 	}
 
-	it('renders title with instance name', () => {
-		renderDialog({ instanceName: 'web-server-01' });
+	it('renders title with instance name and target ID', () => {
+		renderDialog({ instanceName: 'web-server-01', instanceId: 'vm-42' });
 		expect(screen.getByText(/Delete instance "web-server-01"/)).toBeTruthy();
+		expect(screen.getByText(/ID vm-42/)).toBeTruthy();
 	});
 
-	it('lists affected items', () => {
+	it('states the verified retained and removed resources without claiming volume deletion', () => {
 		renderDialog({});
-		expect(screen.getByText('Instance configuration')).toBeTruthy();
-		expect(screen.getByText('Root disk')).toBeTruthy();
-		expect(screen.getByText('Cloud-init disk')).toBeTruthy();
-		expect(screen.getByText('Runtime state')).toBeTruthy();
+		expect(screen.getByText('Instance configuration and runtime state')).toBeTruthy();
+		expect(screen.getByText(/Network attachments and guest DHCP reservation/)).toBeTruthy();
+		expect(
+			screen.getByText(/Attached volumes and disks stay intact until you explicitly delete them/)
+		).toBeTruthy();
+		expect(screen.getByText(/retry\/idempotency tombstone/)).toBeTruthy();
+		expect(screen.getByText(/no automatic rollback/i)).toBeTruthy();
+		expect(screen.queryByText('Root disk')).toBeNull();
+		expect(screen.queryByText('Cloud-init disk')).toBeNull();
+		expect(screen.queryByText(/This will delete/i)).toBeNull();
 	});
 
-	it('disables delete button when confirmation text is empty', () => {
+	it('disables delete button when confirmation text is empty and explains why', () => {
 		renderDialog({});
 		const deleteButton = screen.getByRole('button', { name: /Delete Instance/i });
 		expect((deleteButton as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.getByText(/Enter the exact instance name to enable deletion/)).toBeTruthy();
 	});
 
 	it('disables delete button when confirmation text does not match instance name', async () => {
@@ -47,6 +60,7 @@ describe('DeleteInstanceDialog', () => {
 		await fireEvent.input(input, { target: { value: 'wrong-name' } });
 		const deleteButton = screen.getByRole('button', { name: /Delete Instance/i });
 		expect((deleteButton as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.getByText(/does not match the instance name/)).toBeTruthy();
 	});
 
 	it('enables delete button when confirmation text exactly matches instance name', async () => {
@@ -72,6 +86,25 @@ describe('DeleteInstanceDialog', () => {
 		const deleteButton = screen.getByRole('button', { name: /Delete Instance/i });
 		await fireEvent.click(deleteButton);
 		expect(onConfirm).toHaveBeenCalledTimes(1);
+	});
+
+	it('prevents duplicate submissions while delete is in flight', async () => {
+		let resolveRequest!: (value: boolean) => void;
+		const pending = new Promise<boolean>((resolve) => {
+			resolveRequest = resolve;
+		});
+		const { onConfirm } = renderDialog({
+			instanceName: 'web-server-01',
+			onConfirm: () => pending
+		});
+		const input = screen.getByLabelText(/Type instance name to confirm deletion/i);
+		await fireEvent.input(input, { target: { value: 'web-server-01' } });
+		const deleteButton = screen.getByRole('button', { name: /Delete Instance/i });
+		await fireEvent.click(deleteButton);
+		await fireEvent.click(deleteButton);
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+		resolveRequest(true);
+		await pending;
 	});
 
 	it('calls onCancel when cancel is clicked', async () => {

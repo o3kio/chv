@@ -10,6 +10,7 @@
 		getUnassignedExpansionKey,
 		isNavTreeExpanded
 	} from '#lib/shell/nav-infrastructure-tree.ts';
+	import { normalizeInstanceStatus } from '#lib/shell/instance-actions.ts';
 	import NavHostBranch from './NavHostBranch.svelte';
 	import NavInstanceRow from './NavInstanceRow.svelte';
 	import NavInventoryState from './NavInventoryState.svelte';
@@ -43,22 +44,13 @@
 	}
 
 	function vmToTreeItem(vm: (typeof liveState.vms)[number]): InstanceTreeItem {
-		// #799: `actual_state` is `unknown` when the agent has not observed
-		// the VM. Do not downgrade that to `stopped` — an unobserved VM may
-		// well be running.
-		const status: InstanceTreeItem['status'] =
-			vm.actual_state === 'running'
-				? 'running'
-				: vm.actual_state === 'failed' || vm.actual_state === 'error'
-					? 'error'
-					: vm.actual_state === 'unknown'
-						? 'unknown'
-						: 'stopped';
+		// #799: preserve observed paused/failed/unknown rather than collapsing
+		// them into stopped; the shared action model consumes this status.
 		return {
 			id: vm.id,
 			name: vm.name,
 			nodeId: vm.node_id ?? '',
-			status
+			status: normalizeInstanceStatus(vm.actual_state)
 		};
 	}
 

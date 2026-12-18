@@ -1,20 +1,41 @@
 import { describe, expect, it } from 'vitest';
-import { buildInstanceActions } from '#lib/shell/instance-actions.ts';
+import {
+	buildInstanceActions,
+	normalizeInstanceStatus,
+	resolveInstanceActions
+} from '#lib/shell/instance-actions.ts';
+
+function byId(actions: ReturnType<typeof buildInstanceActions>) {
+	return new Map(actions.map((action) => [action.id, action]));
+}
+
+describe('normalizeInstanceStatus', () => {
+	it('maps failed/error aliases and unknown values conservatively', () => {
+		expect(normalizeInstanceStatus('Failed')).toBe('error');
+		expect(normalizeInstanceStatus('error')).toBe('error');
+		expect(normalizeInstanceStatus('Paused')).toBe('paused');
+		expect(normalizeInstanceStatus('running')).toBe('running');
+		expect(normalizeInstanceStatus('')).toBe('unknown');
+		expect(normalizeInstanceStatus('mystery')).toBe('unknown');
+		expect(normalizeInstanceStatus(null)).toBe('unknown');
+	});
+});
 
 describe('buildInstanceActions', () => {
 	it('returns correct actions for a RUNNING instance', () => {
 		const actions = buildInstanceActions('running');
-		const map = new Map(actions.map((a) => [a.id, a]));
+		const map = byId(actions);
 
 		expect(map.get('open')?.enabled).toBe(true);
 		expect(map.get('console')?.enabled).toBe(true);
 		expect(map.get('start')?.enabled).toBe(false);
 		expect(map.get('start')?.disabledReason).toBe('Already running');
 		expect(map.get('shutdown')?.enabled).toBe(true);
+		expect(map.get('restart')?.enabled).toBe(true);
+		expect(map.get('migrate')?.enabled).toBe(true);
 		expect(map.get('poweroff')?.enabled).toBe(true);
 		expect(map.get('poweroff')?.dangerous).toBe(true);
 		expect(map.get('poweroff')?.requiresConfirmation).toBe(true);
-		expect(map.get('restart')?.enabled).toBe(true);
 		expect(map.get('rename')?.enabled).toBe(false);
 		expect(map.get('delete')?.enabled).toBe(true);
 		expect(map.get('delete')?.dangerous).toBe(true);
@@ -23,7 +44,7 @@ describe('buildInstanceActions', () => {
 
 	it('returns correct actions for a STOPPED instance', () => {
 		const actions = buildInstanceActions('stopped');
-		const map = new Map(actions.map((a) => [a.id, a]));
+		const map = byId(actions);
 
 		expect(map.get('open')?.enabled).toBe(true);
 		expect(map.get('console')?.enabled).toBe(false);
@@ -31,68 +52,169 @@ describe('buildInstanceActions', () => {
 		expect(map.get('start')?.enabled).toBe(true);
 		expect(map.get('shutdown')?.enabled).toBe(false);
 		expect(map.get('shutdown')?.disabledReason).toBe('Instance is stopped');
-		expect(map.get('poweroff')?.enabled).toBe(false);
-		expect(map.get('poweroff')?.disabledReason).toBe('Instance is stopped');
 		expect(map.get('restart')?.enabled).toBe(false);
 		expect(map.get('restart')?.disabledReason).toBe('Instance is stopped');
+		expect(map.get('migrate')?.enabled).toBe(false);
+		expect(map.get('migrate')?.disabledReason).toBe('Instance is stopped');
+		expect(map.get('poweroff')?.enabled).toBe(false);
+		expect(map.get('poweroff')?.disabledReason).toBe('Instance is stopped');
 		expect(map.get('rename')?.enabled).toBe(false);
 		expect(map.get('delete')?.enabled).toBe(true);
 	});
 
-	it('returns correct actions for an ERROR instance', () => {
-		const actions = buildInstanceActions('error');
-		const map = new Map(actions.map((a) => [a.id, a]));
+	it('returns correct actions for an ERROR/FAILED instance', () => {
+		for (const status of ['error', 'failed'] as const) {
+			const actions = resolveInstanceActions({ status, role: 'operator' });
+			const map = byId(actions);
 
-		expect(map.get('open')?.enabled).toBe(true);
-		expect(map.get('console')?.enabled).toBe(false);
-		expect(map.get('start')?.enabled).toBe(true);
-		expect(map.get('shutdown')?.enabled).toBe(false);
-		expect(map.get('poweroff')?.enabled).toBe(true);
-		expect(map.get('poweroff')?.dangerous).toBe(true);
-		expect(map.get('restart')?.enabled).toBe(false);
-		expect(map.get('delete')?.enabled).toBe(true);
+			expect(map.get('open')?.enabled).toBe(true);
+			expect(map.get('console')?.enabled).toBe(false);
+			expect(map.get('start')?.enabled).toBe(true);
+			expect(map.get('shutdown')?.enabled).toBe(false);
+			expect(map.get('restart')?.enabled).toBe(false);
+			expect(map.get('migrate')?.enabled).toBe(false);
+			expect(map.get('poweroff')?.enabled).toBe(true);
+			expect(map.get('poweroff')?.dangerous).toBe(true);
+			expect(map.get('delete')?.enabled).toBe(true);
+		}
 	});
 
 	it('returns correct actions for a PAUSED instance', () => {
-		const actions = buildInstanceActions('paused');
-		const map = new Map(actions.map((a) => [a.id, a]));
+		const map = byId(buildInstanceActions('paused'));
 
 		expect(map.get('console')?.enabled).toBe(true);
 		expect(map.get('start')?.enabled).toBe(true);
 		expect(map.get('shutdown')?.enabled).toBe(true);
-		expect(map.get('poweroff')?.enabled).toBe(true);
 		expect(map.get('restart')?.enabled).toBe(true);
+		expect(map.get('migrate')?.enabled).toBe(true);
+		expect(map.get('poweroff')?.enabled).toBe(true);
 	});
 
-	it('keeps Start available for an UNKNOWN (unobserved) instance', () => {
-		// #799: core-managed VMs report `actual_state='unknown'` because the
-		// CP desired state is a projection, not an observation. The operator
-		// must still be able to set the desired state.
-		const actions = buildInstanceActions('unknown');
-		const map = new Map(actions.map((a) => [a.id, a]));
+	it('keeps Start and Delete available for an UNKNOWN (unobserved) instance', () => {
+		const map = byId(buildInstanceActions('unknown'));
 
 		expect(map.get('open')?.enabled).toBe(true);
 		expect(map.get('console')?.enabled).toBe(false);
 		expect(map.get('console')?.disabledReason).toBe('Power state not observed');
 		expect(map.get('start')?.enabled).toBe(true);
 		expect(map.get('shutdown')?.enabled).toBe(false);
+		expect(map.get('shutdown')?.disabledReason).toBe('Power state not observed');
 		expect(map.get('poweroff')?.enabled).toBe(false);
+		expect(map.get('poweroff')?.disabledReason).toBe('Power state not observed');
 		expect(map.get('restart')?.enabled).toBe(false);
+		expect(map.get('restart')?.disabledReason).toBe('Power state not observed');
+		expect(map.get('migrate')?.enabled).toBe(false);
+		expect(map.get('migrate')?.disabledReason).toBe('Power state not observed');
 		expect(map.get('delete')?.enabled).toBe(true);
 	});
 
-	it('orders actions consistently', () => {
+	it('orders actions consistently and partitions common vs menu placement', () => {
 		const actions = buildInstanceActions('running');
-		const ids = actions.map((a) => a.id);
-		expect(ids).toEqual([
+		expect(actions.map((action) => action.id)).toEqual([
 			'open',
 			'console',
 			'start',
 			'shutdown',
-			'poweroff',
 			'restart',
+			'poweroff',
+			'migrate',
 			'rename',
 			'delete'
 		]);
+		const map = byId(actions);
+		for (const id of ['open', 'console', 'start', 'shutdown', 'restart'] as const) {
+			expect(map.get(id)?.placement).toBe('toolbar');
+		}
+		for (const id of ['poweroff', 'migrate', 'rename', 'delete'] as const) {
+			expect(map.get(id)?.placement).toBe('menu');
+		}
+	});
+
+	it('gives identical availability for the same state/role/capability in shared contexts', () => {
+		const first = resolveInstanceActions({ status: 'running', role: 'admin' });
+		const second = resolveInstanceActions({ status: 'running', role: 'admin' });
+		expect(second).toEqual(first);
+	});
+});
+
+describe('resolveInstanceActions role, capability, and pending matrix', () => {
+	it('disables mutations for viewer role while keeping navigation/console rules', () => {
+		const map = byId(resolveInstanceActions({ status: 'running', role: 'viewer' }));
+		expect(map.get('open')?.enabled).toBe(true);
+		expect(map.get('console')?.enabled).toBe(true);
+		for (const id of ['start', 'shutdown', 'restart', 'poweroff', 'migrate', 'delete'] as const) {
+			expect(map.get(id)?.enabled).toBe(false);
+			expect(map.get(id)?.disabledReason).toBe('Requires operator or admin role');
+		}
+		expect(map.get('rename')?.disabledReason).toBe('Not yet supported');
+	});
+
+	it('fails conservatively when role is missing or unrecognized', () => {
+		for (const role of [undefined, null, '', 'mystery'] as const) {
+			const map = byId(resolveInstanceActions({ status: 'stopped', role }));
+			expect(map.get('start')?.enabled).toBe(false);
+			expect(map.get('start')?.disabledReason).toBe('Role not confirmed; sign in again');
+			expect(map.get('delete')?.enabled).toBe(false);
+			expect(map.get('delete')?.disabledReason).toBe('Role not confirmed; sign in again');
+			expect(map.get('open')?.enabled).toBe(true);
+		}
+	});
+
+	it('allows operator and admin mutation actions', () => {
+		for (const role of ['operator', 'admin'] as const) {
+			const map = byId(resolveInstanceActions({ status: 'running', role }));
+			expect(map.get('shutdown')?.enabled).toBe(true);
+			expect(map.get('delete')?.enabled).toBe(true);
+			expect(map.get('migrate')?.enabled).toBe(true);
+		}
+	});
+
+	it('respects explicit false capabilities and lets them override state reasons', () => {
+		const map = byId(
+			resolveInstanceActions({
+				status: 'unknown',
+				role: 'operator',
+				capabilities: { manage: false, console: false, migrate: false }
+			})
+		);
+		expect(map.get('start')?.enabled).toBe(false);
+		expect(map.get('start')?.disabledReason).toBe('Lifecycle actions are unavailable for this session');
+		expect(map.get('console')?.disabledReason).toBe('Console is unavailable for this instance');
+		expect(map.get('migrate')?.disabledReason).toBe('Migration is unavailable for this instance');
+		expect(map.get('open')?.enabled).toBe(true);
+	});
+
+	it('does not let a stale true capability or role override an unknown observation', () => {
+		const map = byId(
+			resolveInstanceActions({
+				status: 'unknown',
+				role: 'operator',
+				capabilities: { manage: true, console: true, migrate: true }
+			})
+		);
+		expect(map.get('start')?.enabled).toBe(true);
+		expect(map.get('console')?.disabledReason).toBe('Power state not observed');
+		expect(map.get('shutdown')?.disabledReason).toBe('Power state not observed');
+		expect(map.get('migrate')?.disabledReason).toBe('Power state not observed');
+		expect(map.get('delete')?.enabled).toBe(true);
+	});
+
+	it('disables every action while an operation is pending, including repeat submissions', () => {
+		const map = byId(
+			resolveInstanceActions({ status: 'running', role: 'admin', pendingAction: 'shutdown' })
+		);
+		for (const action of map.values()) {
+			expect(action.enabled).toBe(false);
+			expect(action.disabledReason).toBeTruthy();
+		}
+		expect(map.get('shutdown')?.disabledReason).toBe('Shutdown in progress');
+		expect(map.get('poweroff')?.disabledReason).toBe('Wait for shutdown to finish');
+	});
+
+	it('normalizes pending API action aliases (stop -> Shutdown)', () => {
+		const map = byId(
+			resolveInstanceActions({ status: 'running', role: 'admin', pendingAction: 'stop' })
+		);
+		expect(map.get('shutdown')?.disabledReason).toBe('Shutdown in progress');
 	});
 });

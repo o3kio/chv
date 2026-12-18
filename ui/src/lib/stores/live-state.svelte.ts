@@ -171,7 +171,9 @@ class LiveState {
 		);
 		const actual_state = item.observed_power_state
 			? this.normalizeVmState(item.observed_power_state)
-			: 'unknown';
+			: item.power_state_source === 'authority'
+				? this.normalizeVmState(item.power_state)
+				: 'unknown';
 		return {
 			id: item.vm_id,
 			name: item.name,

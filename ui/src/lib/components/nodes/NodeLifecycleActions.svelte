@@ -6,66 +6,113 @@
 	interface Props {
 		maintenance: boolean;
 		pendingAction: string | null;
-		isAdmin: boolean;
+		role: string | null;
 		onAction: (action: string) => void;
 		onLifecycle: (action: NodeLifecycleAction) => void;
 	}
 
-	let { maintenance, pendingAction, isAdmin, onAction, onLifecycle }: Props = $props();
+	let { maintenance, pendingAction, role, onAction, onLifecycle }: Props = $props();
+
+	const normalizedRole = $derived((role ?? '').trim().toLowerCase());
+	const isAdmin = $derived(normalizedRole === 'admin');
+	const canOperate = $derived(normalizedRole === 'admin' || normalizedRole === 'operator');
+	const busy = $derived(pendingAction !== null || !canOperate);
+	const roleHint = $derived(
+		normalizedRole === 'viewer'
+			? 'Requires operator or admin role'
+			: canOperate
+				? null
+				: 'Role not confirmed; sign in again'
+	);
+	const actionLabels: Record<string, string> = {
+		drain: 'drain',
+		enter_maintenance: 'maintenance entry',
+		exit_maintenance: 'maintenance exit',
+		pause_scheduling: 'scheduling pause',
+		resume_scheduling: 'scheduling resume',
+		remove: 'removal'
+	};
 </script>
 
-<div class="header-actions">
-	{#if maintenance}
+<div class="node-actions">
+	<div class="header-actions">
+		{#if maintenance}
+			<Button
+				variant="secondary"
+				disabled={busy}
+				onclick={() => onAction('exit_maintenance')}
+			>
+				<Wrench size={14} />
+				{pendingAction === 'exit_maintenance' ? 'Exiting maintenance…' : 'Exit maintenance'}
+			</Button>
+		{:else}
+			<Button
+				variant="secondary"
+				disabled={busy}
+				onclick={() => onLifecycle('enter_maintenance')}
+			>
+				<Wrench size={14} />
+				{pendingAction === 'enter_maintenance' ? 'Entering maintenance…' : 'Enter maintenance'}
+			</Button>
+		{/if}
+
+		<Button variant="primary" disabled={busy} onclick={() => onLifecycle('drain')}>
+			<ArrowUpFromLine size={14} />
+			{pendingAction === 'drain' ? 'Draining host…' : 'Drain host'}
+		</Button>
+
 		<Button
 			variant="secondary"
-			disabled={pendingAction !== null}
-			onclick={() => onAction('exit_maintenance')}
+			disabled={busy}
+			onclick={() => onAction('pause_scheduling')}
 		>
-			<Wrench size={14} />
-			{pendingAction === 'exit_maintenance' ? 'Exiting maintenance…' : 'Exit maintenance'}
+			{pendingAction === 'pause_scheduling' ? 'Pausing scheduling…' : 'Pause scheduling'}
 		</Button>
-	{:else}
+
 		<Button
 			variant="secondary"
-			disabled={pendingAction !== null}
-			onclick={() => onLifecycle('enter_maintenance')}
+			disabled={busy}
+			onclick={() => onAction('resume_scheduling')}
 		>
-			<Wrench size={14} />
-			Enter maintenance
+			{pendingAction === 'resume_scheduling' ? 'Resuming scheduling…' : 'Resume scheduling'}
 		</Button>
-	{/if}
 
-	<Button variant="primary" disabled={pendingAction !== null} onclick={() => onLifecycle('drain')}>
-		<ArrowUpFromLine size={14} />
-		Drain host
-	</Button>
-
-	<Button
-		variant="secondary"
-		disabled={pendingAction !== null}
-		onclick={() => onAction('pause_scheduling')}
-	>
-		{pendingAction === 'pause_scheduling' ? 'Pausing scheduling…' : 'Pause scheduling'}
-	</Button>
-
-	<Button
-		variant="secondary"
-		disabled={pendingAction !== null}
-		onclick={() => onAction('resume_scheduling')}
-	>
-		{pendingAction === 'resume_scheduling' ? 'Resuming scheduling…' : 'Resume scheduling'}
-	</Button>
-
-	{#if isAdmin}
-		<Button variant="danger" disabled={pendingAction !== null} onclick={() => onLifecycle('remove')}>
-			{pendingAction === 'remove' ? 'Removing host…' : 'Remove host'}
-		</Button>
+		{#if isAdmin}
+			<Button
+				variant="danger"
+				disabled={busy}
+				onclick={() => onLifecycle('remove')}
+			>
+				{pendingAction === 'remove' ? 'Removing host…' : 'Remove host'}
+			</Button>
+		{/if}
+	</div>
+	{#if pendingAction}
+		<p class="pending-hint" role="status">
+			Action in progress ({actionLabels[pendingAction] ?? pendingAction}); wait for it to finish
+			before starting another action.
+		</p>
+	{:else if roleHint}
+		<p class="pending-hint" role="status">{roleHint}</p>
 	{/if}
 </div>
 
 <style>
+	.node-actions {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-end;
+		gap: 0.375rem;
+	}
 	.header-actions {
 		display: flex;
+		flex-wrap: wrap;
 		gap: 0.5rem;
+		justify-content: flex-end;
+	}
+	.pending-hint {
+		margin: 0;
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
 	}
 </style>

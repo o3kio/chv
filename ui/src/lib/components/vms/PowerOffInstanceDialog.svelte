@@ -6,13 +6,15 @@
 	interface Props {
 		open?: boolean;
 		instanceName: string;
-		onConfirm: () => void;
+		instanceId?: string;
+		onConfirm: () => void | boolean | Promise<void | boolean>;
 		onCancel: () => void;
 	}
 
 	let {
 		open = $bindable(false),
 		instanceName,
+		instanceId,
 		onConfirm,
 		onCancel
 	}: Props = $props();
@@ -20,27 +22,26 @@
 	let isProcessing = $state(false);
 
 	async function handleConfirm() {
+		if (isProcessing) return;
 		isProcessing = true;
 		try {
-			onConfirm();
+			await onConfirm();
 		} finally {
 			isProcessing = false;
 		}
 	}
 
 	function handleCancel() {
-		isProcessing = false;
+		if (isProcessing) return;
 		onCancel();
 	}
 
 	$effect(() => {
-		if (!open) {
-			isProcessing = false;
-		}
+		if (!open) isProcessing = false;
 	});
 </script>
 
-<Modal bind:open closeOnBackdrop={true} onClose={handleCancel}>
+<Modal bind:open closeOnBackdrop={!isProcessing} onClose={handleCancel}>
 	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			<AlertCircle class="h-5 w-5 text-warning" aria-hidden="true" />
@@ -51,24 +52,26 @@
 	{/snippet}
 
 	<div class="space-y-4">
-		<div class="flex items-start gap-3 p-3 bg-(--color-warning-light) border border-warning/20 rounded-lg">
-			<AlertCircle class="h-5 w-5 text-(--color-warning-dark) shrink-0 mt-0.5" aria-hidden="true" />
+		<div class="flex items-start gap-3 rounded-lg border border-warning/20 bg-(--color-warning-light) p-3">
+			<AlertCircle class="h-5 w-5 shrink-0 mt-0.5 text-(--color-warning-dark)" aria-hidden="true" />
 			<div>
-				<p class="text-sm font-medium text-(--shell-text)">Immediate hard stop</p>
-				<p class="text-sm text-(--shell-text-secondary) mt-1">
-					This does not gracefully shut down the guest operating system and may cause data loss.
-					Use Shutdown for a graceful stop.
+				<p class="text-sm font-medium text-(--shell-text)">Forced hard stop</p>
+				<p class="mt-1 text-sm text-(--shell-text-secondary)">
+					Power Off immediately stops the VM without a graceful guest shutdown and may cause data
+					loss. Use Shutdown for a graceful guest stop.
 				</p>
 			</div>
 		</div>
 
 		<p class="text-sm text-(--shell-text-secondary)">
-			Instance <strong>{instanceName}</strong> will be forcefully stopped.
+			Instance <strong>{instanceName}</strong>
+			{#if instanceId}<span class="ml-1 font-mono text-xs text-(--shell-text-muted)">ID {instanceId}</span>{/if}
+			will be forcefully stopped. Volumes remain attached and are not deleted.
 		</p>
 	</div>
 
 	{#snippet footer()}
-		<Button variant="secondary" size="sm" onclick={handleCancel}>Cancel</Button>
+		<Button variant="secondary" size="sm" onclick={handleCancel} disabled={isProcessing}>Cancel</Button>
 		<Button
 			variant="danger"
 			size="sm"
