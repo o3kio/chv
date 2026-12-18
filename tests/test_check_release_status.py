@@ -139,21 +139,21 @@ class ReleaseStatusTests(unittest.TestCase):
         release = data["release"]
 
         self.assertEqual(release["stable"]["version"], "v0.3.0")
-        self.assertEqual(release["candidate"]["version"], "v0.4.0-rc.22")
+        self.assertEqual(release["candidate"]["version"], "v0.4.0-rc.23")
         self.assertEqual(
-            release["candidate"]["published_at"], "2026-12-17T16:57:58Z"
+            release["candidate"]["published_at"], "2026-12-18T00:12:11Z"
         )
         self.assertEqual(
             release["candidate"]["tag_commit"],
-            "a353b5ea3bc88770bbd4108715fda1decf7b60b7",
+            "e057da25953f80c39783d9d1cd93594e56cc7300",
         )
         self.assertFalse(release["candidate"]["qualification"]["qualified"])
         self.assertEqual(
             release["candidate"]["qualification"]["exact_tag_real_kvm_6_of_6"],
-            "failed",
+            "not-run",
         )
         self.assertFalse(release["candidate"]["superseded_as_stable_base"])
-        self.assertEqual(data["last_updated"], "2026-12-17")
+        self.assertEqual(data["last_updated"], "2026-12-18")
         self.assertEqual(data["stage_c_window"]["state"], "not-open")
         frozen = data["frozen_release_branch"]
         self.assertEqual(frozen["name"], "release/0.4")
@@ -168,11 +168,11 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertIn("window-restart decision", frozen["note"])
         self.assertEqual(release["stable_target"]["version"], "v0.4.0")
         self.assertFalse(release["stable_target"]["tagged"])
-        self.assertEqual(release["stable_target"]["next_candidate"], "v0.4.0-rc.23")
+        self.assertEqual(release["stable_target"]["next_candidate"], "v0.4.0-rc.24")
         self.assertFalse(release["stable_target"]["next_candidate_cut"])
         matrix = data["support_matrix"]["current"]
-        self.assertEqual(matrix["path"], "docs/release/v0.4.0-rc.22-support-matrix.md")
-        self.assertEqual(matrix["covers_candidate"], "v0.4.0-rc.22")
+        self.assertEqual(matrix["path"], "docs/release/v0.4.0-rc.23-support-matrix.md")
+        self.assertEqual(matrix["covers_candidate"], "v0.4.0-rc.23")
         self.assertTrue(matrix["covers_latest_candidate"])
         self.assertFalse(matrix["is_qualification"])
         self.assertIn("rc.20 and rc.21 are blocked", matrix["note"])
@@ -569,17 +569,17 @@ escaped: "a\"b # c" # real
         self.assertEqual(check.returncode, 0, check.stderr)
 
         readme = (self.dir / "README.md").read_text(encoding="utf-8")
-        self.assertIn("sudo INSTALL_CHV_VERSION=0.4.0-rc.22 bash -s", readme)
-        self.assertNotIn("INSTALL_CHV_VERSION=v0.4.0-rc.22", readme)
-        self.assertIn("v0.4.0-rc.22 support matrix", readme)
+        self.assertIn("sudo INSTALL_CHV_VERSION=0.4.0-rc.23 bash -s", readme)
+        self.assertNotIn("INSTALL_CHV_VERSION=v0.4.0-rc.23", readme)
+        self.assertIn("v0.4.0-rc.23 support matrix", readme)
         self.assertIn("rc.20 and rc.21 are blocked", readme)
 
         status_page = (self.dir / "docs/release/current-status.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn("a353b5ea3bc88770bbd4108715fda1decf7b60b7", status_page)
-        self.assertIn("--version 0.4.0-rc.22", status_page)
-        self.assertNotIn("--version v0.4.0-rc.22", status_page)
+        self.assertIn("e057da25953f80c39783d9d1cd93594e56cc7300", status_page)
+        self.assertIn("--version 0.4.0-rc.23", status_page)
+        self.assertNotIn("--version v0.4.0-rc.23", status_page)
         self.assertIn("**not open**", status_page)
         self.assertIn(
             "| Frozen release branch | **Cut.** Policy (#1046) adopted: "
@@ -587,7 +587,9 @@ escaped: "a\"b # c" # real
             "candidate commit `6ed50f1b`; rc.21 tag commit `6e65a14b` "
             "adds only #1098 and release documentation, and rc.22 tag commit "
             "`a353b5ea` adds the #1096/#1095 corrective backports and corrected "
-            "changelog",
+            "changelog, while rc.23 tag commit `e057da25` adds #1104 and the "
+            "#1100 qualification-harness corrections via #1105 plus the "
+            "corrected changelog",
             status_page,
         )
         status_lines = status_page.splitlines()
@@ -642,8 +644,8 @@ escaped: "a\"b # c" # real
             ),
             (
                 "docs/release/current-status.md",
-                "**No.** v0.4.0-rc.22 is cut and published",
-                "**Yes.** v0.4.0-rc.22 is cut and published",
+                "**No.** v0.4.0-rc.23 is cut and published",
+                "**Yes.** v0.4.0-rc.23 is cut and published",
                 "current-status-at-a-glance",
             ),
             (
@@ -856,9 +858,9 @@ escaped: "a\"b # c" # real
                 )
                 path = self.dir / relative
                 contents = path.read_text(encoding="utf-8")
-                self.assertIn("0.4.0-rc.22", contents)
+                self.assertIn("0.4.0-rc.23", contents)
                 path.write_text(
-                    contents.replace("0.4.0-rc.22", "0.4.0-rc.12", 1),
+                    contents.replace("0.4.0-rc.23", "0.4.0-rc.12", 1),
                     encoding="utf-8",
                 )
 
@@ -881,7 +883,7 @@ escaped: "a\"b # c" # real
                 )
                 path = self.dir / relative
                 path.write_text(
-                    path.read_text(encoding="utf-8").replace("rc.22", "rc.N"),
+                    path.read_text(encoding="utf-8").replace("rc.23", "rc.N"),
                     encoding="utf-8",
                 )
 
@@ -980,7 +982,7 @@ escaped: "a\"b # c" # real
         path = self.dir / "docs/install/upgrade.md"
         path.write_text(
             path.read_text(encoding="utf-8")
-            + "\nCurrent pin: V0.4.0-RC.22\n",
+            + "\nCurrent pin: V0.4.0-RC.23\n",
             encoding="utf-8",
         )
         result = self.run_checker("--check", "--root", str(self.dir))

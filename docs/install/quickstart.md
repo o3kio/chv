@@ -93,7 +93,7 @@ is not a blocker. It cannot remove a different process or bridge that owns
 ## 4. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.22 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.23 bash -s
 ```
 
 - **Use `bash`, not `sh`.** The installer sets `set -o pipefail`, which dash
@@ -293,7 +293,7 @@ installs remain plaintext on rerun. See
 The quick path is a single command too:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.22
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.23
 ```
 
 It is unpinned-safe only after `0.4.0` is stable; today the unpinned form
