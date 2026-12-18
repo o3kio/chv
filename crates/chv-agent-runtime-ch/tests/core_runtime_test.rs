@@ -2809,10 +2809,15 @@ async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
 }
 
 #[tokio::test]
-async fn network_and_snapshot_are_unsupported() {
+async fn row_8_network_attachment_commands_return_unsupported() {
     let h = harness(None);
     let vm_id = "vm-f";
     let vm = VmId::new(vm_id).expect("vm id");
+    // Seed a live VM so the assertions prove an existing VMM is unchanged,
+    // not merely that a fresh adapter remains empty.
+    h.adapter.seed_vm(vm_id, "Running");
+    let before_vms = format!("{:?}", *h.adapter.vms.lock().unwrap());
+    let before_states = h.adapter.vm_states.lock().unwrap().clone();
     let cases: Vec<(OperationKind, MutationCommand)> = vec![
         (
             OperationKind::AttachNetwork,
@@ -2851,6 +2856,85 @@ async fn network_and_snapshot_are_unsupported() {
             "{kind:?} must be Unsupported, got {result:?}"
         );
     }
+    // Row 8 disposition: both commands fail before any adapter/controller side
+    // effect: the seeded VM config and observed state are unchanged and every
+    // adapter/controller call log is empty. Projection's no-op contract is
+    // pinned separately by `projection_noop_arms_leave_cache_untouched`.
+    let after_vms = format!("{:?}", *h.adapter.vms.lock().unwrap());
+    assert_eq!(
+        after_vms, before_vms,
+        "network attachment commands must not create or mutate a VMM"
+    );
+    assert_eq!(
+        *h.adapter.vm_states.lock().unwrap(),
+        before_states,
+        "network attachment commands must not change observed VM state"
+    );
+    assert!(
+        h.adapter.start_calls.lock().unwrap().is_empty(),
+        "network attachment commands must not start a VM"
+    );
+    assert!(
+        h.adapter.pause_calls.lock().unwrap().is_empty(),
+        "network attachment commands must not pause a VM"
+    );
+    assert!(
+        h.adapter.resume_calls.lock().unwrap().is_empty(),
+        "network attachment commands must not resume a VM"
+    );
+    assert!(
+        h.adapter.added_disks.lock().unwrap().is_empty(),
+        "network attachment commands must not add disks"
+    );
+    assert!(
+        h.adapter.added_disk_params.lock().unwrap().is_empty(),
+        "network attachment commands must not record hotplug disk params"
+    );
+    assert!(
+        h.adapter.removed_devices.lock().unwrap().is_empty(),
+        "network attachment commands must not remove devices"
+    );
+    assert!(
+        h.adapter.snapshot_calls.lock().unwrap().is_empty(),
+        "network attachment commands must not snapshot a VM"
+    );
+    assert!(
+        h.adapter.lifecycle_calls.lock().unwrap().is_empty(),
+        "network attachment commands must not drive lifecycle calls"
+    );
+    assert!(
+        h.adapter.update_calls.lock().unwrap().is_empty(),
+        "network attachment commands must not update VM compute"
+    );
+    assert!(
+        h.adapter
+            .restore_snapshot_fresh_calls
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "network attachment commands must not restore a snapshot"
+    );
+    let controller = &h.controller;
+    assert!(
+        calls(controller).is_empty(),
+        "network attachment commands must not touch host resources: {:?}",
+        calls(controller)
+    );
+    assert!(controller.open_options.lock().unwrap().is_empty());
+    assert!(controller.open_locators.lock().unwrap().is_empty());
+    assert!(controller.open_read_only.lock().unwrap().is_empty());
+    assert!(controller.snapshot_calls.lock().unwrap().is_empty());
+    assert!(controller.clone_calls.lock().unwrap().is_empty());
+    assert!(controller.destroy_calls.lock().unwrap().is_empty());
+    assert!(controller.delete_snapshot_calls.lock().unwrap().is_empty());
+    assert!(controller.restore_snapshot_calls.lock().unwrap().is_empty());
+    assert!(controller
+        .restore_snapshot_fences
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(controller.provision_calls.lock().unwrap().is_empty());
+    assert!(controller.resize_calls.lock().unwrap().is_empty());
 }
 
 fn update_definition(vm_id: &str, vcpus: u32, memory_bytes: u64) -> VmDefinition {

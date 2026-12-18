@@ -19869,110 +19869,521 @@ mod tests {
         assert_eq!(server.cache.lock().await.node_state, "Bootstrapping");
     }
 
-    /// Core-managed single-writer enforcement: every legacy VM/storage/network
-    /// effector and desired-state write fails closed with `Unimplemented` when a
-    /// Core authority is attached. The gate runs before the request body is
-    /// inspected, so a degenerate request is sufficient to prove it.
+    /// Disposition classes for the Row 8/9 legacy-authority retirement audit.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EffectorClass {
+        FailClosedLegacyOnly,
+        CoreRouted,
+        SharedCarveOut,
+        CoreExecutorUnsupported,
+        CoreOnlyInverseGate,
+        ObservationSurface,
+        ControlPlaneOnly,
+    }
+
+    const FAIL_CLOSED_DECISION: &str = "fail closed gRPC unimplemented in core-managed; legacy handler retained pending Core replacement or explicit unsupported caller retirement";
+    const FAIL_CLOSED_EVIDENCE: &str = "core_managed_legacy_effectors_fail_closed";
+    const CORE_ROUTED_DECISION: &str =
+        "core-routed in core-managed for its qualified slice; legacy implementation retained";
+    const CORE_ROUTED_EVIDENCE: &str = "core_managed_routed_lifecycle_is_not_unimplemented";
+
+    /// One executable source of truth for the Row 8/9 disposition matrix
+    /// mirrored in `docs/specs/ops/legacy-authority-retirement.md`. Adding an
+    /// agent-served RPC requires classifying it here (or adding it to the
+    /// explicit out-of-scope allowlist in the completeness test) and in
+    /// `invoke`; the tests below fail on duplicate/missing metadata, a changed
+    /// class count, an unclassified proto RPC, or a missing evidence test.
+    macro_rules! row89_effectors {
+        ($( $variant:ident => ($name:expr, $row:expr, $surface:expr, $class:ident, $decision:expr, $evidence:expr) ),* $(,)?) => {
+            #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+            enum Row89Effector {
+                $($variant,)*
+            }
+
+            impl Row89Effector {
+                const ALL: &'static [Self] = &[$(Self::$variant,)*];
+
+                const fn name(self) -> &'static str {
+                    match self {
+                        $(Self::$variant => $name,)*
+                    }
+                }
+
+                const fn row(self) -> &'static str {
+                    match self {
+                        $(Self::$variant => $row,)*
+                    }
+                }
+
+                const fn surface(self) -> &'static str {
+                    match self {
+                        $(Self::$variant => $surface,)*
+                    }
+                }
+
+                const fn class(self) -> EffectorClass {
+                    match self {
+                        $(Self::$variant => EffectorClass::$class,)*
+                    }
+                }
+
+                const fn decision(self) -> &'static str {
+                    match self {
+                        $(Self::$variant => $decision,)*
+                    }
+                }
+
+                const fn evidence(self) -> &'static str {
+                    match self {
+                        $(Self::$variant => $evidence,)*
+                    }
+                }
+            }
+        };
+    }
+
+    row89_effectors! {
+        // Row 8/9 legacy-only gRPC effectors (16): fail closed in core-managed.
+        ApplyNodeDesiredState => ("apply_node_desired_state", "9", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        ApplyVolumeDesiredState => ("apply_volume_desired_state", "9", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        ApplyNetworkDesiredState => ("apply_network_desired_state", "8", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        PowerButtonVm => ("power_button_vm", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        AddDisk => ("add_disk", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        RemoveDevice => ("remove_device", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        AddNet => ("add_net", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        ResizeDisk => ("resize_disk", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        CoredumpVm => ("coredump_vm", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        StartNetwork => ("start_network", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        StopNetwork => ("stop_network", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        RestartNetwork => ("restart_network", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        MigrateVm => ("migrate_vm", "5", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented; Core migration/re-homing lane is row 5 work; legacy migration state machine retained", FAIL_CLOSED_EVIDENCE),
+        UpdateOverlay => ("update_overlay", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        SendGratuitousArp => ("send_gratuitous_arp", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
+        CancelMigration => ("cancel_migration", "9", "grpc-migration-control", FailClosedLegacyOnly, "fail closed gRPC unimplemented; legacy cancel/reaper retained; Row 5 owns the Core migration/re-homing lane", FAIL_CLOSED_EVIDENCE),
+
+        // Core-routed compatibility handlers (20), including Row 9 pause/resume.
+        ApplyVmDesiredState => ("apply_vm_desired_state", "baseline/7", "grpc-reconcile", CoreRouted, "core-routed in core-managed: generation 1 is baseline VM create, generation ≥ 2 is Row 7 compute-only UpdateVm; legacy implementation retained", CORE_ROUTED_EVIDENCE),
+        CreateVm => ("create_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        CreateVolume => ("create_volume", "1", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        DeleteVolume => ("delete_volume", "2", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        StartVm => ("start_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        StopVm => ("stop_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        RebootVm => ("reboot_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        DeleteVm => ("delete_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        ResizeVm => ("resize_vm", "7", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        PauseVm => ("pause_vm", "9", "grpc-lifecycle", CoreRouted, "Core-journaled PauseVm via additive migration 0014; execution-acked replay; no GetOperationStatus kind mapping; legacy handler retained", "core_managed_pause_and_resume_ack_wait_for_terminal_outcome"),
+        ResumeVm => ("resume_vm", "9", "grpc-lifecycle", CoreRouted, "Core-journaled ResumeVm via additive migration 0014 with non-clearing resume fence authorization; execution-acked replay; no GetOperationStatus kind mapping; legacy handler retained", "core_managed_pause_and_resume_ack_wait_for_terminal_outcome"),
+        AttachVolume => ("attach_volume", "E07", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        DetachVolume => ("detach_volume", "E07", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        ResizeVolume => ("resize_volume", "16", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        SnapshotVolume => ("snapshot_volume", "E04", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        RestoreVolume => ("restore_volume", "3", "grpc-lifecycle", CoreRouted, "core-routed for the qualified local detached raw slice (row 3); unqualified cases fail closed before side effects; legacy handler retained", CORE_ROUTED_EVIDENCE),
+        DeleteVolumeSnapshot => ("delete_volume_snapshot", "17", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        CloneVolume => ("clone_volume", "E04", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        SnapshotVm => ("snapshot_vm", "E04", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
+        RestoreSnapshot => ("restore_snapshot", "4", "grpc-lifecycle", CoreRouted, "core-routed for the narrow stopped-VM artifact slice (row 4); unqualified cases fail closed before side effects; legacy handler retained", CORE_ROUTED_EVIDENCE),
+
+        // Core executor network attachment commands (no gRPC RPC exists).
+        AttachNetworkCommand => ("AttachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
+        DetachNetworkCommand => ("DetachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
+
+        // Shared carve-out, inverse gate, observation surface, and control-plane-only action.
+        ApplyNetworkPolicy => ("apply_network_policy", "8", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as shared firewall-policy carrier (#355 M2.2b carve-out); retain", "apply_network_policy_accepted_in_core_managed_mode"),
+        ResolveInspectRequiredOperation => ("resolve_inspect_required_operation", "gate", "grpc-lifecycle", CoreOnlyInverseGate, "core-managed only; legacy fails closed gRPC unimplemented", "legacy_mode_resolve_inspect_required_fails_closed"),
+        GetOperationStatus => ("get_operation_status", "gate", "grpc-lifecycle", ObservationSurface, "legacy succeeds with typed ObservationUnsupported; core reads journal read-only; never gRPC unimplemented", "core_operation_status_legacy_mode_reports_observation_unsupported"),
+        RemoveNode => ("remove_node", "gate", "grpc-lifecycle", ControlPlaneOnly, "control-plane lifecycle action; agent always refuses gRPC unimplemented in both modes", "remove_node_is_control_plane_only_in_both_authority_modes"),
+    }
+
+    impl Row89Effector {
+        /// Invoke the handler with a degenerate node-targeted request. Every
+        /// fail-closed gate runs before request-body effects, so a missing
+        /// meta is enough to prove fail-closed routing; for Core-routed
+        /// handlers it only proves that request-entry validation is reached
+        /// rather than a gate. Dedicated slice tests exercise qualified
+        /// payloads and Core submission.
+        async fn invoke(self, server: &AgentServer) -> Result<(), Status> {
+            macro_rules! request {
+                ($req:path) => {{
+                    let mut request = <$req>::default();
+                    request.node_id = "node-1".to_string();
+                    Request::new(request)
+                }};
+            }
+            macro_rules! reconcile {
+                ($method:ident, $req:path) => {
+                    proto::reconcile_service_server::ReconcileService::$method(
+                        server,
+                        request!($req),
+                    )
+                    .await
+                    .map(|_| ())
+                };
+            }
+            macro_rules! lifecycle {
+                ($method:ident, $req:path) => {
+                    proto::lifecycle_service_server::LifecycleService::$method(
+                        server,
+                        request!($req),
+                    )
+                    .await
+                    .map(|_| ())
+                };
+            }
+            match self {
+                Self::ApplyNodeDesiredState => reconcile!(
+                    apply_node_desired_state,
+                    proto::ApplyNodeDesiredStateRequest
+                ),
+                Self::ApplyVolumeDesiredState => reconcile!(
+                    apply_volume_desired_state,
+                    proto::ApplyVolumeDesiredStateRequest
+                ),
+                Self::ApplyNetworkDesiredState => reconcile!(
+                    apply_network_desired_state,
+                    proto::ApplyNetworkDesiredStateRequest
+                ),
+                Self::ApplyVmDesiredState => {
+                    reconcile!(apply_vm_desired_state, proto::ApplyVmDesiredStateRequest)
+                }
+                Self::PowerButtonVm => lifecycle!(power_button_vm, proto::PowerButtonVmRequest),
+                Self::AddDisk => lifecycle!(add_disk, proto::AddDiskRequest),
+                Self::RemoveDevice => lifecycle!(remove_device, proto::RemoveDeviceRequest),
+                Self::AddNet => lifecycle!(add_net, proto::AddNetRequest),
+                Self::ResizeDisk => lifecycle!(resize_disk, proto::ResizeDiskRequest),
+                Self::CoredumpVm => lifecycle!(coredump_vm, proto::CoredumpVmRequest),
+                Self::StartNetwork => lifecycle!(start_network, proto::StartNetworkRequest),
+                Self::StopNetwork => lifecycle!(stop_network, proto::StopNetworkRequest),
+                Self::RestartNetwork => lifecycle!(restart_network, proto::RestartNetworkRequest),
+                Self::MigrateVm => lifecycle!(migrate_vm, proto::MigrateVmRequest),
+                Self::UpdateOverlay => lifecycle!(update_overlay, proto::UpdateOverlayRequest),
+                Self::SendGratuitousArp => {
+                    lifecycle!(send_gratuitous_arp, proto::SendGratuitousArpRequest)
+                }
+                Self::CancelMigration => {
+                    proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                        server,
+                        Request::new(proto::CancelMigrationRequest {
+                            node_id: "node-1".to_string(),
+                            ..Default::default()
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Self::CreateVm => lifecycle!(create_vm, proto::CreateVmRequest),
+                Self::CreateVolume => lifecycle!(create_volume, proto::CreateVolumeRequest),
+                Self::DeleteVolume => lifecycle!(delete_volume, proto::DeleteVolumeRequest),
+                Self::StartVm => lifecycle!(start_vm, proto::StartVmRequest),
+                Self::StopVm => lifecycle!(stop_vm, proto::StopVmRequest),
+                Self::RebootVm => lifecycle!(reboot_vm, proto::RebootVmRequest),
+                Self::DeleteVm => lifecycle!(delete_vm, proto::DeleteVmRequest),
+                Self::ResizeVm => lifecycle!(resize_vm, proto::ResizeVmRequest),
+                Self::PauseVm => lifecycle!(pause_vm, proto::PauseVmRequest),
+                Self::ResumeVm => lifecycle!(resume_vm, proto::ResumeVmRequest),
+                Self::AttachVolume => lifecycle!(attach_volume, proto::AttachVolumeRequest),
+                Self::DetachVolume => lifecycle!(detach_volume, proto::DetachVolumeRequest),
+                Self::ResizeVolume => lifecycle!(resize_volume, proto::ResizeVolumeRequest),
+                Self::SnapshotVolume => lifecycle!(snapshot_volume, proto::SnapshotVolumeRequest),
+                Self::RestoreVolume => lifecycle!(restore_volume, proto::RestoreVolumeRequest),
+                Self::DeleteVolumeSnapshot => {
+                    lifecycle!(delete_volume_snapshot, proto::DeleteVolumeSnapshotRequest)
+                }
+                Self::CloneVolume => lifecycle!(clone_volume, proto::CloneVolumeRequest),
+                Self::SnapshotVm => lifecycle!(snapshot_vm, proto::SnapshotVmRequest),
+                Self::RestoreSnapshot => lifecycle!(restore_snapshot, proto::RestoreSnapshotRequest),
+                Self::ApplyNetworkPolicy => {
+                    lifecycle!(apply_network_policy, proto::ApplyNetworkPolicyRequest)
+                }
+                Self::ResolveInspectRequiredOperation => {
+                    proto::lifecycle_service_server::LifecycleService::resolve_inspect_required_operation(
+                        server,
+                        Request::new(proto::ResolveInspectRequiredOperationRequest::default()),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Self::GetOperationStatus => {
+                    proto::lifecycle_service_server::LifecycleService::get_operation_status(
+                        server,
+                        Request::new(core_status_request(
+                            "op-row-8-9",
+                            proto::CoreOperationKind::SnapshotVm,
+                            "vm-row-8-9",
+                            3,
+                        )),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+                Self::RemoveNode => lifecycle!(remove_node, proto::RemoveNodeRequest),
+                Self::AttachNetworkCommand | Self::DetachNetworkCommand => {
+                    unreachable!("Core executor commands have no gRPC RPC; see the runtime test")
+                }
+            }
+        }
+    }
+
+    /// Agent-served RPCs intentionally outside the Row 8/9 effector table:
+    /// read-only/backfill observation and node scheduling/maintenance controls.
+    /// The completeness test parses the proto service RPC list, so a new
+    /// agent-served RPC must be either classified in `Row89Effector` or
+    /// explicitly added here.
+    const OUT_OF_SCOPE_AGENT_RPCS: &[(&str, &str)] = &[
+        (
+            "acknowledge_desired_state_version",
+            "read-only desired-state version acknowledgement",
+        ),
+        (
+            "observe_volume_generation",
+            "storage-side-effect-free generation backfill observation (agent cache only)",
+        ),
+        ("stat_volume_snapshot", "read-only snapshot existence probe"),
+        ("probe_volume_artifact", "read-only volume artifact probe"),
+        ("ping_vmm", "read-only VMM liveness probe"),
+        (
+            "pause_node_scheduling",
+            "node scheduling control, not a Row 8/9 VM/storage/network effector",
+        ),
+        (
+            "resume_node_scheduling",
+            "node scheduling control, not a Row 8/9 VM/storage/network effector",
+        ),
+        (
+            "drain_node",
+            "node scheduling control, not a Row 8/9 VM/storage/network effector",
+        ),
+        (
+            "enter_maintenance",
+            "node lifecycle control, not a Row 8/9 VM/storage/network effector",
+        ),
+        (
+            "exit_maintenance",
+            "node lifecycle control, not a Row 8/9 VM/storage/network effector",
+        ),
+    ];
+
+    const AGENT_PROTO_SOURCE: &str =
+        include_str!("../../../proto/controlplane/control-plane-node.proto");
+    const AGENT_SERVER_SOURCE: &str = include_str!("agent_server.rs");
+    const RUNTIME_TEST_SOURCE: &str =
+        include_str!("../../chv-agent-runtime-ch/tests/core_runtime_test.rs");
+
+    /// Convert an agent proto RPC name (`PingVmm`) to its handler/RPC snake
+    /// case (`ping_vmm`) for matching the table's surface names.
+    fn rpc_name_to_snake(name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 4);
+        for (index, ch) in name.chars().enumerate() {
+            if ch.is_ascii_uppercase() {
+                if index != 0 {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Parse the RPC names of the three services `AgentServer` implements from
+    /// the authoritative proto. Only service blocks are scanned, and nested
+    /// message braces are absent inside these blocks.
+    fn agent_service_rpc_names() -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let mut service: Option<&str> = None;
+        for raw_line in AGENT_PROTO_SOURCE.lines() {
+            let line = raw_line.trim();
+            if let Some(rest) = line.strip_prefix("service ") {
+                service = rest
+                    .split_whitespace()
+                    .next()
+                    .map(|name| name.trim_end_matches('{'));
+                continue;
+            }
+            if line == "}" {
+                service = None;
+                continue;
+            }
+            let Some(service_name) = service else {
+                continue;
+            };
+            if !matches!(
+                service_name,
+                "ReconcileService" | "LifecycleService" | "MigrationControlService"
+            ) {
+                continue;
+            }
+            let Some(rest) = line.strip_prefix("rpc ") else {
+                continue;
+            };
+            let rpc = rest.split(['(', ' ']).next().unwrap_or("").trim();
+            assert!(
+                !rpc.is_empty(),
+                "could not parse rpc declaration in {service_name}: {raw_line}"
+            );
+            names.insert(rpc_name_to_snake(rpc));
+        }
+        names
+    }
+
+    /// Every Row 8/9 effector has exactly one explicit disposition, with a
+    /// complete metadata record, pinned class counts, full coverage of the
+    /// agent-served proto RPCs (table + explicit out-of-scope allowlist), and
+    /// evidence test names that exist in the agent-core/runtime test sources.
+    /// This is the executable mirror of the retirement checklist's disposition
+    /// matrix.
+    #[test]
+    fn row_8_9_effector_disposition_table_is_complete() {
+        let mut names = std::collections::BTreeSet::new();
+        let mut table_grpc_names = std::collections::BTreeSet::new();
+        for &effector in Row89Effector::ALL {
+            assert!(
+                names.insert(effector.name()),
+                "duplicate disposition for {}",
+                effector.name()
+            );
+            if effector.surface() != "core-executor" {
+                assert!(
+                    table_grpc_names.insert(effector.name()),
+                    "duplicate gRPC disposition for {}",
+                    effector.name()
+                );
+            }
+            assert!(
+                !effector.row().is_empty(),
+                "{} needs an owner row",
+                effector.name()
+            );
+            assert!(
+                !effector.surface().is_empty(),
+                "{} needs a surface",
+                effector.name()
+            );
+            assert!(
+                !effector.decision().is_empty(),
+                "{} needs a Core/retirement decision",
+                effector.name()
+            );
+            assert!(
+                !effector.evidence().is_empty(),
+                "{} needs an evidence test name",
+                effector.name()
+            );
+            let evidence_fn = format!("fn {}(", effector.evidence());
+            assert!(
+                AGENT_SERVER_SOURCE.contains(&evidence_fn)
+                    || RUNTIME_TEST_SOURCE.contains(&evidence_fn),
+                "{} evidence test `{}` was not found in agent_server.rs or core_runtime_test.rs",
+                effector.name(),
+                effector.evidence()
+            );
+        }
+        let count = |class: EffectorClass| {
+            Row89Effector::ALL
+                .iter()
+                .filter(|effector| effector.class() == class)
+                .count()
+        };
+        assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 16);
+        assert_eq!(count(EffectorClass::CoreRouted), 20);
+        assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 2);
+        assert_eq!(count(EffectorClass::SharedCarveOut), 1);
+        assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
+        assert_eq!(count(EffectorClass::ObservationSurface), 1);
+        assert_eq!(count(EffectorClass::ControlPlaneOnly), 1);
+        assert_eq!(Row89Effector::ALL.len(), 42);
+        assert_eq!(table_grpc_names.len(), 40);
+
+        let out_of_scope: std::collections::BTreeSet<&str> = OUT_OF_SCOPE_AGENT_RPCS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(out_of_scope.len(), OUT_OF_SCOPE_AGENT_RPCS.len());
+        for &(name, _) in OUT_OF_SCOPE_AGENT_RPCS {
+            assert!(
+                !table_grpc_names.contains(name),
+                "out-of-scope RPC {name} is also classified in the table"
+            );
+        }
+        let proto_rpcs = agent_service_rpc_names();
+        for rpc in &proto_rpcs {
+            assert!(
+                table_grpc_names.contains(rpc.as_str()) || out_of_scope.contains(rpc.as_str()),
+                "agent-served proto RPC `{rpc}` is neither classified in Row89Effector nor in OUT_OF_SCOPE_AGENT_RPCS"
+            );
+        }
+        for name in &table_grpc_names {
+            assert!(
+                proto_rpcs.contains(*name),
+                "table gRPC surface `{name}` does not exist in the agent services proto"
+            );
+        }
+        assert_eq!(
+            proto_rpcs.len(),
+            table_grpc_names.len() + out_of_scope.len(),
+            "every agent-served proto RPC must be classified exactly once"
+        );
+    }
+
+    /// Core-managed single-writer enforcement: every remaining legacy
+    /// VM/storage/network effector and desired-state write fails closed with
+    /// `Unimplemented` when a Core authority is attached. The gate runs before
+    /// the request body is inspected (after target-node validation), so a
+    /// node-targeted degenerate request proves both the code and the exact
+    /// handler-specific refusal message.
     #[tokio::test]
     async fn core_managed_legacy_effectors_fail_closed() {
         let mut server = test_server();
         server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
 
-        // ReconcileService desired-state / network-lifecycle surface.
-        // (apply_vm_desired_state is no longer a blanket refusal: since the
-        // M2.5 dispatch shim it Core-routes generation-1 creates — its
-        // fail-closed behavior is pinned by the dedicated shim tests.)
-        let node = proto::reconcile_service_server::ReconcileService::apply_node_desired_state(
-            &server,
-            Request::new(proto::ApplyNodeDesiredStateRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        let net = proto::lifecycle_service_server::LifecycleService::start_network(
-            &server,
-            Request::new(proto::StartNetworkRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        for (name, result) in [("apply_node_desired_state", node), ("start_network", net)] {
+        let mut checked = 0;
+        for &effector in Row89Effector::ALL {
+            if effector.class() != EffectorClass::FailClosedLegacyOnly {
+                continue;
+            }
+            checked += 1;
+            let err = effector
+                .invoke(&server)
+                .await
+                .expect_err("a legacy-only effector must fail closed in core-managed mode");
             assert_eq!(
-                result.unwrap_err().code(),
+                err.code(),
                 tonic::Code::Unimplemented,
-                "{name} must fail closed in core-managed mode"
+                "{} must fail closed in core-managed mode",
+                effector.name()
+            );
+            assert_eq!(
+                err.message(),
+                format!("{} is unsupported in core-managed mode", effector.name()),
+                "{} must return its handler-specific refusal",
+                effector.name()
             );
         }
+        assert_eq!(
+            checked, 16,
+            "all fail-closed Row 8/9 effectors must be exercised"
+        );
+    }
 
-        // E04 moved snapshot_volume (and clone_volume) onto the Core
-        // journal path, #1080 moved standalone data-volume delete onto the
-        // Core journal, row 1 moved standalone create onto the Core journal,
-        // and row 16 moved detached growth-only resize onto the Core journal;
-        // they are no longer part of this fail-closed legacy-effector set.
-        // Dedicated tests pin the Core-accepted paths.
-
-        // VM/hypervisor effectors. pause_vm/resume_vm moved onto the Core
-        // journal path (row 9); dedicated tests pin their Core-accepted paths.
-        let add_disk = proto::lifecycle_service_server::LifecycleService::add_disk(
-            &server,
-            Request::new(proto::AddDiskRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        let migrate = proto::lifecycle_service_server::LifecycleService::migrate_vm(
-            &server,
-            Request::new(proto::MigrateVmRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        let coredump = proto::lifecycle_service_server::LifecycleService::coredump_vm(
-            &server,
-            Request::new(proto::CoredumpVmRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        for (name, result) in [
-            ("add_disk", add_disk),
-            ("migrate_vm", migrate),
-            ("coredump_vm", coredump),
-        ] {
+    /// The same degenerate requests reach the legacy handler validation in
+    /// legacy mode (never `Unimplemented`), proving the legacy implementations
+    /// were retained behind the core-managed gate.
+    #[tokio::test]
+    async fn legacy_only_effectors_remain_reachable_in_legacy_mode() {
+        let server = test_server();
+        for &effector in Row89Effector::ALL {
+            if effector.class() != EffectorClass::FailClosedLegacyOnly {
+                continue;
+            }
+            let err = effector
+                .invoke(&server)
+                .await
+                .expect_err("a degenerate request must still fail request validation");
             assert_eq!(
-                result.unwrap_err().code(),
-                tonic::Code::Unimplemented,
-                "{name} must fail closed in core-managed mode"
-            );
-        }
-
-        // NWD data-plane effectors.
-        let overlay = proto::lifecycle_service_server::LifecycleService::update_overlay(
-            &server,
-            Request::new(proto::UpdateOverlayRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        let arp = proto::lifecycle_service_server::LifecycleService::send_gratuitous_arp(
-            &server,
-            Request::new(proto::SendGratuitousArpRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
-        for (name, result) in [("update_overlay", overlay), ("send_gratuitous_arp", arp)] {
-            assert_eq!(
-                result.unwrap_err().code(),
-                tonic::Code::Unimplemented,
-                "{name} must fail closed in core-managed mode"
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "{} must reach legacy validation, not a core-managed gate",
+                effector.name()
             );
         }
     }
@@ -20200,40 +20611,115 @@ mod tests {
         assert_eq!(recorded[0], chv_nwd_api::chv_nwd_api::FabricPlan::default());
     }
 
-    /// The five Core-routed lifecycle handlers must NOT be gated: with an
-    /// authority attached they enter the Core-routing branch and fail with a
-    /// transport/operation error (here, the disconnected handle), never
-    /// `Unimplemented`. This guards against an over-broad gate breaking the
-    /// control plane's core-managed lifecycle path.
+    /// Every Core-routed compatibility handler (including Row 9
+    /// `pause_vm`/`resume_vm` and Row 3 `restore_volume`) is NOT gated at
+    /// request entry: with an authority attached a degenerate node-targeted
+    /// payload proceeds to request validation (`InvalidArgument`), never
+    /// `Unimplemented`. This pins gate placement only; qualified payloads and
+    /// actual Core submission are outside this generic test and are exercised
+    /// by each slice's own tests.
     #[tokio::test]
     async fn core_managed_routed_lifecycle_is_not_unimplemented() {
         let mut server = test_server();
         server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
-        let create = proto::lifecycle_service_server::LifecycleService::create_vm(
-            &server,
-            Request::new(proto::CreateVmRequest::default()),
-        )
-        .await;
-        let start = proto::lifecycle_service_server::LifecycleService::start_vm(
-            &server,
-            Request::new(proto::StartVmRequest::default()),
-        )
-        .await;
-        let desired = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
-            &server,
-            Request::new(proto::ApplyVmDesiredStateRequest::default()),
-        )
-        .await;
-        for (name, result) in [
-            ("create_vm", create),
-            ("start_vm", start),
-            ("apply_vm_desired_state", desired),
-        ] {
-            let err = result.unwrap_err();
+
+        let mut checked = 0;
+        for &effector in Row89Effector::ALL {
+            if effector.class() != EffectorClass::CoreRouted {
+                continue;
+            }
+            checked += 1;
+            let err = effector
+                .invoke(&server)
+                .await
+                .expect_err("a degenerate request must reach request validation");
             assert_ne!(
                 err.code(),
                 tonic::Code::Unimplemented,
-                "{name} must stay core-routed (not gated) in core-managed mode"
+                "{} must stay core-routed (not gated) in core-managed mode",
+                effector.name()
+            );
+            assert_eq!(
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "{} must fail request validation, not a routing gate",
+                effector.name()
+            );
+        }
+        assert_eq!(checked, 20, "all Core-routed handlers must be exercised");
+    }
+
+    /// Shared carve-out and gate surfaces keep their explicit contracts:
+    /// `apply_network_policy` is not gated in core-managed (accepted valid
+    /// requests are pinned by `apply_network_policy_accepted_in_core_managed_mode`),
+    /// the inspect-resolution egress is core-only, and journal observation is a
+    /// typed legacy response (not `Unimplemented`) and an `Unavailable` read on
+    /// a disconnected authority.
+    #[tokio::test]
+    async fn row_8_9_shared_and_gate_surfaces_keep_explicit_contracts() {
+        let legacy = test_server();
+        let mut core = test_server();
+        core.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+
+        let err = Row89Effector::ApplyNetworkPolicy
+            .invoke(&core)
+            .await
+            .expect_err("a degenerate policy request still fails request validation");
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "apply_network_policy must pass the core-managed gate into request validation"
+        );
+        assert_eq!(err.message(), "missing meta");
+
+        let err = Row89Effector::ResolveInspectRequiredOperation
+            .invoke(&legacy)
+            .await
+            .expect_err("resolve_inspect_required_operation is core-managed only");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(
+            err.message(),
+            "resolve_inspect_required_operation is only available in core-managed mode"
+        );
+        let err = Row89Effector::ResolveInspectRequiredOperation
+            .invoke(&core)
+            .await
+            .expect_err("default request passes the gate and fails post-gate validation");
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "resolve_inspect_required_operation must pass the gate in core-managed mode"
+        );
+        assert_eq!(err.message(), "missing meta");
+
+        Row89Effector::GetOperationStatus
+            .invoke(&legacy)
+            .await
+            .expect("legacy observation is a successful typed response, not an RPC error");
+        let err = Row89Effector::GetOperationStatus
+            .invoke(&core)
+            .await
+            .expect_err("disconnected authority is a read failure");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_ne!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    /// `remove_node` is a control-plane lifecycle action, never an agent
+    /// effector: both authority modes refuse it with the same typed error.
+    #[tokio::test]
+    async fn remove_node_is_control_plane_only_in_both_authority_modes() {
+        let legacy = test_server();
+        let mut core = test_server();
+        core.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        for server in [&legacy, &core] {
+            let err = Row89Effector::RemoveNode
+                .invoke(server)
+                .await
+                .expect_err("remove_node is never an agent action");
+            assert_eq!(err.code(), tonic::Code::Unimplemented);
+            assert_eq!(
+                err.message(),
+                "remove_node is a control-plane lifecycle action"
             );
         }
     }
