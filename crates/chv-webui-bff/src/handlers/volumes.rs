@@ -1168,7 +1168,8 @@ pub async fn reclaim_clone_target(
 /// inside it (on core-managed nodes the journaled `DeleteVolume` is
 /// executed by Core, while legacy nodes keep the direct-stord path —
 /// #1080 made standalone data-volume deletion delete-only supported on
-/// both; standalone create remains refused on core-managed nodes):
+/// both; standalone create is qualified only for local raw `data`
+/// volumes on core-managed nodes, row 1):
 /// ownership (`require_volume_owner`, the #386/#481 gate), the #406
 /// idempotent replay (a retried delete replays the recorded outcome
 /// BEFORE any guard or mutation can refuse it — the guards below would
