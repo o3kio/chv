@@ -89,7 +89,7 @@
 <style>
 	.app-nav__host-row {
 		display: grid;
-		grid-template-columns: 1.125rem minmax(0, 1fr);
+		grid-template-columns: 1.5rem minmax(0, 1fr);
 		align-items: center;
 		gap: 0.15rem;
 	}
@@ -97,7 +97,7 @@
 	.app-nav__host-toggle {
 		display: grid;
 		place-items: center;
-		width: 1.125rem;
+		width: 1.5rem;
 		height: 1.625rem;
 		padding: 0;
 		border: 0;
@@ -137,7 +137,7 @@
 
 	.app-nav__host-toggle:focus-visible,
 	.app-nav__host-link:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--sidebar-focus);
 		outline-offset: 1px;
 	}
 

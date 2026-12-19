@@ -257,7 +257,7 @@
 
 	.app-nav__section-toggle:focus-visible,
 	.app-nav__infrastructure-link:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--sidebar-focus);
 		outline-offset: 1px;
 	}
 

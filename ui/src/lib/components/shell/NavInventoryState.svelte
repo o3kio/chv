@@ -76,8 +76,8 @@
 	}
 
 	.app-nav__state--error {
-		border: 1px solid color-mix(in srgb, var(--color-danger) 45%, transparent);
-		background: color-mix(in srgb, var(--color-danger) 10%, transparent);
+		border: 1px solid var(--sidebar-danger-text);
+		background: color-mix(in srgb, var(--sidebar-danger-text) 10%, transparent);
 		color: var(--sidebar-text-strong);
 	}
 
@@ -102,7 +102,7 @@
 	}
 
 	.app-nav__retry:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--sidebar-focus);
 		outline-offset: 1px;
 	}
 </style>

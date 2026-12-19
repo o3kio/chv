@@ -98,7 +98,7 @@
 
 	.app-nav__instance-link:focus-visible,
 	.app-nav__instance-action:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--sidebar-focus);
 		outline-offset: 1px;
 	}
 

@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { Database, Search } from 'lucide-svelte';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
@@ -20,11 +19,6 @@
 	import NavGlobalLinks from './NavGlobalLinks.svelte';
 	import NavFooterControls from './NavFooterControls.svelte';
 	import type { InstanceTreeItem } from '#lib/api/types.ts';
-
-	function isActive(href: string, pathname: string): boolean {
-		if (href === '/') return pathname === '/';
-		return pathname === href || pathname.startsWith(`${href}/`);
-	}
 
 	let openGroups = $state<Record<string, boolean>>({
 		'cloud-1': true,
