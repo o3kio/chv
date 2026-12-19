@@ -2054,6 +2054,113 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('tracks shell-aware function braces, heredocs, and late command substitutions', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\n echo foo}\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				"BASH_FUNC_foo%%=() {  echo ok;\ncat <<'EOF'\n}\necho top-secret-value\nEOF\n echo tail\n}\nstatus=ok",
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\n echo {;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() { echo literal {\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=echo ok \\\n $(echo first\n echo top-secret-value)\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=echo ok \\\n echo mid \\\n $(echo first\n echo top-secret-value)\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['echo ok', 'echo first', 'echo foo', 'echo tail', 'top-secret-value', '}']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('stops unterminated shell env continuations before following diagnostics', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'PROMPT_COMMAND="echo one\npassword reset failed\nstatus=ok',
+				'[redacted environment entry]\npassword reset failed\nstatus=ok'
+			],
+			[
+				"PS1='line1\nrequest failed\nstatus=ok",
+				'[redacted environment entry]\nrequest failed\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\nrequest failed\nstatus=ok',
+				'[redacted environment entry]\nrequest failed\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND="echo one\necho two\npassword reset failed\nstatus=ok',
+				'[redacted environment entry]\npassword reset failed\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('echo one');
+			expect(cleaned).not.toContain('echo ok');
+		}
+		for (const [input, expected] of [
+			[
+				'PROMPT_COMMAND="echo one\nfailed to connect\necho two" status=ok',
+				'[redacted environment entry] status=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\nrequest failed\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		] as Array<[string, string]>) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('redacts abbreviated long env options and split-string assignments', () => {
+		for (const input of [
+			'env --u FOO HOME=/root',
+			'env --uns FOO HOME=/root',
+			'env --unse FOO HOME=/root',
+			'env --uns=FOO HOME=/root',
+			"env -S 'HOME=/root'",
+			"env --split-string='HOME=/root'",
+			"env --split-string 'HOME=/root'",
+			"env -S 'FOO=bar HOME=/root'",
+			"env -S '-i HOME=/root'",
+			"env -S '-u FOO HOME=/root'",
+			"env -S 'FOO=bar /bin/true'"
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/root');
+		}
+		for (const preserved of [
+			'env -i /bin/true',
+			"env -S '/bin/true HOME=/root'",
+			"env -S 'echo HOME=/root'",
+			"env -S '-i /bin/true'",
+			'env --uns FOO',
+			'password= status=ok',
+			'path=/v1/tasks status=404',
+			'REGION=us-east-1 status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

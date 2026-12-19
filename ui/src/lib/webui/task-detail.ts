@@ -863,40 +863,185 @@ function readShellWordAt(text: string, start: number): { text: string; end: numb
 	return { text: text.slice(start, i), end: i };
 }
 
-const envLongOptionsWithArg = new Set(['--unset', '--chdir', '--split-string', '--argv0']);
+interface EnvLongOptionSpec {
+	requiresArg: boolean;
+	splitString?: boolean;
+}
+
+const envLongOptionSpecs: Record<string, EnvLongOptionSpec> = {
+	'ignore-environment': { requiresArg: false },
+	null: { requiresArg: false },
+	debug: { requiresArg: false },
+	unset: { requiresArg: true },
+	chdir: { requiresArg: true },
+	'split-string': { requiresArg: true, splitString: true },
+	argv0: { requiresArg: true },
+	'block-signal': { requiresArg: false },
+	'default-signal': { requiresArg: false },
+	'ignore-signal': { requiresArg: false },
+	'list-signal-handling': { requiresArg: false },
+	help: { requiresArg: false },
+	version: { requiresArg: false }
+};
+
 const envShortOptionsWithArg = new Set(['u', 'C', 'S', 'a']);
+
+function resolveEnvLongOption(
+	optionName: string
+): { requiresArg: boolean; splitString: boolean } | null {
+	const name = optionName.startsWith('--') ? optionName.slice(2) : optionName;
+	if (!name) return null;
+	const matches = Object.keys(envLongOptionSpecs).filter((candidate) =>
+		candidate.startsWith(name)
+	);
+	if (matches.length !== 1) return null;
+	const spec = envLongOptionSpecs[matches[0]];
+	return { requiresArg: spec.requiresArg, splitString: spec.splitString === true };
+}
+
+function unquoteShellWord(text: string): string {
+	let value = text.trim();
+	if (value.length >= 2) {
+		const first = value[0];
+		if ((first === '"' || first === "'") && value[value.length - 1] === first) {
+			value = value.slice(1, -1);
+		}
+	}
+	return value;
+}
+
+function splitShellWords(text: string): string[] {
+	const tokens: string[] = [];
+	let index = 0;
+	while (index < text.length) {
+		while (index < text.length && /\s/.test(text[index])) index += 1;
+		if (index >= text.length) break;
+		const word = readShellWordAt(text, index);
+		if (!word) {
+			index += 1;
+			continue;
+		}
+		tokens.push(unquoteShellWord(word.text));
+		index = word.end;
+	}
+	return tokens;
+}
+
+function splitStringContainsAssignment(value: string): boolean {
+	const tokens = splitShellWords(unquoteShellWord(value));
+	let index = 0;
+	while (index < tokens.length) {
+		const token = tokens[index];
+		if (!token) {
+			index += 1;
+			continue;
+		}
+		if (token === '--') {
+			index += 1;
+			break;
+		}
+		if (token.startsWith('--')) {
+			const equalsIndex = token.indexOf('=');
+			const optionName = equalsIndex === -1 ? token : token.slice(0, equalsIndex);
+			const attachedValue = equalsIndex === -1 ? null : token.slice(equalsIndex + 1);
+			const spec = resolveEnvLongOption(optionName);
+			if (!spec) return false;
+			let optionValue = attachedValue;
+			if (spec.requiresArg && optionValue === null) {
+				if (index + 1 >= tokens.length) return false;
+				index += 1;
+				optionValue = tokens[index];
+			}
+			if (
+				spec.splitString &&
+				optionValue !== null &&
+				splitStringContainsAssignment(optionValue)
+			) {
+				return true;
+			}
+			index += 1;
+			continue;
+		}
+		if (token.startsWith('-') && token.length > 1) {
+			const flags = token.slice(1);
+			let consumedNext = false;
+			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
+				const flag = flags[flagIndex];
+				if (!envShortOptionsWithArg.has(flag)) continue;
+				let optionValue: string;
+				if (flagIndex < flags.length - 1) {
+					optionValue = flags.slice(flagIndex + 1);
+				} else {
+					if (index + 1 >= tokens.length) return false;
+					optionValue = tokens[index + 1];
+					consumedNext = true;
+				}
+				if (flag === 'S' && splitStringContainsAssignment(optionValue)) return true;
+				break;
+			}
+			index += consumedNext ? 2 : 1;
+			continue;
+		}
+		break;
+	}
+	if (index >= tokens.length) return false;
+	return isShellEnvAssignmentStart(tokens[index]);
+}
 
 function isEnvCommandAssignmentLine(text: string): boolean {
 	const cleaned = stripListMarker(stripInlineComment(text)).trim();
 	const match = cleaned.match(/^env(?:[ \t]+|$)(.*)$/s);
 	if (!match) return false;
 	let rest = match[1].trimStart();
+	let splitStringAssignment = false;
 	while (rest.startsWith('-')) {
 		const word = readShellWordAt(rest, 0);
 		if (!word) return false;
 		const option = word.text;
 		rest = rest.slice(word.end).trimStart();
 		if (option === '--') break;
-		let requiresSeparateArg = false;
 		if (option.startsWith('--')) {
-			if (!option.includes('=') && envLongOptionsWithArg.has(option)) {
-				requiresSeparateArg = true;
+			const equalsIndex = option.indexOf('=');
+			const optionName = equalsIndex === -1 ? option : option.slice(0, equalsIndex);
+			const attachedValue = equalsIndex === -1 ? null : option.slice(equalsIndex + 1);
+			const spec = resolveEnvLongOption(optionName);
+			if (!spec) return false;
+			let optionValue = attachedValue;
+			if (spec.requiresArg && optionValue === null) {
+				const arg = readShellWordAt(rest, 0);
+				if (!arg) return false;
+				optionValue = arg.text;
+				rest = rest.slice(arg.end).trimStart();
+			}
+			if (
+				spec.splitString &&
+				optionValue !== null &&
+				splitStringContainsAssignment(optionValue)
+			) {
+				splitStringAssignment = true;
 			}
 		} else {
 			const flags = option.slice(1);
 			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
-				if (envShortOptionsWithArg.has(flags[flagIndex])) {
-					if (flagIndex === flags.length - 1) requiresSeparateArg = true;
-					break;
+				const flag = flags[flagIndex];
+				if (!envShortOptionsWithArg.has(flag)) continue;
+				let optionValue: string;
+				if (flagIndex < flags.length - 1) {
+					optionValue = flags.slice(flagIndex + 1);
+				} else {
+					const arg = readShellWordAt(rest, 0);
+					if (!arg) return false;
+					optionValue = arg.text;
+					rest = rest.slice(arg.end).trimStart();
 				}
+				if (flag === 'S' && splitStringContainsAssignment(optionValue)) {
+					splitStringAssignment = true;
+				}
+				break;
 			}
 		}
-		if (requiresSeparateArg) {
-			const arg = readShellWordAt(rest, 0);
-			if (!arg) return false;
-			rest = rest.slice(arg.end).trimStart();
-		}
 	}
+	if (splitStringAssignment) return true;
 	return rest.length > 0 && isShellEnvAssignmentStart(rest);
 }
 
@@ -930,10 +1075,91 @@ function isDeclareTypesetEnvAssignment(text: string): boolean {
 	return parsed.exported || isEnvAssignmentSequence(parsed.body);
 }
 
+interface ShellHeredoc {
+	delimiter: string;
+	stripTabs: boolean;
+}
+
 interface ShellEnvScanState {
 	quote: string | null;
 	braceDepth: number;
 	parenDepth: number;
+	atCommandStart: boolean;
+	heredocs: ShellHeredoc[];
+}
+
+function cloneShellEnvScanState(state: ShellEnvScanState): ShellEnvScanState {
+	return {
+		quote: state.quote,
+		braceDepth: state.braceDepth,
+		parenDepth: state.parenDepth,
+		atCommandStart: state.atCommandStart,
+		heredocs: state.heredocs.map((heredoc) => ({ ...heredoc }))
+	};
+}
+
+function readHeredocDelimiter(
+	line: string,
+	start: number
+): { delimiter: string; stripTabs: boolean; end: number } | null {
+	let pos = start;
+	let stripTabs = false;
+	if (line[pos] === '-') {
+		stripTabs = true;
+		pos += 1;
+	}
+	while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
+	if (pos >= line.length) return null;
+	let delimiter = '';
+	let quote: string | null = null;
+	let escaped = false;
+	while (pos < line.length) {
+		const ch = line[pos];
+		if (escaped) {
+			delimiter += ch;
+			escaped = false;
+			pos += 1;
+			continue;
+		}
+		if (quote) {
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				pos += 1;
+				continue;
+			}
+			if (ch === quote) {
+				quote = null;
+				pos += 1;
+				continue;
+			}
+			delimiter += ch;
+			pos += 1;
+			continue;
+		}
+		if (ch === '\\') {
+			escaped = true;
+			pos += 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			quote = ch;
+			pos += 1;
+			continue;
+		}
+		if (/\s/.test(ch) || /[;|&()<>]/.test(ch)) break;
+		delimiter += ch;
+		pos += 1;
+	}
+	if (!delimiter) return null;
+	return { delimiter, stripTabs, end: pos };
+}
+
+function isStandaloneShellBrace(line: string, index: number): boolean {
+	const previous = index === 0 ? undefined : line[index - 1];
+	const next = index + 1 >= line.length ? undefined : line[index + 1];
+	const isBoundary = (ch: string | undefined): boolean =>
+		ch === undefined || /[\s;|&()<>]/.test(ch);
+	return isBoundary(previous) && isBoundary(next);
 }
 
 function scanShellEnvContinuationLine(
@@ -977,26 +1203,59 @@ function scanShellEnvContinuationLine(
 		}
 		if (ch === '"' || ch === "'" || ch === '`') {
 			state.quote = ch;
+			state.atCommandStart = false;
 			continue;
 		}
 		if (ch === '#' && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) {
 			break;
 		}
-		if (trackBraces && ch === '{') {
-			state.braceDepth += 1;
-		} else if (trackBraces && ch === '}') {
-			if (state.braceDepth > 0) state.braceDepth -= 1;
-			if (
-				stopWhenClosed &&
-				state.braceDepth === 0 &&
-				state.parenDepth <= 0 &&
-				state.quote === null
-			) {
-				return { stopPosition: i + 1, backslashContinuation: false };
+		if (ch === '<' && line[i + 1] === '<' && line[i + 2] !== '<') {
+			const heredoc = readHeredocDelimiter(line, i + 2);
+			if (heredoc) {
+				state.heredocs.push({
+					delimiter: heredoc.delimiter,
+					stripTabs: heredoc.stripTabs
+				});
+				i = heredoc.end - 1;
+				state.atCommandStart = false;
+				continue;
 			}
-		} else if (trackParens && ch === '(') {
+		}
+		if (ch === ';' || ch === '&' || ch === '|') {
+			state.atCommandStart = true;
+			continue;
+		}
+		if (ch === ' ' || ch === '\t') {
+			continue;
+		}
+		if (trackBraces && (ch === '{' || ch === '}')) {
+			if (isStandaloneShellBrace(line, i) && state.atCommandStart) {
+				if (ch === '{') {
+					state.braceDepth += 1;
+					state.atCommandStart = true;
+					continue;
+				}
+				if (state.braceDepth > 0) state.braceDepth -= 1;
+				if (
+					stopWhenClosed &&
+					state.braceDepth === 0 &&
+					state.parenDepth <= 0 &&
+					state.quote === null
+				) {
+					return { stopPosition: i + 1, backslashContinuation: false };
+				}
+				state.atCommandStart = false;
+				continue;
+			}
+			state.atCommandStart = false;
+			continue;
+		}
+		if (trackParens && ch === '(') {
 			state.parenDepth += 1;
-		} else if (trackParens && ch === ')') {
+			state.atCommandStart = true;
+			continue;
+		}
+		if (trackParens && ch === ')') {
 			if (state.parenDepth > 0) state.parenDepth -= 1;
 			if (
 				stopWhenClosed &&
@@ -1006,7 +1265,9 @@ function scanShellEnvContinuationLine(
 			) {
 				return { stopPosition: i + 1, backslashContinuation: false };
 			}
+			continue;
 		}
+		state.atCommandStart = false;
 	}
 	return { stopPosition: null, backslashContinuation: escaped };
 }
@@ -1019,15 +1280,84 @@ function shellEnvContinuationSuffix(suffix: string): string {
 	return ` ${candidate}`;
 }
 
+function looksLikeFollowingDiagnosticLine(line: string): boolean {
+	const trimmed = line.trim();
+	if (!trimmed) return false;
+	if (startsWithKnownDiagnosticAssignment(trimmed)) return true;
+	const lower = trimmed.toLowerCase();
+	if (
+		/^["']?(?:echo|printf|cat|curl|wget|grep|sed|awk|return|local|export|readonly|declare|typeset|env|if|then|else|elif|fi|for|while|do|done|case|esac|function|source|\.)\b/.test(
+			lower
+		)
+	) {
+		return false;
+	}
+	if (/\b(?:status|status_code|http_status|code|retry|duration_ms|error_type|level)\s*[:=]/i.test(trimmed)) {
+		return true;
+	}
+	return /\b(?:failed|failure|error|errored|timeout|timed out|refused|denied|forbidden|unauthorized|invalid|missing|unavailable|crashed|panic|exception|warning|aborted|cancelled|canceled|conflict|could not|cannot|unable|not found)\b/.test(
+		lower
+	);
+}
+
+function shellEnvStructureResolves(
+	lines: string[],
+	startIndex: number,
+	initialState: ShellEnvScanState,
+	trackBraces: boolean,
+	initialTrackParens: boolean
+): boolean {
+	const state = cloneShellEnvScanState(initialState);
+	let trackParens = initialTrackParens;
+	let previousBackslash = false;
+	const isOpen = (): boolean =>
+		state.quote !== null ||
+		state.heredocs.length > 0 ||
+		(trackBraces && state.braceDepth > 0) ||
+		(trackParens && state.parenDepth > 0);
+	for (let lineIndex = startIndex + 1; lineIndex < lines.length; lineIndex += 1) {
+		const line = lines[lineIndex];
+		if (state.heredocs.length > 0) {
+			const heredoc = state.heredocs[0];
+			const candidate = heredoc.stripTabs ? line.replace(/^\t+/, '') : line;
+			if (candidate === heredoc.delimiter) state.heredocs.shift();
+			previousBackslash = false;
+			continue;
+		}
+		if (!isOpen()) return true;
+		if (!trackParens && line.includes('$(')) trackParens = true;
+		if (!previousBackslash && state.quote === null) {
+			state.atCommandStart = true;
+		}
+		const scan = scanShellEnvContinuationLine(
+			line,
+			state,
+			true,
+			trackBraces,
+			trackParens
+		);
+		previousBackslash = scan.backslashContinuation;
+		if (scan.stopPosition !== null) return true;
+		if (!isOpen() && !scan.backslashContinuation) return true;
+	}
+	return !isOpen();
+}
+
 function collectShellEnvContinuation(
 	lines: string[],
 	startIndex: number
 ): { endIndex: number; suffix: string } {
-	const state: ShellEnvScanState = { quote: null, braceDepth: 0, parenDepth: 0 };
+	const state: ShellEnvScanState = {
+		quote: null,
+		braceDepth: 0,
+		parenDepth: 0,
+		atCommandStart: true,
+		heredocs: []
+	};
 	const firstLine = lines[startIndex];
 	const trackBraces =
 		/BASH_FUNC_[^=\s"'`]+%%/.test(firstLine) || /=\s*\(\)\s*\{/.test(firstLine);
-	const trackParens = trackBraces || /\$\(/.test(firstLine);
+	let trackParens = trackBraces || /\$\(/.test(firstLine);
 	const hasOpenStructure = (): boolean =>
 		state.quote !== null ||
 		(trackBraces && state.braceDepth > 0) ||
@@ -1039,26 +1369,61 @@ function collectShellEnvContinuation(
 		trackBraces,
 		trackParens
 	);
-	if (!hasOpenStructure() && !firstScan.backslashContinuation) {
+	if (
+		!hasOpenStructure() &&
+		state.heredocs.length === 0 &&
+		!firstScan.backslashContinuation
+	) {
 		return { endIndex: startIndex, suffix: '' };
 	}
+	// If the structure never closes before EOF, treat it as an unterminated env
+	// dump and stop at the next diagnostic-looking line instead of swallowing
+	// the rest of the log.
+	const structureResolves = shellEnvStructureResolves(
+		lines,
+		startIndex,
+		state,
+		trackBraces,
+		trackParens
+	);
 	let lastIndex = startIndex;
 	let suffix = '';
+	let previousBackslash = firstScan.backslashContinuation;
 	for (let lineIndex = startIndex + 1; lineIndex < lines.length; lineIndex += 1) {
+		const line = lines[lineIndex];
+		const isOpen = hasOpenStructure() || state.heredocs.length > 0;
+		if (!structureResolves && isOpen && looksLikeFollowingDiagnosticLine(line)) {
+			break;
+		}
+		if (state.heredocs.length > 0) {
+			const heredoc = state.heredocs[0];
+			const candidate = heredoc.stripTabs ? line.replace(/^\t+/, '') : line;
+			if (candidate === heredoc.delimiter) state.heredocs.shift();
+			lastIndex = lineIndex;
+			previousBackslash = false;
+			continue;
+		}
+		if (!trackParens && line.includes('$(')) trackParens = true;
 		const wasOpen = hasOpenStructure();
+		if (!previousBackslash && state.quote === null) {
+			state.atCommandStart = true;
+		}
 		const scan = scanShellEnvContinuationLine(
-			lines[lineIndex],
+			line,
 			state,
 			wasOpen,
 			trackBraces,
 			trackParens
 		);
 		lastIndex = lineIndex;
+		previousBackslash = scan.backslashContinuation;
 		if (scan.stopPosition !== null) {
-			suffix = shellEnvContinuationSuffix(lines[lineIndex].slice(scan.stopPosition));
+			suffix = shellEnvContinuationSuffix(line.slice(scan.stopPosition));
 			break;
 		}
-		if (!hasOpenStructure() && !scan.backslashContinuation) break;
+		if (!hasOpenStructure() && state.heredocs.length === 0 && !scan.backslashContinuation) {
+			break;
+		}
 	}
 	return { endIndex: lastIndex, suffix };
 }
