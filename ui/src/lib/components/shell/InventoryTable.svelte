@@ -2,11 +2,14 @@
 	import type { Snippet } from 'svelte';
 	import StatusBadge from './StatusBadge.svelte';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
+	import { useTableSorting, type TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 
 	interface Column {
 		key: string;
 		label: string;
 		align?: 'left' | 'right' | 'center';
+		sortable?: boolean;
+		sortKey?: string;
 	}
 
 	interface BadgeData {
@@ -19,10 +22,19 @@
 		rows: T[];
 		rowHref?: (row: T) => string | null;
 		emptySnippet?: Snippet;
-		cell?: Snippet<[{ column: Column, row: T }]>
+		cell?: Snippet<[{ column: Column, row: T }]>;
+		sort?: TableSortState | null;
+		onSortChange?: (sort: TableSortState) => void;
 	}
 
-	let { columns, rows, rowHref, emptySnippet, cell }: Props = $props();
+	let { columns, rows, rowHref, emptySnippet, cell, sort = null, onSortChange }: Props = $props();
+
+	const sorting = useTableSorting({
+		get sort() {
+			return sort;
+		},
+		onSort: (next) => onSortChange?.(next)
+	});
 
 	function isBadge(val: unknown): val is BadgeData {
 		return val !== null && typeof val === 'object' && 'tone' in val && 'label' in val;
@@ -47,7 +59,31 @@
 			<thead>
 				<tr>
 					{#each columns as col}
-						<th class="bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}" scope="col">{col.label}</th>
+						{@const field = col.sortKey ?? col.key}
+						{@const isSortable = col.sortable === true && !!onSortChange}
+						<th
+							class="bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}"
+							scope="col"
+							aria-sort={isSortable ? sorting.getAriaSort(field) : undefined}
+						>
+							{#if isSortable}
+								<button
+									type="button"
+									class="inline-flex min-h-6 min-w-6 items-center gap-1 rounded-sm font-semibold uppercase tracking-wider text-inherit hover:text-(--shell-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									class:justify-end={col.align === 'right'}
+									class:justify-center={col.align === 'center'}
+									onclick={() => sorting.handleSort(field)}
+									title={`Sort by ${col.label}`}
+								>
+									<span>{col.label}</span>
+									<span aria-hidden="true" class="text-[0.65rem] leading-none">
+										{sorting.getSortDirection(field) === 'asc' ? '↑' : sorting.getSortDirection(field) === 'desc' ? '↓' : '↕'}
+									</span>
+								</button>
+							{:else}
+								{col.label}
+							{/if}
+						</th>
 					{/each}
 				</tr>
 			</thead>

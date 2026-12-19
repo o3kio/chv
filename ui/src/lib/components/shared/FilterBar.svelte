@@ -7,7 +7,7 @@
 		label: string;
 		type: 'select' | 'text' | 'date' | 'boolean';
 		options?: { value: string; label: string }[];
-		placeholder?: string;
+		placeholder?: string; allIsActive?: boolean; clearValue?: unknown;
 	}
 
 	interface Props {
@@ -26,10 +26,9 @@
 	// Track expanded state for mobile
 	let isExpanded = $state(false);
 
-	// Get active filter count
-	const activeCount = $derived(
-		Object.values(activeFilters).filter(v => v !== undefined && v !== null && v !== '').length
-	);
+	function isActiveValue(key: string, value: unknown): boolean {
+		return value !== undefined && value !== null && value !== '' && (value !== 'all' || filters.find(f => f.key === key)?.allIsActive === true);
+	}
 
 	// Get display value for a filter
 	function getFilterDisplayValue(key: string, value: unknown): string {
@@ -49,9 +48,8 @@
 	}
 
 	// Get active filter entries
-	const activeFilterEntries = $derived(
-		Object.entries(activeFilters).filter(([_, v]) => v !== undefined && v !== null && v !== '')
-	);
+	const activeFilterEntries = $derived(Object.entries(activeFilters).filter(([key, value]) => isActiveValue(key, value)));
+	const activeCount = $derived(activeFilterEntries.length);
 
 	function handleFilterChange(key: string, e: Event) {
 		const target = e.target as HTMLInputElement | HTMLSelectElement;
@@ -61,12 +59,15 @@
 		if (target.type === 'checkbox') {
 			value = (target as HTMLInputElement).checked;
 		}
+		if (target.tagName === 'SELECT' && target.value === '') {
+			value = filters.find(f => f.key === key)?.clearValue ?? '';
+		}
 
 		onFilterChange(key, value);
 	}
 
 	function clearFilter(key: string) {
-		onFilterChange(key, '');
+		onFilterChange(key, filters.find(f => f.key === key)?.clearValue ?? '');
 	}
 </script>
 
@@ -96,12 +97,12 @@
 			<div class="filter-chips" transition:slide={{ duration: 150 }}>
 				{#each activeFilterEntries as [key, value]}
 					<span class="filter-chip">
-						<span class="chip-label">{getFilterDisplayValue(key, value)}</span>
+						<span class="chip-label">{filters.find(f => f.key === key)?.label ?? key}: {getFilterDisplayValue(key, value)}</span>
 						<button
 							type="button"
 							class="chip-remove"
 							onclick={() => clearFilter(key)}
-							aria-label={`Remove ${key} filter`}
+							aria-label={`Remove ${filters.find(f => f.key === key)?.label ?? key} filter`}
 						>
 							<X size={12} />
 						</button>
@@ -158,7 +159,7 @@
 						<label class="filter-checkbox">
 							<input
 								type="checkbox"
-								checked={!!activeFilters[filter.key]}
+								checked={activeFilters[filter.key] === true || activeFilters[filter.key] === 'true'}
 								onchange={(e) => handleFilterChange(filter.key, e)}
 							/>
 							<span>{filter.label}</span>

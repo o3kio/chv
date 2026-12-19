@@ -2,11 +2,16 @@ import type { ShellTone } from '#lib/shell/app-shell.ts';
 
 export type TaskStatusKey =
 	| 'queued'
+	| 'pending'
+	| 'accepted'
 	| 'running'
+	| 'retry-pending'
 	| 'succeeded'
 	| 'failed'
+	| 'rejected'
 	| 'cancelled'
 	| 'superseded'
+	| 'conflict'
 	| 'awaiting-operator-input'
 	| 'unknown';
 
@@ -20,8 +25,20 @@ export interface TaskStatusMeta {
 const TASK_STATUS_META: Record<TaskStatusKey, TaskStatusMeta> = {
 	queued: {
 		key: 'queued',
-		label: 'Accepted',
+		label: 'Queued',
 		detail: 'Queued for execution',
+		tone: 'warning'
+	},
+	pending: {
+		key: 'pending',
+		label: 'Pending',
+		detail: 'Waiting for a worker',
+		tone: 'warning'
+	},
+	accepted: {
+		key: 'accepted',
+		label: 'Accepted',
+		detail: 'Accepted for execution',
 		tone: 'warning'
 	},
 	running: {
@@ -29,6 +46,12 @@ const TASK_STATUS_META: Record<TaskStatusKey, TaskStatusMeta> = {
 		label: 'In progress',
 		detail: 'Actively applying changes',
 		tone: 'degraded'
+	},
+	'retry-pending': {
+		key: 'retry-pending',
+		label: 'Retry pending',
+		detail: 'Waiting for a scheduled retry',
+		tone: 'warning'
 	},
 	succeeded: {
 		key: 'succeeded',
@@ -42,6 +65,12 @@ const TASK_STATUS_META: Record<TaskStatusKey, TaskStatusMeta> = {
 		detail: 'Needs operator attention',
 		tone: 'failed'
 	},
+	rejected: {
+		key: 'rejected',
+		label: 'Rejected',
+		detail: 'The request was refused',
+		tone: 'failed'
+	},
 	cancelled: {
 		key: 'cancelled',
 		label: 'Cancelled',
@@ -53,6 +82,12 @@ const TASK_STATUS_META: Record<TaskStatusKey, TaskStatusMeta> = {
 		label: 'Superseded',
 		detail: 'A newer operation replaced this one',
 		tone: 'warning'
+	},
+	conflict: {
+		key: 'conflict',
+		label: 'Conflict',
+		detail: 'The operation conflicted with current state',
+		tone: 'failed'
 	},
 	'awaiting-operator-input': {
 		key: 'awaiting-operator-input',
@@ -73,13 +108,19 @@ export function normalizeTaskStatus(state: string | undefined): TaskStatusKey {
 
 	switch (normalized) {
 		case 'queued':
-		case 'accepted':
-		case 'pending':
 			return 'queued';
+		case 'pending':
+			return 'pending';
+		case 'accepted':
+			return 'accepted';
 		case 'running':
 		case 'in_progress':
 		case 'in-progress':
 			return 'running';
+		case 'retrypending':
+		case 'retry_pending':
+		case 'retry-pending':
+			return 'retry-pending';
 		case 'succeeded':
 		case 'success':
 		case 'completed':
@@ -87,6 +128,10 @@ export function normalizeTaskStatus(state: string | undefined): TaskStatusKey {
 		case 'failed':
 		case 'error':
 			return 'failed';
+		case 'rejected':
+			return 'rejected';
+		case 'conflict':
+			return 'conflict';
 		case 'cancelled':
 		case 'canceled':
 			return 'cancelled';

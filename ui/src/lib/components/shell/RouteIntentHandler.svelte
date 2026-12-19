@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
+	import { afterNavigate } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 	import {
 		ROUTE_INTENTS,
@@ -7,6 +7,7 @@
 		pathWithoutRouteIntent,
 		type RouteIntentName
 	} from '#lib/shell/route-intent.ts';
+	import { replaceCurrentUrl } from '#lib/webui/url-navigation.ts';
 
 	interface Props {
 		intent: RouteIntentName;
@@ -16,7 +17,7 @@
 	let { intent, onOpen }: Props = $props();
 	let consumed = false;
 
-	$effect(() => {
+	afterNavigate(() => {
 		const definition = ROUTE_INTENTS[intent];
 		const url = appPage.url;
 		if (!hasRouteIntent(url, definition)) {
@@ -26,11 +27,6 @@
 		if (consumed) return;
 		consumed = true;
 		onOpen();
-		void goto(pathWithoutRouteIntent(url, definition), {
-			replace: true,
-			shallow: true,
-			state: appPage.state,
-			reset: false
-		});
+		void replaceCurrentUrl((current) => pathWithoutRouteIntent(current, definition)).catch(() => {});
 	});
 </script>

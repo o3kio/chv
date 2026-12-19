@@ -1,13 +1,19 @@
 <script lang="ts" generics="T extends Record<string, unknown>">
-	import type { Snippet } from 'svelte';
+	import { onDestroy, type Snippet } from 'svelte';
 	import PageHeaderWithAction from './PageHeaderWithAction.svelte';
 	import InventoryTable from './InventoryTable.svelte';
+	import InventoryPager from './InventoryPager.svelte';
 	import FilterBar from '#lib/components/shared/FilterBar.svelte';
 	import ErrorState from './ErrorState.svelte';
 	import EmptyInfrastructureState from './EmptyInfrastructureState.svelte';
 	import SectionCard from './SectionCard.svelte';
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
+	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
+	import type { ListPageMeta } from '#lib/webui/list-query.ts';
+	import { createPageCanonicalizer } from '#lib/webui/page-canonicalization.ts';
+	import { afterNavigate, beforeNavigate } from '$app/navigation';
+	import { page as appPage } from '$app/state';
 
 	interface FilterDef {
 		key: string;
@@ -21,6 +27,8 @@
 		key: string;
 		label: string;
 		align?: 'left' | 'right' | 'center';
+		sortable?: boolean;
+		sortKey?: string;
 	}
 
 	interface Props {
@@ -40,6 +48,10 @@
 		rows: T[];
 		rowHref: (row: T) => string;
 		cell?: Snippet<[{ column: ColumnDef<T>, row: T }]>;
+		sort?: TableSortState | null;
+		onSortChange?: (sort: TableSortState) => void;
+		pagination?: ListPageMeta;
+		onPageChange?: (page: number) => void;
 		sidebar: Snippet;
 	}
 
@@ -60,8 +72,27 @@
 		rows,
 		rowHref,
 		cell,
+		sort = null,
+		onSortChange,
+		pagination,
+		onPageChange,
 		sidebar
 	}: Props = $props();
+
+	const pageCanonicalizer = createPageCanonicalizer();
+	afterNavigate(() => {
+		pageCanonicalizer.sync(appPage.url, state, pagination);
+	});
+	beforeNavigate(({ to }) => {
+		pageCanonicalizer.onBeforeNavigate(to?.url ?? null);
+	});
+	$effect(() => {
+		// Live refreshes and invalidations rerun loaders without afterNavigate.
+		pageCanonicalizer.sync(appPage.url, state, pagination);
+	});
+	onDestroy(() => {
+		pageCanonicalizer.cancel();
+	});
 </script>
 
 <div class="flex flex-col gap-3">
@@ -104,7 +135,7 @@
 	</div>
 
 	<main class="grid gap-4 items-start grid-cols-[1fr_300px] max-[1100px]:grid-cols-1!">
-		<section>
+		<section class="min-w-0">
 			{#if state === 'error'}
 				<ErrorState />
 			{:else if state === 'empty'}
@@ -114,7 +145,12 @@
 					hint={emptyHint}
 				/>
 			{:else}
-				<InventoryTable {columns} {rows} {rowHref} {cell} />
+				<InventoryTable {columns} {rows} {rowHref} {cell} {sort} {onSortChange} />
+			{/if}
+			{#if state !== 'error' && pagination && onPageChange}
+				<div class="mt-2 rounded-[0.35rem] border border-(--shell-line) bg-(--shell-surface)">
+					<InventoryPager {pagination} {onPageChange} />
+				</div>
 			{/if}
 		</section>
 
