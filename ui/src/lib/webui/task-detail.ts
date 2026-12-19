@@ -1443,9 +1443,16 @@ function readShellAssignmentPrefixAt(
 	return { key, hasSubscript, valueStart: index + 1 };
 }
 
+interface DangerousAssignmentValueOptions {
+	allowLeadingPipe?: boolean;
+	allowAnsiSemicolon?: boolean;
+	allowDiagnosticCurrency?: boolean;
+	allowDiagnosticSemicolonAssignments?: boolean;
+}
+
 function hasDangerousAssignmentValueSyntax(
 	value: string,
-	allowKnownEnvSeparatorExemptions = false
+	options: DangerousAssignmentValueOptions = {}
 ): boolean {
 	if (/\\[ \t]*$/.test(value)) return true;
 	if (hasUnclosedShellQuote(value)) return true;
@@ -1454,16 +1461,30 @@ function hasDangerousAssignmentValueSyntax(
 	if (/\$[\(\{\[]/.test(unescaped)) return true;
 	if (/`/.test(unescaped)) return true;
 	if (/<\(|>\(/.test(unescaped)) return true;
-	if (/\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped)) return true;
+	const parameterSource = options.allowDiagnosticCurrency
+		? unescaped.replace(/(^|\s)\$\d+(?=\s|$|[.,;:])/g, '$1')
+		: unescaped;
+	if (/\$(?:[A-Za-z_@*#?0-9!$&-])/.test(parameterSource)) return true;
 	if (hasUnquotedShellGroupingSyntax(value)) return true;
 	const trimmed = unescaped.trimStart();
 	for (const separator of trimmed.matchAll(/&&|\|\||[|&]|;/g)) {
 		const position = separator.index ?? 0;
-		if (allowKnownEnvSeparatorExemptions) {
-			// Preserve simple known-env values such as `LESSOPEN=|lesspipe %s`
-			// and `LS_COLORS=di=1;34`; unknown assignments still fail closed.
-			if (position === 0 && separator[0] === '|') continue;
-			if (separator[0] === ';' && /\d/.test(trimmed[position + 1] ?? '')) continue;
+		if (options.allowLeadingPipe && position === 0 && separator[0] === '|') continue;
+		if (
+			options.allowAnsiSemicolon &&
+			separator[0] === ';' &&
+			/^\d+(?:$|[;:.\w=*?+-])/.test(trimmed.slice(position + 1))
+		) {
+			continue;
+		}
+		if (
+			options.allowDiagnosticSemicolonAssignments &&
+			separator[0] === ';' &&
+			/^[ \t]*[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]*\])?[ \t]*\+?=/.test(
+				trimmed.slice(position + 1)
+			)
+		) {
+			continue;
 		}
 		return true;
 	}
@@ -1526,17 +1547,36 @@ function hasDangerousSensitiveAssignmentValueSyntax(value: string): boolean {
 	return /\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped);
 }
 
-function isColonHeaderOrYamlLine(line: string): boolean {
-	return /^[ \t]*(?:[-*][ \t]+)?(?:(?:'[^'\n]+'|"[^"\n]+"|[A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t])/.test(
-		line
+function colonLineHeaderKey(line: string): string | null {
+	const match = line.match(
+		/^[ \t]*(?:[-*][ \t]+)?(?:'([^'\n]+)'|"([^"\n]+)"|([A-Za-z_][A-Za-z0-9_-]*))[ \t]*:[ \t]/
 	);
+	if (!match) return null;
+	return match[1] ?? match[2] ?? match[3] ?? null;
+}
+
+function isSensitiveColonHeaderLine(line: string): boolean {
+	const key = colonLineHeaderKey(line);
+	return key !== null && isSensitiveDiagnosticKey(key);
+}
+
+function getStandaloneKnownEnvExemptions(
+	line: string,
+	startIndex: number,
+	prefix: ShellAssignmentPrefix
+): DangerousAssignmentValueOptions | null {
+	const leading = line.slice(0, startIndex).trim();
+	if (leading !== '' && leading !== '-' && leading !== '*') return null;
+	if (prefix.key === 'LESSOPEN') return { allowLeadingPipe: true };
+	if (prefix.key === 'LS_COLORS') return { allowAnsiSemicolon: true };
+	return null;
 }
 
 /**
  * Scan every assignment token on a line, regardless of preceding commands,
  * redirections, or separators. Dangerous shell value syntax fails closed for
- * the whole field; ordinary single-line diagnostics and known-env entries
- * remain eligible for normal redaction/preservation.
+ * the whole field; ordinary single-line diagnostics and explicitly scoped
+ * standalone known-env entries remain eligible for normal redaction.
  */
 function skipShellQuotedRegion(line: string, startIndex: number): number {
 	let quote = line[startIndex];
@@ -1570,7 +1610,7 @@ function skipShellQuotedRegion(line: string, startIndex: number): number {
 }
 
 function hasDangerousShellAssignmentSyntaxAnywhere(line: string): boolean {
-	if (isColonHeaderOrYamlLine(line)) return false;
+	if (isSensitiveColonHeaderLine(line)) return false;
 	for (let index = 0; index < line.length; ) {
 		const ch = line[index];
 		if (
@@ -1601,12 +1641,14 @@ function hasDangerousShellAssignmentSyntaxAnywhere(line: string): boolean {
 			index = prefix.valueStart;
 			continue;
 		}
-		if (isDiagnosticFieldKey(prefix.key)) {
-			index += 1;
-			continue;
-		}
 		if (prefix.hasSubscript) return true;
-		if (hasDangerousAssignmentValueSyntax(value, isEnvKeyName(prefix.key))) return true;
+		const options: DangerousAssignmentValueOptions =
+			getStandaloneKnownEnvExemptions(line, index, prefix) ?? {};
+		if (isDiagnosticFieldKey(prefix.key)) {
+			options.allowDiagnosticCurrency = true;
+			options.allowDiagnosticSemicolonAssignments = true;
+		}
+		if (hasDangerousAssignmentValueSyntax(value, options)) return true;
 		index += 1;
 	}
 	return false;

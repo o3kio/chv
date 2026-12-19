@@ -3236,6 +3236,84 @@ describe('task-get response normalization', () => {
 		);
 	});
 
+	it('fails closed on dangerous shell syntax in diagnostic field values', () => {
+		for (const input of [
+			'status=ok; echo top-secret-value',
+			'status="line1\ntop-secret-value"',
+			'message=$(echo top-secret-value)',
+			'error="line1\ntop-secret-value"',
+			'task_id=$(echo top-secret-value)'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('line1');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'request failed status=404',
+			'path=/v1/tasks status=404',
+			'message=price is $5 status=200'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('scopes known-env separator exemptions to standalone simple entries', () => {
+		for (const input of [
+			'true; PATH=foo;2>/dev/null echo top-secret-value',
+			'true; PATH=|echo top-secret-value',
+			'echo ok; PATH=|echo top-secret-value',
+			'true; PWD=/tmp;2>/dev/null echo top-secret-value',
+			'PATH=foo;2>/dev/null echo top-secret-value',
+			'PATH=|echo top-secret-value',
+			'LESSOPEN=|lesspipe %s; echo top-secret-value',
+			'LS_COLORS=di=1;34; echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const [input, expected] of [
+			['LESSOPEN=|lesspipe %s', '[redacted environment entry]'],
+			[
+				'LESSOPEN=|lesspipe %s\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			['LESSOPEN=|/usr/bin/lesspipe.sh %s', '[redacted environment entry]'],
+			['LS_COLORS=di=1;34', '[redacted environment entry]'],
+			['LS_COLORS=di=1;34\nstatus=ok', '[redacted environment entry]\nstatus=ok']
+		] as Array<[string, string]>) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('scans dangerous assignments after colon/YAML content without breaking diagnostics or credentials', () => {
+		for (const input of [
+			'foo: bar; MY_VAR="line1\ntop-secret-value"',
+			'foo: bar; echo ok; MY_VAR=$(echo top-secret-value)'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'temp: 37.5\nstatus: ok',
+			'path: /oauth/authorize/consent\nstatus: 302',
+			'CODE: ECONNREFUSED\nSTATUS: 503\nRETRY: yes'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('Authorization: Digest username="u", response="secret"\nstatus=ok')).toBe(
+			'Authorization: [redacted]\nstatus=ok'
+		);
+		expect(sanitizeDiagnosticText('Cookie: sessionid=abc; csrftoken=xyz status=ok')).toBe(
+			'Cookie: [redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('config:\n  password: hunter2')).toBe(
+			'config:\n  password: [redacted]'
+		);
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
