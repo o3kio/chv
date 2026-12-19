@@ -620,7 +620,9 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.keyboard.press('Tab');
 		await expect(menu).toHaveCount(0);
 		await expect(trigger).not.toBeFocused();
-		await expect(page.locator('.app-nav__instance-row').nth(1)).toBeFocused();
+		await expect(
+			page.locator('.app-nav__instance-row').nth(1).locator('a.app-nav__instance-link')
+		).toBeFocused();
 
 		await trigger.focus();
 		await page.keyboard.press('Enter');
