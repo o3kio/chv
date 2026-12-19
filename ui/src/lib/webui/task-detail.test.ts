@@ -440,22 +440,23 @@ describe('task-get response normalization', () => {
 		expect(envAssignments).not.toContain('/root');
 	});
 
-	it('redacts backtick, malformed wrapper, and multiline quoted credential values', () => {
+	it('redacts backtick/malformed wrappers and fails closed on multiline quoted credential values', () => {
 		expect(sanitizeDiagnosticText('password=`secret` status=ok')).toBe(
 			'password=`[redacted]` status=ok'
 		);
 		expect(sanitizeDiagnosticText('password=(a"b) status=ok')).toBe(
 			'password=([redacted]) status=ok'
 		);
-		const multiline = sanitizeDiagnosticText('password="abc\nsecret" status=ok');
-		expect(multiline).toBe('password="[redacted]" status=ok');
-		expect(multiline).not.toContain('abc');
-		expect(multiline).not.toContain('secret');
-		expect(sanitizeDiagnosticText('password="abc\nsecret"\nstatus=ok')).toBe(
-			'password="[redacted]"\nstatus=ok'
-		);
+		for (const input of [
+			'password="abc\nsecret" status=ok',
+			'password="abc\nsecret"\nstatus=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('secret');
+		}
 	});
-
 	it('redacts camelCase and compound credential CLI flags while preserving ordinary flags', () => {
 		const flags: Array<[string, string, string]> = [
 			['run --apiKey=abc', '--apiKey=abc', 'run --apiKey=[redacted]'],
@@ -531,28 +532,20 @@ describe('task-get response normalization', () => {
 		expect(sanitizeDiagnosticText('tokenizer: failed')).toBe('tokenizer: failed');
 	});
 
-	it('stops unterminated and diagnostic-like cross-line quoted values safely at line boundaries', () => {
-		const first = sanitizeDiagnosticText('password="abc\nstatus=ok\nretry=yes');
-		expect(first).toBe('password="[redacted]\nstatus=ok\nretry=yes');
-		expect(first).not.toContain('abc');
-
-		const cli = sanitizeDiagnosticText('run --token "abc\nstatus=ok\nretry=yes');
-		expect(cli).toBe('run --token "[redacted]\nstatus=ok\nretry=yes');
-		expect(cli).not.toContain('abc');
-
-		const third = sanitizeDiagnosticText(
-			'password="abc\nfailed to parse "vm" config\nstatus=failed'
-		);
-		expect(third).toBe(
-			'password="[redacted]\nfailed to parse "vm" config\nstatus=failed'
-		);
-		expect(third).toContain('failed to parse "vm" config');
-		expect(third).toContain('status=failed');
-		expect(sanitizeDiagnosticText('password="abc\nstatus=ok"')).toBe(
-			'password="[redacted]\nstatus=ok"'
-		);
+	it('fails closed on unterminated and diagnostic-like cross-line quoted values', () => {
+		for (const input of [
+			'password="abc\nstatus=ok\nretry=yes',
+			'run --token "abc\nstatus=ok\nretry=yes',
+			'password="abc\nfailed to parse "vm" config\nstatus=failed',
+			'password="abc\nstatus=ok"'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('status=ok');
+			expect(cleaned).not.toContain('failed to parse');
+		}
 	});
-
 	it('redacts plural credential identifiers while preserving counter metrics and tokenizer', () => {
 		expect(sanitizeDiagnosticText('tokens=abc')).toBe('tokens=[redacted]');
 		expect(sanitizeDiagnosticText('access_tokens=abc status=ok')).toBe(
@@ -733,7 +726,7 @@ describe('task-get response normalization', () => {
 		);
 	});
 
-	it('redacts cross-line quoted continuations that look like assignments, flags, or contain extra quotes', () => {
+	it('fails closed on cross-line quoted continuations that look like assignments, flags, or contain extra quotes', () => {
 		for (const input of [
 			'password="abc\ns3cr3t:part" status=ok',
 			'password="abc\ns3cr3t=part" status=ok',
@@ -741,13 +734,12 @@ describe('task-get response normalization', () => {
 			'password="abc\nsec"ret" status=ok'
 		]) {
 			const cleaned = sanitizeDiagnosticText(input);
-			expect(cleaned).toBe('password="[redacted]" status=ok');
+			expect(cleaned).toBe('[redacted environment dump]');
 			expect(cleaned).not.toContain('abc');
 			expect(cleaned).not.toContain('s3cr3t');
 			expect(cleaned).not.toContain('sec');
 		}
 	});
-
 	it('decodes unicode escapes in single-quoted keys and YAML block-scalar headers', () => {
 		expect(sanitizeDiagnosticText("{'pass\\u0077ord':'abc'}")).toBe(
 			"{'pass\\u0077ord':'[redacted]'}"
@@ -829,16 +821,18 @@ describe('task-get response normalization', () => {
 		expect(sanitizeDiagnosticText('tool --token task_id=123 --host x')).toBe(
 			'tool --token task_id=123 --host x'
 		);
-		expect(
-			sanitizeDiagnosticText('password="abc\nerror_type="timeout"\nstatus=failed')
-		).toBe('password="[redacted]\nerror_type="timeout"\nstatus=failed');
-		const httpStatus = sanitizeDiagnosticText('password="abc\nhttp_status=500"\nstatus=failed');
-		expect(httpStatus).toBe('password="[redacted]\nhttp_status=500"\nstatus=failed');
-		expect(httpStatus).toContain('http_status=500');
-		expect(httpStatus).toContain('status=failed');
+		for (const input of [
+			'password="abc\nerror_type="timeout"\nstatus=failed',
+			'password="abc\nhttp_status=500"\nstatus=failed'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('http_status');
+			expect(cleaned).not.toContain('error_type');
+		}
 	});
-
-	it('redacts unmatched embedded quote/backtick suffixes up to sibling boundaries', () => {
+	it('redacts single-line unmatched embedded quote/backtick suffixes and fails closed across lines', () => {
 		const cases: Array<[string, string]> = [
 			['password=abc"def ghi status=ok', 'password=[redacted] status=ok'],
 			['password=abc" def ghi status=ok', 'password=[redacted] status=ok'],
@@ -846,9 +840,9 @@ describe('task-get response normalization', () => {
 			["password=abc' def ghi status=ok", 'password=[redacted] status=ok'],
 			['password=abc`def ghi status=ok', 'password=[redacted] status=ok'],
 			['password=abc` def ghi status=ok', 'password=[redacted] status=ok'],
-			['password=abc"def\nsecret" status=ok', 'password=[redacted] status=ok'],
-			["password=abc'def\nsecret' status=ok", 'password=[redacted] status=ok'],
-			['password=abc`def\nsecret` status=ok', 'password=[redacted] status=ok']
+			['password=abc"def\nsecret" status=ok', '[redacted environment dump]'],
+			["password=abc'def\nsecret' status=ok", '[redacted environment dump]'],
+			['password=abc`def\nsecret` status=ok', '[redacted environment dump]']
 		];
 		for (const [input, expected] of cases) {
 			const cleaned = sanitizeDiagnosticText(input);
@@ -858,13 +852,18 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('secret');
 		}
 	});
-
-	it('preserves diagnostic prose with quoted terms in unterminated quoted values', () => {
-		expect(
-			sanitizeDiagnosticText('password="abc\nfailed to parse "vm" status=ok')
-		).toBe('password="[redacted]\nfailed to parse "vm" status=ok');
+	it('fails closed on diagnostic prose with quoted terms in unterminated quoted values', () => {
+		for (const input of [
+			'password="abc\nfailed to parse "vm" status=ok',
+			"password='abc\nfailed to parse 'vm' status=ok",
+			'password=`abc\nfailed to parse `vm` status=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('failed to parse');
+		}
 	});
-
 	it('classifies lowercase path env assignments using filesystem vs request-route evidence', () => {
 		expect(sanitizeDiagnosticText('path=/usr/bin status=ok')).toBe(
 			'[redacted environment entry]'
@@ -877,28 +876,24 @@ describe('task-get response normalization', () => {
 		);
 	});
 
-	it('redacts multi-word cross-line quoted continuations while preserving inline quoted prose', () => {
-		const cases: Array<[string, string]> = [
-			['password="abc\ncorrect horse battery staple" status=ok', 'password="[redacted]" status=ok'],
-			['password="abc\nsecret part" status=ok', 'password="[redacted]" status=ok'],
-			['password="abc\n  secret part" status=ok', 'password="[redacted]" status=ok'],
-			["password='abc\ncorrect horse battery staple' status=ok", "password='[redacted]' status=ok"],
-			["password='abc\nsecret part' status=ok", "password='[redacted]' status=ok"],
-			['password=`abc\ncorrect horse battery staple` status=ok', 'password=`[redacted]` status=ok'],
-			['password=`abc\nsecret part` status=ok', 'password=`[redacted]` status=ok']
-		];
-		for (const [input, expected] of cases) {
+	it('fails closed on multi-word cross-line quoted continuations', () => {
+		for (const input of [
+			'password="abc\ncorrect horse battery staple" status=ok',
+			'password="abc\nsecret part" status=ok',
+			'password="abc\n  secret part" status=ok',
+			"password='abc\ncorrect horse battery staple' status=ok",
+			"password='abc\nsecret part' status=ok",
+			'password=`abc\ncorrect horse battery staple` status=ok',
+			'password=`abc\nsecret part` status=ok',
+			'password="abc\nfailed to parse "vm" status=ok'
+		]) {
 			const cleaned = sanitizeDiagnosticText(input);
-			expect(cleaned).toBe(expected);
+			expect(cleaned).toBe('[redacted environment dump]');
 			expect(cleaned).not.toContain('abc');
 			expect(cleaned).not.toContain('secret');
 			expect(cleaned).not.toContain('staple');
 		}
-		expect(sanitizeDiagnosticText('password="abc\nfailed to parse "vm" status=ok')).toBe(
-			'password="[redacted]\nfailed to parse "vm" status=ok'
-		);
 	});
-
 	it('redacts entire Authorization header values regardless of scheme or parameters', () => {
 		expect(sanitizeDiagnosticText('Authorization: Token abc123')).toBe('Authorization: [redacted]');
 		expect(
@@ -1068,27 +1063,21 @@ describe('task-get response normalization', () => {
 		);
 	});
 
-	it('redacts cross-line quoted credentials with interior matching quotes and spaces', () => {
-		expect(
-			sanitizeDiagnosticText('password="abc\nsecret with "quote" inside" status=ok')
-		).toBe('password="[redacted]" status=ok');
-		expect(
-			sanitizeDiagnosticText("password='abc\nsecret with 'quote' inside' status=ok")
-		).toBe("password='[redacted]' status=ok");
-		expect(
-			sanitizeDiagnosticText('password=`abc\nsecret with `quote` inside` status=ok')
-		).toBe('password=`[redacted]` status=ok');
-		const interior = sanitizeDiagnosticText(
-			'password="abc\nsecret with "quote" inside" status=ok'
-		);
-		expect(interior).not.toContain('secret');
-		expect(interior).not.toContain('quote');
-		expect(interior).not.toContain('inside');
-		expect(sanitizeDiagnosticText('password="abc\nfailed to parse "vm" status=ok')).toBe(
-			'password="[redacted]\nfailed to parse "vm" status=ok'
-		);
+	it('fails closed on cross-line quoted credentials with interior matching quotes and spaces', () => {
+		for (const input of [
+			'password="abc\nsecret with "quote" inside" status=ok',
+			"password='abc\nsecret with 'quote' inside' status=ok",
+			'password=`abc\nsecret with `quote` inside` status=ok',
+			'password="abc\nfailed to parse "vm" status=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('secret');
+			expect(cleaned).not.toContain('quote');
+			expect(cleaned).not.toContain('inside');
+		}
 	});
-
 	it('preserves separators and diagnostic siblings after unmatched embedded quotes', () => {
 		const cases: Array<[string, string]> = [
 			['password=abc"def&status=ok', 'password=[redacted]&status=ok'],
@@ -1167,42 +1156,25 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('redacts cross-line quoted credentials with balanced interior quote pairs across quote styles', () => {
-		const cases: Array<[string, string]> = [
-			[
-				"password='abc\nit is user's secret' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				'password="abc\nsecret with "quote" pair\nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			['password="abc\nfoo "bar"\nbaz" status=ok', 'password="[redacted]" status=ok'],
-			['password=`abc\nit is user\'s secret` status=ok', 'password=`[redacted]` status=ok'],
-			['password=`abc\nfoo `bar`\nbaz` status=ok', 'password=`[redacted]` status=ok'],
-			["password='abc\nfoo 'bar'\nbaz' status=ok", "password='[redacted]' status=ok"],
-			[
-				'password="abc\nfirst "one"\nsecond "two"\nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				'password="abc\nfailed to parse "vm" status=ok',
-				'password="[redacted]\nfailed to parse "vm" status=ok'
-			],
-			[
-				"password='abc\nfailed to parse 'vm' status=ok",
-				"password='[redacted]\nfailed to parse 'vm' status=ok"
-			],
-			[
-				'password=`abc\nfailed to parse `vm` status=ok',
-				'password=`[redacted]\nfailed to parse `vm` status=ok'
-			]
-		];
-		for (const [input, expected] of cases) {
-			expect(sanitizeDiagnosticText(input)).toBe(expected);
+	it('fails closed on cross-line quoted credentials with balanced interior quote pairs', () => {
+		for (const input of [
+			"password='abc\nit is user's secret' status=ok",
+			'password="abc\nsecret with "quote" pair\nmore secret" status=ok',
+			'password="abc\nfoo "bar"\nbaz" status=ok',
+			"password=`abc\nit is user's secret` status=ok",
+			'password=`abc\nfoo `bar`\nbaz` status=ok',
+			"password='abc\nfoo 'bar'\nbaz' status=ok",
+			'password="abc\nfirst "one"\nsecond "two"\nmore secret" status=ok',
+			'password="abc\nfailed to parse "vm" status=ok',
+			"password='abc\nfailed to parse 'vm' status=ok",
+			'password=`abc\nfailed to parse `vm` status=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('secret');
 		}
 	});
-
 	it('handles authorization plurals, folded headers, punctuation seams, braces, and diagnostic-looking params', () => {
 		const cases: Array<[string, string]> = [
 			['Authorizations: Token abc123 status=ok', 'Authorizations: [redacted] status=ok'],
@@ -1436,41 +1408,22 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('keeps cross-line quoted credentials open across interior quotes followed by punctuation', () => {
-		const cases: Array<[string, string]> = [
-			[
-				'password="abc\nsecret "part", inside" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				"password='abc\nsecret 'part', inside' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				'password=`abc\nsecret `part`, inside` status=ok',
-				'password=`[redacted]` status=ok'
-			],
-			[
-				'password="abc\nsecret "part". inside" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				'password="abc\nDigest username="u", response="secret", more" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				'password="abc\nfailed to parse "vm" status=ok',
-				'password="[redacted]\nfailed to parse "vm" status=ok'
-			]
-		];
-		for (const [input, expected] of cases) {
+	it('fails closed on cross-line quoted credentials with interior quotes and punctuation', () => {
+		for (const input of [
+			'password="abc\nsecret "part", inside" status=ok',
+			"password='abc\nsecret 'part', inside' status=ok",
+			'password=`abc\nsecret `part`, inside` status=ok',
+			'password="abc\nsecret "part". inside" status=ok',
+			'password="abc\nDigest username="u", response="secret", more" status=ok',
+			'password="abc\nfailed to parse "vm" status=ok'
+		]) {
 			const cleaned = sanitizeDiagnosticText(input);
-			expect(cleaned).toBe(expected);
+			expect(cleaned).toBe('[redacted environment dump]');
 			expect(cleaned).not.toContain('part');
 			expect(cleaned).not.toContain('inside');
+			expect(cleaned).not.toContain('secret');
 		}
 	});
-
 	it('redacts colon-separated CLI credential flags including indexed and dotted names', () => {
 		const cases: Array<[string, string]> = [
 			['tool --password:secret --host x', 'tool --password:[redacted] --host x'],
@@ -1540,54 +1493,25 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('consumes multiple quoted terms on continuation lines before the true closing quote', () => {
-		const cases: Array<[string, string]> = [
-			[
-				'password="abc\nfoo "one" "two"\nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				'password="abc\nuse "quoted" "term"\nremaining secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				"password='abc\nfoo 'one' 'two'\nmore secret' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				"password='abc\nuse 'quoted' 'term'\nremaining secret' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				'password=`abc\nfoo `one` `two`\nmore secret` status=ok',
-				'password=`[redacted]` status=ok'
-			],
-			[
-				'password=`abc\nuse `quoted` `term`\nremaining secret` status=ok',
-				'password=`[redacted]` status=ok'
-			],
-			[
-				'password="abc\nfoo "one"\n"two"\nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				'password="abc\nfoo "one" "two"\nstatus=ok',
-				'password="[redacted]"\nstatus=ok'
-			],
-			[
-				'password="abc\nfailed to parse "vm" status=ok',
-				'password="[redacted]\nfailed to parse "vm" status=ok'
-			]
-		];
-		for (const [input, expected] of cases) {
+	it('fails closed on multiple quoted terms on continuation lines', () => {
+		for (const input of [
+			'password="abc\nfoo "one" "two"\nmore secret" status=ok',
+			'password="abc\nuse "quoted" "term"\nremaining secret" status=ok',
+			"password='abc\nfoo 'one' 'two'\nmore secret' status=ok",
+			"password='abc\nuse 'quoted' 'term'\nremaining secret' status=ok",
+			'password=`abc\nfoo `one` `two`\nmore secret` status=ok',
+			'password=`abc\nuse `quoted` `term`\nremaining secret` status=ok',
+			'password="abc\nfoo "one"\n"two"\nmore secret" status=ok',
+			'password="abc\nfoo "one" "two"\nstatus=ok',
+			'password="abc\nfailed to parse "vm" status=ok'
+		]) {
 			const cleaned = sanitizeDiagnosticText(input);
-			expect(cleaned).toBe(expected);
+			expect(cleaned).toBe('[redacted environment dump]');
 			for (const leaked of ['more secret', 'remaining secret', 'one', 'two', 'quoted', 'term']) {
 				expect(cleaned).not.toContain(leaked);
 			}
 		}
 	});
-
 	it('consumes comma and semicolon credential suffixes for CLI flags while preserving siblings', () => {
 		const cases: Array<[string, string]> = [
 			['tool --password=abc,def status=ok', 'tool --password=[redacted] status=ok'],
@@ -1671,62 +1595,27 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('keeps cross-line quoted credentials open across blank and whitespace-only lines', () => {
-		const cases: Array<[string, string]> = [
-			[
-				'password="abc\nfoo "one" "two"\n\nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				'password="abc\nfoo "one" "two"\n   \nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				"password='abc\nfoo 'one' 'two'\n\nmore secret' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				"password='abc\nfoo 'one' 'two'\n   \nmore secret' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				'password=`abc\nfoo `one` `two`\n\nmore secret` status=ok',
-				'password=`[redacted]` status=ok'
-			],
-			[
-				'password=`abc\nfoo `one` `two`\n   \nmore secret` status=ok',
-				'password=`[redacted]` status=ok'
-			],
-			[
-				'password="abc\nfoo "one" "two" "three"\n\nmore secret" status=ok',
-				'password="[redacted]" status=ok'
-			],
-			[
-				"password='abc\nfoo 'one' 'two' 'three'\n   \nmore secret' status=ok",
-				"password='[redacted]' status=ok"
-			],
-			[
-				'password=`abc\nfoo `one` `two` `three`\n\nmore secret` status=ok',
-				'password=`[redacted]` status=ok'
-			],
-			[
-				'password="abc\nfoo "one" "two"\n\nstatus=ok',
-				'password="[redacted]"\n\nstatus=ok'
-			],
-			[
-				'password="abc\nfailed to parse "vm" status=ok',
-				'password="[redacted]\nfailed to parse "vm" status=ok'
-			]
-		];
-		for (const [input, expected] of cases) {
+	it('fails closed on cross-line quoted credentials with blank and whitespace-only lines', () => {
+		for (const input of [
+			'password="abc\nfoo "one" "two"\n\nmore secret" status=ok',
+			'password="abc\nfoo "one" "two"\n   \nmore secret" status=ok',
+			"password='abc\nfoo 'one' 'two'\n\nmore secret' status=ok",
+			"password='abc\nfoo 'one' 'two'\n   \nmore secret' status=ok",
+			'password=`abc\nfoo `one` `two`\n\nmore secret` status=ok',
+			'password=`abc\nfoo `one` `two`\n   \nmore secret` status=ok',
+			'password="abc\nfoo "one" "two" "three"\n\nmore secret" status=ok',
+			"password='abc\nfoo 'one' 'two' 'three'\n   \nmore secret' status=ok",
+			'password=`abc\nfoo `one` `two` `three`\n\nmore secret` status=ok',
+			'password="abc\nfoo "one" "two"\n\nstatus=ok',
+			'password="abc\nfailed to parse "vm" status=ok'
+		]) {
 			const cleaned = sanitizeDiagnosticText(input);
-			expect(cleaned).toBe(expected);
+			expect(cleaned).toBe('[redacted environment dump]');
 			for (const leaked of ['more secret', 'one', 'two', 'three']) {
 				expect(cleaned).not.toContain(leaked);
 			}
 		}
 	});
-
 	it('preserves API and deep routes with filesystem-like segment names', () => {
 		for (const preserved of [
 			'path=/api/config/settings status=200',
@@ -3230,6 +3119,120 @@ describe('task-get response normalization', () => {
 		);
 		expect(sanitizeDiagnosticText('X-Api-Key: abc123 status=ok')).toBe(
 			'X-Api-Key: [redacted] status=ok'
+		);
+	});
+
+	it('fails closed on shell function signatures followed by compound-command bodies', () => {
+		const cases = [
+			'foo() if true; then echo top-secret-value; fi; foo',
+			'foo()\nif true; then echo top-secret-value; fi\nfoo',
+			'function foo case x in x) echo top-secret-value;; esac; foo',
+			'foo() while true; do echo top-secret-value; break; done; foo',
+			'foo() for x in a; do echo top-secret-value; done; foo',
+			'foo() until false; do echo top-secret-value; break; done; foo',
+			'foo() [[ -n x ]]',
+			'foo() # comment\nwhile true; do echo top-secret-value; break; done; foo',
+			'foo() \\\nif true; then echo top-secret-value; fi; foo'
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secret');
+		}
+	});
+
+	it('fails closed on multiline and unterminated credential values in key, header, and JSON forms', () => {
+		for (const input of [
+			'password: "line1\nstatus=ok\nsecret"',
+			'Authorization: "line1\nstatus=ok\nsecret"',
+			'{"password": "line1\nstatus=ok\nsecret"}',
+			'config:\n  password: "line1\nstatus=ok\nsecret"',
+			'password="line1\nstatus=ok\nsecret"',
+			"password: 'line1\nstatus=ok\nsecret'",
+			'password: "line1\nstatus=ok\nsecret',
+			'Authorization: Bearer "line1\nstatus=ok\nsecret"',
+			'config:\n  password: "line1\nstatus=ok\nsecret',
+			'run --token "line1\nstatus=ok\nsecret"',
+			'password: abc\\\nstatus=ok\nsecret',
+			'Authorization: Bearer abc\\\ntop-secret-value',
+			'password: $(echo top-secret-value)'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('line1');
+			expect(cleaned).not.toContain('status=ok');
+			expect(cleaned).not.toContain('secret');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		expect(sanitizeDiagnosticText('password=abc status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('password: "abc" status=ok')).toBe(
+			'password: "[redacted]" status=ok'
+		);
+		expect(sanitizeDiagnosticText('{"password": "abc"} status=ok')).toBe(
+			'{"password": "[redacted]"} status=ok'
+		);
+		expect(sanitizeDiagnosticText('Authorization: Bearer abc123 status=ok')).toBe(
+			'Authorization: [redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('password: |\n  hunter2\nstatus: ok')).toBe(
+			'password: [redacted]\nstatus: ok'
+		);
+	});
+
+	it('detects dangerous assignment syntax anywhere on a line after redirections and commands', () => {
+		for (const input of [
+			'>/tmp/out MY_VAR="line1\ntop-secret-value"',
+			'2>/dev/null MY_VAR="line1\ntop-secret-value"',
+			'>/tmp/out password="line1\nstatus=ok\nsecret"',
+			'echo ok >/tmp/out MY_VAR="line1\ntop-secret-value"',
+			'echo ok >/tmp/out MY_VAR=$(echo top-secret-value)',
+			'cmd arg MY_VAR="line1\ntop-secret-value"',
+			'true; >/tmp/out MY_VAR="line1\ntop-secret-value"',
+			">/tmp/out MY_VAR=$'line1\ntop-secret-value'",
+			'>/tmp/out MY_VAR=$"line1\ntop-secret-value"',
+			'>/tmp/out MY_VAR=(a b)',
+			'>/tmp/out MY_VAR=arr[',
+			'>/tmp/out MY_VAR=$(echo top-secret-value)',
+			'>/tmp/out MY_VAR=${HOME:-top-secret-value}',
+			'>/tmp/out MY_VAR=$((1+2))',
+			'>/tmp/out MY_VAR=<(echo top-secret-value)',
+			'>/tmp/out MY_VAR=`echo top-secret-value`',
+			'>/tmp/out MY_VAR=foo; echo top-secret-value',
+			'>/tmp/out MY_VAR=foo && echo top-secret-value',
+			'>/tmp/out MY_VAR=foo | cat',
+			'>/tmp/out MY_VAR=foo\\\n echo top-secret-value',
+			'>/tmp/out arr[0]="line1\ntop-secret-value"'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('line1');
+			expect(cleaned).not.toContain('status=ok');
+			expect(cleaned).not.toContain('secret');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'request failed status=404',
+			'path=/v1/tasks status=404',
+			'password='
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('password=abc status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('HOME=/root')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('PATH=/usr/bin')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('LESSOPEN=|lesspipe %s')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('LS_COLORS=di=1;34')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('Cookie: sessionid=abc; csrftoken=xyz status=ok')).toBe(
+			'Cookie: [redacted] status=ok'
 		);
 	});
 

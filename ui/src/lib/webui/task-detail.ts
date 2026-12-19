@@ -1443,210 +1443,6 @@ function readShellAssignmentPrefixAt(
 	return { key, hasSubscript, valueStart: index + 1 };
 }
 
-const shellControlKeywords = new Set([
-	'if',
-	'then',
-	'elif',
-	'else',
-	'while',
-	'until',
-	'for',
-	'select',
-	'case',
-	'in',
-	'do',
-	'done',
-	'esac',
-	'fi',
-	'!',
-	'coproc',
-	'function'
-]);
-
-const shellPrefixCommandWords = new Set([
-	'time',
-	'local',
-	'declare',
-	'typeset',
-	'readonly',
-	'export',
-	'env',
-	'command',
-	'builtin',
-	'exec',
-	'nohup',
-	'sudo',
-	'doas',
-	'nice'
-]);
-
-function findShellCommandBoundary(line: string, startIndex: number): number {
-	let quote: ShellQuoteState = null;
-	let escaped = false;
-	for (let i = startIndex; i < line.length; i += 1) {
-		const ch = line[i];
-		if (escaped) {
-			escaped = false;
-			continue;
-		}
-		if (quote === "'") {
-			if (ch === "'") quote = null;
-			continue;
-		}
-		if (quote === 'ansi-c') {
-			if (ch === '\\') {
-				escaped = true;
-			} else if (ch === "'") {
-				quote = null;
-			}
-			continue;
-		}
-		if (quote === '"' || quote === '`') {
-			if (ch === '\\') {
-				escaped = true;
-			} else if (ch === quote) {
-				quote = null;
-			}
-			continue;
-		}
-		if (ch === '\\') {
-			escaped = true;
-			continue;
-		}
-		if (ch === '$' && line[i + 1] === "'") {
-			quote = 'ansi-c';
-			i += 1;
-			continue;
-		}
-		if (ch === "'" || ch === '"' || ch === '`') {
-			quote = ch;
-			continue;
-		}
-		if (';|&(){}'.includes(ch)) return i;
-	}
-	return line.length;
-}
-
-function skipShellArgumentToken(line: string, startIndex: number): number {
-	let quote: ShellQuoteState = null;
-	let escaped = false;
-	for (let i = startIndex; i < line.length; i += 1) {
-		const ch = line[i];
-		if (escaped) {
-			escaped = false;
-			continue;
-		}
-		if (quote === "'") {
-			if (ch === "'") quote = null;
-			continue;
-		}
-		if (quote === 'ansi-c') {
-			if (ch === '\\') {
-				escaped = true;
-			} else if (ch === "'") {
-				quote = null;
-			}
-			continue;
-		}
-		if (quote === '"' || quote === '`') {
-			if (ch === '\\') {
-				escaped = true;
-			} else if (ch === quote) {
-				quote = null;
-			}
-			continue;
-		}
-		if (ch === '\\') {
-			escaped = true;
-			continue;
-		}
-		if (ch === '$' && line[i + 1] === "'") {
-			quote = 'ansi-c';
-			i += 1;
-			continue;
-		}
-		if (ch === "'" || ch === '"' || ch === '`') {
-			quote = ch;
-			continue;
-		}
-		if (/\s/.test(ch) || ';|&(){}'.includes(ch)) return i;
-	}
-	return line.length;
-}
-
-function readPrefixedShellAssignmentPrefix(line: string): ShellAssignmentPrefix | null {
-	if (
-		/^[ \t]*(?:[-*][ \t]+)?(?:(?:'[^'\n]+'|"[^"\n]+"|[A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t])/.test(
-			line
-		)
-	) {
-		return null;
-	}
-	const length = line.length;
-	let index = 0;
-	while (index < length && (line[index] === ' ' || line[index] === '\t')) index += 1;
-	if (
-		index + 1 < length &&
-		(line[index] === '-' || line[index] === '*') &&
-		(line[index + 1] === ' ' || line[index + 1] === '\t')
-	) {
-		index += 2;
-	}
-	let commandStart = true;
-	let prefixCommand = false;
-	while (index < length) {
-		while (index < length && (line[index] === ' ' || line[index] === '\t')) index += 1;
-		if (index >= length) return null;
-		const ch = line[index];
-		if (ch === ';') {
-			index += 1;
-			commandStart = true;
-			prefixCommand = false;
-			continue;
-		}
-		if (
-			((ch === '&' && line[index + 1] === '&') ||
-				(ch === '|' && line[index + 1] === '|'))
-		) {
-			index += 2;
-			commandStart = true;
-			prefixCommand = false;
-			continue;
-		}
-		if ('|&(){}'.includes(ch)) {
-			index += 1;
-			commandStart = true;
-			prefixCommand = false;
-			continue;
-		}
-		const assignment = readShellAssignmentPrefixAt(line, index);
-		if (assignment) return assignment;
-		if (prefixCommand) {
-			index = skipShellArgumentToken(line, index);
-			if (index >= length) return null;
-			continue;
-		}
-		if (commandStart) {
-			const tokenMatch = /^(?:[A-Za-z_][A-Za-z0-9_-]*|!)/.exec(line.slice(index));
-			if (tokenMatch) {
-				const token = tokenMatch[0];
-				if (shellControlKeywords.has(token)) {
-					index += token.length;
-					continue;
-				}
-				if (shellPrefixCommandWords.has(token)) {
-					index += token.length;
-					prefixCommand = true;
-					continue;
-				}
-			}
-			index = findShellCommandBoundary(line, index);
-			if (index >= length) return null;
-		}
-	}
-	return null;
-}
-
 function hasDangerousAssignmentValueSyntax(
 	value: string,
 	allowKnownEnvSeparatorExemptions = false
@@ -1659,7 +1455,7 @@ function hasDangerousAssignmentValueSyntax(
 	if (/`/.test(unescaped)) return true;
 	if (/<\(|>\(/.test(unescaped)) return true;
 	if (/\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped)) return true;
-	if (/^\s*\(/.test(value)) return true;
+	if (hasUnquotedShellGroupingSyntax(value)) return true;
 	const trimmed = unescaped.trimStart();
 	for (const separator of trimmed.matchAll(/&&|\|\||[|&]|;/g)) {
 		const position = separator.index ?? 0;
@@ -1674,96 +1470,8 @@ function hasDangerousAssignmentValueSyntax(
 	return false;
 }
 
-function hasDangerousSensitiveAssignmentValueSyntax(value: string): boolean {
-	if (/\\[ \t]*$/.test(value)) return true;
-	const unescaped = stripShellEscapes(value);
-	if (/\$['"]/.test(unescaped)) return true;
-	if (/\$[\(\{\[]/.test(unescaped)) return true;
-	if (/<\(|>\(/.test(unescaped)) return true;
-	return /\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped);
-}
-
-/**
- * Detect shell assignment syntax regardless of whether the key is in the
- * environment allowlist. Credential-bearing diagnostic keys retain their
- * dedicated quote/array value redaction policy while still failing closed on
- * shell substitutions and continuations; all other assignments fail closed
- * when they contain raw shell grammar.
- */
-function hasDangerousPlainAssignmentSyntax(
-	line: string,
-	prefix: ShellAssignmentPrefix | null = readPrefixedShellAssignmentPrefix(line)
-): boolean {
-	if (!prefix) return false;
-	const value = line.slice(prefix.valueStart);
-	if (isSensitiveDiagnosticKey(prefix.key)) {
-		return hasDangerousSensitiveAssignmentValueSyntax(value);
-	}
-	if (prefix.hasSubscript) return true;
-	return hasDangerousAssignmentValueSyntax(value, isEnvKeyName(prefix.key));
-}
-
-function hasRawShellSyntax(line: string): boolean {
-	if (/\\\s*$/.test(line)) return true;
-	if (hasUnclosedShellQuote(line)) return true;
-	const unescaped = stripShellEscapes(line);
-	if (/BASH_FUNC_/i.test(unescaped)) return true;
-	if (/\$[\(\{\[]|`|<\(|>\(|\[\[|\]\]|<<</.test(unescaped)) return true;
-	if (/<<-?(?:[ \t]*(?:''|""|'[^']*'|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*))/.test(unescaped)) {
-		return true;
-	}
-	if (/[()[\]{}]/.test(unescaped)) return true;
-	if (/\|\||&&/.test(unescaped)) return true;
-	if (/;(?!\d)|;\s*$/.test(unescaped)) return true;
-	if (
-		/\b(?:case|esac|if|then|else|elif|fi|for|while|until|do|done|select|function|time|coproc)\b/.test(
-			unescaped
-		)
-	) {
-		return true;
-	}
-	if (/\$(?:[A-Za-z_@*#?0-9-]|\()/.test(unescaped)) return true;
-	return false;
-}
-
-const shellFunctionNamePattern = '[^\\s;|&()<>{}]+';
-const shellFunctionPrefixPattern =
-	'(?:(?:(?:if|then|elif|else|while|until|for|select|case|in|do|done|esac|fi|time|coproc|!|command|builtin|exec|nohup|local|declare|typeset|readonly|export|env|sudo|doas|nice)\\s+|(?:--?[A-Za-z0-9-]+|--)\\s+))*';
-const shellFunctionContextPattern = `(?:^|[\\n;|&({)}])\\s*${shellFunctionPrefixPattern}`;
-const shellFunctionSignatureGapPattern = String.raw`(?:[ \t]|\\\r?\n)*`;
-const shellFunctionBodyGapPattern = String.raw`(?:[ \t]|\\\r?\n|\r?\n|#[^\n]*(?:\n|$))*`;
-const shellFunctionKeywordDefinitionPattern = new RegExp(
-	`${shellFunctionContextPattern}function\\s+${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}(?:\\([ \\t]*\\))?[ \\t]*${shellFunctionBodyGapPattern}(?:\\{|\\(|$)`
-);
-const shellFunctionParenDefinitionPattern = new RegExp(
-	`${shellFunctionContextPattern}${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}\\([ \\t]*\\)[ \\t]*${shellFunctionBodyGapPattern}(?:\\{|\\(|$)`
-);
-
-function hasShellFunctionDefinition(text: string): boolean {
-	return (
-		shellFunctionKeywordDefinitionPattern.test(text) ||
-		shellFunctionParenDefinitionPattern.test(text)
-	);
-}
-
-function hasShellHeredocSyntax(text: string): boolean {
-	// Any heredoc redirection (`<<` / `<<-`) is shell grammar, regardless of
-	// delimiter spelling, including ANSI-C and locale-quoted delimiters. Do not
-	// confuse here-strings (`<<<`) with heredoc operators.
-	return /(?<!<)<<(?!<)-?[ \t]*[^\s]/.test(text);
-}
-
-function hasExplicitShellEnvPrefix(line: string): boolean {
-	const trimmed = line.trimStart();
-	if (/^(?:[-*]\s+)?(?:export|declare|typeset|readonly)\b/.test(trimmed)) return true;
-	return /^(?:[-*]\s+)?env[ \t]+/.test(trimmed);
-}
-
-function findUnclosedShellQuoteOpen(
-	value: string
-): { quote: "'" | '"' | '`'; index: number } | null {
+function hasUnquotedShellGroupingSyntax(value: string): boolean {
 	let quote: ShellQuoteState = null;
-	let openIndex = -1;
 	let escaped = false;
 	for (let i = 0; i < value.length; i += 1) {
 		const ch = value[i];
@@ -1797,79 +1505,224 @@ function findUnclosedShellQuoteOpen(
 		}
 		if (ch === '$' && value[i + 1] === "'") {
 			quote = 'ansi-c';
-			openIndex = i + 1;
 			i += 1;
 			continue;
 		}
 		if (ch === "'" || ch === '"' || ch === '`') {
 			quote = ch;
-			openIndex = i;
-		}
-	}
-	if (quote === null) return null;
-	return { quote: quote === 'ansi-c' ? "'" : quote, index: openIndex };
-}
-
-function findRawClosingShellQuoteIndex(
-	text: string,
-	openIndex: number,
-	quote: "'" | '"' | '`'
-): number {
-	let escaped = false;
-	for (let i = openIndex + 1; i < text.length; i += 1) {
-		const ch = text[i];
-		if (escaped) {
-			escaped = false;
 			continue;
 		}
-		if (quote === "'") {
-			if (ch === "'") return i;
-			continue;
-		}
-		if (ch === '\\') {
-			escaped = true;
-			continue;
-		}
-		if (ch === quote) return i;
-	}
-	return -1;
-}
-
-function lineEndAfterOffset(text: string, offset: number): number {
-	const newlineIndex = text.indexOf('\n', offset);
-	return newlineIndex === -1 ? text.length : newlineIndex;
-}
-
-function hasUnsafeSensitivePostQuoteSuffix(suffix: string, rawClose: boolean): boolean {
-	const trimmed = suffix.trim();
-	if (!trimmed) return false;
-	if (/(?:^|[^\\])(?:&&|\|\||[;|&<>])|\$\(|^\s*`/.test(suffix)) return true;
-	if (rawClose && /^[ \t]/.test(suffix)) {
-		return !restStartsDiagnosticSibling(trimmed) && !looksLikeCliFlagAt(trimmed, 0);
+		if ('()[]{}'.includes(ch)) return true;
 	}
 	return false;
 }
 
+function hasDangerousSensitiveAssignmentValueSyntax(value: string): boolean {
+	if (/\\[ \t]*$/.test(value)) return true;
+	const unescaped = stripShellEscapes(value);
+	if (/\$['"]/.test(unescaped)) return true;
+	if (/\$[\(\{\[]/.test(unescaped)) return true;
+	if (/<\(|>\(/.test(unescaped)) return true;
+	return /\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped);
+}
+
+function isColonHeaderOrYamlLine(line: string): boolean {
+	return /^[ \t]*(?:[-*][ \t]+)?(?:(?:'[^'\n]+'|"[^"\n]+"|[A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t])/.test(
+		line
+	);
+}
+
 /**
- * Multiline credential continuations are fail-closed. Only the exact
- * diagnostic shapes already covered by tests are preserved; any other
- * continuation (including assignment-looking or quote-balanced secret text)
- * forces a whole-field environment dump.
+ * Scan every assignment token on a line, regardless of preceding commands,
+ * redirections, or separators. Dangerous shell value syntax fails closed for
+ * the whole field; ordinary single-line diagnostics and known-env entries
+ * remain eligible for normal redaction/preservation.
  */
-function isKnownSafeSensitiveContinuationLine(line: string, closingQuote = ''): boolean {
-	const trimmed = line.trim();
-	if (!trimmed) return true;
-	const candidates = [trimmed];
-	if (closingQuote && trimmed.endsWith(closingQuote)) {
-		candidates.push(trimmed.slice(0, -1));
+function skipShellQuotedRegion(line: string, startIndex: number): number {
+	let quote = line[startIndex];
+	let index = startIndex + 1;
+	if (quote === '$' && (line[startIndex + 1] === '"' || line[startIndex + 1] === "'")) {
+		quote = line[startIndex + 1];
+		index = startIndex + 2;
 	}
-	for (const candidate of candidates) {
-		if (/^failed to parse (["'`])vm\1(?: config| status=ok)?$/.test(candidate)) {
-			return true;
+	if (quote !== '"' && quote !== "'" && quote !== '`') return startIndex + 1;
+	const ansiC = quote === "'" && line[startIndex] === '$';
+	let escaped = false;
+	for (let i = index; i < line.length; i += 1) {
+		const ch = line[i];
+		if (escaped) {
+			escaped = false;
+			continue;
 		}
+		if (ch === '\\' && (quote !== "'" || ansiC)) {
+			escaped = true;
+			continue;
+		}
+		if (ch === quote) {
+			if (quote === "'" && !ansiC && line[i + 1] === "'") {
+				i += 1;
+				continue;
+			}
+			return i + 1;
+		}
+	}
+	return line.length;
+}
+
+function hasDangerousShellAssignmentSyntaxAnywhere(line: string): boolean {
+	if (isColonHeaderOrYamlLine(line)) return false;
+	for (let index = 0; index < line.length; ) {
+		const ch = line[index];
 		if (
-			/^(?:status=(?:ok|failed)|retry=yes|error_type="timeout"|http_status=500)$/.test(
-				candidate
+			ch === '"' ||
+			ch === "'" ||
+			ch === '`' ||
+			(ch === '$' && (line[index + 1] === '"' || line[index + 1] === "'"))
+		) {
+			index = skipShellQuotedRegion(line, index);
+			continue;
+		}
+		if (!/[A-Za-z_]/.test(ch)) {
+			index += 1;
+			continue;
+		}
+		if (index > 0 && !/[\s;|&(){}!<>]/.test(line[index - 1])) {
+			index += 1;
+			continue;
+		}
+		const prefix = readShellAssignmentPrefixAt(line, index);
+		if (!prefix) {
+			index += 1;
+			continue;
+		}
+		const value = line.slice(prefix.valueStart);
+		if (isSensitiveDiagnosticKey(prefix.key)) {
+			if (hasDangerousSensitiveAssignmentValueSyntax(value)) return true;
+			index = prefix.valueStart;
+			continue;
+		}
+		if (isDiagnosticFieldKey(prefix.key)) {
+			index += 1;
+			continue;
+		}
+		if (prefix.hasSubscript) return true;
+		if (hasDangerousAssignmentValueSyntax(value, isEnvKeyName(prefix.key))) return true;
+		index += 1;
+	}
+	return false;
+}
+
+function hasRawShellSyntax(line: string): boolean {
+	if (/\\\s*$/.test(line)) return true;
+	if (hasUnclosedShellQuote(line)) return true;
+	const unescaped = stripShellEscapes(line);
+	if (/BASH_FUNC_/i.test(unescaped)) return true;
+	if (/\$[\(\{\[]|`|<\(|>\(|\[\[|\]\]|<<</.test(unescaped)) return true;
+	if (/<<-?(?:[ \t]*(?:''|""|'[^']*'|"[^"]*"|[A-Za-z_][A-Za-z0-9_]*))/.test(unescaped)) {
+		return true;
+	}
+	if (/[()[\]{}]/.test(unescaped)) return true;
+	if (/\|\||&&/.test(unescaped)) return true;
+	if (/;(?!\d)|;\s*$/.test(unescaped)) return true;
+	if (
+		/\b(?:case|esac|if|then|else|elif|fi|for|while|until|do|done|select|function|time|coproc)\b/.test(
+			unescaped
+		)
+	) {
+		return true;
+	}
+	if (/\$(?:[A-Za-z_@*#?0-9-]|\()/.test(unescaped)) return true;
+	return false;
+}
+
+const shellFunctionNamePattern = '[^\\s;|&()<>{}]+';
+const shellFunctionPrefixPattern =
+	'(?:(?:(?:if|then|elif|else|while|until|for|select|case|in|do|done|esac|fi|time|coproc|!|command|builtin|exec|nohup|local|declare|typeset|readonly|export|env|sudo|doas|nice)\\s+|(?:--?[A-Za-z0-9-]+|--)\\s+))*';
+const shellFunctionContextPattern = `(?:^|[\\n;|&({)}])\\s*${shellFunctionPrefixPattern}`;
+const shellFunctionSignatureGapPattern = String.raw`(?:[ \t]|\\\r?\n)*`;
+const shellFunctionBodyGapPattern = String.raw`(?:[ \t]|\\\r?\n|\r?\n|#[^\n]*(?:\n|$))*`;
+const shellFunctionBodyStartPattern =
+	'(?:\{|\\(|\\[\\[?|!|(?:if|then|elif|else|while|until|for|select|case|in|do|done|time|function|coproc)(?=\\s|$)|$)';
+const shellFunctionKeywordDefinitionPattern = new RegExp(
+	`${shellFunctionContextPattern}function\\s+${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}(?:\\([ \\t]*\\))?[ \\t]*${shellFunctionBodyGapPattern}${shellFunctionBodyStartPattern}`
+);
+const shellFunctionParenDefinitionPattern = new RegExp(
+	`${shellFunctionContextPattern}${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}\\([ \\t]*\\)[ \\t]*${shellFunctionBodyGapPattern}${shellFunctionBodyStartPattern}`
+);
+
+function hasShellFunctionDefinition(text: string): boolean {
+	return (
+		shellFunctionKeywordDefinitionPattern.test(text) ||
+		shellFunctionParenDefinitionPattern.test(text)
+	);
+}
+
+function hasShellHeredocSyntax(text: string): boolean {
+	// Any heredoc redirection (`<<` / `<<-`) is shell grammar, regardless of
+	// delimiter spelling, including ANSI-C and locale-quoted delimiters. Do not
+	// confuse here-strings (`<<<`) with heredoc operators.
+	return /(?<!<)<<(?!<)-?[ \t]*[^\s]/.test(text);
+}
+
+function hasExplicitShellEnvPrefix(line: string): boolean {
+	const trimmed = line.trimStart();
+	if (/^(?:[-*]\s+)?(?:export|declare|typeset|readonly)\b/.test(trimmed)) return true;
+	return /^(?:[-*]\s+)?env[ \t]+/.test(trimmed);
+}
+
+function resolveSensitiveValueStart(text: string, valueStart: number): number {
+	let pos = valueStart;
+	while (pos < text.length && /[ \t\r\n]/.test(text[pos])) pos += 1;
+	return pos;
+}
+
+function sensitiveCredentialValueSpansLines(
+	text: string,
+	rawValueStart: number,
+	allowStructuredWrapper = true
+): boolean {
+	const valueStart = resolveSensitiveValueStart(text, rawValueStart);
+	if (valueStart >= text.length) return false;
+	const lineEnd = text.indexOf('\n', valueStart);
+	const firstLineEnd = lineEnd === -1 ? text.length : lineEnd;
+	const firstLineValue = text.slice(valueStart, firstLineEnd);
+	if (/\\[ \t]*$/.test(firstLineValue)) return true;
+	if (hasDangerousSensitiveAssignmentValueSyntax(firstLineValue)) return true;
+	const first = text[valueStart];
+	if (first === '"' || first === "'" || first === '`') {
+		return findEmbeddedQuoteEnd(text, valueStart, first) === -1;
+	}
+	if (
+		first === '(' ||
+		((first === '[' || first === '{') && allowStructuredWrapper)
+	) {
+		const closeChar = first === '(' ? ')' : first === '[' ? ']' : '}';
+		const closeIndex = findMatchingWrapperClose(text, valueStart, first, closeChar);
+		if (closeIndex === -1) return true;
+		return text.slice(valueStart, closeIndex).includes('\n');
+	}
+	if (lineEnd === -1) return false;
+	for (let i = valueStart; i < firstLineEnd; i += 1) {
+		const ch = text[i];
+		if (ch !== '"' && ch !== "'" && ch !== '`') continue;
+		if (findEmbeddedQuoteEnd(text, i, ch) === -1) return true;
+		i = findEmbeddedQuoteEnd(text, i, ch);
+	}
+	return false;
+}
+
+function hasUnsafeMultilineSensitiveCredential(text: string): boolean {
+	for (let index = 0; index < text.length; index += 1) {
+		const cli = matchCliFlagAt(text, index);
+		if (cli && sensitiveCredentialValueSpansLines(text, cli.valueStart)) return true;
+		const assignment = matchKeyAssignmentAt(text, index);
+		if (
+			assignment &&
+			isSensitiveDiagnosticKey(assignment.key) &&
+			sensitiveCredentialValueSpansLines(
+				text,
+				assignment.valueStart,
+				assignment.separator === '='
 			)
 		) {
 			return true;
@@ -1878,89 +1731,14 @@ function isKnownSafeSensitiveContinuationLine(line: string, closingQuote = ''): 
 	return false;
 }
 
-function inspectSensitiveMultilineValue(
-	text: string,
-	valueStart: number
-): { unsafe: boolean; skipThroughOffset: number | null } {
-	const lineEnd = lineEndAfterOffset(text, valueStart);
-	const valueLine = text.slice(valueStart, lineEnd);
-	if (hasDangerousSensitiveAssignmentValueSyntax(valueLine)) {
-		return { unsafe: true, skipThroughOffset: null };
-	}
-	const first = text[valueStart];
-	if (first === '(' || first === '[' || first === '{') {
-		const closeChar = first === '(' ? ')' : first === '[' ? ']' : '}';
-		const closeIndex = findMatchingWrapperClose(text, valueStart, first, closeChar);
-		if (closeIndex === -1 || closeIndex > lineEnd) {
-			return { unsafe: true, skipThroughOffset: null };
-		}
-	}
-	const unclosed = findUnclosedShellQuoteOpen(valueLine);
-	if (!unclosed) return { unsafe: false, skipThroughOffset: null };
-	if (lineEnd >= text.length) return { unsafe: false, skipThroughOffset: null };
-	const openIndex = valueStart + unclosed.index;
-	const safeClose = findSafeClosingQuoteIndex(text, openIndex, unclosed.quote);
-	if (safeClose !== -1) {
-		const closeLineEnd = lineEndAfterOffset(text, safeClose);
-		const suffix = text.slice(safeClose + 1, closeLineEnd);
-		if (hasUnsafeSensitivePostQuoteSuffix(suffix, false)) {
-			return { unsafe: true, skipThroughOffset: null };
-		}
-		return { unsafe: false, skipThroughOffset: closeLineEnd };
-	}
-	const rawClose = findRawClosingShellQuoteIndex(text, openIndex, unclosed.quote);
-	if (rawClose !== -1) {
-		const rawLineStart = text.lastIndexOf('\n', rawClose) + 1;
-		const intermediate = text.slice(lineEnd + 1, rawLineStart);
-		for (const continuationLine of intermediate.split('\n')) {
-			if (!isKnownSafeSensitiveContinuationLine(continuationLine)) {
-				return { unsafe: true, skipThroughOffset: null };
-			}
-		}
-		const rawLineEnd = lineEndAfterOffset(text, rawClose);
-		const rawLine = text.slice(rawLineStart, rawLineEnd);
-		if (!isKnownSafeSensitiveContinuationLine(rawLine, unclosed.quote)) {
-			return { unsafe: true, skipThroughOffset: null };
-		}
-		const suffix = text.slice(rawClose + 1, rawLineEnd);
-		if (hasUnsafeSensitivePostQuoteSuffix(suffix, true)) {
-			return { unsafe: true, skipThroughOffset: null };
-		}
-		return { unsafe: false, skipThroughOffset: rawLineEnd };
-	}
-	const continuation = text.slice(lineEnd + 1);
-	for (const continuationLine of continuation.split('\n')) {
-		if (!isKnownSafeSensitiveContinuationLine(continuationLine)) {
-			return { unsafe: true, skipThroughOffset: null };
-		}
-	}
-	return { unsafe: false, skipThroughOffset: text.length };
-}
-
 function isRawShellEnvironmentDump(text: string): boolean {
 	if (/BASH_FUNC_/i.test(text)) return true;
 	if (hasShellFunctionDefinition(text)) return true;
 	if (hasShellHeredocSyntax(text)) return true;
-	const lines = text.split('\n');
-	let lineStartOffset = 0;
-	let skipThroughOffset = -1;
-	for (let index = 0; index < lines.length; index += 1) {
-		const line = lines[index];
-		const lineStart = lineStartOffset;
-		const lineEnd = lineStart + line.length;
-		lineStartOffset = lineEnd + 1;
+	if (hasUnsafeMultilineSensitiveCredential(text)) return true;
+	for (const line of text.split('\n')) {
 		if (!line.trim()) continue;
-		if (lineEnd <= skipThroughOffset) continue;
-		const prefix = readPrefixedShellAssignmentPrefix(line);
-		if (prefix && isSensitiveDiagnosticKey(prefix.key)) {
-			const inspection = inspectSensitiveMultilineValue(text, lineStart + prefix.valueStart);
-			if (inspection.unsafe) return true;
-			if (inspection.skipThroughOffset !== null) {
-				skipThroughOffset = inspection.skipThroughOffset;
-				continue;
-			}
-		}
-		if (hasDangerousPlainAssignmentSyntax(line, prefix)) return true;
+		if (hasDangerousShellAssignmentSyntaxAnywhere(line)) return true;
 		if (hasExplicitShellEnvPrefix(line)) {
 			if (hasRawShellSyntax(line)) return true;
 			continue;
@@ -1970,7 +1748,6 @@ function isRawShellEnvironmentDump(text: string): boolean {
 	}
 	return false;
 }
-
 const redactedEnvironmentDump = '[redacted environment dump]';
 
 function parseShellAssignmentToken(token: string): { key: string; value: string } | null {
@@ -3267,6 +3044,7 @@ function redactCredentialHeaderValue(
  * already-redacted values.
  */
 function redactAssignments(text: string): string {
+	if (hasUnsafeMultilineSensitiveCredential(text)) return redactedEnvironmentDump;
 	let result = '';
 	let lastEmit = 0;
 	let i = 0;
