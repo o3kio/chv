@@ -273,6 +273,9 @@ test.describe('Lifecycle action confirmations and copy', () => {
 			pause_first: true,
 			force: false
 		});
+		const toast = page.locator('.toast--info');
+		await expect(toast).toContainText(/Migrate instance accepted for web-server/i);
+		await expect(toast).toContainText('task-migrate-1');
 	});
 
 	test('sidebar and VM detail expose identical availability and reasons for an unobserved VM', async ({
@@ -509,7 +512,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 		const trigger = page.getByRole('button', { name: 'More actions' });
 		await expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
-		await expect(trigger).toHaveAttribute('aria-controls', 'vm-detail-actions-menu');
+		await expect(trigger).not.toHaveAttribute('aria-controls');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
 		await trigger.focus();
 		await page.keyboard.press('Enter');
@@ -517,6 +520,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		const menu = page.getByRole('menu', { name: 'More actions for web-server' });
 		await expect(menu).toBeVisible();
 		await expect(menu).toHaveAttribute('id', 'vm-detail-actions-menu');
+		await expect(trigger).toHaveAttribute('aria-controls', 'vm-detail-actions-menu');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 		const powerOff = menu.getByRole('menuitem', { name: /Power Off/ });
 		const migrate = menu.getByRole('menuitem', { name: /Migrate/ });
@@ -542,6 +546,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(menu).toHaveCount(0);
 		await expect(trigger).toBeFocused();
 		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await expect(trigger).not.toHaveAttribute('aria-controls');
 
 		await page.keyboard.press('Enter');
 		await expect(menu).toBeVisible();
@@ -583,7 +588,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 			exact: true
 		});
 		await expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
-		await expect(trigger).toHaveAttribute('aria-controls', 'instance-context-menu');
+		await expect(trigger).not.toHaveAttribute('aria-controls');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
 		await trigger.focus();
 		await page.keyboard.press('Enter');
@@ -591,6 +596,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		const menu = page.getByRole('menu', { name: 'Actions for instance web-server' });
 		await expect(menu).toBeVisible();
 		await expect(menu).toHaveAttribute('id', 'instance-context-menu');
+		await expect(trigger).toHaveAttribute('aria-controls', 'instance-context-menu');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 		const open = menu.getByRole('menuitem', { name: 'Open' });
 		const start = menu.getByRole('menuitem', { name: /Start/ });
@@ -613,6 +619,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(menu).toHaveCount(0);
 		await expect(trigger).toBeFocused();
 		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await expect(trigger).not.toHaveAttribute('aria-controls');
 
 		await page.keyboard.press('Enter');
 		await expect(menu).toBeVisible();

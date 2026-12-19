@@ -90,12 +90,13 @@ describe('SidebarNav instance context menu', () => {
 			name: 'Actions for instance web-server'
 		});
 		expect(trigger.getAttribute('aria-haspopup')).toBe('menu');
-		expect(trigger.getAttribute('aria-controls')).toBe('instance-context-menu');
+		expect(trigger.getAttribute('aria-controls')).toBeNull();
 		expect(trigger.getAttribute('aria-expanded')).toBe('false');
 
 		await fireEvent.click(trigger);
 		const menu = await screen.findByRole('menu', { name: 'Actions for instance web-server' });
 		expect(menu.id).toBe('instance-context-menu');
+		expect(trigger.getAttribute('aria-controls')).toBe('instance-context-menu');
 		expect(trigger.getAttribute('aria-expanded')).toBe('true');
 		await waitFor(() =>
 			expect(document.activeElement).toBe(
@@ -125,7 +126,31 @@ describe('SidebarNav instance context menu', () => {
 		await fireEvent.keyDown(menu, { key: 'Escape' });
 		expect(screen.queryByRole('menu')).toBeNull();
 		expect(trigger.getAttribute('aria-expanded')).toBe('false');
+		expect(trigger.getAttribute('aria-controls')).toBeNull();
 		expect(document.activeElement).toBe(trigger);
+	});
+
+	it('only exposes aria-controls on the trigger whose menu is open', async () => {
+		const second = { ...vm('running'), id: 'vm-2', name: 'db-server' };
+		liveState.vms = [vm('running'), second];
+		render(SidebarNav);
+		const webTrigger = await screen.findByRole('button', {
+			name: 'Actions for instance web-server'
+		});
+		const dbTrigger = screen.getByRole('button', { name: 'Actions for instance db-server' });
+		expect(webTrigger.getAttribute('aria-controls')).toBeNull();
+		expect(dbTrigger.getAttribute('aria-controls')).toBeNull();
+
+		await fireEvent.click(webTrigger);
+		const menu = await screen.findByRole('menu', { name: 'Actions for instance web-server' });
+		expect(menu.id).toBe('instance-context-menu');
+		expect(webTrigger.getAttribute('aria-controls')).toBe('instance-context-menu');
+		expect(dbTrigger.getAttribute('aria-controls')).toBeNull();
+
+		await fireEvent.keyDown(menu, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(webTrigger.getAttribute('aria-controls')).toBeNull();
+		expect(dbTrigger.getAttribute('aria-controls')).toBeNull();
 	});
 
 	it('lets keyboard activation of the kebab button open its menu without selecting the row', async () => {

@@ -142,7 +142,7 @@
 		migrateSubmitting = true;
 		pendingAction = 'migrate';
 		try {
-			if (await migrateVmFromDetail(detail.summary.vm_id, targetNodeId)) {
+			if (await migrateVmFromDetail(detail.summary.vm_id, detail.summary.name, targetNodeId)) {
 				await closeMigrateModal();
 			}
 		} finally {

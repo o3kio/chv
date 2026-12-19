@@ -75,12 +75,13 @@ describe('VmDetailActions', () => {
 	it('focuses the first item on open and supports arrow, Home/End navigation including disabled items', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
 		const trigger = screen.getByRole('button', { name: /More actions/i });
-		expect(trigger.getAttribute('aria-controls')).toBe('vm-detail-actions-menu');
+		expect(trigger.getAttribute('aria-controls')).toBeNull();
 		expect(trigger.getAttribute('aria-expanded')).toBe('false');
 		await fireEvent.click(trigger);
 		expect(trigger.getAttribute('aria-expanded')).toBe('true');
 		const menu = screen.getByRole('menu', { name: /More actions for web-server/ });
 		expect(menu.id).toBe('vm-detail-actions-menu');
+		expect(trigger.getAttribute('aria-controls')).toBe('vm-detail-actions-menu');
 
 		const powerOff = screen.getByRole('menuitem', { name: /Power Off/ });
 		const migrate = screen.getByRole('menuitem', { name: /Migrate/ });
@@ -122,6 +123,7 @@ describe('VmDetailActions', () => {
 
 		await fireEvent.keyDown(first, { key: 'Escape' });
 		expect(screen.queryByRole('menu')).toBeNull();
+		expect(trigger.getAttribute('aria-controls')).toBeNull();
 		expect(document.activeElement).toBe(trigger);
 
 		await fireEvent.click(trigger);

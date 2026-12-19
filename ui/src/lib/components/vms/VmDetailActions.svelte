@@ -110,7 +110,7 @@
 				class="action-button more-button"
 				aria-haspopup="menu"
 				aria-expanded={moreOpen}
-				aria-controls="vm-detail-actions-menu"
+				aria-controls={moreOpen ? 'vm-detail-actions-menu' : undefined}
 				onclick={toggleMore}
 				onkeydown={(event) => {
 					if (event.key === 'ArrowDown') {

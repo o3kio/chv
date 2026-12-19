@@ -59,7 +59,11 @@ export async function deleteVmFromDetail(vmId: string, vmName: string): Promise<
 }
 
 /** Migration is always stop-the-world (pause_first=true); live is never sent. */
-export async function migrateVmFromDetail(vmId: string, targetNodeId: string): Promise<boolean> {
+export async function migrateVmFromDetail(
+	vmId: string,
+	vmName: string,
+	targetNodeId: string
+): Promise<boolean> {
 	const token = getStoredToken() ?? undefined;
 	try {
 		await mutateWithRefresh(
@@ -79,7 +83,7 @@ export async function migrateVmFromDetail(vmId: string, targetNodeId: string): P
 				detailId: vmId,
 				successMessage: `Migration of instance ${vmId} accepted`,
 				errorMessage: 'Migration failed',
-				operation: vmOperationContext('migrate', { id: vmId })
+				operation: vmOperationContext('migrate', { id: vmId, name: vmName })
 			}
 		);
 		return true;
