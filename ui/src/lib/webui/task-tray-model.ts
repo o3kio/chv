@@ -54,6 +54,12 @@ export const MAX_TRAY_ACTIVE = 5;
 export const MAX_TRAY_FAILURES = 5;
 /** BFF clamps task list page_size to 1..200; each tray query stays bounded. */
 export const MAX_TRAY_TASKS = 200;
+/**
+ * Canonical BFF task statuses that belong in the tray's recent-failures list.
+ * The UI treats `normalizeRecordedStatus(...) === 'terminal-failure'` as a
+ * failure, so the BFF status filter must cover every status in that set.
+ */
+export const TASK_TRAY_FAILURE_STATUSES = ['Failed', 'Rejected', 'Conflict', 'Stale'] as const;
 
 function isActiveStatus(status: string | null | undefined): boolean {
 	const normalized = normalizeTaskStatus(status ?? undefined);

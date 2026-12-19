@@ -124,9 +124,11 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	const envBlockHeader =
 		/^(\s*)(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*:\s*(?:#.*)?$/i;
 	// Environment dump lines, including `env PATH=/...`, `environment=PATH=...`,
-	// YAML/list bullets (`- PATH=/...`) and plain `PATH=/...` entries.
+	// YAML/list bullets (`- PATH=/...`) and plain `PATH=/...` entries. Env var
+	// names are matched case-insensitively (`http_proxy=...`, `path=...`).
 	const envDumpLine =
-		/^\s*(?:(?:export\s+)?(?:(?:environment|env|env_vars|environment_variables)\s*(?:[:=]\s*|\s+))?)?(?:[-*]\s+)?[A-Z_][A-Z0-9_]{1,}\s*=/;
+		/^\s*(?:(?:export\s+)?(?:(?:environment|env|env_vars|environment_variables)\s*(?:[:=]\s*|\s+))?)?(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/i;
+	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
 	let envBlockIndent: number | null = null;
@@ -135,12 +137,19 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		const indent = line.match(/^(\s*)/)?.[1].length ?? 0;
 
 		if (envBlockIndent !== null) {
+			// Blank lines can occur inside a YAML environment map/list; they do
+			// not end the block, but are preserved for readability.
 			if (line.trim() === '') {
-				envBlockIndent = null;
 				sanitizedLines.push(line);
 				continue;
 			}
-			if (indent > envBlockIndent) {
+			// Accept indented entries (including Kubernetes `env:` maps with
+			// `- name:`/`value:` pairs) and same-indent YAML sequence entries
+			// (`environment:\n- PATH: ...`).
+			if (
+				indent > envBlockIndent ||
+				(indent === envBlockIndent && yamlSequenceLine.test(line))
+			) {
 				sanitizedLines.push('[redacted environment entry]');
 				continue;
 			}

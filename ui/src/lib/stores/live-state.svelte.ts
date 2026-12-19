@@ -101,10 +101,12 @@ class LiveState {
 	}
 
 	private handleTaskCompleted(task: TaskUpdate) {
+		const sessionEpoch = operationOutcomes.epoch;
 		// Terminal evidence flows through the outcome store first so the
 		// operation reference retains its target across route changes and
 		// duplicate SSE/poll/reconnect events are ignored there too.
 		operationOutcomes.recordTerminalTask(task);
+		if (operationOutcomes.epoch !== sessionEpoch) return;
 		const pattern = this.patternForTask(task);
 		if (!pattern) return;
 		const refreshOpts = {
@@ -118,8 +120,10 @@ class LiveState {
 			...(task.resource_id ? { detailId: task.resource_id } : {})
 		};
 		this.invalidateAndRefresh(refreshOpts).then(() => {
+			if (operationOutcomes.epoch !== sessionEpoch) return;
 			operationOutcomes.recordRefreshSuccess(refreshScope);
 		}).catch((err) => {
+			if (operationOutcomes.epoch !== sessionEpoch) return;
 			const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
 			operationOutcomes.recordRefreshUnknown(
 				{
@@ -827,6 +831,7 @@ class LiveState {
 
 	async invalidateAndRefresh(opts: InvalidateOpts = {}) {
 		if (!browser) return;
+		const sessionEpoch = operationOutcomes.epoch;
 		const refreshScope = {
 			patterns: opts.patterns,
 			sidebar: opts.sidebar === true,
@@ -845,15 +850,24 @@ class LiveState {
 			}
 		}
 
-		if (opts.sidebar) {
-			await this.fetchInventory();
+		try {
+			if (opts.sidebar) {
+				await this.fetchInventory();
+				if (operationOutcomes.epoch !== sessionEpoch) return;
+			}
+			await refreshAll();
+		} catch (err) {
+			// A refresh failing after the session was cleared must not propagate
+			// into stale error/outcome reporting.
+			if (operationOutcomes.epoch !== sessionEpoch) return;
+			throw err;
 		}
-
-		await refreshAll();
+		if (operationOutcomes.epoch !== sessionEpoch) return;
 		operationOutcomes.recordRefreshSuccess(refreshScope);
 
 		if (opts.delayMs && opts.delayMs > 0) {
 			setTimeout(() => {
+				if (operationOutcomes.epoch !== sessionEpoch) return;
 				const tasks: Promise<unknown>[] = [];
 				if (opts.patterns) {
 					for (const p of opts.patterns) {
@@ -869,9 +883,11 @@ class LiveState {
 				tasks.push(refreshAll());
 				Promise.all(tasks)
 					.then(() => {
+						if (operationOutcomes.epoch !== sessionEpoch) return;
 						operationOutcomes.recordRefreshSuccess(refreshScope);
 					})
 					.catch((err) => {
+						if (operationOutcomes.epoch !== sessionEpoch) return;
 						if (opts.onDeferredRefreshError) {
 							opts.onDeferredRefreshError(err);
 						} else {

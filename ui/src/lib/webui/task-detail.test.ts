@@ -153,6 +153,49 @@ describe('task-get response normalization', () => {
 		expect(shortBearer).not.toContain('abcde');
 	});
 
+	it('redacts lowercase env assignments, same-indent YAML sequences, Kubernetes env blocks, and blank lines inside env blocks', () => {
+		const lowercase = sanitizeDiagnosticText(
+			'proxy config\nhttp_proxy=http://proxy:3128\nhttps_proxy=http://proxy:3128\npath=/usr/local/bin\nnext line stays'
+		);
+		expect(lowercase).toContain('proxy config');
+		expect(lowercase).toContain('next line stays');
+		expect(lowercase).toMatch(/\[redacted environment/);
+		expect(lowercase).not.toContain('proxy:3128');
+		expect(lowercase).not.toContain('/usr/local/bin');
+
+		const sameIndentSequence = sanitizeDiagnosticText(
+			'failure context\nenvironment:\n- PATH: /usr/bin\n- HOME: /root\nnext line stays'
+		);
+		expect(sameIndentSequence).toContain('failure context');
+		expect(sameIndentSequence).toContain('next line stays');
+		expect(sameIndentSequence).not.toContain('PATH');
+		expect(sameIndentSequence).not.toContain('HOME');
+		expect(sameIndentSequence).not.toContain('/usr/bin');
+		expect(sameIndentSequence).not.toContain('/root');
+
+		const kubernetesEnv = sanitizeDiagnosticText(
+			'pod spec\nenv:\n  - name: DB_PASSWORD\n    value: hunter2\n\n  - name: MODE\n    value: production\nports:\n  - containerPort: 80'
+		);
+		expect(kubernetesEnv).toContain('pod spec');
+		expect(kubernetesEnv).toContain('containerPort: 80');
+		expect(kubernetesEnv).toContain('[redacted environment]');
+		expect(kubernetesEnv).not.toContain('DB_PASSWORD');
+		expect(kubernetesEnv).not.toContain('hunter2');
+		expect(kubernetesEnv).not.toContain('MODE');
+		expect(kubernetesEnv).not.toContain('production');
+
+		const blankLineInEnv = sanitizeDiagnosticText(
+			'failure context\nenvironment:\n  PATH: /usr/bin\n\n  HOME: /root\nnext line stays'
+		);
+		expect(blankLineInEnv).toContain('failure context');
+		expect(blankLineInEnv).toContain('next line stays');
+		expect(blankLineInEnv).toContain('\n\n');
+		expect(blankLineInEnv).not.toContain('PATH');
+		expect(blankLineInEnv).not.toContain('HOME');
+		expect(blankLineInEnv).not.toContain('/usr/bin');
+		expect(blankLineInEnv).not.toContain('/root');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

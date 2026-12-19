@@ -709,6 +709,172 @@ describe('liveState', () => {
 				vi.resetModules();
 			}
 		});
+		it('ignores a task-completion refresh result after session clear', async () => {
+			operationOutcomes.clear();
+			toast.clear();
+			const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+			vi.spyOn(console, 'error').mockImplementation(() => {});
+			let rejectRefresh!: (error: unknown) => void;
+			vi.spyOn(liveState, 'invalidateAndRefresh').mockImplementation(
+				() => new Promise((_, reject) => { rejectRefresh = reject; }) as never
+			);
+			const handle = (liveState as unknown as {
+				handleTaskCompleted: (task: Record<string, unknown>) => void;
+			}).handleTaskCompleted.bind(liveState);
+			handle({
+				task_id: 'op-clear-race',
+				status: 'Failed',
+				summary: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				event_unix_ms: 1,
+				error_code: 'AGENT_REJECTED',
+				error_message: 'boom'
+			});
+			expect(operationOutcomes.byOperationId('op-clear-race')).toBeTruthy();
+			operationOutcomes.clear();
+			errorSpy.mockClear();
+			rejectRefresh(new Error('refresh failed'));
+			await Promise.resolve();
+			await Promise.resolve();
+			expect(operationOutcomes.entries).toEqual([]);
+			expect(errorSpy).not.toHaveBeenCalled();
+		});
+
+		it('ignores immediate refresh completion after session clear during sidebar fetch', async () => {
+			operationOutcomes.clear();
+			toast.clear();
+			const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+			let resolveInventory!: () => void;
+			vi.spyOn(liveState, 'fetchInventory').mockImplementation(
+				() => new Promise<void>((resolve) => { resolveInventory = resolve; })
+			);
+			const refreshMock = refreshAll as ReturnType<typeof vi.fn>;
+			refreshMock.mockClear().mockResolvedValue(undefined);
+			const pending = liveState.invalidateAndRefresh({ patterns: ['vms:'], sidebar: true });
+			operationOutcomes.clear();
+			operationOutcomes.recordRefreshUnknown(
+				{ action: 'CreateVm', targetLabel: 'web-1' },
+				null,
+				'new failure',
+				'request:new',
+				undefined,
+				{ patterns: ['vms:'], sidebar: true }
+			);
+			errorSpy.mockClear();
+			resolveInventory();
+			await pending;
+			expect(refreshMock).not.toHaveBeenCalled();
+			expect(operationOutcomes.byKey('request:new')?.refreshError).toBe('new failure');
+			expect(errorSpy).not.toHaveBeenCalled();
+		});
+
+		it('skips a deferred refresh that fires after session clear and leaves new state intact', async () => {
+			vi.useFakeTimers();
+			try {
+				operationOutcomes.clear();
+				toast.clear();
+				const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+				const refreshMock = refreshAll as ReturnType<typeof vi.fn>;
+				refreshMock.mockClear().mockResolvedValue(undefined);
+				await liveState.invalidateAndRefresh({
+					patterns: ['vms:'],
+					sidebar: false,
+					delayMs: 500
+				});
+				expect(refreshMock).toHaveBeenCalledTimes(1);
+
+				operationOutcomes.clear();
+				operationOutcomes.recordRefreshUnknown(
+					{ action: 'CreateVm', targetLabel: 'web-1' },
+					null,
+					'new failure',
+					'request:new',
+					undefined,
+					{ patterns: ['vms:'], sidebar: false }
+				);
+				errorSpy.mockClear();
+				await vi.advanceTimersByTimeAsync(500);
+				expect(refreshMock).toHaveBeenCalledTimes(1);
+				expect(operationOutcomes.byKey('request:new')?.refreshError).toBe('new failure');
+				expect(errorSpy).not.toHaveBeenCalled();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
+		it('ignores deferred refresh success or failure completing after session clear', async () => {
+			vi.useFakeTimers();
+			try {
+				operationOutcomes.clear();
+				toast.clear();
+				const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+				const refreshMock = refreshAll as ReturnType<typeof vi.fn>;
+
+				let resolveDeferred!: () => void;
+				refreshMock
+					.mockReset()
+					.mockResolvedValueOnce(undefined)
+					.mockImplementationOnce(
+						() => new Promise<void>((resolve) => { resolveDeferred = resolve; })
+					);
+				await liveState.invalidateAndRefresh({
+					patterns: ['vms:'],
+					sidebar: false,
+					delayMs: 500
+				});
+				await vi.advanceTimersByTimeAsync(500);
+				expect(refreshMock).toHaveBeenCalledTimes(2);
+				operationOutcomes.clear();
+				operationOutcomes.recordRefreshUnknown(
+					{ action: 'CreateVm', targetLabel: 'web-1' },
+					null,
+					'new failure',
+					'request:new-success',
+					undefined,
+					{ patterns: ['vms:'], sidebar: false }
+				);
+				errorSpy.mockClear();
+				resolveDeferred();
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(operationOutcomes.byKey('request:new-success')?.refreshError).toBe('new failure');
+				expect(errorSpy).not.toHaveBeenCalled();
+
+				let rejectDeferred!: (error: unknown) => void;
+				refreshMock
+					.mockReset()
+					.mockResolvedValueOnce(undefined)
+					.mockImplementationOnce(
+						() => new Promise<void>((_, reject) => { rejectDeferred = reject; })
+					);
+				await liveState.invalidateAndRefresh({
+					patterns: ['vms:'],
+					sidebar: false,
+					delayMs: 500
+				});
+				await vi.advanceTimersByTimeAsync(500);
+				expect(refreshMock).toHaveBeenCalledTimes(2);
+				operationOutcomes.clear();
+				operationOutcomes.recordRefreshUnknown(
+					{ action: 'CreateVm', targetLabel: 'web-1' },
+					null,
+					'new failure',
+					'request:new-failure',
+					undefined,
+					{ patterns: ['vms:'], sidebar: false }
+				);
+				errorSpy.mockClear();
+				rejectDeferred(new Error('deferred failed'));
+				await Promise.resolve();
+				await Promise.resolve();
+				expect(operationOutcomes.byKey('request:new-failure')?.refreshError).toBe('new failure');
+				expect(errorSpy).not.toHaveBeenCalled();
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+
 	});
 	it('tracks acquisition time separately and retains aged inventory across repeated failures then recovers', async () => {
 		vi.useFakeTimers();

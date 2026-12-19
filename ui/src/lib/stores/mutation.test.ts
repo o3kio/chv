@@ -256,7 +256,7 @@ describe('mutateWithRefresh', () => {
 		expect(successSpy).not.toHaveBeenCalled();
 		expect(errorSpy).toHaveBeenCalledWith('VM is busy');
 		expect(refreshSpy).not.toHaveBeenCalled();
-		const entry = operationOutcomes.byKey('request:1');
+		const entry = operationOutcomes.entries[0];
 		expect(entry).toMatchObject({
 			phase: 'rejected',
 			errorCode: 'VM_BUSY',
@@ -283,7 +283,7 @@ describe('mutateWithRefresh', () => {
 		expect(successSpy).not.toHaveBeenCalled();
 		expect(errorSpy).toHaveBeenCalledWith('Failed to create VM');
 		expect(refreshSpy).not.toHaveBeenCalled();
-		const entry = operationOutcomes.byKey('request:1');
+		const entry = operationOutcomes.entries[0];
 		expect(entry).toMatchObject({
 			phase: 'rejected',
 			errorCode: 'QUOTA_EXCEEDED',
@@ -317,7 +317,7 @@ describe('mutateWithRefresh', () => {
 		expect(message).toContain('web-1');
 		expect(message).toContain('reconcile before retrying');
 		expect(options.action.href).toContain('/tasks?query=');
-		const entry = operationOutcomes.byKey('request:1');
+		const entry = operationOutcomes.entries[0];
 		expect(entry).toMatchObject({
 			phase: 'ambiguous',
 			operationId: null,
@@ -449,7 +449,7 @@ describe('mutateWithRefresh', () => {
 					targetLabel: 'vm-1/snap-1'
 				}
 			})
-		).rejects.toMatchObject({ outcomePhase: 'ambiguous', outcomeKey: 'request:1' });
+		).rejects.toMatchObject({ outcomePhase: 'ambiguous', outcomeKey: expect.stringMatching(/^request:\d+$/) });
 
 		expect(successSpy).not.toHaveBeenCalled();
 		const [message] = errorSpy.mock.calls[0] as any[];
@@ -483,7 +483,7 @@ describe('mutateWithRefresh', () => {
 			})
 		).rejects.toMatchObject({
 			outcomePhase: 'ambiguous',
-			outcomeKey: 'request:1',
+			outcomeKey: expect.stringMatching(/^request:\d+$/),
 			operationId: null
 		});
 
@@ -521,10 +521,10 @@ describe('mutateWithRefresh', () => {
 			})
 		).rejects.toMatchObject({
 			outcomePhase: 'refresh-unknown',
-			outcomeKey: 'request:1',
+			outcomeKey: expect.stringMatching(/^request:\d+$/),
 			operationId: null
 		});
-		expect(operationOutcomes.byKey('request:1')).toMatchObject({
+		expect(operationOutcomes.entries[0]).toMatchObject({
 			phase: 'refresh-unknown',
 			previousPhase: 'ambiguous',
 			refreshError: 'inventory unavailable'
@@ -556,7 +556,7 @@ describe('mutateWithRefresh', () => {
 			})
 		).rejects.toMatchObject({
 			outcomePhase: 'refresh-unknown',
-			outcomeKey: 'request:1',
+			outcomeKey: expect.stringMatching(/^request:\d+$/),
 			operationId: null
 		});
 
@@ -565,7 +565,7 @@ describe('mutateWithRefresh', () => {
 			expect.stringContaining('State refresh failed'),
 			expect.anything()
 		);
-		expect(operationOutcomes.byKey('request:1')).toMatchObject({
+		expect(operationOutcomes.entries[0]).toMatchObject({
 			phase: 'refresh-unknown',
 			previousPhase: 'ambiguous',
 			operationId: null,
@@ -683,7 +683,7 @@ describe('mutateWithRefresh', () => {
 				throwOnRefreshFailure: true,
 				operation: { action: 'UpdateQuota', targetLabel: 'quota-1' }
 			})
-		).rejects.toMatchObject({ outcomePhase: 'refresh-unknown', outcomeKey: 'request:1' });
+		).rejects.toMatchObject({ outcomePhase: 'refresh-unknown', outcomeKey: expect.stringMatching(/^request:\d+$/) });
 
 		expect(successSpy).not.toHaveBeenCalled();
 		expect(operationOutcomes.entries[0]).toMatchObject({
@@ -856,4 +856,90 @@ describe('mutateWithRefresh', () => {
 		expect(operationOutcomes.entries.some((entry) => entry.phase === 'submitting')).toBe(false);
 		expect(operationOutcomes.entries).toHaveLength(0);
 	});
+	it('keeps request keys unique across clears and ignores a pending accepted mutation after clear', async () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		let resolveMutation!: (value: unknown) => void;
+		const pending = mutateWithRefresh(
+			() => new Promise((resolve) => { resolveMutation = resolve; }),
+			{ patterns: ['vms:'], operation: createContext }
+		);
+		const oldKey = operationOutcomes.entries[0].key;
+		expect(oldKey).toMatch(/^request:\d+$/);
+
+		operationOutcomes.clear();
+		const newKey = operationOutcomes.begin({ action: 'StartVm', targetLabel: 'web-1' });
+		expect(newKey).not.toBe(oldKey);
+
+		resolveMutation({ accepted: true, task_id: 'op-late', vm_id: 'vm-1' });
+		await pending;
+
+		expect(operationOutcomes.byKey(oldKey)).toBeUndefined();
+		expect(operationOutcomes.byKey(newKey)?.phase).toBe('submitting');
+		expect(operationOutcomes.entries).toHaveLength(1);
+		expect(infoSpy).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(refreshSpy).not.toHaveBeenCalled();
+	});
+
+	it('does not repopulate rejected or ambiguous outcomes when a pending mutation fails after clear', async () => {
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		let rejectHttp!: (error: unknown) => void;
+		const httpPending = mutateWithRefresh(
+			() => new Promise((_, reject) => { rejectHttp = reject; }),
+			{ patterns: ['vms:'], operation: createContext, errorMessage: 'Create failed' }
+		);
+		operationOutcomes.clear();
+		const httpError = new FakeBffError('late failure', 500, 'LATE');
+		rejectHttp(httpError);
+		await expect(httpPending).rejects.toBe(httpError);
+		expect(operationOutcomes.entries).toEqual([]);
+		expect(errorSpy).not.toHaveBeenCalled();
+
+		let rejectNetwork!: (error: unknown) => void;
+		const networkPending = mutateWithRefresh(
+			() => new Promise((_, reject) => { rejectNetwork = reject; }),
+			{ patterns: ['vms:'], operation: createContext }
+		);
+		operationOutcomes.clear();
+		rejectNetwork(new FakeBffError('Request timed out', 0, 'TIMEOUT'));
+		await expect(networkPending).rejects.toMatchObject({ outcomePhase: 'ambiguous' });
+		expect(operationOutcomes.entries).toEqual([]);
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(refreshSpy).not.toHaveBeenCalled();
+	});
+
+	it('does not record refresh-unknown when the session clears during an accepted mutation refresh', async () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		let markStarted!: () => void;
+		const refreshStarted = new Promise<void>((resolve) => { markStarted = resolve; });
+		let rejectRefresh!: (error: unknown) => void;
+		refreshSpy.mockImplementation(() => {
+			markStarted();
+			return new Promise((_, reject) => { rejectRefresh = reject; });
+		});
+		const pending = mutateWithRefresh(
+			async () => ({
+				accepted: true,
+				task_id: 'op-late-refresh',
+				vm_id: 'vm-1',
+				summary: "Starting VM 'web-1'"
+			}),
+			{ patterns: ['vms:'], operation: createContext }
+		);
+		await refreshStarted;
+		expect(operationOutcomes.byOperationId('op-late-refresh')).toBeTruthy();
+
+		operationOutcomes.clear();
+		rejectRefresh(new Error('inventory unavailable'));
+		await pending;
+
+		expect(operationOutcomes.entries).toEqual([]);
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(infoSpy).toHaveBeenCalledTimes(1);
+	});
+
 });

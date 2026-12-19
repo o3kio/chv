@@ -19,6 +19,7 @@ import { registerSessionResetListener } from './session-reset.ts';
 import {
 	buildTaskTrayView,
 	MAX_TRAY_TASKS,
+	TASK_TRAY_FAILURE_STATUSES,
 	type TaskTrayItem,
 	type TaskTrayView
 } from '#lib/webui/task-tray-model.ts';
@@ -79,6 +80,7 @@ export class TaskTrayStore {
 	private activeServerCount = $state(0);
 	private failureServerCount = $state(0);
 	private refreshTimer: ReturnType<typeof setInterval> | null = null;
+	private pollingStarted = false;
 	private inFlight: Promise<void> | null = null;
 	private inFlightController: AbortController | null = null;
 	private generation = 0;
@@ -129,6 +131,7 @@ export class TaskTrayStore {
 	start(): void {
 		if (!browser) return;
 		this.restorePreference();
+		this.pollingStarted = true;
 		void this.refresh();
 		if (!this.refreshTimer) {
 			this.refreshTimer = setInterval(() => {
@@ -138,10 +141,18 @@ export class TaskTrayStore {
 	}
 
 	stop(): void {
+		this.pollingStarted = false;
 		if (this.refreshTimer) {
 			clearInterval(this.refreshTimer);
 			this.refreshTimer = null;
 		}
+	}
+
+	private ensurePollingTimer(): void {
+		if (!this.pollingStarted || this.refreshTimer) return;
+		this.refreshTimer = setInterval(() => {
+			void this.refresh();
+		}, TASK_TRAY_REFRESH_MS);
 	}
 
 	refresh(): Promise<void> {
@@ -165,23 +176,42 @@ export class TaskTrayStore {
 			token,
 			controller.signal
 		);
-		const failureRequest = listTasks(
-			{ page: 1, page_size: MAX_TRAY_TASKS, filters: { status: 'Failed' } },
-			token,
-			controller.signal
+		const failureRequests = TASK_TRAY_FAILURE_STATUSES.map((status) =>
+			listTasks(
+				{ page: 1, page_size: MAX_TRAY_TASKS, filters: { status } },
+				token,
+				controller.signal
+			)
 		);
 
-		const promise = Promise.all([activeRequest, failureRequest])
-			.then(([activeRes, failureRes]) => {
+		const promise = Promise.all([activeRequest, Promise.all(failureRequests)])
+			.then(([activeRes, failureResponses]) => {
 				// A reset/logout/account change invalidates this request; a late
 				// response must never repopulate cleared tray state.
 				if (!isCurrent()) return;
-				this.tasks = [
-					...normalizeFetchedItems(activeRes),
-					...normalizeFetchedItems(failureRes)
-				];
+				const failureRows = failureResponses.flatMap((res) => normalizeFetchedItems(res));
+				// Status queries are disjoint, so summing server totals keeps the
+				// aggregate count truthful even when each bounded query is capped.
+				// Bound the merged rows to the newest MAX_TRAY_TASKS across statuses.
+				const failureById = new Map<string, TaskListItem>();
+				for (const row of failureRows) {
+					if (row && typeof row.task_id === 'string' && row.task_id) {
+						failureById.set(row.task_id, row);
+					}
+				}
+				const boundedFailures = Array.from(failureById.values())
+					.sort((a, b) => {
+						const aTime = a.finished_unix_ms ?? a.started_unix_ms ?? 0;
+						const bTime = b.finished_unix_ms ?? b.started_unix_ms ?? 0;
+						return bTime - aTime;
+					})
+					.slice(0, MAX_TRAY_TASKS);
+				this.tasks = [...normalizeFetchedItems(activeRes), ...boundedFailures];
 				this.activeServerCount = serverTotal(activeRes);
-				this.failureServerCount = serverTotal(failureRes);
+				this.failureServerCount = failureResponses.reduce(
+					(sum, res) => sum + serverTotal(res),
+					0
+				);
 				this.lastUpdatedMs = Date.now();
 				this.updateState = 'ready';
 			})
@@ -224,7 +254,10 @@ export class TaskTrayStore {
 			this.inFlightController = null;
 		}
 		this.inFlight = null;
-		this.stop();
+		// Keep polling alive on a session reset (logout/401/403/account clear)
+		// while the shell remains mounted; unmount calls stop() to tear down the
+		// interval. Restart defensively if the timer was lost while started.
+		this.ensurePollingTimer();
 		this.tasks = [];
 		this.activeServerCount = 0;
 		this.failureServerCount = 0;

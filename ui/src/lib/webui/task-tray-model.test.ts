@@ -4,6 +4,7 @@ import {
 	buildTaskTrayView,
 	MAX_TRAY_ACTIVE,
 	MAX_TRAY_FAILURES,
+	TASK_TRAY_FAILURE_STATUSES,
 	type TaskTrayOutcomeLike
 } from './task-tray-model';
 
@@ -125,4 +126,24 @@ describe('task tray view model', () => {
 		expect(view.activeCount).toBe(MAX_TRAY_ACTIVE + 4);
 		expect(view.failureCount).toBe(MAX_TRAY_FAILURES + 3);
 	});
+	it('shows every terminal failure status in recent failures and preserves aggregate totals', () => {
+		const rows = TASK_TRAY_FAILURE_STATUSES.map((status, index) =>
+			task({
+				task_id: `failure-${status}`,
+				status,
+				started_unix_ms: 1000 + index,
+				finished_unix_ms: 2000 + index
+			})
+		);
+		const view = buildTaskTrayView(rows, []);
+		expect(view.active).toEqual([]);
+		expect(view.recentFailures.map((item) => item.task_id)).toEqual(
+			TASK_TRAY_FAILURE_STATUSES.map((status) => `failure-${status}`).reverse()
+		);
+		expect(view.failureCount).toBe(TASK_TRAY_FAILURE_STATUSES.length);
+
+		const capped = buildTaskTrayView(rows.slice(0, 1), [], { failureCount: 149 });
+		expect(capped.failureCount).toBe(149);
+	});
+
 });

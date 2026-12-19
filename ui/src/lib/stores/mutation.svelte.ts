@@ -2,6 +2,8 @@ import { liveState, type InvalidateOpts } from './live-state.svelte';
 import { toast } from './toast.svelte';
 import { operationOutcomes, type OperationOutcomeEntry } from './operation-outcome.svelte';
 import {
+	formatAmbiguousMessage,
+	formatTerminalMessage,
 	inferTargetId,
 	inferTargetKind,
 	normalizeMutationResponse,
@@ -127,6 +129,8 @@ function errorMessageFrom(err: unknown, fallback: string): string {
 interface RefreshResult {
 	refreshed: boolean;
 	entry: OperationOutcomeEntry | null;
+	/** The session was cleared while the refresh was in flight. */
+	stale: boolean;
 }
 
 function refreshUnknownError(
@@ -152,7 +156,8 @@ async function refreshAfterMutation<T>(
 	context: Partial<OperationContext>,
 	operationId: string | null,
 	requestKey: string,
-	existingMessage?: string | null
+	existingMessage: string | null | undefined,
+	sessionEpoch: number
 ): Promise<RefreshResult> {
 	const refreshOpts: InvalidateOpts = {
 		patterns: opts.patterns,
@@ -167,6 +172,7 @@ async function refreshAfterMutation<T>(
 	};
 	if (opts.delayMs && opts.delayMs > 0 && opts.operation) {
 		refreshOpts.onDeferredRefreshError = (err) => {
+			if (operationOutcomes.epoch !== sessionEpoch) return;
 			operationOutcomes.recordRefreshUnknown(
 				context,
 				operationId,
@@ -179,9 +185,15 @@ async function refreshAfterMutation<T>(
 	}
 	try {
 		await liveState.invalidateAndRefresh(refreshOpts);
+		if (operationOutcomes.epoch !== sessionEpoch) {
+			return { refreshed: false, entry: null, stale: true };
+		}
 		operationOutcomes.recordRefreshSuccess(refreshScope);
-		return { refreshed: true, entry: null };
+		return { refreshed: true, entry: null, stale: false };
 	} catch (refreshErr) {
+		if (operationOutcomes.epoch !== sessionEpoch) {
+			return { refreshed: false, entry: null, stale: true };
+		}
 		const entry = operationOutcomes.recordRefreshUnknown(
 			context,
 			operationId,
@@ -190,7 +202,7 @@ async function refreshAfterMutation<T>(
 			existingMessage,
 			refreshScope
 		);
-		return { refreshed: false, entry };
+		return { refreshed: false, entry, stale: false };
 	}
 }
 
@@ -199,7 +211,9 @@ export async function mutateWithRefresh<T>(
 	opts: MutateOpts<T> = {}
 ): Promise<T> {
 	const baseContext: Partial<OperationContext> = opts.operation ?? {};
+	const sessionEpoch = operationOutcomes.epoch;
 	const requestKey = operationOutcomes.begin(baseContext);
+	const isStale = () => operationOutcomes.epoch !== sessionEpoch;
 
 	let result: T;
 	try {
@@ -208,6 +222,17 @@ export async function mutateWithRefresh<T>(
 		if (isAmbiguousTransportError(err)) {
 			const reason = getErrorMessage(err);
 			const context = mergeContext(baseContext, undefined);
+			if (isStale()) {
+				throw new MutationOutcomeError(
+					formatAmbiguousMessage(context, reason, errorCodeOf(err)),
+					{
+						phase: 'ambiguous',
+						outcomeKey: requestKey,
+						code: errorCodeOf(err),
+						context
+					}
+				);
+			}
 			const entry = operationOutcomes.recordAmbiguous(context, reason, requestKey, undefined, {
 				errorCode: errorCodeOf(err),
 				errorMessage: reason
@@ -219,6 +244,9 @@ export async function mutateWithRefresh<T>(
 				context
 			});
 		}
+		// A late rejection after logout/401/403/account switch must not recreate
+		// the cleared outcome entry or raise a stale toast.
+		if (isStale()) throw err;
 		const msg = opts.errorMessage || getErrorMessage(err);
 		operationOutcomes.markRejected(requestKey, baseContext, {
 			message: msg,
@@ -248,16 +276,18 @@ export async function mutateWithRefresh<T>(
 			opts.errorMessage ||
 			'Request was rejected';
 		const rejectedOperationId = normalized.operation?.operationId ?? null;
-		operationOutcomes.markRejected(requestKey, context, {
-			message,
-			errorCode: normalized.errorCode,
-			errorMessage: normalized.errorMessage,
-			summary: normalized.summary,
-			operationId: rejectedOperationId,
-			nextRefreshPath: normalized.operation?.refreshPath ?? null,
-			retriedAfter: normalized.operation?.retriedAfter ?? null
-		});
-		toast.error(message);
+		if (!isStale()) {
+			operationOutcomes.markRejected(requestKey, context, {
+				message,
+				errorCode: normalized.errorCode,
+				errorMessage: normalized.errorMessage,
+				summary: normalized.summary,
+				operationId: rejectedOperationId,
+				nextRefreshPath: normalized.operation?.refreshPath ?? null,
+				retriedAfter: normalized.operation?.retriedAfter ?? null
+			});
+			toast.error(message);
+		}
 		throw new MutationOutcomeError(message, {
 			phase: 'rejected',
 			outcomeKey: requestKey,
@@ -271,6 +301,14 @@ export async function mutateWithRefresh<T>(
 		const reason =
 			normalized.errorMessage ||
 			'Accepted response did not include a task_id or operation_id';
+		if (isStale()) {
+			throw new MutationOutcomeError(reason, {
+				phase: 'ambiguous',
+				outcomeKey: requestKey,
+				code: normalized.errorCode,
+				context
+			});
+		}
 		const entry = operationOutcomes.recordAmbiguous(context, reason, requestKey, result, {
 			errorCode: normalized.errorCode,
 			errorMessage: normalized.errorMessage,
@@ -287,6 +325,18 @@ export async function mutateWithRefresh<T>(
 	}
 
 	if (disposition === 'accepted-without-reference') {
+		if (isStale()) {
+			throw new MutationOutcomeError(
+				normalized.errorMessage ||
+					'Request was accepted, but no task reference was returned. Check the current state before retrying.',
+				{
+					phase: 'ambiguous',
+					outcomeKey: requestKey,
+					code: normalized.errorCode,
+					context
+				}
+			);
+		}
 		const entry = operationOutcomes.recordAcceptedWithoutReference(
 			context,
 			normalized,
@@ -294,7 +344,28 @@ export async function mutateWithRefresh<T>(
 			requestKey
 		);
 		if (!opts.skipRefresh) {
-			const refresh = await refreshAfterMutation(opts, context, null, entry?.key ?? requestKey);
+			const refresh = await refreshAfterMutation(
+				opts,
+				context,
+				null,
+				entry?.key ?? requestKey,
+				undefined,
+				sessionEpoch
+			);
+			if (refresh.stale || isStale()) {
+				throw new MutationOutcomeError(
+					entry?.message ||
+						normalized.errorMessage ||
+						'Request was accepted, but no task reference was returned. Check the current state before retrying.',
+					{
+						phase: 'ambiguous',
+						outcomeKey: entry?.key ?? requestKey,
+						operationId: null,
+						code: normalized.errorCode ?? entry?.errorCode ?? null,
+						context
+					}
+				);
+			}
 			if (!refresh.refreshed && opts.throwOnRefreshFailure) {
 				throw refreshUnknownError(refresh.entry, context, null);
 			}
@@ -319,6 +390,27 @@ export async function mutateWithRefresh<T>(
 	}
 
 	if (disposition === 'operation' && normalized.operation) {
+		if (isStale()) {
+			const recordedState = normalized.recordedState;
+			if (recordedState === 'terminal-failure' || recordedState === 'terminal-cancelled') {
+				throw new MutationOutcomeError(
+					formatTerminalMessage(context, normalized.operation.operationId, {
+						state: recordedState,
+						recordedStatus: normalized.recordedStatus,
+						errorCode: normalized.errorCode,
+						errorMessage: normalized.errorMessage
+					}),
+					{
+						phase: recordedState === 'terminal-cancelled' ? 'terminal-cancelled' : 'terminal-failure',
+						outcomeKey: requestKey,
+						operationId: normalized.operation.operationId,
+						code: normalized.errorCode,
+						context
+					}
+				);
+			}
+			return result;
+		}
 		const entry = operationOutcomes.recordAccepted(context, normalized, result, requestKey);
 
 		if (entry?.phase === 'terminal-failure' || entry?.phase === 'terminal-cancelled') {
@@ -337,8 +429,10 @@ export async function mutateWithRefresh<T>(
 				context,
 				normalized.operation.operationId,
 				requestKey,
-				entry?.message
+				entry?.message,
+				sessionEpoch
 			);
+			if (refresh.stale || isStale()) return result;
 			if (!refresh.refreshed && opts.throwOnRefreshFailure) {
 				throw refreshUnknownError(refresh.entry, context, normalized.operation.operationId);
 			}
@@ -346,10 +440,22 @@ export async function mutateWithRefresh<T>(
 		return result;
 	}
 
+	// A late synchronous result across an account/session clear must not write
+	// outcomes or success toasts.
+	if (isStale()) return result;
+
 	// Synchronous mutation: only show the configured success copy once any
 	// state refresh has succeeded, so refresh failures are never masked.
 	if (!opts.skipRefresh) {
-		const refresh = await refreshAfterMutation(opts, context, null, requestKey);
+		const refresh = await refreshAfterMutation(
+			opts,
+			context,
+			null,
+			requestKey,
+			undefined,
+			sessionEpoch
+		);
+		if (refresh.stale || isStale()) return result;
 		if (!refresh.refreshed) {
 			if (opts.throwOnRefreshFailure) {
 				throw refreshUnknownError(refresh.entry, context, null);
@@ -358,6 +464,7 @@ export async function mutateWithRefresh<T>(
 		}
 	}
 
+	if (isStale()) return result;
 	operationOutcomes.discard(requestKey);
 	if (opts.successMessage) {
 		const message =

@@ -11,10 +11,11 @@ import { createAPIClient, clearToken } from '#lib/api/client.ts';
 import { bffFetch } from '#lib/bff/client.ts';
 import { toast } from './toast.svelte.ts';
 import { normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
-import { taskTray } from './task-tray.svelte.ts';
+import { taskTray, TASK_TRAY_REFRESH_MS } from './task-tray.svelte.ts';
 import { operationOutcomes } from './operation-outcome.svelte.ts';
 import { clearSessionStores } from './session-state.ts';
-import { MAX_TRAY_TASKS } from '#lib/webui/task-tray-model.ts';
+import { notifySessionReset } from './session-reset.ts';
+import { MAX_TRAY_TASKS, TASK_TRAY_FAILURE_STATUSES } from '#lib/webui/task-tray-model.ts';
 
 function task(overrides: Partial<TaskListItem> = {}): TaskListItem {
 	return {
@@ -88,30 +89,38 @@ describe('TaskTrayStore session and refresh behavior', () => {
 		toast.clear();
 	});
 
-	it('queries active tasks separately and reports truthful server totals', async () => {
+	it('queries active tasks and every terminal failure status separately with truthful aggregate totals', async () => {
+		const failureByStatus: Record<string, { rows: TaskListItem[]; total: number }> = {
+			Failed: {
+				rows: [task({ task_id: 'failed-1', status: 'Failed', finished_unix_ms: 2000 })],
+				total: 137
+			},
+			Rejected: {
+				rows: [task({ task_id: 'rejected-1', status: 'Rejected', finished_unix_ms: 3000 })],
+				total: 5
+			},
+			Conflict: {
+				rows: [task({ task_id: 'conflict-1', status: 'Conflict', finished_unix_ms: 2500 })],
+				total: 4
+			},
+			Stale: {
+				rows: [task({ task_id: 'stale-1', status: 'Stale', finished_unix_ms: 1500 })],
+				total: 3
+			}
+		};
 		vi.mocked(listTasks).mockImplementation(async (req: ListTasksRequest) => {
 			if (req.filters.window === 'active') {
 				return response([task({ task_id: 'older-active', started_unix_ms: 10 })], 1);
 			}
-			if (req.filters.status === 'Failed') {
-				return response(
-					[
-						task({
-							task_id: 'failed-1',
-							status: 'Failed',
-							finished_unix_ms: 2000
-						})
-					],
-					137
-				);
-			}
+			const failure = req.filters.status ? failureByStatus[req.filters.status] : undefined;
+			if (failure) return response(failure.rows, failure.total);
 			throw new Error('tray must not issue an unfiltered task query');
 		});
 
 		await taskTray.refresh();
 
 		const requests = vi.mocked(listTasks).mock.calls.map(([req]) => req);
-		expect(requests).toHaveLength(2);
+		expect(requests).toHaveLength(1 + TASK_TRAY_FAILURE_STATUSES.length);
 		expect(requests).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
@@ -119,18 +128,26 @@ describe('TaskTrayStore session and refresh behavior', () => {
 					page_size: MAX_TRAY_TASKS,
 					filters: { window: 'active' }
 				}),
-				expect.objectContaining({
-					page: 1,
-					page_size: MAX_TRAY_TASKS,
-					filters: { status: 'Failed' }
-				})
+				...TASK_TRAY_FAILURE_STATUSES.map((status) =>
+					expect.objectContaining({
+						page: 1,
+						page_size: MAX_TRAY_TASKS,
+						filters: { status }
+					})
+				)
 			])
 		);
 		expect(taskTray.active.map((item) => item.task_id)).toEqual(['older-active']);
 		expect(taskTray.activeCount).toBe(1);
-		expect(taskTray.recentFailures.map((item) => item.task_id)).toEqual(['failed-1']);
-		// 137 failures exist on the server even though the bounded query returned one row.
-		expect(taskTray.failureCount).toBe(137);
+		expect(taskTray.recentFailures.map((item) => item.task_id)).toEqual([
+			'rejected-1',
+			'conflict-1',
+			'failed-1',
+			'stale-1'
+		]);
+		// 137 + 5 + 4 + 3 failures exist on the server even though each bounded
+		// query returned one row; the aggregate total stays truthful.
+		expect(taskTray.failureCount).toBe(149);
 		expect(taskTray.updateState).toBe('ready');
 	});
 
@@ -138,21 +155,22 @@ describe('TaskTrayStore session and refresh behavior', () => {
 		seedOutcome('op-before-logout');
 		expect(operationOutcomes.entries).toHaveLength(1);
 
-		let resolveActive!: (value: ListTasksResponse) => void;
-		let resolveFailure!: (value: ListTasksResponse) => void;
+		const pendingByFilter = new Map<string, (value: ListTasksResponse) => void>();
 		const signals: Array<AbortSignal | undefined> = [];
 		vi.mocked(listTasks).mockImplementation(
 			(req: ListTasksRequest, _token?: string, signal?: AbortSignal) => {
 				signals.push(signal);
 				return new Promise<ListTasksResponse>((resolve) => {
-					if (req.filters.window === 'active') resolveActive = resolve;
-					else resolveFailure = resolve;
+					const key =
+						req.filters.window === 'active' ? 'active' : (req.filters.status ?? 'unknown');
+					pendingByFilter.set(key, resolve);
 				});
 			}
 		);
 
 		const pending = taskTray.refresh();
-		expect(listTasks).toHaveBeenCalledTimes(2);
+		expect(listTasks).toHaveBeenCalledTimes(5);
+		expect(pendingByFilter.size).toBe(5);
 
 		// Logout handlers call clearToken(), which clears hint cookies and both
 		// account-scoped stores synchronously.
@@ -163,12 +181,19 @@ describe('TaskTrayStore session and refresh behavior', () => {
 		expect(taskTray.failureCount).toBe(0);
 		expect(taskTray.updateState).toBe('idle');
 		expect(operationOutcomes.entries).toHaveLength(0);
-		expect(signals.length).toBe(2);
+		expect(signals.length).toBe(5);
 		expect(signals.every((signal) => signal?.aborted === true)).toBe(true);
 
 		// Late resolution of the aborted/late refresh must not repopulate state.
-		resolveActive(response([task({ task_id: 'late-active' })], 4));
-		resolveFailure(response([task({ task_id: 'late-failed', status: 'Failed' })], 9));
+		pendingByFilter.get('active')!(response([task({ task_id: 'late-active' })], 4));
+		for (const status of TASK_TRAY_FAILURE_STATUSES) {
+			pendingByFilter.get(status)!(
+				response(
+					[task({ task_id: `late-${status}`, status, finished_unix_ms: 9 })],
+					9
+				)
+			);
+		}
 		await pending;
 
 		expect(taskTray.tasks).toEqual([]);
@@ -195,10 +220,11 @@ describe('TaskTrayStore session and refresh behavior', () => {
 	it.each([401, 403])(
 		'clears both stores when a tray refresh fails with %i',
 		async (status) => {
-			vi.mocked(listTasks).mockResolvedValueOnce(
-				response([task({ task_id: 'before-auth-failure' })], 1)
+			vi.mocked(listTasks).mockImplementation(async (req: ListTasksRequest) =>
+				req.filters.window === 'active'
+					? response([task({ task_id: 'before-auth-failure' })], 1)
+					: response([], 0)
 			);
-			vi.mocked(listTasks).mockResolvedValueOnce(response([], 0));
 			await taskTray.refresh();
 			seedOutcome(`op-${status}`);
 			expect(taskTray.active.length).toBeGreaterThan(0);
@@ -266,4 +292,68 @@ describe('TaskTrayStore session and refresh behavior', () => {
 			expect(operationOutcomes.entries).toHaveLength(0);
 		}
 	);
+
+	it('keeps polling while the shell remains mounted after a session reset notification', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.mocked(listTasks).mockImplementation(async (req: ListTasksRequest) =>
+				req.filters.window === 'active'
+					? response([task({ task_id: 'active-1' })], 1)
+					: response([], 0)
+			);
+			taskTray.start();
+			await taskTray.refresh();
+			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
+
+			notifySessionReset();
+			expect(taskTray.tasks).toEqual([]);
+			expect((taskTray as unknown as { refreshTimer: unknown }).refreshTimer).not.toBeNull();
+
+			vi.mocked(listTasks).mockClear();
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			expect(listTasks).toHaveBeenCalledTimes(5);
+			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
+
+			taskTray.stop();
+			vi.mocked(listTasks).mockClear();
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			expect(listTasks).not.toHaveBeenCalled();
+		} finally {
+			taskTray.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps polling after a 403 tray refresh and recovers on the next interval', async () => {
+		vi.useFakeTimers();
+		try {
+			let denyNext = false;
+			vi.mocked(listTasks).mockImplementation(async (req: ListTasksRequest) => {
+				if (denyNext) throw { status: 403, code: 'FORBIDDEN', message: 'forbidden' };
+				return req.filters.window === 'active'
+					? response([task({ task_id: 'active-1' })], 1)
+					: response([], 0);
+			});
+			taskTray.start();
+			await taskTray.refresh();
+			expect(taskTray.active).toHaveLength(1);
+
+			denyNext = true;
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			expect(taskTray.tasks).toEqual([]);
+			expect(taskTray.updateState).toBe('error');
+			expect((taskTray as unknown as { refreshTimer: unknown }).refreshTimer).not.toBeNull();
+
+			denyNext = false;
+			vi.mocked(listTasks).mockClear();
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			expect(listTasks).toHaveBeenCalledTimes(5);
+			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
+			expect(taskTray.updateState).toBe('ready');
+		} finally {
+			taskTray.stop();
+			vi.useRealTimers();
+		}
+	});
+
 });

@@ -74,8 +74,17 @@
 	const displayRefreshError = $derived(sanitizeDiagnosticText(entry.refreshError));
 	const displayReconcileError = $derived(sanitizeDiagnosticText(reconcileError));
 
+	function isCurrentEntry(startedEpoch: number, startedKey: string): boolean {
+		return (
+			operationOutcomes.epoch === startedEpoch && entry.key === startedKey &&
+			operationOutcomes.byKey(startedKey) !== undefined
+		);
+	}
+
 	async function reconcile() {
 		if (!entry.operationId || reconciling) return;
+		const startedEpoch = operationOutcomes.epoch;
+		const startedKey = entry.key;
 		const startedIdentity = entryIdentity;
 		const hadRefreshError = Boolean(entry.refreshError);
 		reconciling = true;
@@ -85,6 +94,7 @@
 				entry.operationId,
 				getStoredToken() ?? undefined
 			);
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
 			if (!updated) {
 				if (entryIdentity === startedIdentity) {
 					reconcileError = `Task ${entry.operationId} was not found; inspect task history before retrying.`;
@@ -94,6 +104,7 @@
 			reconcileError = '';
 			if (hadRefreshError) await refreshState();
 		} catch (err) {
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
 			if (entryIdentity !== startedIdentity) return;
 			const reason = err instanceof Error && err.message ? err.message : 'request failed';
 			reconcileError = `Could not reconcile task ${entry.operationId}: ${reason}.`;
@@ -104,6 +115,9 @@
 
 	async function refreshState() {
 		if (refreshing) return;
+		const startedEpoch = operationOutcomes.epoch;
+		const startedKey = entry.key;
+		const startedIdentity = entryIdentity;
 		refreshing = true;
 		const failedScope = entry.refreshScope;
 		const derivedPattern = entry.targetKind
@@ -119,8 +133,12 @@
 		};
 		try {
 			await liveState.invalidateAndRefresh(refreshOpts);
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
+			if (entryIdentity !== startedIdentity) return;
 			operationOutcomes.recordRefreshSuccess(refreshOpts);
 		} catch (err) {
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
+			if (entryIdentity !== startedIdentity) return;
 			const reason = err instanceof Error && err.message ? err.message : 'refresh failed';
 			operationOutcomes.recordRefreshUnknown(
 				{

@@ -153,4 +153,134 @@ describe('OperationOutcomeNotice', () => {
 		await waitFor(() => expect(screen.queryByTestId('operation-refresh-error')).toBeNull());
 		expect(screen.queryByTestId('operation-reconcile-error')).toBeNull();
 	});
+	it('ignores a reconcile that resolves after session clear', async () => {
+		accept('op-clear-reconcile');
+		operationOutcomes.recordRefreshUnknown(context, 'op-clear-reconcile', 'inventory 503');
+		let resolveGet!: (value: unknown) => void;
+		vi.mocked(getTask).mockImplementation(
+			() => new Promise((resolve) => { resolveGet = resolve; }) as never
+		);
+		render(OperationOutcomeNotice, {
+			props: { entry: operationOutcomes.byOperationId('op-clear-reconcile')! }
+		});
+
+		await fireEvent.click(screen.getByTestId('operation-reconcile'));
+		await waitFor(() => expect(getTask).toHaveBeenCalled());
+		operationOutcomes.clear();
+		toast.clear();
+		operationOutcomes.recordRefreshUnknown(
+			context,
+			null,
+			'new failure',
+			'request:new-reconcile',
+			undefined,
+			{ patterns: ['vms:'], sidebar: true, detailId: 'vm-1' }
+		);
+		resolveGet({
+			detail: {
+				task_id: 'op-clear-reconcile',
+				status: 'Succeeded',
+				operation: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				actor: 'webui',
+				started_unix_ms: 1,
+				finished_unix_ms: 2
+			}
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(operationOutcomes.entries).toHaveLength(1);
+		expect(operationOutcomes.byKey('request:new-reconcile')?.refreshError).toBe('new failure');
+		expect(operationOutcomes.byOperationId('op-clear-reconcile')).toBeUndefined();
+		expect(liveState.invalidateAndRefresh).not.toHaveBeenCalled();
+	});
+
+	it('ignores a reconcile rejection after session clear without surfacing a stale error', async () => {
+		accept('op-clear-reconcile-error');
+		operationOutcomes.recordRefreshUnknown(context, 'op-clear-reconcile-error', 'inventory 503');
+		let rejectGet!: (error: unknown) => void;
+		vi.mocked(getTask).mockImplementation(
+			() => new Promise((_, reject) => { rejectGet = reject; }) as never
+		);
+		render(OperationOutcomeNotice, {
+			props: { entry: operationOutcomes.byOperationId('op-clear-reconcile-error')! }
+		});
+
+		await fireEvent.click(screen.getByTestId('operation-reconcile'));
+		await waitFor(() => expect(getTask).toHaveBeenCalled());
+		operationOutcomes.clear();
+		toast.clear();
+		rejectGet(new Error('old task api failure'));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(operationOutcomes.entries).toEqual([]);
+		expect(screen.queryByTestId('operation-reconcile-error')).toBeNull();
+	});
+
+	it('ignores a notice refresh success completing after session clear', async () => {
+		accept('op-clear-refresh');
+		operationOutcomes.recordRefreshUnknown(context, 'op-clear-refresh', 'inventory 503');
+		let resolveRefresh!: () => void;
+		vi.mocked(liveState.invalidateAndRefresh).mockImplementation(
+			() => new Promise<void>((resolve) => { resolveRefresh = resolve; })
+		);
+		render(OperationOutcomeNotice, {
+			props: { entry: operationOutcomes.byOperationId('op-clear-refresh')! }
+		});
+
+		await fireEvent.click(screen.getByTestId('operation-refresh'));
+		await waitFor(() => expect(liveState.invalidateAndRefresh).toHaveBeenCalled());
+		operationOutcomes.clear();
+		toast.clear();
+		operationOutcomes.recordRefreshUnknown(
+			context,
+			null,
+			'new failure',
+			'request:new-refresh',
+			undefined,
+			{ patterns: ['vms:'], sidebar: true, detailId: 'vm-1' }
+		);
+		resolveRefresh();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(operationOutcomes.entries).toHaveLength(1);
+		expect(operationOutcomes.byKey('request:new-refresh')?.refreshError).toBe('new failure');
+	});
+
+	it('ignores a notice refresh failure completing after session clear', async () => {
+		accept('op-clear-refresh-error');
+		operationOutcomes.recordRefreshUnknown(context, 'op-clear-refresh-error', 'inventory 503');
+		let rejectRefresh!: (error: unknown) => void;
+		vi.mocked(liveState.invalidateAndRefresh).mockImplementation(
+			() => new Promise((_, reject) => { rejectRefresh = reject; }) as never
+		);
+		render(OperationOutcomeNotice, {
+			props: { entry: operationOutcomes.byOperationId('op-clear-refresh-error')! }
+		});
+
+		await fireEvent.click(screen.getByTestId('operation-refresh'));
+		await waitFor(() => expect(liveState.invalidateAndRefresh).toHaveBeenCalled());
+		operationOutcomes.clear();
+		toast.clear();
+		operationOutcomes.recordRefreshUnknown(
+			context,
+			null,
+			'new failure',
+			'request:new-refresh-error',
+			undefined,
+			{ patterns: ['vms:'], sidebar: true, detailId: 'vm-1' }
+		);
+		rejectRefresh(new Error('old refresh failed'));
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(operationOutcomes.entries).toHaveLength(1);
+		expect(operationOutcomes.byKey('request:new-refresh-error')?.refreshError).toBe('new failure');
+		expect(operationOutcomes.byOperationId('op-clear-refresh-error')).toBeUndefined();
+	});
+
 });

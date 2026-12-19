@@ -122,12 +122,13 @@ async function installTaskDetailMocks(page: Page) {
 		};
 		const pageSize = request.page_size ?? 200;
 		const filters = request.filters ?? {};
+		const allTasks = [ACTIVE_TASK, FAILED_TASK];
 		const items =
 			filters.window === 'active'
 				? [ACTIVE_TASK]
-				: filters.status === 'Failed'
-					? [FAILED_TASK]
-					: [ACTIVE_TASK, FAILED_TASK];
+				: filters.status
+					? allTasks.filter((item) => item.status === filters.status)
+					: allTasks;
 		await json(route, 200, {
 			items,
 			page: { page: 1, page_size: pageSize, total_items: items.length },
@@ -391,8 +392,8 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 			const items =
 				filters.window === 'active'
 					? listItems.filter((item) => item.status === 'Queued' || item.status === 'Running')
-					: filters.status === 'Failed'
-						? listItems.filter((item) => item.status === 'Failed')
+					: filters.status
+						? listItems.filter((item) => item.status === filters.status)
 						: listItems;
 			await json(route, 200, {
 				items,
@@ -543,6 +544,9 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 			} else if (filters.status === 'Failed') {
 				items = failures;
 				total = failures.length;
+			} else if (filters.status) {
+				items = [];
+				total = 0;
 			} else {
 				// If the tray ever falls back to a single unfiltered page, the older
 				// active task is hidden behind these 150 newer completed rows.
@@ -570,12 +574,19 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 		await expect(page.getByTestId('task-tray-active-total')).toHaveText('1');
 		await expect(page.getByTestId('task-tray-failure-total')).toHaveText('7');
 		await expect(panel).toContainText('Showing 5 of 7 recent failures.');
-		expect(requests.length).toBeGreaterThanOrEqual(2);
+		const failureStatuses = ['Failed', 'Rejected', 'Conflict', 'Stale'];
+		expect(requests.length).toBeGreaterThanOrEqual(1 + failureStatuses.length);
+		expect(requests.some((request) => request.filters?.window === 'active')).toBe(true);
+		for (const status of failureStatuses) {
+			expect(requests.some((request) => request.filters?.status === status)).toBe(true);
+		}
 		expect(
 			requests.every(
 				(request) =>
 					request.page_size === 200 &&
-					(request.filters?.window === 'active' || request.filters?.status === 'Failed')
+					(request.filters?.window === 'active' ||
+						typeof request.filters?.status === 'string' &&
+						failureStatuses.includes(request.filters.status))
 			)
 		).toBe(true);
 	});

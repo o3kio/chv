@@ -946,4 +946,53 @@ describe('OperationOutcomeStore', () => {
 			)
 		).toBe(false);
 	});
+	it('ignores an in-flight reconcile after clear and keeps request keys unique across clears', async () => {
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const oldKey = store.begin({ action: 'CreateVm', targetLabel: 'web-1' });
+		store.clear();
+		const newKey = store.begin({ action: 'StartVm', targetLabel: 'web-1' });
+		expect(newKey).not.toBe(oldKey);
+		store.discard(oldKey);
+		expect(store.byKey(newKey)?.phase).toBe('submitting');
+
+		accept(store, 'op-race');
+		let resolveGet!: (value: unknown) => void;
+		vi.mocked(getTask).mockImplementation(
+			() => new Promise((resolve) => { resolveGet = resolve; }) as never
+		);
+		const pending = store.reconcile('op-race', 'token');
+		store.clear();
+		infoSpy.mockClear();
+		errorSpy.mockClear();
+
+		resolveGet({
+			detail: {
+				task_id: 'op-race',
+				status: 'Succeeded',
+				operation: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				actor: 'webui',
+				started_unix_ms: 1,
+				finished_unix_ms: 2
+			}
+		});
+		expect(await pending).toBeNull();
+		expect(store.entries).toEqual([]);
+		expect(infoSpy).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		// The cleared dedupe set must not suppress a later terminal event.
+		expect(
+			store.recordTerminalTask({
+				task_id: 'op-race',
+				status: 'Succeeded',
+				summary: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1'
+			})?.phase
+		).toBe('terminal-success');
+	});
+
 });
