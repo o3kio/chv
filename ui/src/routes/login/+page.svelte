@@ -33,7 +33,6 @@
       error = 'Username and password are required';
       return;
     }
-
     loading = true;
     error = '';
 

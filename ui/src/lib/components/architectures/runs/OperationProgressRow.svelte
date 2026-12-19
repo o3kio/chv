@@ -34,7 +34,7 @@
 			data-testid="operation-progress-link"
 			aria-label={`Open task ${op.operation_id}`}
 		>
-			View operation →
+			View task →
 		</a>
 	{/if}
 </li>

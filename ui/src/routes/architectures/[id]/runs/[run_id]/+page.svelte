@@ -159,7 +159,7 @@
 			</div>
 		{:else if liveRun.status === 'succeeded'}
 			<div class="banner banner-ok" role="status" data-testid="run-success-banner">
-				<strong>All operations succeeded.</strong>
+				<strong>All tasks succeeded.</strong>
 			</div>
 		{:else if liveRun.status === 'cancelled'}
 			<div class="banner banner-warn" role="status" data-testid="run-cancelled-banner">
@@ -167,8 +167,8 @@
 			</div>
 		{/if}
 
-		<section class="ops-section" aria-label="Operation progress">
-			<h2 class="ops-title">Operations</h2>
+		<section class="ops-section" aria-label="Task progress">
+			<h2 class="ops-title">Tasks</h2>
 			{#if operations.length > 0}
 				<ul class="ops-list">
 					{#each operations as op, i (op.operation_id ?? i)}
@@ -177,7 +177,7 @@
 				</ul>
 			{:else if showFallback && liveRun.task_id}
 				<p class="ops-fallback" data-testid="run-operations-fallback">
-					Operations are tracked individually; open
+					Tasks are tracked individually; open
 					<a class="link" href={`/tasks/${encodeURIComponent(liveRun.task_id)}`}>
 						task {liveRun.task_id}
 					</a>
@@ -185,7 +185,7 @@
 				</p>
 			{:else}
 				<p class="ops-fallback" data-testid="run-operations-empty">
-					No operation progress recorded yet.
+					No task progress recorded yet.
 				</p>
 			{/if}
 		</section>

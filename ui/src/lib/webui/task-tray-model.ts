@@ -38,6 +38,11 @@ export interface TaskTrayOutcomeLike {
 	updatedAt: number;
 }
 
+export interface TaskTrayServerTotals {
+	activeCount?: number;
+	failureCount?: number;
+}
+
 export interface TaskTrayView {
 	active: TaskTrayItem[];
 	recentFailures: TaskTrayItem[];
@@ -47,7 +52,8 @@ export interface TaskTrayView {
 
 export const MAX_TRAY_ACTIVE = 5;
 export const MAX_TRAY_FAILURES = 5;
-export const MAX_TRAY_TASKS = 100;
+/** BFF clamps task list page_size to 1..200; each tray query stays bounded. */
+export const MAX_TRAY_TASKS = 200;
 
 function isActiveStatus(status: string | null | undefined): boolean {
 	const normalized = normalizeTaskStatus(status ?? undefined);
@@ -129,15 +135,25 @@ function fromOutcome(outcome: TaskTrayOutcomeLike): TaskTrayItem | null {
 	};
 }
 
+function nonNegativeCount(value: unknown): number {
+	return typeof value === 'number' && Number.isFinite(value) && value > 0
+		? Math.floor(value)
+		: 0;
+}
+
 export function buildTaskTrayView(
 	fetched: TaskListItem[],
-	outcomes: TaskTrayOutcomeLike[]
+	outcomes: TaskTrayOutcomeLike[],
+	serverTotals?: TaskTrayServerTotals
 ): TaskTrayView {
 	const merged = new Map<string, TaskTrayItem>();
+	const fetchedActiveIds = new Set<string>();
 
-	for (const row of fetched.slice(0, MAX_TRAY_TASKS)) {
+	for (const row of fetched) {
 		const item = fromListRow(row);
-		if (item) merged.set(item.task_id, item);
+		if (!item) continue;
+		merged.set(item.task_id, item);
+		if (isActiveStatus(item.status)) fetchedActiveIds.add(item.task_id);
 	}
 
 	const terminalOutcomeIds = new Set<string>();
@@ -203,10 +219,23 @@ export function buildTaskTrayView(
 				(a.finished_unix_ms ?? a.started_unix_ms ?? 0)
 		);
 
+	let suppressedFetchedActive = 0;
+	for (const taskId of fetchedActiveIds) {
+		if (terminalOutcomeIds.has(taskId)) suppressedFetchedActive += 1;
+	}
+
+	const serverActiveCount = nonNegativeCount(serverTotals?.activeCount);
+	const serverFailureCount = nonNegativeCount(serverTotals?.failureCount);
+	const activeCount = Math.max(
+		active.length,
+		Math.max(0, serverActiveCount - suppressedFetchedActive)
+	);
+	const failureCount = Math.max(recentFailures.length, serverFailureCount);
+
 	return {
 		active: active.slice(0, MAX_TRAY_ACTIVE),
 		recentFailures: recentFailures.slice(0, MAX_TRAY_FAILURES),
-		activeCount: active.length,
-		failureCount: recentFailures.length
+		activeCount,
+		failureCount
 	};
 }

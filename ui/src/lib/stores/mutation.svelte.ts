@@ -74,7 +74,7 @@ export function isMutationOutcomeError(err: unknown): err is MutationOutcomeErro
 function getErrorMessage(err: unknown): string {
 	if (err instanceof Error) return err.message;
 	if (typeof err === 'string') return err;
-	return 'Operation failed';
+	return 'Task failed';
 }
 
 function errorCodeOf(err: unknown): string | null {
@@ -307,7 +307,7 @@ export async function mutateWithRefresh<T>(
 		throw new MutationOutcomeError(
 			currentEntry?.message ||
 				normalized.errorMessage ||
-				'Request was accepted, but no operation reference was returned. Check the current state before retrying.',
+				'Request was accepted, but no task reference was returned. Check the current state before retrying.',
 			{
 				phase,
 				outcomeKey: currentEntry?.key ?? entry?.key ?? requestKey,

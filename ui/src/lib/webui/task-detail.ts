@@ -98,7 +98,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		'[redacted private key]'
 	);
 	text = text.replace(
-		/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi,
+		/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
 		'$1 [redacted]'
 	);
 	text = text.replace(
@@ -121,14 +121,48 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	// Key/value assignments for credential-bearing keys, including JSON quotes.
 	const sensitiveKey =
 		/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|authorization|session)/i;
-	text = text
-		.split('\n')
-		.map((line) => {
-			// Raw environment-dump lines (e.g. `PATH=/usr/bin`, `CHV_TOKEN=...`).
-			if (/^\s*(?:export\s+)?[A-Z][A-Z0-9_]{2,}\s*=/.test(line)) {
-				return '[redacted environment entry]';
+	const envBlockHeader =
+		/^(\s*)(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*:\s*(?:#.*)?$/i;
+	// Environment dump lines, including `env PATH=/...`, `environment=PATH=...`,
+	// YAML/list bullets (`- PATH=/...`) and plain `PATH=/...` entries.
+	const envDumpLine =
+		/^\s*(?:(?:export\s+)?(?:(?:environment|env|env_vars|environment_variables)\s*(?:[:=]\s*|\s+))?)?(?:[-*]\s+)?[A-Z_][A-Z0-9_]{1,}\s*=/;
+	const lines = text.split('\n');
+	const sanitizedLines: string[] = [];
+	let envBlockIndent: number | null = null;
+
+	for (const line of lines) {
+		const indent = line.match(/^(\s*)/)?.[1].length ?? 0;
+
+		if (envBlockIndent !== null) {
+			if (line.trim() === '') {
+				envBlockIndent = null;
+				sanitizedLines.push(line);
+				continue;
 			}
-			return line
+			if (indent > envBlockIndent) {
+				sanitizedLines.push('[redacted environment entry]');
+				continue;
+			}
+			envBlockIndent = null;
+		}
+
+		const header = line.match(envBlockHeader);
+		if (header) {
+			envBlockIndent = header[1].length;
+			sanitizedLines.push(`${header[1]}[redacted environment]`);
+			continue;
+		}
+
+		// Raw environment-dump lines (e.g. `PATH=/usr/bin`, `env PATH=/usr/bin`,
+		// `environment=PATH=/...`, `- PATH=/...`, `CHV_TOKEN=...`).
+		if (envDumpLine.test(line)) {
+			sanitizedLines.push('[redacted environment entry]');
+			continue;
+		}
+
+		sanitizedLines.push(
+			line
 				.replace(
 					/(^|[\s,;([{])(["']?)([A-Za-z0-9_.-]+)\2(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/g,
 					(match, prefix: string, quote: string, key: string, separator: string) => {
@@ -139,9 +173,10 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 				.replace(
 					/(^|\s)--?(?:password|passwd|secret|token|api[-_]?key|authorization)(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+)/gi,
 					'$1[redacted]'
-				);
-		})
-		.join('\n');
+				)
+		);
+	}
+	text = sanitizedLines.join('\n');
 
 	// Collapse huge runs of redacted environment lines to keep a dump bounded
 	// while leaving the surrounding diagnostic intact.

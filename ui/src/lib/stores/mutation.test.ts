@@ -453,7 +453,7 @@ describe('mutateWithRefresh', () => {
 
 		expect(successSpy).not.toHaveBeenCalled();
 		const [message] = errorSpy.mock.calls[0] as any[];
-		expect(message).toContain('no operation reference was returned');
+		expect(message).toContain('no task reference was returned');
 		expect(message).toContain('vm-1/snap-1');
 		expect(message.toLowerCase()).not.toContain('deleted');
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
@@ -489,7 +489,7 @@ describe('mutateWithRefresh', () => {
 
 		expect(successSpy).not.toHaveBeenCalled();
 		const [message] = errorSpy.mock.calls[0] as any[];
-		expect(message).toContain('no operation reference was returned');
+		expect(message).toContain('no task reference was returned');
 		expect(message).toContain('net');
 		const entry = operationOutcomes.entries[0];
 		expect(entry.phase).toBe('ambiguous');
@@ -601,7 +601,7 @@ describe('mutateWithRefresh', () => {
 		expect(successSpy).not.toHaveBeenCalled();
 		expect(errorSpy).toHaveBeenCalledTimes(1);
 		const [message, options] = errorSpy.mock.calls[0] as any[];
-		expect(message).toContain('State refresh failed after operation op-start-1');
+		expect(message).toContain('State refresh failed after task op-start-1');
 		expect(message).toContain('inventory unavailable');
 		expect(message).toContain('reconcile before retrying');
 		expect(options.action.href).toBe('/tasks/op-start-1');
@@ -661,7 +661,7 @@ describe('mutateWithRefresh', () => {
 		expect(isMutationOutcomeError(caught)).toBe(true);
 		expect((caught as any).outcomePhase).toBe('refresh-unknown');
 		expect((caught as any).operationId).toBe('op-opt-in');
-		expect((caught as any).message).toContain('State refresh failed after operation op-opt-in');
+		expect((caught as any).message).toContain('State refresh failed after task op-opt-in');
 		expect(successSpy).not.toHaveBeenCalled();
 		expect(errorSpy).toHaveBeenCalledTimes(1);
 		expect(operationOutcomes.byOperationId('op-opt-in')).toMatchObject({

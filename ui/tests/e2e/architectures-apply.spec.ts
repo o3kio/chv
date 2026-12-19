@@ -509,6 +509,8 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 			'href',
 			'/tasks/op_2'
 		);
+		await expect(page.getByTestId('operation-progress-link').nth(0)).toContainText('View task');
+		await expect(page.getByRole('heading', { name: 'Tasks', level: 2 })).toBeVisible();
 		await expect(page.locator('a[href^="/operations/"]')).toHaveCount(0);
 	});
 });

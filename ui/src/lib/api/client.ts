@@ -1,6 +1,7 @@
 import { PUBLIC_CHV_API_BASE_URL } from '$app/env/public';
 import { goto } from '$app/navigation';
 import { toast } from '#lib/stores/toast.svelte.ts';
+import { notifySessionReset } from '#lib/stores/session-reset.ts';
 import type {
   APIErrorEnvelope,
   Event,
@@ -74,6 +75,9 @@ export function storeToken(_token: string): void {
 export function clearToken(): void {
   deleteCookie(AUTH_HINT_COOKIE);
   deleteCookie(ROLE_COOKIE);
+  // Drop account-scoped UI state (task tray, operation outcomes) together
+  // with the hint cookies so late responses cannot leak across accounts.
+  notifySessionReset();
 }
 
 /** True when the server has set the authenticated-session hint cookie. */
@@ -269,6 +273,12 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
         );
       }
 
+      if (response.status === 403) {
+        // Any authorization failure ends the current account's visible task
+        // and outcome context, even when recovery is a password change.
+        notifySessionReset();
+      }
+
       // Handle 403 Password Change Required - redirect to change-password
       // The BFF returns a flat object: { code: 'PASSWORD_CHANGE_REQUIRED', ... }
       // Some legacy endpoints may return nested: { error: { code: '...' } }
@@ -285,20 +295,20 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
       console.error('API Error:', {
         path,
         status: response.status,
-        code: payload?.error.code,
-        message: payload?.error.message,
-        retryable: payload?.error.retryable,
-        hint: payload?.error.hint,
+        code: payload?.error?.code,
+        message: payload?.error?.message,
+        retryable: payload?.error?.retryable,
+        hint: payload?.error?.hint,
         timestamp: new Date().toISOString()
       });
 
       // Create APIError with full details
       const error = new APIError(
-        payload?.error.message ?? `Request failed with status ${response.status}`,
+        payload?.error?.message ?? `Request failed with status ${response.status}`,
         response.status,
-        payload?.error.code ?? 'UNKNOWN_ERROR',
-        payload?.error.retryable ?? false,
-        payload?.error.hint
+        payload?.error?.code ?? 'UNKNOWN_ERROR',
+        payload?.error?.retryable ?? false,
+        payload?.error?.hint
       );
 
       // Show toast for server errors (5xx) and unexpected errors

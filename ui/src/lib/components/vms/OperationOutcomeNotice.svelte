@@ -96,7 +96,7 @@
 		} catch (err) {
 			if (entryIdentity !== startedIdentity) return;
 			const reason = err instanceof Error && err.message ? err.message : 'request failed';
-			reconcileError = `Could not reconcile operation ${entry.operationId}: ${reason}.`;
+			reconcileError = `Could not reconcile task ${entry.operationId}: ${reason}.`;
 		} finally {
 			reconciling = false;
 		}
@@ -172,7 +172,7 @@
 	{/if}
 	{#if entry.retriedAfter}
 		<p class="outcome-target" data-testid="operation-retried-after">
-			Retried after operation {entry.retriedAfter}
+			Retried after task {entry.retriedAfter}
 		</p>
 	{/if}
 	{#if displayRefreshError && entry.phase !== 'refresh-unknown'}
@@ -192,7 +192,7 @@
 				aria-label={`View task ${entry.operationId}`}
 				data-testid="operation-link"
 			>
-				View operation {entry.operationId}
+				View task {entry.operationId}
 			</a>
 		{:else}
 			<a href={taskHref} data-testid="operation-link">Inspect task history before retrying</a>

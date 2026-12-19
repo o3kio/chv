@@ -331,7 +331,7 @@ export function describeAction(ctx: Partial<OperationContext>): string {
 export function operationLink(operationId: string): { href: string; label: string } {
 	return {
 		href: `/tasks/${encodeURIComponent(operationId)}`,
-		label: 'View operation'
+		label: 'View task'
 	};
 }
 
@@ -343,7 +343,7 @@ export function formatAcceptedMessage(
 	const label = describeAction(ctx);
 	const target = describeTarget(ctx);
 	const note = extra?.pendingNote ?? ctx.pendingNote;
-	const base = `${label} accepted for ${target} — operation ${operationId} is pending.`;
+	const base = `${label} accepted for ${target} — task ${operationId} is pending.`;
 	return note ? `${base} ${note}` : base;
 }
 
@@ -369,16 +369,16 @@ export function formatTerminalMessage(
 			: '';
 
 	if (options.state === 'terminal-success') {
-		return `Completed: ${label} for ${target} — operation ${operationId}${statusSuffix}.`;
+		return `Completed: ${label} for ${target} — task ${operationId}${statusSuffix}.`;
 	}
 	const causeParts: string[] = [];
 	if (options.errorCode) causeParts.push(`[${options.errorCode}]`);
 	if (options.errorMessage) causeParts.push(options.errorMessage);
 	const cause = causeParts.length > 0 ? ` ${causeParts.join(' ')}` : '';
 	if (options.state === 'terminal-cancelled') {
-		return `Cancelled: ${label} for ${target} — operation ${operationId}${statusSuffix}.${cause}`;
+		return `Cancelled: ${label} for ${target} — task ${operationId}${statusSuffix}.${cause}`;
 	}
-	return `Failed: ${label} for ${target} — operation ${operationId}${statusSuffix}.${cause}`;
+	return `Failed: ${label} for ${target} — task ${operationId}${statusSuffix}.${cause}`;
 }
 
 export function formatRefreshFailureMessage(
@@ -387,7 +387,7 @@ export function formatRefreshFailureMessage(
 	errorMessage: string
 ): string {
 	const target = describeTarget(ctx);
-	const ref = operationId ? `operation ${operationId}` : 'the request';
+	const ref = operationId ? `task ${operationId}` : 'the request';
 	return `State refresh failed after ${ref} for ${target}: ${errorMessage}. Displayed data may be stale; reconcile before retrying.`;
 }
 
@@ -412,7 +412,7 @@ export function formatAcceptedWithoutReferenceMessage(
 	const target = describeTarget(ctx);
 	// Do not echo the server summary here: legacy handlers can say
 	// "deleted" even though this response carries no terminal confirmation.
-	return `${label} accepted for ${target}, but no operation reference was returned. Check the current state before retrying.`;
+	return `${label} accepted for ${target}, but no task reference was returned. Check the current state before retrying.`;
 }
 
 export function formatRejectedMessage(

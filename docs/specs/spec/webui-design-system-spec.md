@@ -127,10 +127,12 @@ state stay explicitly distinguished (#799).
 - Search accepts legacy synonyms (`vm`/`workload` → Instances, `node`/`server`
   → Hosts, `cluster` → Clouds, `storage`/`disk` → Volumes).
 - Route compatibility is deliberate: `/storage` → `/volumes`, `/templates` →
-  `/images`, and `/observability`/`/overview` → `/` are 307 redirects;
-  `/operations` is an app-shell metadata alias for Tasks with no standalone
-  route; `/quotas` remains the quota-usage page under Settings, linked from the
-  Settings Administration area and command search (not a redirect to `/settings`).
+  `/images`, `/observability`/`/overview` → `/` are 307 redirects, and
+  `/operations` → `/tasks` plus `/operations/{id}` → `/tasks/{id}` keep legacy
+  operation links bookmark-compatible with the canonical task routes (with the
+  `/operations` app-shell metadata alias retained); `/quotas` remains the
+  quota-usage page under Settings, linked from the Settings Administration area
+  and command search (not a redirect to `/settings`).
 - Tasks are mutation operations; Events are audit records. Do not use the terms
   interchangeably. Tasks surface Requested by, scope, duration, and failures.
 - Volumes are not a storage-pool catalog. Explain storage class/backend class

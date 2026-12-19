@@ -20,7 +20,7 @@ The route-level page definitions (and breadcrumb/header metadata) are:
 5. Volumes (`/volumes`)
 6. Networks (`/networks`)
 7. Images (`/images`; redirect alias `/templates`)
-8. Tasks (`/tasks`; app-shell metadata alias `/operations`, no standalone route)
+8. Tasks (`/tasks`; SvelteKit 307 redirect from `/operations`; `/operations/{id}` redirects to `/tasks/{id}`)
 9. Events (`/events`)
 10. Alerts (`/alerts`)
 11. Maintenance (`/maintenance`; direct URL/search only)
@@ -62,8 +62,12 @@ aliases have different shipped behavior:
   concepts remain secondary/expert detail where they exist in the backend model.
 - `/templates` issues a 307 redirect to `/images`.
 - `/observability` and `/overview` issue 307 redirects to `/`.
-- `/operations` is an app-shell metadata alias for Tasks in
-  `getPageDefinition`; there is no standalone `/operations` route directory.
+- `/operations` issues a SvelteKit 307 redirect to `/tasks`, and
+  `/operations/{id}` issues a 307 redirect to `/tasks/{id}`. The older
+  "Operation Pipeline"/operation-detail paths stay bookmark-compatible while
+  operator-facing links use the canonical Tasks and task-detail routes.
+  `getPageDefinition` also retains the `/operations` metadata alias for
+  active-state compatibility.
 - `/quotas` renders the quota-usage page under Settings
   (`ui/src/routes/quotas/+page.svelte`), linked from the Settings
   Administration area and command search; it is not a redirect to `/settings`,

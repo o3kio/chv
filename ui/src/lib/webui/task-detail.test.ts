@@ -120,6 +120,39 @@ describe('task-get response normalization', () => {
 		expect(mixed).not.toContain('token-secret');
 	});
 
+	it('redacts lowercase env dumps, structured YAML, prefixed assignments, bullets, and short bearer values', () => {
+		const envLine = sanitizeDiagnosticText('context before\nenv PATH=/usr/bin HOME=/root\ncontext after');
+		expect(envLine).toContain('context before');
+		expect(envLine).toContain('context after');
+		expect(envLine).toContain('[redacted environment entry]');
+		expect(envLine).not.toContain('/usr/bin');
+		expect(envLine).not.toContain('/root');
+
+		const yamlEnv = sanitizeDiagnosticText(
+			'failure context\nenvironment:\n  PATH: /usr/bin\n  HOME: /root\nnext line stays'
+		);
+		expect(yamlEnv).toContain('failure context');
+		expect(yamlEnv).toContain('[redacted environment]');
+		expect(yamlEnv).toContain('next line stays');
+		expect(yamlEnv).not.toContain('PATH');
+		expect(yamlEnv).not.toContain('/usr/bin');
+		expect(yamlEnv).not.toContain('/root');
+
+		const prefixed = sanitizeDiagnosticText(
+			'environment=PATH=/usr/bin HOME=/root\n- PATH=/usr/local/bin:/usr/bin\n- HOME=/root'
+		);
+		expect(prefixed).not.toContain('/usr/bin');
+		expect(prefixed).not.toContain('/usr/local/bin');
+		expect(prefixed).not.toContain('/root');
+
+		expect(sanitizeDiagnosticText('Bearer abcde')).toBe('Bearer [redacted]');
+		const shortBearer = sanitizeDiagnosticText(
+			'context Authorization: Bearer abcde suffix-marker'
+		);
+		expect(shortBearer).toContain('[redacted]');
+		expect(shortBearer).not.toContain('abcde');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

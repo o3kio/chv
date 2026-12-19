@@ -186,6 +186,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		).toHaveCount(0);
 		await expect(page.getByRole('button', { name: 'Close', exact: true })).toBeVisible();
 		await expect(page.getByTestId('operation-link')).toHaveAttribute('href', '/tasks/task-create-ok');
+		await expect(page.getByTestId('operation-link')).toContainText('View task task-create-ok');
 
 		const toastAction = page.getByTestId('toast-action').first();
 		await expect(toastAction).toHaveAttribute('href', '/tasks/task-create-ok');
@@ -280,7 +281,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		const notice = page.getByTestId('operation-outcome');
 		await expect(notice).toHaveAttribute('data-phase', 'refresh-unknown');
 		await expect(page.getByTestId('operation-reference')).toHaveText('task-create-refresh');
-		await expect(notice).toContainText(/State refresh failed after operation task-create-refresh/i);
+		await expect(notice).toContainText(/State refresh failed after task task-create-refresh/i);
 		await expect(notice).toContainText(/inventory unavailable/i);
 		await expect(notice).toContainText(/reconcile before retrying/i);
 		await expect(page.getByTestId('operation-link')).toHaveAttribute(

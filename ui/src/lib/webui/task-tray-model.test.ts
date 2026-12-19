@@ -87,6 +87,26 @@ describe('task tray view model', () => {
 		});
 	});
 
+	it('keeps older active tasks visible and uses server totals when a query is capped', () => {
+		const view = buildTaskTrayView(
+			[
+				task({ task_id: 'older-active', started_unix_ms: 50 }),
+				task({ task_id: 'newer-active', started_unix_ms: 1000 }),
+				task({
+					task_id: 'failed-1',
+					status: 'Failed',
+					started_unix_ms: 1000,
+					finished_unix_ms: 2000
+				})
+			],
+			[],
+			{ activeCount: 150, failureCount: 137 }
+		);
+		expect(view.active.map((t) => t.task_id)).toContain('older-active');
+		expect(view.activeCount).toBe(150);
+		expect(view.failureCount).toBe(137);
+	});
+
 	it('bounds the visible active and failure lists while preserving truthful totals', () => {
 		const activeRows = Array.from({ length: MAX_TRAY_ACTIVE + 4 }, (_, index) =>
 			task({ task_id: `active-${index}`, started_unix_ms: 1000 + index })

@@ -91,7 +91,7 @@
 				<section aria-labelledby="task-tray-active-heading">
 					<div class="mb-1.5 flex items-center justify-between gap-2">
 						<h3 id="task-tray-active-heading" class="m-0 text-(length:--chv-text-xs) font-semibold uppercase tracking-[0.08em] text-(--shell-text-muted)">
-							Active operations
+							Active tasks
 						</h3>
 						<span class="text-(length:--chv-text-xs) text-(--shell-text-muted)" data-testid="task-tray-active-total">
 							{taskTray.activeCount}
@@ -99,7 +99,7 @@
 					</div>
 					{#if activeTasks.length === 0}
 						<p class="m-0 text-(length:--chv-text-xs) text-(--shell-text-muted)" data-testid="task-tray-active-empty">
-							No active operations.
+							No active tasks.
 						</p>
 					{:else}
 						<ul class="m-0 flex list-none flex-col gap-2 p-0">
@@ -117,7 +117,7 @@
 											data-testid="task-tray-task-link"
 										>
 											<span class="block truncate text-(length:--chv-text-sm) font-semibold text-(--shell-text)">
-												{task.operation || 'Operation'}
+												{task.operation || 'Task'}
 											</span>
 											<code class="block truncate text-(length:--chv-text-xs) text-(--shell-text-muted)">{task.task_id}</code>
 										</a>
@@ -148,7 +148,7 @@
 						</ul>
 						{#if taskTray.activeCount > activeTasks.length}
 							<p class="mt-1.5 mb-0 text-(length:--chv-text-xs) text-(--shell-text-muted)">
-								Showing {activeTasks.length} of {taskTray.activeCount} active operations. Open Tasks for the full history.
+								Showing {activeTasks.length} of {taskTray.activeCount} active tasks. Open Tasks for the full history.
 							</p>
 						{/if}
 					{/if}
@@ -185,7 +185,7 @@
 											data-testid="task-tray-task-link"
 										>
 											<span class="block truncate text-(length:--chv-text-sm) font-semibold text-(--shell-text)">
-												{task.operation || 'Operation'}
+												{task.operation || 'Task'}
 											</span>
 											<code class="block truncate text-(length:--chv-text-xs) text-(--shell-text-muted)">{task.task_id}</code>
 										</a>

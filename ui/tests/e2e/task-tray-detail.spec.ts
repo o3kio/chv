@@ -115,13 +115,25 @@ async function installTaskDetailMocks(page: Page) {
 	await page.route(/\/v1\/vms\/get$/, (route) => json(route, 200, VM_DETAIL));
 	await page.route(/\/v1\/images$/, (route) => json(route, 200, mockImages));
 	await page.route(/\/v1\/networks$/, (route) => json(route, 200, mockNetworks));
-	await page.route(/\/v1\/tasks$/, (route) =>
-		json(route, 200, {
-			items: [ACTIVE_TASK, FAILED_TASK],
-			page: { page: 1, page_size: 100, total_items: 2 },
-			filters: { applied: {} }
-		})
-	);
+	await page.route(/\/v1\/tasks$/, async (route) => {
+		const request = route.request().postDataJSON() as {
+			page_size?: number;
+			filters?: Record<string, string>;
+		};
+		const pageSize = request.page_size ?? 200;
+		const filters = request.filters ?? {};
+		const items =
+			filters.window === 'active'
+				? [ACTIVE_TASK]
+				: filters.status === 'Failed'
+					? [FAILED_TASK]
+					: [ACTIVE_TASK, FAILED_TASK];
+		await json(route, 200, {
+			items,
+			page: { page: 1, page_size: pageSize, total_items: items.length },
+			filters: { applied: filters }
+		});
+	});
 	await page.route(/\/v1\/tasks\/stream/, (route) => route.fulfill({ status: 204, body: '' }));
 
 	let behavior: DetailBehavior = 'ok';
@@ -369,13 +381,30 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 		await page.route(/\/v1\/tasks\/stream/, (route) => route.fulfill({ status: 204, body: '' }));
 
 		let listItems: Record<string, unknown>[] = [];
-		await page.route(/\/v1\/tasks$/, (route) =>
-			json(route, 200, {
-				items: listItems,
-				page: { page: 1, page_size: 100, total_items: listItems.length },
-				filters: { applied: {} }
-			})
-		);
+		await page.route(/\/v1\/tasks$/, async (route) => {
+			const request = route.request().postDataJSON() as {
+				page_size?: number;
+				filters?: Record<string, string>;
+			};
+			const pageSize = request.page_size ?? 200;
+			const filters = request.filters ?? {};
+			const items =
+				filters.window === 'active'
+					? listItems.filter((item) => item.status === 'Queued' || item.status === 'Running')
+					: filters.status === 'Failed'
+						? listItems.filter((item) => item.status === 'Failed')
+						: listItems;
+			await json(route, 200, {
+				items,
+				page: {
+					page: 1,
+					page_size: pageSize,
+					total_items: items.length,
+					total_pages: items.length > 0 ? 1 : 0
+				},
+				filters: { applied: filters }
+			});
+		});
 
 		await page.goto('/vms');
 		await waitForHydration(page);
@@ -465,6 +494,90 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 				.filter({ hasText: 'task-accepted-live' })
 				.getByTestId('task-tray-task-link')
 		).toHaveAttribute('href', '/tasks/task-accepted-live');
+	});
+
+	test('keeps an older active task visible across more than 100 newer completed tasks with truthful totals', async ({
+		page
+	}) => {
+		await loginAsAdmin(page);
+		await page.route(/\/v1\/overview$/, (route) => json(route, 200, mockOverview));
+		await page.route(/\/v1\/nodes$/, (route) => json(route, 200, mockNodes));
+		await page.route(/\/v1\/vms$/, (route) => json(route, 200, mockVms));
+		await page.route(/\/v1\/images$/, (route) => json(route, 200, mockImages));
+		await page.route(/\/v1\/networks$/, (route) => json(route, 200, mockNetworks));
+		await page.route(/\/v1\/tasks\/stream/, (route) => route.fulfill({ status: 204, body: '' }));
+
+		const completed = Array.from({ length: 150 }, (_, index) => ({
+			...ACTIVE_TASK,
+			task_id: `completed-${index}`,
+			status: 'Succeeded',
+			operation: 'CreateVm',
+			started_unix_ms: STARTED + index * 1000
+		}));
+		const olderActive = {
+			...ACTIVE_TASK,
+			task_id: 'older-active',
+			status: 'Running',
+			operation: 'StartVM',
+			started_unix_ms: STARTED
+		};
+		const failures = Array.from({ length: 7 }, (_, index) => ({
+			...FAILED_TASK,
+			task_id: `failed-${index}`,
+			finished_unix_ms: FINISHED + index * 100
+		}));
+		const requests: Array<{ filters?: Record<string, string>; page_size?: number }> = [];
+		await page.route(/\/v1\/tasks$/, async (route) => {
+			const request = route.request().postDataJSON() as {
+				page_size?: number;
+				filters?: Record<string, string>;
+			};
+			requests.push(request);
+			const filters = request.filters ?? {};
+			const pageSize = request.page_size ?? 200;
+			let items: Record<string, unknown>[];
+			let total: number;
+			if (filters.window === 'active') {
+				items = [olderActive];
+				total = 1;
+			} else if (filters.status === 'Failed') {
+				items = failures;
+				total = failures.length;
+			} else {
+				// If the tray ever falls back to a single unfiltered page, the older
+				// active task is hidden behind these 150 newer completed rows.
+				items = completed;
+				total = completed.length;
+			}
+			await json(route, 200, {
+				items,
+				page: { page: 1, page_size: pageSize, total_items: total },
+				filters: { applied: filters }
+			});
+		});
+
+		await page.goto('/vms');
+		await waitForHydration(page);
+		const toggle = page.getByTestId('task-tray-toggle');
+		await expect(toggle).toBeVisible();
+		await toggle.click();
+		const panel = page.getByTestId('task-tray-panel');
+		await expect(panel).toBeVisible();
+		await expect(panel.getByText('Active tasks')).toBeVisible();
+		await expect(
+			page.getByTestId('task-tray-active-item').filter({ hasText: 'older-active' })
+		).toBeVisible();
+		await expect(page.getByTestId('task-tray-active-total')).toHaveText('1');
+		await expect(page.getByTestId('task-tray-failure-total')).toHaveText('7');
+		await expect(panel).toContainText('Showing 5 of 7 recent failures.');
+		expect(requests.length).toBeGreaterThanOrEqual(2);
+		expect(
+			requests.every(
+				(request) =>
+					request.page_size === 200 &&
+					(request.filters?.window === 'active' || request.filters?.status === 'Failed')
+			)
+		).toBe(true);
 	});
 
 	test('detail and open tray reflow at narrow widths without unsupported actions or fabricated completion', async ({

@@ -94,7 +94,7 @@ placed on that host.
 | Global Images | `/images` (redirect alias `/templates`) |
 | Global Networks | `/networks` |
 | Global Volumes | `/volumes` (redirect alias `/storage`) |
-| Global Tasks | `/tasks` (app-shell metadata alias `/operations`; no standalone route) |
+| Global Tasks | `/tasks` (SvelteKit 307 redirects: `/operations` → `/tasks`, `/operations/{id}` → `/tasks/{id}`; app-shell metadata alias `/operations` retained) |
 | Global Events | `/events` |
 | Global Alerts | `/alerts` |
 | Global Settings | `/settings` (`/quotas` remains the quota-usage page under Settings, linked from Settings → Administration) |

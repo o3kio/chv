@@ -7,6 +7,7 @@
  * started on another page.
  */
 import { toast, type ToastAction } from './toast.svelte';
+import { registerSessionResetListener } from './session-reset.ts';
 import { getTask } from '#lib/bff/tasks.ts';
 import type { TaskListItem } from '#lib/bff/types.ts';
 import {
@@ -764,7 +765,7 @@ export class OperationOutcomeStore {
 			key,
 			operationId,
 			phase,
-			action: mergedContext.action || existing?.action || 'Operation',
+			action: mergedContext.action || existing?.action || 'Task',
 			actionLabel: mergedContext.actionLabel,
 			targetKind: mergedContext.targetKind,
 			targetId: mergedContext.targetId,
@@ -838,7 +839,7 @@ export class OperationOutcomeStore {
 					targetLabel: existing.targetLabel
 				}
 			: {
-					action: task.summary || task.operation || 'Operation',
+					action: task.summary || task.operation || 'Task',
 					targetKind: task.resource_kind,
 					targetId: task.resource_id,
 					targetLabel: task.resource_id
@@ -918,3 +919,4 @@ export class OperationOutcomeStore {
 }
 
 export const operationOutcomes = new OperationOutcomeStore();
+registerSessionResetListener(() => operationOutcomes.clear());

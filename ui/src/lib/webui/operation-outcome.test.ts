@@ -89,7 +89,7 @@ describe('operation-outcome normalization', () => {
 		expect(normalizeRecordedStatus('nonsense')).toBe('unknown');
 	});
 
-	it('formats accepted copy as pending with target and operation link, never deleted', () => {
+	it('formats accepted copy as pending with target and task link, never deleted', () => {
 		const message = formatAcceptedMessage(
 			{ action: 'DeleteVm', actionLabel: 'Delete VM', targetLabel: 'web-1' },
 			'op-del-1'
@@ -100,7 +100,7 @@ describe('operation-outcome normalization', () => {
 		expect(message.toLowerCase()).not.toContain('deleted');
 		expect(operationLink('op-1')).toEqual({
 			href: '/tasks/op-1',
-			label: 'View operation'
+			label: 'View task'
 		});
 	});
 
