@@ -45,12 +45,6 @@ export async function buildVolumesLoad({ searchParams, token }: VolumesLoadDeps)
 		currentFilters.health = health;
 	}
 
-	const nodeId = searchParams.get('nodeId');
-	if (nodeId) {
-		filters.nodeId = nodeId;
-		currentFilters.nodeId = nodeId;
-	}
-
 	const req: ListVolumesRequest = {
 		page,
 		page_size,

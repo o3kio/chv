@@ -27,9 +27,12 @@ test.describe('Host Management', () => {
 		await page.getByRole('table').getByRole('link', { name: 'hv-01' }).click();
 		await expect(page).toHaveURL(/nodes\/node-1/);
 		await expect(page.getByText('Host summary')).toBeVisible();
+		await expect(page.getByText('Host ID', { exact: true })).toBeVisible();
 		await expect(page.getByText('CPU capacity', { exact: true })).toBeVisible();
 		await expect(page.getByText('Memory capacity', { exact: true })).toBeVisible();
+		await expect(page.getByText('Instances on this host')).toBeVisible();
 		await expect(page.getByRole('columnheader', { name: 'Allocated vCPUs', exact: true })).toBeVisible();
+		await expect(page.getByText('Node ID', { exact: true })).toHaveCount(0);
 	});
 
 	test('filters host list by search query', async ({ page }) => {

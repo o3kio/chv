@@ -300,9 +300,10 @@ and [`left-panel-redesign-spec.md`](docs/specs/left-panel-redesign-spec.md).
   operator vocabulary and legacy route aliases
 - Command palette / search accepts legacy synonyms while routes stay stable
 
-**Node/Host-scoped views:** host detail shows host-specific resources and
-diagnostics; filtered global views use `?node_id={id}` links rather than
-non-existent host-scoped tree nodes.
+**Node/Host-scoped views:** host detail shows host-specific instances, metrics,
+and configuration; host-scoped filtered lists are not implemented, so topology
+and selection actions open the global `/vms`, `/networks`, and `/volumes` lists
+without host filter parameters rather than non-existent host-scoped tree nodes.
 
 ---
 

@@ -170,7 +170,7 @@ export const mockNodeDetail = {
 	},
 	sections: [
 		{ id: 'summary', label: 'Summary' },
-		{ id: 'vms', label: 'VMs', count: 2 },
+		{ id: 'vms', label: 'Instances', count: 2 },
 		{ id: 'tasks', label: 'Tasks', count: 0 },
 		{ id: 'configuration', label: 'Configuration' }
 	],
@@ -180,10 +180,10 @@ export const mockNodeDetail = {
 	],
 	recentTasks: [],
 	configuration: [
-		{ label: 'Node ID', value: 'node-1' },
+		{ label: 'Host ID', value: 'node-1' },
 		{ label: 'Version', value: 'v1.0.0' },
-		{ label: 'CPU', value: '16' },
-		{ label: 'Memory', value: '64 GB' },
+		{ label: 'CPU capacity', value: '16' },
+		{ label: 'Memory capacity', value: '64 GB' },
 		{ label: 'Storage backend', value: 'zfs' }
 	]
 };

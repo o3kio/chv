@@ -42,7 +42,7 @@ describe('node detail page server load', () => {
 			},
 			sections: [
 				{ id: 'summary', label: 'Summary' },
-				{ id: 'vms', label: 'VMs', count: 2 },
+				{ id: 'vms', label: 'Instances', count: 2 },
 				{ id: 'tasks', label: 'Tasks', count: 1 },
 				{ id: 'configuration', label: 'Configuration' }
 			],
@@ -66,7 +66,7 @@ describe('node detail page server load', () => {
 				}
 			],
 			configuration: [
-				{ label: 'Node ID', value: 'node-1' },
+				{ label: 'Host ID', value: 'node-1' },
 				{ label: 'Version', value: '1.0.0' }
 			]
 		} as import('#lib/bff/types.ts').GetNodeResponse);
@@ -122,5 +122,15 @@ describe('node detail page server load', () => {
 		} as Parameters<typeof load>[0])) as any;
 
 		expect(result.detail.currentTab).toBe('summary');
+		expect(result.detail.sections.find((section: { id: string }) => section.id === 'vms')?.label).toBe(
+			'Instances'
+		);
+		expect(result.detail.configuration).toEqual(
+			expect.arrayContaining([
+				{ label: 'Host ID', value: 'node-1' },
+				{ label: 'CPU capacity', value: '8' },
+				{ label: 'Memory capacity', value: '32 GiB' }
+			])
+		);
 	});
 });

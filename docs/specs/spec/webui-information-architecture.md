@@ -43,15 +43,15 @@ identifiers stay stable for compatibility:
 
 | Concept | UI label | Existing API/URL identifiers | Accepted search synonyms |
 |---------|----------|------------------------------|--------------------------|
-| Cloud | Cloud / Clouds | `cluster`, `clusters`, `fabric` | cluster, datacenter, fabric |
-| Host | Host / Hosts | `node`, `nodes` | node, server, machine |
-| Instance | Instance / Instances | `vm`, `vms`, `workload` | vm, virtual machine, workload, guest |
-| Volume | Volume / Volumes | `volume`, `volumes`, `storage` | volume, disk, block device, storage |
-| Network | Network / Networks | `network`, `networks` | network, subnet, segment, vlan, vxlan |
-| Image | Image / Images | `image`, `images`, `template`, `templates` | image, template, iso |
-| Task | Task / Tasks | `task`, `tasks`, `operation` | task, operation, job, action |
-| Event | Event / Events | `event`, `events`, `audit` | event, audit, log, record |
-| Alert | Alert / Alerts | `alert`, `alerts` | alert, warning, incident, notification |
+| Cloud | Cloud / Clouds | `cluster`, `clusters`, `fabric` | cluster, clusters, datacenter, dc, fabric |
+| Host | Host / Hosts | `node`, `nodes` | node, nodes, server, machine, hypervisor |
+| Instance | Instance / Instances | `vm`, `vms`, `workload` | vm, vms, virtual machine, workload, workspace, guest |
+| Volume | Volume / Volumes | `volume`, `volumes`, `storage` | volume, volumes, disk, block device, storage |
+| Network | Network / Networks | `network`, `networks`, `fabric` | network, networks, subnet, segment, fabric, vlan, vxlan |
+| Image | Image / Images | `image`, `images`, `template`, `templates` | image, images, template, templates, iso, artifact |
+| Task | Task / Tasks | `task`, `tasks`, `operation`, `operations`, `mutation` | task, tasks, operation, operations, job, action |
+| Event | Event / Events | `event`, `events`, `audit` | event, events, audit, log, record |
+| Alert | Alert / Alerts | `alert`, `alerts`, `incident` | alert, alerts, warning, incident, notification |
 
 Compatibility paths avoid exposing old concepts, but redirects and metadata
 aliases have different shipped behavior:
@@ -145,12 +145,20 @@ List filters include state/readiness and a separate Maintenance filter; the
 status cell shows only the observed host state, not a merged maintenance state.
 
 Host detail:
-- Summary / operational detail (placement, capacity, maintenance state)
-- Instances on this host
-- Volumes and Networks filtered links (`?node_id={id}`) where available
-- Tasks
-- Events
-- Expert detail (stable host ID, agent/version diagnostics, backend details)
+- Header summary: host name, `Host ID`, lifecycle state, and lifecycle actions
+- Capacity cards: CPU capacity, Memory capacity, Storage capacity, Network
+- Host summary: Lifecycle state, Health, Storage capacity, Network, KVM
+- Host metrics: contextual monitoring panel for this host
+- Instances on this host: table of instances placed on this host
+- Recent tasks
+- Support rail: Health; Host details (Version, Uptime, Last check-in);
+  Configuration (Host ID, Version, CPU capacity, Memory capacity, Storage
+  backend, Hypervisor Capabilities)
+
+Host detail does not render host-scoped Volumes/Networks filtered links, an
+Events section, or a separate expert diagnostics section; stable host
+configuration fields live in the Configuration card and the global Volumes and
+Networks pages remain reachable from global navigation.
 
 ## Instances page
 List columns:

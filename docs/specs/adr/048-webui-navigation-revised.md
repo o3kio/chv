@@ -35,7 +35,9 @@ storage-pool catalog was removed (#514). That label described a catalog that no
 longer exists and contradicted the actual block-storage model. It also presented
 host-scoped Networks/Storage/Images links that never shipped in the left panel,
 and listed "Fleet Overview" / ornamental page badges that are not part of the
-operational UI. This revision makes the ADR match what ships.
+operational UI. Host-scoped filtered list views are not implemented either:
+`/vms`, `/networks`, and `/volumes` remain global lists. This revision makes the
+ADR match what ships.
 
 ## Decision
 The primary navigation and operator vocabulary are:
@@ -96,15 +98,15 @@ and is consumed by shell metadata, search, and shared copy.
 
 | Concept | Operator label | Existing API/URL identifiers | Search synonyms |
 |---------|----------------|------------------------------|-----------------|
-| Cloud | Cloud / Clouds | `cluster`, `clusters`, `fabric` | cluster, datacenter, fabric |
-| Host | Host / Hosts | `node`, `nodes` | node, server, machine |
-| Instance | Instance / Instances | `vm`, `vms`, `workload` | vm, virtual machine, workload, guest |
-| Volume | Volume / Volumes | `volume`, `volumes`, `storage` | volume, disk, block device, storage |
-| Network | Network / Networks | `network`, `networks` | network, subnet, segment, vlan, vxlan |
-| Image | Image / Images | `image`, `images`, `template`, `templates` | image, template, iso |
-| Task | Task / Tasks | `task`, `tasks`, `operation` | task, operation, job, action |
-| Event | Event / Events | `event`, `events`, `audit` | event, audit, log, record |
-| Alert | Alert / Alerts | `alert`, `alerts` | alert, warning, incident, notification |
+| Cloud | Cloud / Clouds | `cluster`, `clusters`, `fabric` | cluster, clusters, datacenter, dc, fabric |
+| Host | Host / Hosts | `node`, `nodes` | node, nodes, server, machine, hypervisor |
+| Instance | Instance / Instances | `vm`, `vms`, `workload` | vm, vms, virtual machine, workload, workspace, guest |
+| Volume | Volume / Volumes | `volume`, `volumes`, `storage` | volume, volumes, disk, block device, storage |
+| Network | Network / Networks | `network`, `networks`, `fabric` | network, networks, subnet, segment, fabric, vlan, vxlan |
+| Image | Image / Images | `image`, `images`, `template`, `templates` | image, images, template, templates, iso, artifact |
+| Task | Task / Tasks | `task`, `tasks`, `operation`, `operations`, `mutation` | task, tasks, operation, operations, job, action |
+| Event | Event / Events | `event`, `events`, `audit` | event, events, audit, log, record |
+| Alert | Alert / Alerts | `alert`, `alerts`, `incident` | alert, alerts, warning, incident, notification |
 
 Copy rules that follow from the glossary:
 

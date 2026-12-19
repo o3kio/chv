@@ -140,9 +140,9 @@
 				type: target,
 				actions: [
 					{ label: 'Open host', hint: 'Details', run: () => goto(`/nodes/${resource.id}`) },
-					{ label: 'Show instances', hint: 'Filtered list', run: () => goto(`/vms?node_id=${resource.id}`) },
-					{ label: 'Show networks', hint: 'Host scope', run: () => goto(`/networks?node_id=${resource.id}`) },
-					{ label: 'Show volumes', hint: 'Host scope', run: () => goto(`/volumes?node_id=${resource.id}`) }
+					{ label: 'Open instances', hint: 'All instances', run: () => goto('/vms') },
+					{ label: 'Open networks', hint: 'All networks', run: () => goto('/networks') },
+					{ label: 'Open volumes', hint: 'All volumes', run: () => goto('/volumes') }
 				]
 			};
 		} else if (target === 'vm' && resource) {

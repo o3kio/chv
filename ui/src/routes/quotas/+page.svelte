@@ -142,7 +142,7 @@ import Button from '#lib/components/primitives/Button.svelte';
             </div>
             <div class="quota-block__main">
                <div class="val-pair">
-                  <span class="used">{used}</span>
+                  <span class="used">{used}{(resource as any).unit || ''}</span>
                   <span class="sep">/</span>
                   <span class="limit">{max}{(resource as any).unit || ''}</span>
                </div>

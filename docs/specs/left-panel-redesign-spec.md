@@ -1,6 +1,6 @@
 # Left Panel Redesign Specification
 
-> **Status (2026-12-18):** implemented and shipped, realigned with ADR-048 and P3-UX01. The WebUI left panel follows this specification's naming, routes, and instance action model. Host-scoped Networks/Storage/Images tree links did not ship: the tree shows only hosts and their instances, while host-scoped filtered views remain available through `?node_id={id}` links elsewhere. The platform is named CHV; historical labels are retained only in the old-label rename table. Verified against the shipped shell in `ui/src/lib/components/shell/SidebarNav.svelte`, `NavInfrastructureTree.svelte`, `NavGlobalLinks.svelte`, `ui/src/lib/shell/app-shell.ts`, and `ui/src/lib/shell/operator-vocabulary.ts`.
+> **Status (2026-12-18):** implemented and shipped, realigned with ADR-048 and P3-UX01. The WebUI left panel follows this specification's naming, routes, and instance action model. Host-scoped Networks/Storage/Images tree links did not ship: the tree shows only hosts and their instances, and host-scoped filtered list views are not implemented (topology actions open the global lists). The platform is named CHV; historical labels are retained only in the old-label rename table. Verified against the shipped shell in `ui/src/lib/components/shell/SidebarNav.svelte`, `NavInfrastructureTree.svelte`, `NavGlobalLinks.svelte`, `ui/src/lib/shell/app-shell.ts`, and `ui/src/lib/shell/operator-vocabulary.ts`.
 
 ## 1. Information Architecture
 
@@ -68,8 +68,9 @@ from the Settings Administration link and search.
 - Instance (nested under its host, plus a direct Instances link)
 
 Networks, Volumes, and Images are global sections, not host-scoped tree nodes.
-Host-scoped filtered views remain reachable via `?node_id={id}` links from host
-detail and topology views.
+Host-scoped filtered list views are not implemented: `/vms`, `/networks`, and
+`/volumes` show the global inventory, and host detail shows the instances
+placed on that host.
 
 **Global navigation entries** (flat links under GLOBAL):
 - Images → `/images`
@@ -100,11 +101,10 @@ detail and topology views.
 | Maintenance | `/maintenance` (direct URL/search only) |
 | Global Backups | `/backup-jobs` (501 capability-fence page; backup/restore not available in this release) |
 
-Where offered (for example the topology canvas context menu), host-scoped
-Instances, Networks, and Volumes links navigate to the global page with a host
-filter query parameter such as `/networks?node_id={hostId}`. Host-scoped Images
-links did not ship, and the left tree itself shows only hosts and their
-instances.
+Topology canvas context actions and the topology selection panel open the
+global pages (`/vms`, `/networks`, `/volumes`) and do not apply a host filter:
+host-scoped filtered list views did not ship. Host-scoped Images links did not
+ship either, and the left tree itself shows only hosts and their instances.
 
 ## 2. Interaction Model
 
@@ -227,7 +227,11 @@ Network, Image, Task, Event, Alert. Route identifiers stay legacy-compatible
 (`/nodes`, `/vms`, `/clusters`, `/volumes`).
 
 - Search accepts familiar/legacy synonyms: `vm`/`workload` → Instances,
-  `node`/`server` → Hosts, `cluster`/`fabric` → Clouds, `storage`/`disk` → Volumes.
+  `node`/`server`/`hypervisor` → Hosts, `cluster`/`fabric`/`dc` → Clouds,
+  `storage`/`disk` → Volumes. The complete glossary, including API identifiers
+  and accepted synonyms, is in
+  [`operator-vocabulary.ts`](../../ui/src/lib/shell/operator-vocabulary.ts) and
+  mirrored in the ADR and information-architecture tables.
 - Tasks are mutation operations; Events are immutable audit records. Copy must
   not use one as a synonym for the other.
 - Volumes are persistent block volumes attached by volume ID, not a storage-pool
@@ -247,7 +251,7 @@ Network, Image, Task, Event, Alert. Route identifiers stay legacy-compatible
 | Gap | Impact | Mitigation |
 |-----|--------|------------|
 | No rename endpoint | Rename action is always disabled | Action definition exposes `disabledReason` |
-| No per-host resource nodes in the left tree | Left tree lists only hosts and their instances; host-scoped filtered views are offered elsewhere | Topology canvas context actions link to filtered Instances, Networks, and Volumes with `?node_id={id}` where available; host-scoped Images did not ship |
+| No per-host resource nodes in the left tree and no host-scoped list filters | Left tree lists only hosts and their instances; `/vms`, `/networks`, and `/volumes` are global lists | Topology canvas and selection actions open the global Instances, Networks, and Volumes lists without host filter parameters; host detail shows instances on that host; host-scoped Images did not ship |
 | No explicit "error" state normalization | Error instance actions may be conservative | Treat unknown/error as stopped for action gating |
 
 ## 8. Acceptance Criteria

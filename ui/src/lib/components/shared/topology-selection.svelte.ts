@@ -32,8 +32,8 @@ const _selectedResource = $derived(
 				meta: `${node.vmCount} instances · ${node.status}`,
 				actions: [
 					{ label: 'Open host', href: `/nodes/${node.id}` },
-					{ label: 'Instances', href: `/vms?node_id=${node.id}` },
-					{ label: 'Volumes', href: `/volumes?node_id=${node.id}` }
+					{ label: 'All instances', href: '/vms' },
+					{ label: 'All volumes', href: '/volumes' }
 				]
 			};
 		}

@@ -395,17 +395,17 @@ pub async fn get_node(
                 .collect();
 
             let configuration: Vec<Value> = vec![
-                json!({"label": "Node ID", "value": r.node_id.clone()}),
+                json!({"label": "Host ID", "value": r.node_id.clone()}),
                 json!({"label": "Version", "value": r.version.clone()}),
-                json!({"label": "CPU", "value": r.cpu.clone()}),
-                json!({"label": "Memory", "value": r.memory.clone()}),
+                json!({"label": "CPU capacity", "value": r.cpu.clone()}),
+                json!({"label": "Memory capacity", "value": r.memory.clone()}),
                 json!({"label": "Storage backend", "value": "zfs"}),
                 json!({"label": "Hypervisor Capabilities", "value": parse_caps(&r.hypervisor_capabilities).join(", ")}),
             ];
 
             let sections = vec![
                 json!({"id": "summary", "label": "Summary"}),
-                json!({"id": "vms", "label": "VMs", "count": hosted_vms_json.len()}),
+                json!({"id": "vms", "label": "Instances", "count": hosted_vms_json.len()}),
                 json!({"id": "tasks", "label": "Tasks", "count": tasks_json.len()}),
                 json!({"id": "configuration", "label": "Configuration"}),
             ];
