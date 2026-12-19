@@ -1,5 +1,9 @@
 import { browser } from '$app/env';
 import { isLoggedIn } from '#lib/api/client.ts';
+import {
+	isTerminalOutcomeState,
+	normalizeRecordedStatus
+} from '#lib/webui/operation-outcome.ts';
 
 export interface TaskUpdate {
 	task_id: string;
@@ -8,6 +12,8 @@ export interface TaskUpdate {
 	resource_kind: string;
 	resource_id: string;
 	event_unix_ms: number;
+	error_code?: string | null;
+	error_message?: string | null;
 }
 
 export class TaskStreamStore {
@@ -32,6 +38,22 @@ export class TaskStreamStore {
 		}
 	}
 
+	private processTerminalItems(items: TaskUpdate[], source: 'SSE' | 'polling'): void {
+		this.pruneSeen();
+		for (const item of items) {
+			if (!isTerminalOutcomeState(normalizeRecordedStatus(item.status))) continue;
+			if (this.seen.has(item.task_id)) continue;
+			this.seen.set(item.task_id, Date.now());
+			try {
+				this.onTaskCompleted?.(item);
+			} catch (cbErr) {
+				// TODO: integrate structured logger instead of console
+				// eslint-disable-next-line no-console
+				console.error(`[taskStream] onTaskCompleted handler threw (${source}):`, cbErr);
+			}
+		}
+	}
+
 	startPollingFallback(intervalMs = 10_000) {
 		this.stopPollingFallback();
 		this.pollTimer = setInterval(async () => {
@@ -53,20 +75,18 @@ export class TaskStreamStore {
 				}
 				if (!res.ok) return;
 				const data = await res.json();
-				const terminal = ['Completed', 'Failed', 'Cancelled', 'Stale'];
-				this.pruneSeen();
-				for (const item of data.items || []) {
-					if (!terminal.includes(item.status)) continue;
-					if (this.seen.has(item.task_id)) continue;
-					this.seen.set(item.task_id, Date.now());
-					try {
-						this.onTaskCompleted?.(item);
-					} catch (cbErr) {
-						// TODO: integrate structured logger instead of console
-						// eslint-disable-next-line no-console
-						console.error('[taskStream] onTaskCompleted handler threw (polling):', cbErr);
-					}
-				}
+				const items: TaskUpdate[] = (data.items || []).map((item: any) => ({
+					task_id: item.task_id,
+					status: item.status,
+					summary: item.summary ?? item.operation ?? '',
+					resource_kind: item.resource_kind ?? '',
+					resource_id: item.resource_id ?? '',
+					event_unix_ms:
+						item.event_unix_ms ?? item.finished_unix_ms ?? item.started_unix_ms ?? Date.now(),
+					error_code: item.error_code ?? null,
+					error_message: item.error_message ?? null
+				}));
+				this.processTerminalItems(items, 'polling');
 			} catch (err) {
 				// TODO: integrate structured logger instead of console
 				// eslint-disable-next-line no-console
@@ -161,23 +181,7 @@ export class TaskStreamStore {
 						}
 						if (payload) {
 							const items: TaskUpdate[] = payload.items ?? [];
-							const terminal = ['Completed', 'Failed', 'Cancelled', 'Stale'];
-							this.pruneSeen();
-							for (const task of items) {
-								if (!terminal.includes(task.status)) continue;
-								if (this.seen.has(task.task_id)) continue;
-								this.seen.set(task.task_id, Date.now());
-								try {
-									this.onTaskCompleted?.(task);
-								} catch (cbErr) {
-									// TODO: integrate structured logger instead of console
-									// eslint-disable-next-line no-console
-									console.error(
-										'[taskStream] onTaskCompleted handler threw (SSE):',
-										cbErr
-									);
-								}
-							}
+							this.processTerminalItems(items, 'SSE');
 						}
 						dataLine = '';
 					}
@@ -198,10 +202,9 @@ export class TaskStreamStore {
 	}
 
 	disconnect() {
-		// Reset reconnect backoff and dedupe state first so a subsequent
-		// connect() starts from a clean slate.
+		// Reset reconnect backoff, but retain the TTL-bounded dedupe map so
+		// SSE/poll/reconnect cannot deliver the same terminal event twice.
 		this.reconnectDelay = this.initialReconnectDelay;
-		this.seen.clear();
 		this.stopPollingFallback();
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
@@ -212,6 +215,11 @@ export class TaskStreamStore {
 			this.abortCtrl = null;
 		}
 		this.status = 'idle';
+	}
+
+	/** Test/operator helper: intentionally allow a previously seen task to re-notify. */
+	resetDeduplication() {
+		this.seen.clear();
 	}
 }
 

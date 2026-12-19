@@ -4,6 +4,7 @@
 	import { mutateVm, deleteVm } from '#lib/bff/vms.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
 	import DetailTabs from '#lib/components/shared/DetailTabs.svelte';
 	import VmDetailErrorState from '#lib/components/vms/VmDetailErrorState.svelte';
@@ -40,6 +41,7 @@
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
 		const vm_id = detail.summary.vm_id;
+		const target = { id: vm_id, name: detail.summary.name };
 
 		try {
 			if (action === 'delete') {
@@ -50,7 +52,8 @@
 						detailId: vm_id,
 						delayMs: 2000,
 						successMessage: `Instance ${vm_id} delete accepted`,
-						errorMessage: 'Instance action failed'
+						errorMessage: 'Instance action failed',
+						operation: vmOperationContext('delete', target)
 					}
 				);
 			} else {
@@ -63,7 +66,8 @@
 						detailId: vm_id,
 						delayMs: 2000,
 						successMessage: `Instance ${action} accepted`,
-						errorMessage: 'Instance action failed'
+						errorMessage: 'Instance action failed',
+						operation: vmOperationContext(action, target)
 					}
 				);
 			}
@@ -96,7 +100,8 @@
 					patterns: ['vms:'],
 					detailId: vm_id,
 					successMessage: `Migration of instance ${vm_id} accepted`,
-					errorMessage: 'Migration failed'
+					errorMessage: 'Migration failed',
+					operation: vmOperationContext('migrate', { id: vm_id, name: detail.summary.name })
 				}
 			);
 			migrateModalOpen = false;

@@ -9,6 +9,7 @@
 	import { mutateVm, deleteVm } from '#lib/bff/vms.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
 	import { buildInstanceActions } from '#lib/shell/instance-actions.ts';
 	import { isNavTreeExpanded } from '#lib/shell/nav-infrastructure-tree.ts';
 	import InstanceContextMenu from './InstanceContextMenu.svelte';
@@ -34,12 +35,11 @@
 	let deleteDialogInstance = $state<InstanceTreeItem | null>(null);
 	let poweroffDialogInstance = $state<InstanceTreeItem | null>(null);
 	let pendingAction = $state<string | null>(null);
-
 	let contextMenuRef = $state<InstanceContextMenu | null>(null);
 	const openMenuVmId = $derived(contextMenuOpen ? (contextMenuInstance?.id ?? null) : null);
 
 	onMount(() => {
-		liveState.fetchInventory();
+		liveState.fetchInventory().catch(() => {});
 		liveState.startInventoryPolling();
 		taskStream.connect(['vm', 'node', 'network', 'volume', 'image']);
 
@@ -147,8 +147,8 @@
 				() => mutateVm({ vm_id: inst.id, action: apiAction, force: isForce }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: `${action} accepted for ${inst.name}`,
 					errorMessage: `${action} failed`,
+					operation: vmOperationContext(action, { id: inst.id, name: inst.name })
 				}
 			);
 		} catch (err: any) {
@@ -168,8 +168,8 @@
 				() => deleteVm({ vm_id: inst.id, requested_by: 'webui' }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: `Instance ${inst.name} deleted`,
 					errorMessage: 'Delete failed',
+					operation: vmOperationContext('delete', { id: inst.id, name: inst.name })
 				}
 			);
 			deleteDialogInstance = null;
@@ -190,8 +190,8 @@
 				() => mutateVm({ vm_id: inst.id, action: 'stop', force: true }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: `Power off accepted for ${inst.name}`,
 					errorMessage: 'Power off failed',
+					operation: vmOperationContext('poweroff', { id: inst.id, name: inst.name })
 				}
 			);
 			poweroffDialogInstance = null;

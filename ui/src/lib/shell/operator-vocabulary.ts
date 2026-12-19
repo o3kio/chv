@@ -144,6 +144,10 @@ export const METRIC_LABELS = {
 /** Familiar action labels shared by buttons, dialogs, and menus. */
 export const ACTION_LABELS = {
 	createInstance: 'Create instance',
+	startInstance: 'Start instance',
+	shutdownInstance: 'Shutdown instance',
+	powerOffInstance: 'Power off instance',
+	restartInstance: 'Restart instance',
 	migrateInstance: 'Migrate instance',
 	deleteInstance: 'Delete instance',
 	createVolume: 'Create volume',

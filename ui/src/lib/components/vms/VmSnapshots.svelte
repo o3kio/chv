@@ -3,7 +3,9 @@
 	import type { VmSnapshotItem } from '#lib/bff/types.ts';
 	import { deleteSnapshot, restoreSnapshot } from '#lib/bff/snapshots.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
-	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { mutateWithRefresh, isMutationOutcomeError } from '#lib/stores/mutation.svelte.ts';
+	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
+	import OperationOutcomeNotice from './OperationOutcomeNotice.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import ConfirmAction from '#lib/components/shared/ConfirmAction.svelte';
 	import { Camera } from 'lucide-svelte';
@@ -34,6 +36,8 @@
 	let deleteOpen = $state(false);
 	let deleteTarget = $state<VmSnapshotItem | null>(null);
 	let deleteSubmitting = $state(false);
+	let outcomeKey = $state<string | null>(null);
+	const outcome = $derived(operationOutcomes.byKey(outcomeKey));
 
 	let loading = $derived(propLoading);
 	let error = $derived(propError);
@@ -46,20 +50,32 @@
 		if (!restoreTarget) return;
 		const target = restoreTarget;
 		restoreSubmitting = true;
+		outcomeKey = null;
 		try {
 			const token = getStoredToken() ?? undefined;
 			await mutateWithRefresh(
 				() => restoreSnapshot({ vm_id: vmId, snapshot_id: target.snapshot_id }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: 'Snapshot restore accepted',
-					errorMessage: 'Snapshot restore failed'
+					throwOnRefreshFailure: true,
+					errorMessage: 'Snapshot restore failed',
+					operation: {
+						action: 'RestoreSnapshot',
+						actionLabel: 'Restore snapshot',
+						targetKind: 'snapshot',
+						targetId: target.snapshot_id,
+						targetLabel: `${vmId}/${target.snapshot_id}`,
+						pendingNote: 'The guest state is not restored until the operation completes.',
+						expectOperationReference: true
+					}
 				}
 			);
 			restoreOpen = false;
 			restoreTarget = null;
-		} catch {
-			// Error already toasted by mutateWithRefresh
+		} catch (err) {
+			if (isMutationOutcomeError(err) && err.outcomePhase !== 'rejected') {
+				outcomeKey = err.outcomeKey ?? null;
+			}
 		} finally {
 			restoreSubmitting = false;
 		}
@@ -69,20 +85,31 @@
 		if (!deleteTarget) return;
 		const target = deleteTarget;
 		deleteSubmitting = true;
+		outcomeKey = null;
 		try {
 			const token = getStoredToken() ?? undefined;
 			await mutateWithRefresh(
 				() => deleteSnapshot({ vm_id: vmId, snapshot_id: target.snapshot_id }, token),
 				{
 					patterns: ['vms:'],
-					successMessage: 'Snapshot deletion accepted',
-					errorMessage: 'Snapshot deletion failed'
+					throwOnRefreshFailure: true,
+					errorMessage: 'Snapshot deletion failed',
+					allowMissingOperationReference: true,
+					operation: {
+						action: 'DeleteSnapshot',
+						actionLabel: 'Delete snapshot',
+						targetKind: 'snapshot',
+						targetId: target.snapshot_id,
+						targetLabel: `${vmId}/${target.snapshot_id}`
+					}
 				}
 			);
 			deleteOpen = false;
 			deleteTarget = null;
-		} catch {
-			// Error already toasted by mutateWithRefresh
+		} catch (err) {
+			if (isMutationOutcomeError(err) && err.outcomePhase !== 'rejected') {
+				outcomeKey = err.outcomeKey ?? null;
+			}
 		} finally {
 			deleteSubmitting = false;
 		}
@@ -90,6 +117,9 @@
 </script>
 
 <SectionCard title="Snapshots" icon={Camera} badgeLabel={String(snapshots.length)}>
+	{#if outcome}
+		<OperationOutcomeNotice entry={outcome} fallbackTarget={vmId} />
+	{/if}
 	<div class="snapshot-header">
 		<Button
 			variant="primary"

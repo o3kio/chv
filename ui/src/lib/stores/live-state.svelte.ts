@@ -6,46 +6,109 @@ import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
 import type { NodeListItem, VmListItem } from '#lib/bff/types.ts';
 import { taskStream, type TaskUpdate } from './task-stream.svelte';
+import { operationOutcomes } from './operation-outcome.svelte';
+import { toast } from './toast.svelte';
 
 export interface InvalidateOpts {
 	patterns?: string[];
 	sidebar?: boolean;
 	detailId?: string;
 	delayMs?: number;
+	/** Optional reporter for the delayed refresh pass (e.g. operation context). */
+	onDeferredRefreshError?: (error: unknown) => void;
 }
 
 class LiveState {
 	private readonly taskPatternMap: Record<string, string> = {
 		CreateVm: 'vms:',
 		StartVm: 'vms:',
+		StopVm: 'vms:',
+		ForceStopVm: 'vms:',
+		RebootVm: 'vms:',
 		ShutdownVm: 'vms:',
 		PoweroffVm: 'vms:',
 		RestartVm: 'vms:',
 		DeleteVm: 'vms:',
+		ResizeVm: 'vms:',
 		MigrateVm: 'vms:',
 		SnapshotVm: 'vms:',
+		CreateSnapshot: 'vms:',
+		DeleteSnapshot: 'vms:',
 		RestoreSnapshot: 'vms:',
 		CreateNode: 'nodes:',
 		DeleteNode: 'nodes:',
+		DrainNode: 'nodes:',
+		EnterMaintenance: 'nodes:',
+		RemoveNode: 'nodes:',
+		PauseNodeScheduling: 'nodes:',
+		ResumeNodeScheduling: 'nodes:',
 		CreateNetwork: 'networks:',
 		DeleteNetwork: 'networks:',
+		UpdateNetworkPolicy: 'networks:',
 		CreateVolume: 'volumes:',
 		DeleteVolume: 'volumes:',
 		ResizeVolume: 'volumes:',
+		AttachVolume: 'volumes:',
+		DetachVolume: 'volumes:',
 		ImportImage: 'images:',
 		DeleteImage: 'images:',
 		CreateVmTemplate: 'templates:',
 		DeleteVmTemplate: 'templates:',
 	};
 
+	private readonly resourceKindPatternMap: Record<string, string> = {
+		vm: 'vms:',
+		snapshot: 'vms:',
+		node: 'nodes:',
+		network: 'networks:',
+		volume: 'volumes:',
+		image: 'images:',
+		template: 'templates:',
+		vmtemplate: 'templates:',
+	};
+
+	private patternForTask(task: TaskUpdate): string | undefined {
+		const byOperation = this.taskPatternMap[task.summary];
+		if (byOperation) return byOperation;
+		const kind = task.resource_kind?.trim().toLowerCase();
+		return kind ? this.resourceKindPatternMap[kind] : undefined;
+	}
+
 	private handleTaskCompleted(task: TaskUpdate) {
-		const pattern = this.taskPatternMap[task.summary];
+		// Terminal evidence flows through the outcome store first so the
+		// operation reference retains its target across route changes and
+		// duplicate SSE/poll/reconnect events are ignored there too.
+		operationOutcomes.recordTerminalTask(task);
+		const pattern = this.patternForTask(task);
 		if (!pattern) return;
-		this.invalidateAndRefresh({
+		const refreshOpts = {
 			patterns: [pattern],
 			sidebar: true,
-			detailId: task.resource_id,
+			detailId: task.resource_id
+		};
+		const refreshScope = {
+			patterns: [pattern],
+			sidebar: true,
+			...(task.resource_id ? { detailId: task.resource_id } : {})
+		};
+		this.invalidateAndRefresh(refreshOpts).then(() => {
+			operationOutcomes.recordRefreshSuccess(refreshScope);
 		}).catch((err) => {
+			const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
+			operationOutcomes.recordRefreshUnknown(
+				{
+					action: task.summary,
+					actionLabel: task.summary,
+					targetKind: task.resource_kind,
+					targetId: task.resource_id,
+					targetLabel: task.resource_id
+				},
+				task.task_id,
+				message,
+				undefined,
+				undefined,
+				refreshScope
+			);
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('[liveState] invalidateAndRefresh failed for completed task:', err);
@@ -147,12 +210,16 @@ class LiveState {
 			this.inventoryLoaded = true;
 			this.inventoryError = null;
 		} catch (err) {
+			// Preserve the last known inventory rather than pretending it is
+			// empty, and propagate the failure so refresh callers can report
+			// refresh-unknown instead of swallowing it.
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to load inventory:', err);
 			// Keep the last successfully loaded inventory visible during a
 			// failed refresh (#1120); surface the error separately.
 			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
+			throw err;
 		} finally {
 			this.inventoryLoading = false;
 		}
@@ -209,7 +276,9 @@ class LiveState {
 	startInventoryPolling(intervalMs = 10_000) {
 		this.stopInventoryPolling();
 		this.inventoryPollId = setInterval(() => {
-			this.fetchInventory();
+			this.fetchInventory().catch(() => {
+				// Polling failures are logged by fetchInventory; the next tick retries.
+			});
 		}, intervalMs);
 	}
 
@@ -222,6 +291,11 @@ class LiveState {
 
 	async invalidateAndRefresh(opts: InvalidateOpts = {}) {
 		if (!browser) return;
+		const refreshScope = {
+			patterns: opts.patterns,
+			sidebar: opts.sidebar === true,
+			detailId: opts.detailId
+		};
 
 		if (opts.patterns) {
 			for (const p of opts.patterns) {
@@ -240,6 +314,7 @@ class LiveState {
 		}
 
 		await refreshAll();
+		operationOutcomes.recordRefreshSuccess(refreshScope);
 
 		if (opts.delayMs && opts.delayMs > 0) {
 			setTimeout(() => {
@@ -256,11 +331,24 @@ class LiveState {
 					tasks.push(this.fetchInventory());
 				}
 				tasks.push(refreshAll());
-				Promise.all(tasks).catch((err) => {
-					// TODO: integrate structured logger instead of console
-					// eslint-disable-next-line no-console
-					console.warn('[liveState] deferred invalidateAndRefresh failed:', err);
-				});
+				Promise.all(tasks)
+					.then(() => {
+						operationOutcomes.recordRefreshSuccess(refreshScope);
+					})
+					.catch((err) => {
+						if (opts.onDeferredRefreshError) {
+							opts.onDeferredRefreshError(err);
+						} else {
+							const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
+							toast.error(
+								`State refresh failed: ${message}. Displayed data may be stale; reconcile before retrying.`,
+								{ action: { label: 'Inspect tasks', href: '/tasks', ariaLabel: 'Inspect task history before retrying' }, duration: undefined }
+							);
+						}
+						// TODO: integrate structured logger instead of console
+						// eslint-disable-next-line no-console
+						console.warn('[liveState] deferred invalidateAndRefresh failed:', err);
+					});
 			}, opts.delayMs);
 		}
 	}

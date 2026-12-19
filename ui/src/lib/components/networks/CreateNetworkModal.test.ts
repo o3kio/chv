@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import CreateNetworkModal from './CreateNetworkModal.svelte';
 import { createNetwork, updateNetwork } from '#lib/bff/networks.ts';
 import { BFFError } from '#lib/bff/client.ts';
+import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 import type { NetworkDetailModel } from '#lib/bff/types.ts';
 
 vi.mock('#lib/bff/networks.ts', () => ({
@@ -101,6 +102,7 @@ describe('CreateNetworkModal access-mode fields', () => {
 	beforeEach(() => {
 		vi.mocked(createNetwork).mockReset().mockResolvedValue({ network_id: 'net-created' });
 		vi.mocked(updateNetwork).mockReset().mockResolvedValue({ network_id: 'net-updated' });
+		vi.mocked(mutateWithRefresh).mockClear();
 	});
 
 	afterEach(() => {
@@ -421,6 +423,27 @@ describe('CreateNetworkModal access-mode fields', () => {
 
 		expect(await screen.findByText(/FEATURE_DISABLED/)).toBeTruthy();
 		expect(screen.getByRole('alert').textContent).toContain('FEATURE_DISABLED');
+	});
+
+	it('keeps the form open and truthful when an accepted response has no operation reference', async () => {
+		const onSuccess = vi.fn();
+		vi.mocked(mutateWithRefresh).mockRejectedValueOnce(
+			new Error(
+				'Create network accepted for keep-open, but no operation reference was returned. Check the current state before retrying.'
+			)
+		);
+		render(CreateNetworkModal, { props: { open: true, onSuccess } });
+		await setValue('network-name', 'keep-open');
+
+		await submit();
+
+		const alert = await screen.findByRole('alert');
+		expect(alert.textContent).toContain('no operation reference was returned');
+		expect(alert.textContent).toContain('keep-open');
+		expect(alert.textContent).not.toContain('created successfully');
+		expect(onSuccess).not.toHaveBeenCalled();
+		expect(byId('network-name').value).toBe('keep-open');
+		expect(screen.getByRole('dialog')).toBeTruthy();
 	});
 
 	it('wires helper and error text to the control for assistive tech', async () => {
