@@ -108,6 +108,68 @@ describe('DashboardStore freshness and retention', () => {
 		}
 	});
 
+	it('scopes stale notices to the mounted dashboard route and clears on return', async () => {
+		vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
+		const store = new DashboardStore();
+		await store.refresh();
+		expect(store.stale).toBe(false);
+
+		vi.mocked(loadOverview).mockRejectedValueOnce(new Error('offline'));
+		await store.refresh();
+		expect(store.stale).toBe(true);
+
+		store.setRouteActive(false);
+		expect(store.stale).toBe(false);
+
+		// A failure while the dashboard is off-route must not leak a stale banner.
+		vi.mocked(loadOverview).mockRejectedValueOnce(new Error('offline again'));
+		await store.refresh();
+		expect(store.stale).toBe(false);
+
+		// Returning to the dashboard starts with a clean route-scoped notice.
+		store.stale = true;
+		store.setRouteActive(true);
+		expect(store.stale).toBe(false);
+	});
+
+	it('ignores a late overview success or failure after another surface expired auth', async () => {
+		let resolveLate: (value: unknown) => void = () => {};
+		let rejectLate: (reason: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
+		const store = new DashboardStore();
+		await store.refresh();
+		const initialSuccess = store.lastSuccessAt;
+		expect(initialSuccess).not.toBeNull();
+
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveLate = resolve;
+			}) as any
+		);
+		const lateSuccess = store.refresh();
+		store.markAuthExpired();
+		resolveLate({ ...baseResponse, nodes_total: 99 });
+		await lateSuccess;
+		expect(store.authExpired).toBe(true);
+		expect(store.overview.nodes_total).toBe(3);
+		expect(store.lastSuccessAt).toBe(initialSuccess);
+		expect(store.error).toBeNull();
+
+		store.authExpired = false;
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				rejectLate = reject;
+			}) as any
+		);
+		const lateFailure = store.refresh();
+		store.markAuthExpired();
+		rejectLate(new Error('offline after expiry'));
+		await lateFailure;
+		expect(store.authExpired).toBe(true);
+		expect(store.error).toBeNull();
+		expect(store.stale).toBe(false);
+	});
+
 	it('does not stack polling timers when startPolling is repeated', async () => {
 		vi.useFakeTimers();
 		try {

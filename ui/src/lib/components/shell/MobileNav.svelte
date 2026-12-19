@@ -18,9 +18,10 @@
 	import MobileNavHeader from '#lib/components/shell/MobileNavHeader.svelte';
 	import MobileNavList from '#lib/components/shell/MobileNavList.svelte';
 	import MobileNavFooter from '#lib/components/shell/MobileNavFooter.svelte';
+	import type { NodeWithResources } from '#lib/api/types.ts';
 
 	interface Props {
-		nodes?: import('#lib/api/nodes.ts').Node[];
+		nodes?: NodeWithResources[];
 		userName?: string;
 		userEmail?: string;
 	}

@@ -197,6 +197,14 @@ export interface NodeWithResources extends Node {
   inventory_age_seconds?: number | null;
   /** Client receive time of the supplied age metadata (used only to age it). */
   metadata_received_at_ms?: number | null;
+  /** Maintenance flag supplied by the BFF. */
+  maintenance?: boolean;
+  /** Placement projection supplied by the BFF (derived health + observation ages). */
+  placement?: {
+    derived_health?: string | null;
+    evidence_age_seconds?: number | null;
+    inventory_age_seconds?: number | null;
+  } | null;
 }
 
 export interface CreateNodeInput {

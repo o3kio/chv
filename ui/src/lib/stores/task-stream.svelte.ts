@@ -106,6 +106,7 @@ export class TaskStreamStore {
 				},
 				body: JSON.stringify({ page: 1, page_size: 50 }),
 			});
+			if (this.authExpired) return;
 			if (res.status === 401) {
 				// Token invalid/expired — stop polling and surface auth expiry.
 				this.noteAuthExpired();
@@ -117,6 +118,7 @@ export class TaskStreamStore {
 				return;
 			}
 			const data = await res.json();
+			if (this.authExpired) return;
 			const items: TaskUpdate[] = (data.items || []).map((item: any) => ({
 				task_id: item.task_id,
 				status: item.status,
@@ -132,6 +134,7 @@ export class TaskStreamStore {
 			this.lastPollSuccessAt = Date.now();
 			this.pollError = null;
 		} catch (err) {
+			if (this.authExpired) return;
 			this.lastPollFailureAt = Date.now();
 			this.pollError = err instanceof Error ? err.message : 'Polling request failed';
 			// TODO: integrate structured logger instead of console

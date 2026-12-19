@@ -11,6 +11,7 @@
 	import PropertyMesh from './PropertyMesh.svelte';
 	import MutationControls from './MutationControls.svelte';
 	import InspectorEmptyState from './InspectorEmptyState.svelte';
+	import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
 
 	interface Props {
 		onClose?: () => void;
@@ -30,15 +31,6 @@
 		}
 	});
 
-	function normalizeNodeStatus(state: string): string {
-		const s = state.trim().toLowerCase();
-		if (s.includes('error') || s.includes('fail')) return 'error';
-		if (s.includes('maint')) return 'maintenance';
-		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
-		if (s.includes('offline') || s.includes('unreachable') || s.includes('degraded')) return 'offline';
-		return 'unknown';
-	}
-
 	function normalizeVmState(state: string): string {
 		return state.toLowerCase();
 	}
@@ -53,10 +45,18 @@
 			if (type === 'node') {
 				const res = await getNode({ node_id: id }, token);
 				const summary = res.summary;
+				const receivedAtMs = Date.now();
 				details = {
 					...summary,
 					id: summary.node_id,
-					status: normalizeNodeStatus(summary.state),
+					status: normalizeNodeStatus(
+						summary.state,
+						summary.health,
+						summary.placement,
+						summary.maintenance,
+						receivedAtMs,
+						receivedAtMs
+					),
 					version: summary.version
 				};
 			} else if (type === 'vm') {

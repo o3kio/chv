@@ -14,6 +14,8 @@ export class DashboardStore {
 	lastAttemptAt = $state<number | null>(null);
 	stale = $state(false);
 	authExpired = $state(false);
+	/** Whether the dashboard route is currently mounted. */
+	private routeActive = true;
 	private intervalId: ReturnType<typeof setInterval> | null = null;
 
 	constructor(initial?: OverviewModel) {
@@ -31,25 +33,30 @@ export class DashboardStore {
 
 		try {
 			const payload = await loadOverview(token ?? undefined);
+			// Ignore an unauthorized response that settled after another surface
+			// already established auth expiry.
+			if (this.authExpired) return;
 			this.overview = toOverviewModel(payload);
 			this.lastSuccessAt = Date.now();
 			this.error = null;
 			this.stale = false;
 		} catch (err) {
+			if (isAuthExpiryError(err)) {
+				this.authExpired = true;
+				this.stopPolling();
+				return;
+			}
+			if (this.authExpired) return;
 			this.error = err instanceof Error ? err.message : 'Failed to load overview';
 			const hasKnownOverview =
 				this.overview.state === 'ready' || this.overview.state === 'empty';
 			if (hasKnownOverview) {
 				// Retain last-known fleet counts during an outage rather than
 				// replacing the overview with an empty/error model.
-				this.stale = true;
+				this.stale = this.routeActive;
 			} else {
 				this.overview = createOverview('error');
 				this.stale = false;
-			}
-			if (isAuthExpiryError(err)) {
-				this.authExpired = true;
-				this.stopPolling();
 			}
 		} finally {
 			this.isLoading = false;
@@ -63,6 +70,19 @@ export class DashboardStore {
 
 	clearAuthExpired(): void {
 		this.authExpired = false;
+	}
+
+	/** Clear the route-scoped stale notice when leaving the dashboard. */
+	clearStale(): void {
+		this.stale = false;
+	}
+
+	/** Scope dashboard stale state to the mounted route. */
+	setRouteActive(active: boolean): void {
+		this.routeActive = active;
+		// A route transition clears the prior route's stale notice so it can
+		// neither leak into other pages nor linger on return.
+		this.clearStale();
 	}
 
 	startPolling(intervalMs: number = POLL_INTERVAL_MS): void {

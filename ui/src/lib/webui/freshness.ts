@@ -210,16 +210,17 @@ export function describeNodeObservation(
 	const evidence = classifyObservationAge(effectiveEvidenceAge, metadata?.source ?? null);
 	const inventory = classifyInventoryAge(effectiveInventoryAge);
 
-	let level: FreshnessLevel = evidence.level;
-	if (evidence.level === 'unknown') {
-		level = 'unknown';
-	} else if (evidence.level === 'stale' || inventory.level === 'stale') {
+	const stale = evidence.stale || inventory.stale;
+	let level: FreshnessLevel;
+	if (stale) {
 		level = 'stale';
+	} else if (evidence.level === 'unknown') {
+		level = 'unknown';
 	} else if (evidence.level === 'aging') {
 		level = 'aging';
+	} else {
+		level = 'fresh';
 	}
-
-	const stale = level === 'stale';
 	let label: string;
 	if (evidence.ageSeconds === null) {
 		label = 'Not observed';
@@ -268,12 +269,6 @@ export function summarizeNodeObservations(
 			node.metadata_received_at_ms,
 			nowMs
 		);
-		if (evidenceAge === null) {
-			unknownCount += 1;
-			continue;
-		}
-		knownCount += 1;
-		oldestAge = oldestAge === null ? evidenceAge : Math.max(oldestAge, evidenceAge);
 		const evidence = classifyObservationAge(evidenceAge);
 		const inventory = classifyInventoryAge(
 			observationAgeSecondsAt(
@@ -283,13 +278,19 @@ export function summarizeNodeObservations(
 			)
 		);
 		if (evidence.stale || inventory.stale) anyStale = true;
+		if (evidenceAge === null) {
+			unknownCount += 1;
+			continue;
+		}
+		knownCount += 1;
+		oldestAge = oldestAge === null ? evidenceAge : Math.max(oldestAge, evidenceAge);
 		if (evidence.level === 'aging') anyAging = true;
 	}
 
 	if (knownCount === 0) {
 		return {
-			level: 'unknown',
-			stale: false,
+			level: anyStale ? 'stale' : 'unknown',
+			stale: anyStale,
 			ageSeconds: null,
 			knownCount,
 			unknownCount

@@ -7,7 +7,9 @@ import {
 	nodeObservationStateLabel,
 	nodeObservationTone,
 	nodeStateLabel,
-	nodeStateTone
+	nodeStateTone,
+	nodeStatusFromResource,
+	normalizeNodeStatus
 } from './node-state';
 
 describe('node state vocabulary', () => {
@@ -19,14 +21,180 @@ describe('node state vocabulary', () => {
 		expect(isNodeReady('Draining')).toBe(false);
 	});
 
-	it('maps observed states to display tones', () => {
+	it('maps observed states to display tones without promoting unknown health', () => {
 		expect(nodeStateTone('TenantReady', 'healthy')).toBe('healthy');
-		expect(nodeStateTone('HostReady', 'unknown')).toBe('healthy');
+		expect(nodeStateTone('HostReady', 'unknown')).toBe('unknown');
+		expect(nodeStateTone('HostReady', 'unreachable')).toBe('failed');
+		expect(nodeStateTone('HostReady', 'healthy', undefined, undefined, undefined, true)).toBe(
+			'warning'
+		);
 		expect(nodeStateTone('Degraded', 'warning')).toBe('degraded');
 		expect(nodeStateTone('Draining', 'healthy')).toBe('warning');
 		expect(nodeStateTone('Maintenance', 'healthy')).toBe('warning');
 		expect(nodeStateTone('Failed', 'critical')).toBe('failed');
 		expect(nodeStateTone('Unreachable', 'unknown')).toBe('failed');
+		expect(nodeStateTone('Unknown', 'healthy')).toBe('unknown');
+	});
+
+	it('keeps stale, aging and unknown placement metadata out of healthy tones', () => {
+		const nowMs = 100_000;
+		const receivedAtMs = 99_000;
+		expect(
+			nodeStateTone(
+				'TenantReady',
+				'healthy',
+				{ evidence_age_seconds: 10, inventory_age_seconds: 10, derived_health: 'healthy' },
+				nowMs,
+				receivedAtMs
+			)
+		).toBe('healthy');
+		expect(
+			nodeStateTone(
+				'TenantReady',
+				'healthy',
+				{ evidence_age_seconds: 14, inventory_age_seconds: 10, derived_health: 'healthy' },
+				nowMs + 2_000,
+				receivedAtMs
+			)
+		).toBe('warning');
+		expect(
+			nodeStateTone(
+				'TenantReady',
+				'healthy',
+				{ evidence_age_seconds: 30, inventory_age_seconds: 10, derived_health: 'healthy' },
+				nowMs + 2_000,
+				receivedAtMs
+			)
+		).toBe('warning');
+		expect(
+			nodeStateTone(
+				'TenantReady',
+				'healthy',
+				{ evidence_age_seconds: null, inventory_age_seconds: null, derived_health: 'unknown' },
+				nowMs,
+				receivedAtMs
+			)
+		).toBe('unknown');
+		expect(
+			nodeStateTone(
+				'TenantReady',
+				'healthy',
+				{ evidence_age_seconds: 0, inventory_age_seconds: 0, derived_health: 'unreachable' },
+				nowMs,
+				receivedAtMs
+			)
+		).toBe('failed');
+	});
+
+	it('normalizes node status fail-closed across health, maintenance and observation ages', () => {
+		expect(normalizeNodeStatus('TenantReady', 'healthy')).toBe('online');
+		expect(normalizeNodeStatus('HostReady', 'unknown')).toBe('unknown');
+		expect(normalizeNodeStatus('TenantReady', 'unreachable')).toBe('offline');
+		expect(normalizeNodeStatus('TenantReady', 'suspect')).toBe('offline');
+		expect(normalizeNodeStatus('TenantReady', 'healthy', undefined, true)).toBe('maintenance');
+		expect(normalizeNodeStatus('Maintenance', 'unreachable')).toBe('offline');
+		expect(normalizeNodeStatus('Maintenance', 'failed')).toBe('error');
+		expect(normalizeNodeStatus('TenantReady', 'healthy', { derived_health: 'unknown' })).toBe(
+			'unknown'
+		);
+		expect(
+			normalizeNodeStatus('TenantReady', 'healthy', {
+				derived_health: 'healthy',
+				evidence_age_seconds: 31,
+				inventory_age_seconds: 0
+			})
+		).toBe('unknown');
+		expect(
+			normalizeNodeStatus(
+				'TenantReady',
+				'healthy',
+				{
+					derived_health: 'healthy',
+					evidence_age_seconds: 14,
+					inventory_age_seconds: 0
+				},
+				false,
+				1_000_000,
+				1_000_000 - 17_000
+			)
+		).toBe('unknown');
+		expect(normalizeNodeStatus('Unknown', 'unknown')).toBe('unknown');
+	});
+
+	it('projects mapped resources fail-closed for nav and topology', () => {
+		const baseNode = {
+			id: 'node-1',
+			name: 'hv-01',
+			hostname: 'hv-01',
+			ip_address: '',
+			status: 'online' as const,
+			is_local: false,
+			resources: { vms: 0, images: 0, storage_pools: 0, networks: 0 }
+		};
+		const nowMs = 200_000;
+		expect(
+			nodeStatusFromResource({ ...baseNode, state: 'TenantReady', health: 'healthy' }, nowMs)
+		).toBe('online');
+		expect(
+			nodeStatusFromResource(
+				{
+					...baseNode,
+					state: 'TenantReady',
+					health: 'healthy',
+					placement: { derived_health: 'healthy' },
+					observation_age_seconds: 31,
+					inventory_age_seconds: 0,
+					metadata_received_at_ms: nowMs
+				},
+				nowMs
+			)
+		).toBe('unknown');
+		expect(
+			nodeStatusFromResource(
+				{
+					...baseNode,
+					state: 'TenantReady',
+					health: 'healthy',
+					placement: { derived_health: 'unreachable' }
+				},
+				nowMs
+			)
+		).toBe('offline');
+		expect(
+			nodeStatusFromResource(
+				{
+					...baseNode,
+					state: 'TenantReady',
+					health: 'unknown'
+				},
+				nowMs
+			)
+		).toBe('unknown');
+		expect(
+			nodeStatusFromResource(
+				{
+					...baseNode,
+					state: 'TenantReady',
+					health: 'healthy',
+					maintenance: true
+				},
+				nowMs
+			)
+		).toBe('maintenance');
+		// Never promote a stored fail-closed status back to online.
+		expect(
+			nodeStatusFromResource(
+				{
+					...baseNode,
+					status: 'offline',
+					state: 'TenantReady',
+					health: 'healthy',
+					observation_age_seconds: 0,
+					inventory_age_seconds: 0
+				},
+				nowMs
+			)
+		).toBe('offline');
 	});
 
 	it('matches exact states and legacy filter aliases', () => {

@@ -409,6 +409,101 @@ describe('TaskStreamStore', () => {
 		}
 	});
 
+	it('ignores a poll response that settles after auth expiry', async () => {
+		const store = new TaskStreamStore();
+		const handler = vi.fn();
+		store.onTaskCompleted = handler;
+		let resolveFetch: (value: Response) => void = () => {};
+		globalThis.fetch = vi.fn(
+			() =>
+				new Promise<Response>((resolve) => {
+					resolveFetch = resolve;
+				})
+		);
+		const pollPromise = store.pollOnce();
+		await Promise.resolve();
+		store.markAuthExpired();
+		resolveFetch({
+			ok: true,
+			status: 200,
+			json: () =>
+				Promise.resolve({
+					items: [
+						{
+							task_id: 'op-late-fetch',
+							status: 'Succeeded',
+							operation: 'CreateVm',
+							resource_kind: 'vm',
+							resource_id: 'vm-1',
+							finished_unix_ms: 1
+						}
+					]
+				})
+		} as unknown as Response);
+		await pollPromise;
+		expect(handler).not.toHaveBeenCalled();
+		expect(store.lastPollSuccessAt).toBeNull();
+		expect(store.lastPollFailureAt).toBeNull();
+		expect(store.pollError).toBeNull();
+	});
+
+	it('ignores a poll body that resolves after auth expiry', async () => {
+		const store = new TaskStreamStore();
+		const handler = vi.fn();
+		store.onTaskCompleted = handler;
+		let resolveJson: (value: unknown) => void = () => {};
+		let jsonRequested = false;
+		globalThis.fetch = vi.fn(() =>
+			Promise.resolve({
+				ok: true,
+				status: 200,
+				json: () => {
+					jsonRequested = true;
+					return new Promise((resolve) => {
+						resolveJson = resolve;
+					});
+				}
+			} as unknown as Response)
+		);
+		const pollPromise = store.pollOnce();
+		while (!jsonRequested) await Promise.resolve();
+		store.markAuthExpired();
+		resolveJson({
+			items: [
+				{
+					task_id: 'op-late-json',
+					status: 'Succeeded',
+					operation: 'CreateVm',
+					resource_kind: 'vm',
+					resource_id: 'vm-1',
+					finished_unix_ms: 1
+				}
+			]
+		});
+		await pollPromise;
+		expect(handler).not.toHaveBeenCalled();
+		expect(store.lastPollSuccessAt).toBeNull();
+		expect(store.pollError).toBeNull();
+	});
+
+	it('ignores a poll rejection that settles after auth expiry', async () => {
+		const store = new TaskStreamStore();
+		let rejectFetch: (reason: unknown) => void = () => {};
+		globalThis.fetch = vi.fn(
+			() =>
+				new Promise<Response>((_resolve, reject) => {
+					rejectFetch = reject;
+				})
+		);
+		const pollPromise = store.pollOnce();
+		await Promise.resolve();
+		store.markAuthExpired();
+		rejectFetch(new Error('network down'));
+		await pollPromise;
+		expect(store.lastPollFailureAt).toBeNull();
+		expect(store.pollError).toBeNull();
+	});
+
 	it('does not stack duplicate stream connections while already open', async () => {
 		const fetchMock = mockFetchWithStream([], 200, true);
 		const store = new TaskStreamStore();

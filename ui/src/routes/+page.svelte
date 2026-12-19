@@ -50,10 +50,20 @@
 	});
 	let panelPrefsLoaded = $state(false);
 
+	let nowMs = $state(Date.now());
 	const overview = $derived(dashboard.overview);
 	const recentTasks = $derived(formatRecentTasks(overview.recent_tasks));
 	const activeTopologyResourceIds = $derived(getActiveTopologyResourceIds(recentTasks));
-	const fleetBriefing = $derived(buildFleetBriefing(overview, inventory.nodes, inventory.vms));
+	const acquisitionStale = $derived(
+		dashboard.stale ||
+			liveState.hasStaleData ||
+			liveState.hasCacheFallback ||
+			(liveState.authExpired &&
+				(liveState.inventoryLoaded || liveState.lastSuccessfulFetchAt !== null))
+	);
+	const fleetBriefing = $derived(
+		buildFleetBriefing(overview, inventory.nodes, inventory.vms, nowMs, acquisitionStale)
+	);
 	const overviewPage = getPageDefinition('/');
 
 	const hasBriefingRow = $derived(panelVisible.briefing || panelVisible.attention);
@@ -61,7 +71,11 @@
 	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
 
 	onMount(() => {
+		dashboard.setRouteActive(true);
 		dashboard.startPolling();
+		const clock = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
 
 		try {
 			const stored = localStorage.getItem(dashboardPanelStorageKey);
@@ -80,7 +94,9 @@
 		}
 
 		return () => {
+			clearInterval(clock);
 			dashboard.stopPolling();
+			dashboard.setRouteActive(false);
 		};
 	});
 
@@ -121,7 +137,7 @@
 			hint="Enroll a cloud and hosts to see topology."
 		/>
 	{:else}
-		{#if dashboard.stale || liveState.hasCacheFallback || (inventory.error && inventory.nodes.length > 0)}
+		{#if acquisitionStale}
 			<div
 				class="mb-3 flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
 				role="status"

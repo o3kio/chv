@@ -89,7 +89,7 @@
 
 <div class="grid min-h-screen bg-(--shell-bg) text-(--shell-text) dot-grid max-[960px]:grid-cols-1!" style="grid-template-columns: var(--sidebar-width) 1fr;">
 	<div class="shell-sidebar hidden max-[960px]:block">
-		<MobileNav />
+		<MobileNav nodes={liveState.nodes} />
 	</div>
 
 	<aside class="shell-sidebar sticky top-0 h-screen p-4 border-r border-(--sidebar-border) bg-(--sidebar-bg) text-(--sidebar-text) z-10 max-[960px]:hidden">

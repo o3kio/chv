@@ -42,9 +42,7 @@
 		classifyFetchFreshness({
 			lastSuccessAt: liveState.lastSuccessfulFetchAt,
 			nowMs,
-			failed:
-				liveState.inventoryError !== null ||
-				Object.values(liveState.cacheStates).some((state) => state.failed),
+			failed: liveState.inventoryError !== null || liveState.hasCacheFailure,
 			fallback: liveState.hasCacheFallback,
 			staleAfterMs: FRESHNESS_POLICY.fetch.staleAfterMs
 		})
@@ -75,6 +73,13 @@
 			? 'Never'
 			: formatAgeSeconds(fetchFreshness.ageMs / 1000)
 	);
+	// Announce only semantic state transitions; never controls or ticking ages.
+	const liveAnnouncement = $derived.by(() => {
+		const parts = [liveLabel];
+		if (stale) parts.push('Data may be stale');
+		if (updating) parts.push('Updating');
+		return parts.join('. ');
+	});
 
 	const lastObservedLabel = $derived.by(() => {
 		if (fleetObservation.ageSeconds !== null) {
@@ -98,7 +103,10 @@
 	}
 </script>
 
-<div class="update-status" role="status" aria-live="polite" data-testid="update-status">
+<div class="update-status" data-testid="update-status">
+	<div class="sr-only" role="status" aria-live="polite" aria-atomic="true" data-testid="update-live-announcement">
+		{liveAnnouncement}
+	</div>
 	<div class="update-status__row">
 		{#if updating}
 			<span class="update-chip update-chip--updating" data-testid="update-updating">

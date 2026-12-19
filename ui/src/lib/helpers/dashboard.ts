@@ -2,7 +2,7 @@ import type { NodeWithResources, VM } from '#lib/api/types.ts';
 import type { OverviewResponse } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
 import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
-import { FRESHNESS_POLICY } from '#lib/webui/freshness.ts';
+import { describeNodeObservation } from '#lib/webui/freshness.ts';
 
 // ------------------------------------------------------------------
 // Overview model types
@@ -207,26 +207,51 @@ export interface FleetBriefingItem {
 export function buildFleetBriefing(
 	overview: OverviewModel,
 	nodes: NodeWithResources[],
-	vms: VM[]
+	vms: VM[],
+	nowMs: number = Date.now(),
+	acquisitionStale = false
 ): FleetBriefingItem[] {
-	const staleNodes = nodes.filter(
-		(node) =>
-			(node.observation_age_seconds ?? 0) >
-				FRESHNESS_POLICY.observation.staleAfterSeconds ||
-			(node.inventory_age_seconds ?? 0) >
-				FRESHNESS_POLICY.observation.inventoryStaleAfterSeconds
+	const observations = nodes.map((node) => ({
+		observation: describeNodeObservation(
+			{
+				evidence_age_seconds: node.observation_age_seconds ?? null,
+				inventory_age_seconds: node.inventory_age_seconds ?? null
+			},
+			nowMs,
+			node.metadata_received_at_ms
+		),
+		unobserved:
+			node.observation_age_seconds === null || node.observation_age_seconds === undefined
+	}));
+	const staleNodes = observations.filter(({ observation }) => observation.stale).length;
+	const agingNodes = observations.filter(
+		({ observation }) => !observation.stale && observation.level === 'aging'
 	).length;
-	const unobservedNodes = nodes.filter(
-		(node) => node.observation_age_seconds === null || node.observation_age_seconds === undefined
-	).length;
-	const hostNote =
-		overview.nodes_degraded > 0
-			? `${overview.nodes_degraded} hosts need review`
-			: staleNodes > 0
-				? `${staleNodes} hosts have stale observations`
-				: unobservedNodes > 0
-					? `${unobservedNodes} hosts have no observation age`
-					: 'Host observations are fresh';
+	const unobservedNodes = observations.filter(({ unobserved }) => unobserved).length;
+	let hostNote: string;
+	if (acquisitionStale) {
+		if (nodes.length === 0) {
+			hostNote = 'Host observations unavailable while refresh is unavailable';
+		} else if (staleNodes > 0) {
+			hostNote = `${staleNodes} hosts have stale observations while refresh is unavailable`;
+		} else if (agingNodes > 0) {
+			hostNote = `${agingNodes} hosts have aging observations while refresh is unavailable`;
+		} else {
+			hostNote = 'Host observations may be stale while refresh is unavailable';
+		}
+	} else if (overview.nodes_degraded > 0) {
+		hostNote = `${overview.nodes_degraded} hosts need review`;
+	} else if (staleNodes > 0) {
+		hostNote = `${staleNodes} hosts have stale observations`;
+	} else if (agingNodes > 0) {
+		hostNote = `${agingNodes} hosts have aging observations`;
+	} else if (unobservedNodes > 0) {
+		hostNote = `${unobservedNodes} hosts have no observation age`;
+	} else if (nodes.length === 0) {
+		hostNote = 'No hosts reported';
+	} else {
+		hostNote = 'Host observations are fresh';
+	}
 
 	return [
 		{

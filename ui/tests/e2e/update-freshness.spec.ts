@@ -194,13 +194,32 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		await expect(page.getByTestId('update-stale')).toHaveCount(0);
 		await expect(page.getByTestId('update-last-observed')).toContainText('Last observed:');
 		await expect(page.getByTestId('update-last-observed')).not.toContainText('Loading');
+		await expect(page.getByTestId('update-status')).not.toHaveAttribute('role', 'status');
+		await expect(page.getByTestId('update-live-announcement')).toHaveAttribute('role', 'status');
+		await expect(
+			page.getByTestId('update-live-announcement').locator('button, a')
+		).toHaveCount(0);
+		await expect(
+			page.locator('.briefing-note').filter({ hasText: 'Host observations are fresh' })
+		).toBeVisible();
 
 		offline = true;
 		delayMs = 300;
 		await page.getByTestId('refresh-data').click();
 		await expect(page.getByTestId('update-updating')).toContainText('Updating');
 		await expect(page.getByTestId('update-stale')).toContainText('Data may be stale');
+		await expect(page.getByTestId('update-live-announcement')).toContainText(
+			'Data may be stale'
+		);
 		await expect(page.getByTestId('dashboard-stale-notice')).toBeVisible();
+		await expect(
+			page
+				.locator('.briefing-note')
+				.filter({ hasText: 'Host observations may be stale while refresh is unavailable' })
+		).toBeVisible();
+		await expect(
+			page.locator('.briefing-note').filter({ hasText: 'Host observations are fresh' })
+		).toHaveCount(0);
 		// Last-known inventory remains visible through the outage.
 		await expect(nav.getByRole('link', { name: 'hv-01' })).toBeVisible();
 
@@ -214,6 +233,65 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		await expect(page.getByTestId('update-stale')).toHaveCount(0);
 		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
 		await expect(page.getByTestId('update-last-fetch')).not.toContainText('Never');
+		await expect(
+			page.locator('.briefing-note').filter({ hasText: 'Host observations are fresh' })
+		).toBeVisible();
+	});
+
+	test('dashboard stale notice clears off-route and does not linger on return', async ({ page }) => {
+		await installStreamControl(page, 'open');
+		let overviewOffline = false;
+		await loginAsAdmin(page);
+		await page.route('**/v1/overview', async (route) => {
+			if (overviewOffline) {
+				await route.fulfill({
+					status: 503,
+					contentType: 'application/json',
+					body: JSON.stringify({ message: 'overview offline' })
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(mockOverview)
+			});
+		});
+		await page.route('**/v1/nodes', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(fleetNodes)
+			});
+		});
+		await page.route('**/v1/vms', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(fleetVms)
+			});
+		});
+
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+
+		overviewOffline = true;
+		await page.getByTestId('refresh-data').click();
+		await expect(page.getByTestId('dashboard-stale-notice')).toBeVisible();
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		await nav.getByRole('link', { name: 'Instances' }).click();
+		await expect(page).toHaveURL(/\/vms$/);
+		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+
+		overviewOffline = false;
+		await nav.getByRole('link', { name: 'Overview' }).click();
+		await expect(page).toHaveURL(/\/$/);
+		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
 	});
 
 	test('stream failure falls back to polling and recovers without duplicate streams', async ({ page }) => {
@@ -304,6 +382,38 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
 		await mockApiResponse(page, '**/v1/nodes', nodes);
 		await mockApiResponse(page, '**/v1/vms', vms);
+		await page.route('**/v1/nodes/get', async (route) => {
+			const request = route.request().postDataJSON() as { node_id?: string };
+			const requestedId = request?.node_id;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					state: 'ready',
+					summary: {
+						node_id: requestedId ?? 'node-stale',
+						name: requestedId === 'node-stale' ? 'hv-stale' : 'hv-unknown',
+						cluster: 'default',
+						state: requestedId === 'node-stale' ? 'TenantReady' : 'Unknown',
+						health: requestedId === 'node-stale' ? 'healthy' : 'unknown',
+						version: 'v1.0.0',
+						cpu: '16',
+						memory: '64 GB',
+						storage: '1 TB',
+						network: '10 Gbps',
+						maintenance: false,
+						scheduling: true,
+						placement:
+							requestedId === 'node-stale'
+								? { ...basePlacement, evidence_age_seconds: 120, inventory_age_seconds: 10 }
+								: { ...basePlacement, derived_health: 'unknown', evidence_age_seconds: null, inventory_age_seconds: null }
+					},
+					hostedVms: [],
+					recentTasks: [],
+					configuration: []
+				})
+			});
+		});
 
 		await page.goto('/nodes');
 		await waitForHydration(page);
@@ -311,13 +421,33 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		const staleRow = table.getByRole('row').filter({ hasText: 'hv-stale' });
 		await expect(staleRow).toContainText('stale observation');
 		await expect(staleRow).toContainText('2m ago (stale)');
+		await expect(staleRow.locator('[data-tone="healthy"]')).toHaveCount(0);
+		await expect(staleRow.locator('[data-tone="warning"]')).toHaveCount(2);
 
 		const unknownRow = table.getByRole('row').filter({ hasText: 'hv-unknown' });
 		await expect(unknownRow).toContainText('Not observed');
 		await expect(unknownRow).not.toContainText('Offline');
+		await expect(unknownRow.locator('[data-tone="healthy"]')).toHaveCount(0);
+		await expect(unknownRow.locator('[data-tone="unknown"]')).toHaveCount(2);
+
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		await expect(
+			nav.getByRole('link', { name: 'hv-stale' }).locator('[data-status]')
+		).toHaveAttribute('data-status', 'unknown');
+		await expect(
+			nav.getByRole('link', { name: 'hv-unknown' }).locator('[data-status]')
+		).toHaveAttribute('data-status', 'unknown');
 
 		await expect(page.getByTestId('update-stale')).toContainText('Data may be stale');
 		await expect(page.getByTestId('update-last-observed')).toContainText('stale');
+
+		await staleRow.getByRole('link', { name: 'hv-stale' }).click();
+		await expect(page).toHaveURL(/\/nodes\/node-stale$/);
+		const detailHeader = page.locator('.inventory-page > header');
+		await expect(detailHeader).toContainText('stale observation');
+		await expect(detailHeader.locator('[data-tone]')).toHaveAttribute('data-tone', 'warning');
+		await expect(page.getByText('Healthy health signal not confirmed by fresh observation')).toBeVisible();
+		await expect(page.getByText('Health reported healthy')).toHaveCount(0);
 
 		await page.goto('/vms');
 		await waitForHydration(page);

@@ -12,6 +12,8 @@ type NodesListModel = {
 	items: NodeListItem[];
 	state: 'ready' | 'empty' | 'error';
 	stale?: boolean;
+	/** Client receive time of the supplied observation metadata. */
+	metadata_received_at_ms?: number | null;
 	filters: { current: Record<string, string>; applied: Record<string, string> };
 	page: { page: number; pageSize: number; totalItems: number };
 };
@@ -64,6 +66,7 @@ export const load: PageLoad = async ({ url }) => {
 		);
 		const fetchedItems = res.items;
 		const cacheState = liveState.cacheStates[cacheKey];
+		const metadataReceivedAtMs = cacheState?.lastSuccessAt ?? Date.now();
 
 		const filtered = filterNodes(fetchedItems, current);
 
@@ -71,6 +74,7 @@ export const load: PageLoad = async ({ url }) => {
 			items: filtered,
 			state: filtered.length === 0 ? 'empty' : 'ready',
 			stale: Boolean(cacheState?.stale || cacheState?.fallback),
+			metadata_received_at_ms: metadataReceivedAtMs,
 			filters: { current, applied: res.filters?.applied ?? current },
 			page: {
 				page,

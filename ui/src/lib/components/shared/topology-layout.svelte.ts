@@ -1,4 +1,5 @@
 import { inventory } from '#lib/stores/inventory.svelte.ts';
+import { nodeStatusFromResource } from '#lib/webui/node-state.ts';
 
 function getVmNodeId(vm: { node_id?: string }): string {
 	return vm.node_id ?? 'unassigned';
@@ -8,18 +9,19 @@ const _displayNodes = $derived(
 	inventory.nodes.map((n, i) => {
 		const columns = Math.max(1, Math.ceil(Math.sqrt(Math.max(inventory.nodes.length, 1))));
 		const hostVms = inventory.vms.filter((vm) => getVmNodeId(vm) === n.id);
+		const status = nodeStatusFromResource(n, Date.now());
 		return {
 			...n,
 			x: 190 + (i % columns) * 260,
 			y: 245 + Math.floor(i / columns) * 230,
 			status:
-				n.status === 'online'
+				status === 'online'
 					? 'healthy'
-					: n.status === 'error'
+					: status === 'error'
 						? 'danger'
-						: n.status === 'maintenance'
+						: status === 'maintenance'
 							? 'warning'
-							: n.status === 'offline'
+							: status === 'offline'
 								? 'warning'
 								: 'unknown',
 			vmCount: hostVms.length

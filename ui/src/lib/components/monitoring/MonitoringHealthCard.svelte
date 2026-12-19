@@ -17,6 +17,7 @@
 	let nowMs = $state(Date.now());
 	let lastSuccessAt = $state<number | null>(null);
 	let pollInterval: number | null = null;
+	let clockInterval: number | null = null;
 
 	const freshness = $derived(
 		classifyFetchFreshness({
@@ -28,16 +29,33 @@
 		})
 	);
 
+	function stopPolling() {
+		if (pollInterval !== null) {
+			clearInterval(pollInterval);
+			pollInterval = null;
+		}
+	}
+
+	function startPolling() {
+		if (pollInterval !== null || liveState.authExpired) return;
+		pollInterval = window.setInterval(() => {
+			void load();
+		}, FRESHNESS_POLICY.poll.monitoringHealthMs);
+	}
+
 	async function load() {
 		if (liveState.authExpired) {
-			if (pollInterval) {
-				clearInterval(pollInterval);
-				pollInterval = null;
-			}
+			stopPolling();
 			return;
 		}
 		try {
 			const response = await getMonitoringHealth();
+			// Ignore a response that settled after session expiry was established
+			// elsewhere; never apply unauthorized monitoring state.
+			if (liveState.authExpired) {
+				stopPolling();
+				return;
+			}
 			// A response that is not the documented shape (a proxy or
 			// misrouted gateway) is a failure — never a guessed state.
 			if (!response || typeof response.available !== 'boolean') {
@@ -48,27 +66,38 @@
 			nowMs = Date.now();
 			lastSuccessAt = nowMs;
 		} catch (err) {
+			if (liveState.authExpired) {
+				stopPolling();
+				return;
+			}
+			if (isAuthExpiryError(err)) {
+				liveState.markAuthExpired();
+				stopPolling();
+				return;
+			}
 			// A failed request retains the last known health but marks it stale;
 			// it never invents a fresh state.
 			failed = true;
 			nowMs = Date.now();
-			if (isAuthExpiryError(err)) {
-				liveState.markAuthExpired();
-				if (pollInterval) {
-					clearInterval(pollInterval);
-					pollInterval = null;
-				}
-			}
 		}
 	}
 
 	onMount(() => {
-		load();
-		pollInterval = window.setInterval(load, FRESHNESS_POLICY.poll.monitoringHealthMs);
+		// The age/staleness clock is independent of request completion so a hung
+		// request cannot freeze displayed ages or stale classification.
+		clockInterval = window.setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		void load();
+		if (!liveState.authExpired) startPolling();
 	});
 
 	onDestroy(() => {
-		if (pollInterval) clearInterval(pollInterval);
+		stopPolling();
+		if (clockInterval !== null) {
+			clearInterval(clockInterval);
+			clockInterval = null;
+		}
 	});
 
 	let statusLabel = $derived.by(() => {
@@ -92,8 +121,8 @@
 		</div>
 
 		{#if freshness.stale}
-			<div class="health-row warn" role="status" data-testid="monitoring-stale">
-				<span>Data may be stale</span>
+			<div class="health-row warn" data-testid="monitoring-stale">
+				<span role="status">Data may be stale</span>
 				<strong>{freshness.ageMs === null ? 'refresh unavailable' : formatAgeSeconds(freshness.ageMs / 1000)}</strong>
 			</div>
 		{/if}
