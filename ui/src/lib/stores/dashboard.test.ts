@@ -108,7 +108,7 @@ describe('DashboardStore freshness and retention', () => {
 		}
 	});
 
-	it('scopes stale notices to the mounted dashboard route and clears on return', async () => {
+	it('revalidates immediately on route return and preserves stale until recovery', async () => {
 		vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
 		const store = new DashboardStore();
 		await store.refresh();
@@ -125,11 +125,28 @@ describe('DashboardStore freshness and retention', () => {
 		vi.mocked(loadOverview).mockRejectedValueOnce(new Error('offline again'));
 		await store.refresh();
 		expect(store.stale).toBe(false);
+		expect(store.error).toBe('offline again');
 
-		// Returning to the dashboard starts with a clean route-scoped notice.
-		store.stale = true;
+		// Returning revalidates immediately (even though the cache TTL has not
+		// elapsed) and keeps the stale marker visible until a refresh succeeds.
+		let rejectReturn: (reason: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				rejectReturn = reject;
+			}) as any
+		);
+		const callsBeforeReturn = vi.mocked(loadOverview).mock.calls.length;
 		store.setRouteActive(true);
+		expect(store.stale).toBe(true);
+		expect(vi.mocked(loadOverview).mock.calls.length).toBe(callsBeforeReturn + 1);
+		rejectReturn(new Error('still offline'));
+		await vi.waitFor(() => expect(store.error).toBe('still offline'));
+		expect(store.stale).toBe(true);
+
+		vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
+		await store.refresh();
 		expect(store.stale).toBe(false);
+		expect(store.error).toBeNull();
 	});
 
 	it('ignores a late overview success or failure after another surface expired auth', async () => {

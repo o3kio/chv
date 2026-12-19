@@ -24,9 +24,6 @@ export interface CacheFetchState {
 	fallback: boolean;
 	failed: boolean;
 	inFlightCount: number;
-	/** Monotonic completion ordering used to supersede old failures on recovery. */
-	lastAttemptSeq?: number;
-	lastSuccessSeq?: number;
 }
 
 export interface InvalidateOpts {
@@ -158,8 +155,8 @@ class LiveState {
 	authExpired = $state(false);
 	private inventoryInFlightCount = 0;
 	private inventoryGeneration = 0;
-	private fetchSeq = 0;
-	private inventorySuccessSeq = 0;
+	/** Bumped on every auth gate transition so late responses from an old session are ignored. */
+	private authEpoch = 0;
 
 	// Derived
 	pinnedVms = $derived(
@@ -235,6 +232,7 @@ class LiveState {
 
 	/** Clear local auth-expiry gating after a successful re-login. */
 	clearAuthExpired() {
+		if (this.authExpired) this.authEpoch += 1;
 		this.authExpired = false;
 	}
 
@@ -242,6 +240,7 @@ class LiveState {
 	markAuthExpired() {
 		if (this.authExpired) return;
 		this.authExpired = true;
+		this.authEpoch += 1;
 		this.stopInventoryPolling();
 		taskStream.markAuthExpired();
 		clearToken();
@@ -254,6 +253,7 @@ class LiveState {
 			return;
 		}
 		const generation = this.inventoryGeneration;
+		const authEpoch = this.authEpoch;
 		const attemptAt = Date.now();
 		this.inventoryLastAttemptAt = attemptAt;
 		this.inventoryInFlightCount += 1;
@@ -271,16 +271,14 @@ class LiveState {
 			// stale account data back into state after the reset.
 			if (generation !== this.inventoryGeneration) return;
 			// Do not apply an unauthorized update that settled after another
-			// request already established a 401/session expiry.
-			if (this.authExpired) return;
+			// request already established a 401/session expiry or after re-login.
+			if (this.authExpired || authEpoch !== this.authEpoch) return;
 			const receivedAt = Date.now();
 			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item, receivedAt));
 			this.vms = (vmsRes.items || []).map((item) => this.mapVm(item));
 			this.inventoryLoaded = true;
 			this.inventoryError = null;
 			this.inventoryLastSuccessAt = receivedAt;
-			this.inventorySuccessSeq = ++this.fetchSeq;
-			this.pruneSupersededCacheStates();
 		} catch (err) {
 			if (generation !== this.inventoryGeneration) return;
 			// Preserve the last known inventory rather than pretending it is
@@ -289,8 +287,14 @@ class LiveState {
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to load inventory:', err);
+			if (this.authExpired || authEpoch !== this.authEpoch) {
+				// A failure that settled after session expiry or re-login must not
+				// leave an error/stale state (or re-expire the new session).
+				return;
+			}
 			if (isAuthExpiryError(err)) {
 				this.markAuthExpired();
+				return;
 			}
 			// Keep the last successfully loaded inventory visible during a
 			// failed refresh (#1120); surface the error separately.
@@ -328,7 +332,6 @@ class LiveState {
 	get lastSuccessfulFetchAt(): number | null {
 		let latest = this.inventoryLastSuccessAt;
 		for (const state of Object.values(this.cacheStates)) {
-			if (this.isCacheStateSuperseded(state)) continue;
 			if (
 				state.lastSuccessAt !== null &&
 				(latest === null || state.lastSuccessAt > latest)
@@ -339,37 +342,6 @@ class LiveState {
 		return latest;
 	}
 
-	private latestSuccessSeq(): number {
-		let latest = this.inventoryLastSuccessAt !== null ? this.inventorySuccessSeq : 0;
-		for (const state of Object.values(this.cacheStates)) {
-			latest = Math.max(latest, state.lastSuccessSeq ?? 0);
-		}
-		return latest;
-	}
-
-	private isCacheStateSuperseded(state: CacheFetchState): boolean {
-		const latest = this.latestSuccessSeq();
-		return latest > 0 && (state.lastAttemptSeq ?? 0) < latest;
-	}
-
-	/** Drop old failed/fallback cache keys once a newer acquisition succeeded. */
-	private pruneSupersededCacheStates(): void {
-		const latest = this.latestSuccessSeq();
-		if (latest === 0) return;
-		let changed = false;
-		const next = { ...this.cacheStates };
-		for (const [key, state] of Object.entries(next)) {
-			if (state.inFlightCount > 0) continue;
-			if ((state.failed || state.stale || state.fallback) && this.isCacheStateSuperseded(state)) {
-				delete next[key];
-				this.cache.delete(key);
-				this.forcedRefreshKeys.delete(key);
-				changed = true;
-			}
-		}
-		if (changed) this.cacheStates = next;
-	}
-
 	/** True when any cached fetch is currently being attempted. */
 	get isUpdating(): boolean {
 		return (
@@ -378,17 +350,15 @@ class LiveState {
 		);
 	}
 
-	/** True when a recent cached fetch failed and has not been superseded. */
+	/** True when a cached fetch failed and has not recovered for that key. */
 	get hasCacheFailure(): boolean {
-		return Object.values(this.cacheStates).some(
-			(state) => state.failed && !this.isCacheStateSuperseded(state)
-		);
+		return Object.values(this.cacheStates).some((state) => state.failed);
 	}
 
 	/** True when a cached entry was served stale after a failed refresh. */
 	get hasCacheFallback(): boolean {
 		return Object.values(this.cacheStates).some(
-			(state) => state.fallback && state.stale && !this.isCacheStateSuperseded(state)
+			(state) => state.fallback && state.stale
 		);
 	}
 
@@ -413,9 +383,7 @@ class LiveState {
 			stale: false,
 			fallback: false,
 			failed: false,
-			inFlightCount: 0,
-			lastAttemptSeq: 0,
-			lastSuccessSeq: 0
+			inFlightCount: 0
 		};
 		this.cacheStates = {
 			...this.cacheStates,
@@ -461,8 +429,9 @@ class LiveState {
 			// belonged to a session cleared while the request was in flight.
 			if (cacheEpoch !== this.cacheEpoch) return data;
 			const now = Date.now();
-			const seq = ++this.fetchSeq;
 			this.cache.set(key, { data, timestamp: now, ttl: ttlMs ?? this.LIST_TTL });
+			// Recovery is per key: a success clears only this key's failure/fallback
+			// state and never prunes unrelated active or stale cache entries.
 			this.updateCacheState(key, {
 				lastSuccessAt: now,
 				lastAttemptAt: now,
@@ -470,17 +439,13 @@ class LiveState {
 				lastError: null,
 				stale: false,
 				fallback: false,
-				failed: false,
-				lastAttemptSeq: seq,
-				lastSuccessSeq: seq
+				failed: false
 			});
-			this.pruneSupersededCacheStates();
 			return data;
 		} catch (err) {
 			if (cacheEpoch !== this.cacheEpoch) throw err;
 			const now = Date.now();
 			const message = err instanceof Error ? err.message : 'Request failed';
-			const seq = ++this.fetchSeq;
 			if (isAuthExpiryError(err)) {
 				this.markAuthExpired();
 			}
@@ -494,8 +459,7 @@ class LiveState {
 					lastError: message,
 					stale: true,
 					fallback: false,
-					failed: true,
-					lastAttemptSeq: seq
+					failed: true
 				});
 				throw authErr;
 			}
@@ -510,8 +474,7 @@ class LiveState {
 					lastError: message,
 					stale: true,
 					fallback: true,
-					failed: true,
-					lastAttemptSeq: seq
+					failed: true
 				});
 				return entry.data;
 			}
@@ -521,8 +484,7 @@ class LiveState {
 				lastError: message,
 				stale: true,
 				fallback: false,
-				failed: true,
-				lastAttemptSeq: seq
+				failed: true
 			});
 			throw err;
 		} finally {

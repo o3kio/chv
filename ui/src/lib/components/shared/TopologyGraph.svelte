@@ -50,6 +50,7 @@
 			class:node-group--highlighted={highlightedIds.has(node.id)}
 			role="button"
 			tabindex="0"
+			data-status={node.status}
 			aria-label="Host {node.name} {node.vmCount} instances"
 			onclick={() => selection.select('node', node.id, node.name)}
 			onkeydown={(e) => handleKeydown(e, 'node', node)}

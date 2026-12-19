@@ -238,7 +238,7 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		).toBeVisible();
 	});
 
-	test('dashboard stale notice clears off-route and does not linger on return', async ({ page }) => {
+	test('dashboard stale notice is scoped off-route and remains visible on offline return until recovery', async ({ page }) => {
 		await installStreamControl(page, 'open');
 		let overviewOffline = false;
 		await loginAsAdmin(page);
@@ -284,12 +284,21 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		const nav = page.getByRole('navigation', { name: 'Primary' });
 		await nav.getByRole('link', { name: 'Instances' }).click();
 		await expect(page).toHaveURL(/\/vms$/);
+		// The dashboard-specific stale banner is route-scoped, but the preserved
+		// overview fallback keeps the global stale indicator honest off-route
+		// until that cache key is revalidated successfully.
 		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
-		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+		await expect(page.getByTestId('update-stale')).toBeVisible();
 
-		overviewOffline = false;
+		// Returning while the overview endpoint is still offline must revalidate
+		// immediately and keep the stale banner/chip visible until recovery.
 		await nav.getByRole('link', { name: 'Overview' }).click();
 		await expect(page).toHaveURL(/\/$/);
+		await expect(page.getByTestId('dashboard-stale-notice')).toBeVisible();
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+
+		overviewOffline = false;
+		await page.getByTestId('refresh-data').click();
 		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
 		await expect(page.getByTestId('update-stale')).toHaveCount(0);
 	});

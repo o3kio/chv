@@ -1,4 +1,5 @@
 import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/svelte';
+import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/env/public', () => ({
@@ -72,6 +73,7 @@ describe('TopologyCanvas refresh', () => {
 
 	afterEach(() => {
 		cleanup();
+		vi.useRealTimers();
 	});
 
 	it('catches a failed inventory refresh and surfaces the retained inventory error', async () => {
@@ -93,5 +95,49 @@ describe('TopologyCanvas refresh', () => {
 		expect(liveState.inventoryError).toBe('inventory unavailable');
 		expect(liveState.nodes.map((node) => node.id)).toEqual(['node-1']);
 		consoleError.mockRestore();
+	});
+
+	it('ticks host status in the rendered topology and stays non-healthy through failed polling', async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(12_000_000);
+		liveState.nodes = [
+			{
+				id: 'node-aging',
+				name: 'hv-aging',
+				hostname: 'hv-aging',
+				ip_address: '',
+				status: 'online',
+				is_local: false,
+				resources: { vms: 0, images: 0, storage_pools: 0, networks: 0 },
+				capabilities: '',
+				last_seen_at: '',
+				created_at: '',
+				updated_at: '',
+				state: 'TenantReady',
+				health: 'healthy',
+				placement: { derived_health: 'healthy', evidence_age_seconds: 0, inventory_age_seconds: 0 },
+				observation_age_seconds: 0,
+				inventory_age_seconds: 0,
+				metadata_received_at_ms: 12_000_000
+			}
+		];
+		const { unmount } = render(TopologyCanvas);
+		await tick();
+		const canvas = screen.getByRole('application', { name: 'Interactive topology' });
+		const nodeGroup = () => canvas.querySelector('.node-group');
+		expect(nodeGroup()?.getAttribute('data-status')).toBe('healthy');
+
+		await vi.advanceTimersByTimeAsync(16_000);
+		await tick();
+		expect(nodeGroup()?.getAttribute('data-status')).toBe('unknown');
+
+		liveState.inventoryError = 'inventory offline';
+		await vi.advanceTimersByTimeAsync(30_000);
+		await tick();
+		expect(nodeGroup()?.getAttribute('data-status')).toBe('unknown');
+
+		const clearSpy = vi.spyOn(globalThis, 'clearInterval');
+		unmount();
+		expect(clearSpy).toHaveBeenCalled();
 	});
 });

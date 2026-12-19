@@ -1,5 +1,7 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { getVm } from '#lib/bff/vms.ts';
 	import { getNode } from '#lib/bff/nodes.ts';
@@ -11,7 +13,7 @@
 	import PropertyMesh from './PropertyMesh.svelte';
 	import MutationControls from './MutationControls.svelte';
 	import InspectorEmptyState from './InspectorEmptyState.svelte';
-	import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
+	import { nodeStatusFromResource, normalizeNodeStatus } from '#lib/webui/node-state.ts';
 
 	interface Props {
 		onClose?: () => void;
@@ -22,6 +24,45 @@
 	const active = $derived(selection.active);
 	let details = $state<any>(null);
 	let isLoading = $state(false);
+	let nowMs = $state(Date.now());
+
+	onMount(() => {
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
+	});
+
+	const liveNode = $derived(
+		active.type === 'node' && active.id
+			? (liveState.nodes.find((node) => node.id === active.id) ?? null)
+			: null
+	);
+
+	// Node status is recomputed from raw evidence + receipt time on every tick
+	// and from live inventory updates, rather than frozen at fetch time.
+	const displayedStatus = $derived.by(() => {
+		if (!details) return '';
+		if (active.type !== 'node') return details.status;
+		const detailReceivedAt = details.metadata_received_at_ms ?? null;
+		if (liveNode) {
+			const liveReceivedAt = liveNode.metadata_received_at_ms ?? null;
+			if (
+				detailReceivedAt === null ||
+				(liveReceivedAt !== null && liveReceivedAt >= detailReceivedAt)
+			) {
+				return nodeStatusFromResource(liveNode, nowMs);
+			}
+		}
+		return normalizeNodeStatus(
+			details.state,
+			details.health,
+			details.placement,
+			details.maintenance,
+			nowMs,
+			detailReceivedAt
+		);
+	});
 
 	$effect(() => {
 		if (active.id) {
@@ -49,14 +90,7 @@
 				details = {
 					...summary,
 					id: summary.node_id,
-					status: normalizeNodeStatus(
-						summary.state,
-						summary.health,
-						summary.placement,
-						summary.maintenance,
-						receivedAtMs,
-						receivedAtMs
-					),
+					metadata_received_at_ms: receivedAtMs,
 					version: summary.version
 				};
 			} else if (type === 'vm') {
@@ -102,7 +136,7 @@
 				<div class="flex flex-col gap-6">
 					<div class="flex flex-col gap-2.5">
 						<div class="text-[9px] font-extrabold text-(--chv-color-neutral-500) uppercase tracking-widest">Status</div>
-						<PostureCard status={details.status} actual_state={details.actual_state} />
+						<PostureCard status={displayedStatus} actual_state={details.actual_state} />
 					</div>
 
 					{#if details.version}

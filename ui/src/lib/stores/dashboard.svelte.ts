@@ -12,11 +12,20 @@ export class DashboardStore {
 	error = $state<string | null>(null);
 	lastSuccessAt = $state<number | null>(null);
 	lastAttemptAt = $state<number | null>(null);
-	stale = $state(false);
+	private overviewStale = $state(false);
 	authExpired = $state(false);
 	/** Whether the dashboard route is currently mounted. */
-	private routeActive = true;
+	private routeActive = $state(true);
 	private intervalId: ReturnType<typeof setInterval> | null = null;
+
+	/** Route-scoped stale notice: hidden off-route, retained until recovery. */
+	get stale(): boolean {
+		return this.routeActive && this.overviewStale;
+	}
+
+	set stale(value: boolean) {
+		this.overviewStale = value;
+	}
 
 	constructor(initial?: OverviewModel) {
 		if (initial) {
@@ -39,7 +48,7 @@ export class DashboardStore {
 			this.overview = toOverviewModel(payload);
 			this.lastSuccessAt = Date.now();
 			this.error = null;
-			this.stale = false;
+			this.overviewStale = false;
 		} catch (err) {
 			if (isAuthExpiryError(err)) {
 				this.authExpired = true;
@@ -51,12 +60,14 @@ export class DashboardStore {
 			const hasKnownOverview =
 				this.overview.state === 'ready' || this.overview.state === 'empty';
 			if (hasKnownOverview) {
-				// Retain last-known fleet counts during an outage rather than
-				// replacing the overview with an empty/error model.
-				this.stale = this.routeActive;
+				// Retain last-known fleet counts and the stale marker during an
+				// outage rather than replacing the overview with an empty model.
+				// The marker is hidden off-route by the `stale` getter and kept
+				// until a successful refresh clears it.
+				this.overviewStale = true;
 			} else {
 				this.overview = createOverview('error');
-				this.stale = false;
+				this.overviewStale = false;
 			}
 		} finally {
 			this.isLoading = false;
@@ -72,17 +83,20 @@ export class DashboardStore {
 		this.authExpired = false;
 	}
 
-	/** Clear the route-scoped stale notice when leaving the dashboard. */
+	/** Clear the route-scoped stale marker explicitly. */
 	clearStale(): void {
-		this.stale = false;
+		this.overviewStale = false;
 	}
 
-	/** Scope dashboard stale state to the mounted route. */
+	/** Scope dashboard stale state to the mounted route and revalidate on enter. */
 	setRouteActive(active: boolean): void {
 		this.routeActive = active;
-		// A route transition clears the prior route's stale notice so it can
-		// neither leak into other pages nor linger on return.
-		this.clearStale();
+		if (!active) return;
+		// Returning to the dashboard revalidates immediately instead of waiting
+		// for the next poll or being suppressed by a still-fresh route cache.
+		if (browser && !this.authExpired) {
+			void this.refresh();
+		}
 	}
 
 	startPolling(intervalMs: number = POLL_INTERVAL_MS): void {

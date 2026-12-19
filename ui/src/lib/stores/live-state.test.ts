@@ -771,10 +771,12 @@ describe('liveState', () => {
 			const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
 			const stopSpy = vi.spyOn(liveState, 'stopInventoryPolling');
 
-			await expect(liveState.fetchInventory()).rejects.toThrow('unauthorized');
+			await expect(liveState.fetchInventory()).resolves.toBeUndefined();
 			expect(liveState.authExpired).toBe(true);
 			expect(stopSpy).toHaveBeenCalled();
 			expect(clearToken).toHaveBeenCalled();
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
 			expect(liveState.nodes).toHaveLength(1);
 
 			const callsAfterFailure = vi.mocked(listNodes).mock.calls.length;
@@ -903,14 +905,15 @@ describe('liveState', () => {
 		}
 	});
 
-	it('prunes superseded failed/fallback cache keys after a newer success', async () => {
+	it('scopes cache recovery per key and preserves unrelated fallback/stale visibility', async () => {
 		vi.useFakeTimers();
 		try {
 			vi.setSystemTime(7_000_000);
 			const fallbackFetcher = vi
 				.fn()
 				.mockResolvedValueOnce({ data: 'old' })
-				.mockRejectedValueOnce(new Error('old offline'));
+				.mockRejectedValueOnce(new Error('old offline'))
+				.mockResolvedValueOnce({ data: 'recovered' });
 			await liveState.cachedFetch('old:fallback', fallbackFetcher);
 			vi.setSystemTime(7_031_000);
 			await expect(liveState.cachedFetch('old:fallback', fallbackFetcher)).resolves.toEqual({
@@ -918,28 +921,74 @@ describe('liveState', () => {
 			});
 			expect(liveState.hasCacheFallback).toBe(true);
 
-			const failing = vi.fn().mockRejectedValue(new Error('old failed'));
+			const failing = vi
+				.fn()
+				.mockRejectedValueOnce(new Error('old failed'))
+				.mockResolvedValueOnce({ data: 'ok' });
 			await expect(liveState.cachedFetch('old:failed', failing)).rejects.toThrow('old failed');
 			expect(liveState.hasCacheFailure).toBe(true);
 
-			const recovery = vi.fn().mockResolvedValue({ data: 'new' });
-			await liveState.cachedFetch('new:key', recovery);
-			expect(liveState.hasCacheFailure).toBe(false);
-			expect(liveState.hasCacheFallback).toBe(false);
-			expect(liveState.cacheStates['old:fallback']).toBeUndefined();
-			expect(liveState.cacheStates['old:failed']).toBeUndefined();
+			// A success on another key must not hide or delete this key's stale state.
+			const unrelated = vi.fn().mockResolvedValue({ data: 'new' });
+			await liveState.cachedFetch('new:key', unrelated);
+			expect(liveState.hasCacheFailure).toBe(true);
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.cacheStates['old:fallback']).toMatchObject({
+				fallback: true,
+				stale: true,
+				failed: true
+			});
+			expect(liveState.cacheStates['old:failed']).toMatchObject({ failed: true, stale: true });
 			expect(liveState.lastSuccessfulFetchAt).toBe(7_031_000);
+
+			// Same-key recovery clears only that key's failure/fallback state.
+			await liveState.cachedFetch('old:fallback', fallbackFetcher);
+			expect(liveState.cacheStates['old:fallback']).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
+			expect(liveState.hasCacheFallback).toBe(false);
+			expect(liveState.hasCacheFailure).toBe(true);
+			expect(liveState.cacheStates['old:failed']).toMatchObject({ failed: true, stale: true });
+
+			await liveState.cachedFetch('old:failed', failing);
+			expect(liveState.cacheStates['old:failed']).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
+			expect(liveState.hasCacheFailure).toBe(false);
 		} finally {
 			vi.useRealTimers();
 		}
 	});
 
-	it('prunes old failed cache keys when inventory acquisition recovers', async () => {
+	it('inventory recovery preserves unrelated cached fallback entries and stale indicators', async () => {
 		vi.useFakeTimers();
 		try {
 			vi.setSystemTime(8_000_000);
-			const failing = vi.fn().mockRejectedValue(new Error('old failed'));
-			await expect(liveState.cachedFetch('stale:key', failing)).rejects.toThrow('old failed');
+			const overviewFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ data: 'overview' })
+				.mockRejectedValueOnce(new Error('overview offline'))
+				.mockResolvedValueOnce({ data: 'overview fresh' });
+			await liveState.cachedFetch('overview', overviewFetcher);
+			vi.setSystemTime(8_031_000);
+			await expect(liveState.cachedFetch('overview', overviewFetcher)).resolves.toEqual({
+				data: 'overview'
+			});
+
+			const detailFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ node_id: 'node-1' })
+				.mockRejectedValueOnce(new Error('detail offline'));
+			await liveState.cachedFetch('nodes:detail:node-1', detailFetcher);
+			vi.setSystemTime(8_062_000);
+			await expect(liveState.cachedFetch('nodes:detail:node-1', detailFetcher)).resolves.toEqual({
+				node_id: 'node-1'
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
 			expect(liveState.hasCacheFailure).toBe(true);
 
 			vi.mocked(listNodes).mockResolvedValueOnce({
@@ -950,10 +999,46 @@ describe('liveState', () => {
 				items: [],
 				page: { page: 1, page_size: 100, total_items: 0 }
 			} as any);
-			vi.setSystemTime(8_010_000);
+			vi.setSystemTime(8_070_000);
 			await liveState.fetchInventory();
-			expect(liveState.hasCacheFailure).toBe(false);
-			expect(liveState.cacheStates['stale:key']).toBeUndefined();
+			expect(liveState.cacheStates.overview).toMatchObject({ fallback: true, stale: true });
+			expect(liveState.cacheStates['nodes:detail:node-1']).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasStaleData).toBe(true);
+			expect(liveState.lastSuccessfulFetchAt).toBe(8_070_000);
+
+			// Inventory success must not delete the unrelated cached payloads.
+			await expect(
+				liveState.cachedFetch('overview', () => Promise.reject(new Error('still offline')))
+			).resolves.toEqual({ data: 'overview' });
+			await expect(
+				liveState.cachedFetch('nodes:detail:node-1', () =>
+					Promise.reject(new Error('detail still offline'))
+				)
+			).resolves.toEqual({ node_id: 'node-1' });
+			expect(liveState.cacheStates.overview).toMatchObject({ fallback: true, stale: true });
+			expect(liveState.cacheStates['nodes:detail:node-1']).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+
+			// Recovering the overview key clears only that key; the active detail
+			// fallback remains visible until its own revalidation succeeds.
+			await liveState.cachedFetch('overview', overviewFetcher);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
+			expect(liveState.cacheStates['nodes:detail:node-1']).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasStaleData).toBe(true);
 		} finally {
 			vi.useRealTimers();
 		}
@@ -987,6 +1072,51 @@ describe('liveState', () => {
 			await expect(cachePromise).rejects.toThrow(/session expired/i);
 		} finally {
 			vi.useRealTimers();
+		}
+	});
+
+	it('does not record stale inventory errors for late rejection or 401 after auth expiry and re-login', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			liveState.inventoryLoaded = true;
+			liveState.inventoryLastSuccessAt = 1_000;
+			liveState.nodes = [{ id: 'node-1', name: 'hv-01', status: 'online' } as any];
+			vi.mocked(listVms).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+
+			let rejectNodes: (reason: unknown) => void = () => {};
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((_resolve, reject) => {
+					rejectNodes = reject;
+				}) as any
+			);
+			const lateFailure = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			rejectNodes(new Error('late network failure'));
+			await expect(lateFailure).resolves.toBeUndefined();
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+
+			// A late 401 from the previous session must not re-expire a fresh login.
+			liveState.clearAuthExpired();
+			let rejectUnauthorized: (reason: unknown) => void = () => {};
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((_resolve, reject) => {
+					rejectUnauthorized = reject;
+				}) as any
+			);
+			const late401 = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+			rejectUnauthorized(Object.assign(new Error('unauthorized'), { status: 401 }));
+			await expect(late401).resolves.toBeUndefined();
+			expect(liveState.authExpired).toBe(false);
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+		} finally {
+			consoleError.mockRestore();
 		}
 	});
 
