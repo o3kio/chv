@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use axum::{
     extract::{Extension, Query, State},
     response::Json,
@@ -6,6 +8,10 @@ use serde_json::{json, Value};
 
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::handlers::hypervisor_settings::validate_vm_overrides;
+use crate::handlers::list_query::{
+    list_cache_key, normalize_query_filter, normalize_token_filter, order_by_clause, parse_filters,
+    parse_page, parse_sort, push_contains_filter, SortDirection, SortState,
+};
 use crate::router::AppState;
 use crate::BffError;
 use chv_common::hypervisor::HypervisorOverrides;
@@ -25,53 +31,152 @@ const MAX_VOLUME_SIZE_GB: i64 =
     chv_hypervisor_api::resources::MAX_VOLUME_BYTES / 1024 / 1024 / 1024;
 
 pub async fn list_vms(
-    crate::auth::BearerToken(_claims): crate::auth::BearerToken,
+    crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
-    let page = payload
-        .get("page")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1)
-        .max(1);
-    let page_size = payload
-        .get("page_size")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50)
-        .clamp(1, 200);
-    let cache_key = format!("vms:list:{}:{}", page, page_size);
+    let page = parse_page(&payload);
+    let raw_sort = parse_sort(&payload, "vm_id", SortDirection::Asc)?;
+    let (sort_field, order_clause) = vm_sort_clause(&raw_sort)?;
+    let sort = SortState {
+        field: sort_field,
+        direction: raw_sort.direction,
+        direction_explicit: raw_sort.direction_explicit,
+    };
+    let filters = parse_filters(&payload)?;
+
+    let node_expr = "COALESCE(vos.node_id, vds.target_node_id, v.node_id)";
+    let power_state_expr = "CASE WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
+    let mut where_sql = String::from(" WHERE 1=1");
+    let mut bindings: Vec<String> = Vec::new();
+    let mut applied: BTreeMap<String, String> = BTreeMap::new();
+
+    for (raw_key, raw_value) in &filters {
+        match raw_key.to_ascii_lowercase().as_str() {
+            "query" => {
+                if let Some(query) = normalize_query_filter(raw_value) {
+                    let predicate = push_contains_filter(
+                        &["v.vm_id", "v.display_name", node_expr],
+                        &query,
+                        &mut bindings,
+                    );
+                    where_sql.push_str(" AND ");
+                    where_sql.push_str(&predicate);
+                    applied.insert("query".to_string(), query);
+                }
+            }
+            "powerstate" | "power_state" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    let sql_value = match token.as_str() {
+                        "running" => "running",
+                        "stopped" => "stopped",
+                        "paused" => "paused",
+                        "failed" | "crashed" => "failed",
+                        "created" => "created",
+                        "deleted" => "deleted",
+                        "unknown" => "unknown",
+                        _ => {
+                            return Err(BffError::BadRequest(format!(
+                                "invalid vm powerState filter '{raw_value}': expected one of running, stopped, paused, crashed, failed, created, deleted, unknown"
+                            )))
+                        }
+                    };
+                    bindings.push(sql_value.to_string());
+                    where_sql.push_str(&format!(" AND LOWER({power_state_expr}) = ?"));
+                    applied.insert("powerState".to_string(), token);
+                }
+            }
+            "health" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    match token.as_str() {
+                        "healthy" | "warning" | "critical" | "degraded" | "failed"
+                        | "unknown" => {}
+                        _ => {
+                            return Err(BffError::BadRequest(format!(
+                                "invalid vm health filter '{raw_value}': expected one of healthy, warning, critical, degraded, failed, unknown"
+                            )))
+                        }
+                    }
+                    bindings.push(token.clone());
+                    where_sql.push_str(
+                        " AND LOWER(COALESCE(vos.health_status, 'unknown')) = ?",
+                    );
+                    applied.insert("health".to_string(), token);
+                }
+            }
+            "nodeid" | "node_id" => {
+                let trimmed = raw_value.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("all") {
+                    bindings.push(trimmed.to_string());
+                    where_sql.push_str(&format!(
+                        " AND LOWER(COALESCE({node_expr}, '')) = LOWER(?)"
+                    ));
+                    applied.insert("nodeId".to_string(), trimmed.to_string());
+                }
+            }
+            _ => {
+                return Err(BffError::BadRequest(format!(
+                    "unsupported vm filter '{raw_key}': supported filters are query, powerState, health, nodeId"
+                )))
+            }
+        }
+    }
+
+    // Cache identity covers the caller's authorization/ownership scope, the
+    // complete normalized paging/sort request, and every applied filter.
+    let cache_key = list_cache_key("vms:list:", &claims, &page, &sort, &applied);
     if let Some(cached) = state.cache.get(&cache_key).await {
         return Ok(Json(
             serde_json::from_str(&cached).map_err(|e| BffError::Internal(e.to_string()))?,
         ));
     }
 
-    let offset = (page - 1) * page_size;
     // #792: read from `live_vms`, the shared view that excludes VMs whose
     // DeleteVm reached terminal Succeeded (the retained `vms` row is an
     // internal idempotency/audit tombstone). In-flight and failed deletes
     // remain visible.
-    let total_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM live_vms")
+    let from_sql = r#"
+        FROM live_vms v
+        LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
+        LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
+        LEFT JOIN (
+            -- #887: count only live attached volumes; a succeeded-delete
+            -- tombstone must not inflate the VM's volume count.
+            SELECT vds.attached_vm_id, COUNT(*) AS volume_count
+            FROM volume_desired_state vds
+            JOIN live_volumes lv ON lv.volume_id = vds.volume_id
+            WHERE vds.attached_vm_id IS NOT NULL
+            GROUP BY vds.attached_vm_id
+        ) volume_counts ON v.vm_id = volume_counts.attached_vm_id
+        LEFT JOIN (
+            SELECT vm_id, COUNT(*) AS nic_count
+            FROM vm_nic_desired_state
+            GROUP BY vm_id
+        ) nic_counts ON v.vm_id = nic_counts.vm_id
+    "#;
+    let count_sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");
+    let mut count_query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str()));
+    for binding in &bindings {
+        count_query = count_query.bind(binding.clone());
+    }
+    let total_count = count_query
         .fetch_one(&state.pool)
         .await
         .map_err(|e| BffError::Internal(format!("failed to count vms: {}", e)))?;
-    let total_pages = (total_count as u64).div_ceil(page_size);
+    let total_pages = (total_count as u64).div_ceil(u64::from(page.page_size));
 
-    let rows = sqlx::query_as::<_, VmRow>(
+    let select_sql = format!(
         r#"
         SELECT
             v.vm_id,
             v.display_name AS name,
-            COALESCE(vos.node_id, vds.target_node_id, v.node_id) AS node_id,
+            {node_expr} AS node_id,
             -- #368 P3: an agent-reported Failed state always wins over the
             -- desired power state — a terminally-failed create (or any
             -- failed runtime) must render as Failed with its reason, never
             -- as the phantom desired state. Failure-free VMs keep the
             -- previous desired-first precedence unchanged.
-            CASE
-                WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
-                ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
-            END AS power_state,
+            {power_state_expr} AS power_state,
             -- #799: desired and observed/authority are surfaced separately
             -- so the projection is never presented as an observation.
             COALESCE(vds.desired_power_state, 'Unknown') AS desired_power_state,
@@ -105,35 +210,25 @@ pub async fn list_vms(
             COALESCE(
                 (SELECT operation_id FROM operations
                  WHERE resource_kind = 'vm' AND resource_id = v.vm_id
-                 ORDER BY requested_at DESC LIMIT 1),
+                 ORDER BY requested_at DESC, operation_id ASC LIMIT 1),
                 ''
             ) AS last_task
-        FROM live_vms v
-        LEFT JOIN vm_desired_state vds ON v.vm_id = vds.vm_id
-        LEFT JOIN vm_observed_state vos ON v.vm_id = vos.vm_id
-        LEFT JOIN (
-            -- #887: count only live attached volumes; a succeeded-delete
-            -- tombstone must not inflate the VM's volume count.
-            SELECT vds.attached_vm_id, COUNT(*) AS volume_count
-            FROM volume_desired_state vds
-            JOIN live_volumes lv ON lv.volume_id = vds.volume_id
-            WHERE vds.attached_vm_id IS NOT NULL
-            GROUP BY vds.attached_vm_id
-        ) volume_counts ON v.vm_id = volume_counts.attached_vm_id
-        LEFT JOIN (
-            SELECT vm_id, COUNT(*) AS nic_count
-            FROM vm_nic_desired_state
-            GROUP BY vm_id
-        ) nic_counts ON v.vm_id = nic_counts.vm_id
-        ORDER BY v.vm_id
+        {from_sql}
+        {where_sql}
+        ORDER BY {order_clause}
         LIMIT ? OFFSET ?
-        "#,
-    )
-    .bind(page_size as i64)
-    .bind(offset as i64)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to list vms: {}", e)))?;
+        "#
+    );
+
+    let mut query = sqlx::query_as::<_, VmRow>(sqlx::AssertSqlSafe(select_sql.as_str()));
+    for binding in bindings {
+        query = query.bind(binding);
+    }
+    query = query.bind(i64::from(page.page_size)).bind(page.offset);
+    let rows = query
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to list vms: {}", e)))?;
 
     let items: Vec<Value> = rows
         .into_iter()
@@ -157,22 +252,66 @@ pub async fn list_vms(
         })
         .collect();
 
-    let response = Json(json!({
+    let response_value = json!({
         "items": items,
         "page": {
-            "page": page,
-            "page_size": page_size,
+            "page": page.page,
+            "page_size": page.page_size,
             "total_items": total_count,
             "total_pages": total_pages,
         },
         "filters": {
-            "applied": {}
+            "applied": applied
         },
-    }));
-    if let Ok(json) = serde_json::to_string(&response.0) {
+        "sort": {
+            "field": sort.field,
+            "direction": sort.direction.as_str(),
+        },
+    });
+    if let Ok(json) = serde_json::to_string(&response_value) {
         state.cache.set(&cache_key, json).await;
     }
-    Ok(response)
+    Ok(Json(response_value))
+}
+
+fn vm_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
+    let key = sort.field.trim().to_ascii_lowercase();
+    let node_expr = "COALESCE(vos.node_id, vds.target_node_id, v.node_id)";
+    let power_state_expr = "CASE WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
+    let (canonical, expression, nullable) = match key.as_str() {
+        "vm_id" | "vmid" | "id" => ("vm_id", "v.vm_id", false),
+        "name" | "display_name" | "displayname" => ("name", "LOWER(v.display_name)", false),
+        "node_id" | "nodeid" | "node" => ("node_id", node_expr, true),
+        "power_state" | "powerstate" | "state" => ("power_state", power_state_expr, false),
+        "health" => (
+            "health",
+            "LOWER(COALESCE(vos.health_status, 'unknown'))",
+            false,
+        ),
+        "cpu" | "cpu_count" | "cpucount" => ("cpu", "vds.cpu_count", true),
+        "memory" | "memory_bytes" | "memorybytes" => ("memory", "vds.memory_bytes", true),
+        "volume_count" | "volumecount" | "volumes" => {
+            ("volume_count", "COALESCE(volume_counts.volume_count, 0)", false)
+        }
+        "nic_count" | "niccount" | "nics" => {
+            ("nic_count", "COALESCE(nic_counts.nic_count, 0)", false)
+        }
+        "last_task" | "lasttask" => (
+            "last_task",
+            "COALESCE((SELECT operation_id FROM operations WHERE resource_kind = 'vm' AND resource_id = v.vm_id ORDER BY requested_at DESC, operation_id ASC LIMIT 1), '')",
+            false,
+        ),
+        _ => {
+            return Err(BffError::BadRequest(format!(
+                "unsupported vm sort field '{}': supported fields are vm_id, name, node_id, power_state, health, cpu, memory, volume_count, nic_count, last_task",
+                sort.field
+            )))
+        }
+    };
+    Ok((
+        canonical.to_string(),
+        order_by_clause(expression, sort.direction, nullable, "v.vm_id"),
+    ))
 }
 
 pub async fn get_vm(

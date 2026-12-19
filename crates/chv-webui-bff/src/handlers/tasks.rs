@@ -1,41 +1,190 @@
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::time::Duration;
+
 use axum::response::sse::{Event, Sse};
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
-use std::convert::Infallible;
-use std::time::Duration;
 use tokio::time::interval;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
 
+use crate::handlers::list_query::{
+    normalize_query_filter, normalize_token_filter, order_by_clause, parse_filters, parse_page,
+    parse_sort, push_contains_filter, SortDirection, SortState,
+};
 use crate::router::AppState;
 use crate::BffError;
+
+/// Accepted `status` filter aliases mapped to the canonical echoed value and
+/// stored operation-status vocabulary. The validation error is derived from
+/// this table so the message cannot drift from the accepted aliases.
+const TASK_STATUS_FILTERS: &[(&str, &str, &[&str])] = &[
+    ("queued", "queued", &["Pending", "Accepted"]),
+    ("pending", "pending", &["Pending"]),
+    ("accepted", "accepted", &["Accepted"]),
+    ("running", "running", &["Running"]),
+    ("retry-pending", "retry-pending", &["RetryPending"]),
+    ("retry_pending", "retry-pending", &["RetryPending"]),
+    ("retrypending", "retry-pending", &["RetryPending"]),
+    ("succeeded", "succeeded", &["Succeeded"]),
+    ("success", "succeeded", &["Succeeded"]),
+    ("completed", "succeeded", &["Succeeded"]),
+    ("failed", "failed", &["Failed"]),
+    ("error", "failed", &["Failed"]),
+    ("rejected", "rejected", &["Rejected"]),
+    ("cancelled", "cancelled", &["Cancelled"]),
+    ("canceled", "cancelled", &["Cancelled"]),
+    ("superseded", "superseded", &["Stale"]),
+    ("stale", "superseded", &["Stale"]),
+    ("conflict", "conflict", &["Conflict"]),
+    (
+        "awaiting-operator-input",
+        "awaiting-operator-input",
+        &["AwaitingOperatorInput"],
+    ),
+    (
+        "awaiting_operator_input",
+        "awaiting-operator-input",
+        &["AwaitingOperatorInput"],
+    ),
+    (
+        "awaitingoperatorinput",
+        "awaiting-operator-input",
+        &["AwaitingOperatorInput"],
+    ),
+];
+
+fn task_status_filter(token: &str) -> Option<(&'static str, &'static [&'static str])> {
+    TASK_STATUS_FILTERS
+        .iter()
+        .find(|(alias, _, _)| *alias == token)
+        .map(|(_, canonical, statuses)| (*canonical, *statuses))
+}
+
+fn task_status_filter_expected() -> String {
+    TASK_STATUS_FILTERS
+        .iter()
+        .map(|(alias, _, _)| *alias)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub async fn list_tasks(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
     axum::Json(req): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
-    // Clamp to sane bounds BEFORE narrowing to u32: a page >= 2^32 used to
-    // truncate to 0 and underflow the offset computation, and a page_size
-    // >= 2^32 used to truncate to 0 and make div_ceil below panic.
-    let page = req
-        .get("page")
-        .and_then(|v| v.as_u64())
-        .map(|p| p.max(1))
-        .unwrap_or(1)
-        .min(u32::MAX as u64);
+    let page = parse_page(&req);
+    let mut raw_sort = parse_sort(&req, "started_unix_ms", SortDirection::Desc)?;
+    let (sort_field, order_clause) = task_sort_clause(&mut raw_sort)?;
+    let sort = SortState {
+        field: sort_field,
+        direction: raw_sort.direction,
+        direction_explicit: raw_sort.direction_explicit,
+    };
+    let filters = parse_filters(&req)?;
 
-    let page_size = req
-        .get("page_size")
-        .and_then(|v| v.as_u64())
-        .map(|p| if p == 0 { 50 } else { p })
-        .unwrap_or(50)
-        .clamp(1, 200);
+    let mut where_sql = String::from(" WHERE 1=1");
+    let mut bindings: Vec<String> = Vec::new();
+    let mut applied: BTreeMap<String, String> = BTreeMap::new();
 
-    let filters = req.get("filters").cloned().unwrap_or(json!({}));
+    for (raw_key, raw_value) in &filters {
+        match raw_key.to_ascii_lowercase().as_str() {
+            "status" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    let Some((canonical, statuses)) = task_status_filter(&token) else {
+                        return Err(BffError::BadRequest(format!(
+                            "invalid task status filter '{raw_value}': expected one of {}",
+                            task_status_filter_expected()
+                        )));
+                    };
+                    let placeholders = vec!["?"; statuses.len()].join(", ");
+                    where_sql.push_str(&format!(" AND status IN ({placeholders})"));
+                    for status in statuses {
+                        bindings.push((*status).to_string());
+                    }
+                    applied.insert("status".to_string(), canonical.to_string());
+                }
+            }
+            "resource_kind" | "resourcekind" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    match token.as_str() {
+                        "vm" | "node" | "volume" | "network" => bindings.push(token.clone()),
+                        _ => {
+                            return Err(BffError::BadRequest(format!(
+                                "invalid task resource_kind filter '{raw_value}': expected one of vm, node, volume, network"
+                            )))
+                        }
+                    }
+                    where_sql.push_str(" AND LOWER(resource_kind) = ?");
+                    applied.insert("resource_kind".to_string(), token);
+                }
+            }
+            "query" => {
+                if let Some(query) = normalize_query_filter(raw_value) {
+                    let predicate = push_contains_filter(
+                        &[
+                            "operation_id",
+                            "operation_type",
+                            "resource_id",
+                            "requested_by",
+                            "error_code",
+                        ],
+                        &query,
+                        &mut bindings,
+                    );
+                    where_sql.push_str(" AND ");
+                    where_sql.push_str(&predicate);
+                    applied.insert("query".to_string(), query);
+                }
+            }
+            "window" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    match token.as_str() {
+                        "24h" => {
+                            bindings.push("-24 hours".to_string());
+                            where_sql.push_str(
+                                " AND requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+                            );
+                        }
+                        "7d" => {
+                            bindings.push("-7 days".to_string());
+                            where_sql.push_str(
+                                " AND requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+                            );
+                        }
+                        "30d" => {
+                            bindings.push("-30 days".to_string());
+                            where_sql.push_str(
+                                " AND requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+                            );
+                        }
+                        "active" => {
+                            where_sql.push_str(
+                                " AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending', 'AwaitingOperatorInput')",
+                            );
+                        }
+                        _ => {
+                            return Err(BffError::BadRequest(format!(
+                                "invalid task window filter '{raw_value}': expected one of active, 24h, 7d, 30d, all"
+                            )))
+                        }
+                    }
+                    applied.insert("window".to_string(), token);
+                }
+            }
+            _ => {
+                return Err(BffError::BadRequest(format!(
+                    "unsupported task filter '{raw_key}': supported filters are status, resource_kind, query, window"
+                )))
+            }
+        }
+    }
 
-    let mut query_sql = String::from(
-        r#"
+    // Task rows transition independently of BFF mutations and are not cached,
+    // so one query/caller can never observe another query/caller's results.
+    let select_sql = r#"
         SELECT
             operation_id AS task_id,
             status,
@@ -47,66 +196,23 @@ pub async fn list_tasks(
             CAST(strftime('%s', completed_at) AS INTEGER) * 1000 AS finished_unix_ms,
             error_code,
             error_message
-        FROM operations
-        WHERE 1=1
-        "#,
-    );
-
-    let mut bindings: Vec<String> = Vec::new();
-
-    if let Some(status) = filters.get("status").and_then(|v| v.as_str()) {
-        if status != "all" {
-            bindings.push(status.to_string());
-            query_sql.push_str(&format!(" AND status = ${}", bindings.len()));
-        }
-    }
-
-    if let Some(resource_kind) = filters.get("resource_kind").and_then(|v| v.as_str()) {
-        if resource_kind != "all" {
-            bindings.push(resource_kind.to_string());
-            query_sql.push_str(&format!(" AND resource_kind = ${}", bindings.len()));
-        }
-    }
-
-    if let Some(window) = filters.get("window").and_then(|v| v.as_str()) {
-        match window {
-            "24h" => query_sql
-                .push_str(" AND requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-24 hours')"),
-            "7d" => query_sql
-                .push_str(" AND requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-7 days')"),
-            "30d" => query_sql
-                .push_str(" AND requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 days')"),
-            "active" => query_sql.push_str(
-                " AND status IN ('Pending', 'Accepted', 'Running', 'AwaitingOperatorInput')",
-            ),
-            _ => {}
-        }
-    }
-
-    query_sql.push_str(" ORDER BY requested_at DESC");
-    query_sql.push_str(" LIMIT ? OFFSET ?");
-
-    let offset = (page - 1) * page_size;
-
-    let count_sql = query_sql
-        .replace("SELECT\n            operation_id AS task_id,\n            status,\n            operation_type AS operation,\n            resource_kind,\n            resource_id,\n            requested_by AS actor,\n            CAST(strftime('%s', requested_at) AS INTEGER) * 1000 AS started_unix_ms,\n            CAST(strftime('%s', completed_at) AS INTEGER) * 1000 AS finished_unix_ms,\n            error_code,\n            error_message",
-                 "SELECT COUNT(*)")
-        .replace(" ORDER BY requested_at DESC LIMIT ? OFFSET ?", "");
-
+        FROM operations"#;
+    let count_sql = format!("SELECT COUNT(*) FROM operations{where_sql}");
     let mut count_query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str()));
-    for b in &bindings {
-        count_query = count_query.bind(b.clone());
+    for binding in &bindings {
+        count_query = count_query.bind(binding.clone());
     }
     let total_count = count_query
         .fetch_one(&state.pool)
         .await
         .map_err(|e| BffError::Internal(format!("failed to count tasks: {}", e)))?;
 
+    let query_sql = format!("{select_sql}{where_sql} ORDER BY {order_clause} LIMIT ? OFFSET ?");
     let mut query = sqlx::query_as::<_, TaskRow>(sqlx::AssertSqlSafe(query_sql.as_str()));
-    for b in bindings {
-        query = query.bind(b);
+    for binding in bindings {
+        query = query.bind(binding);
     }
-    query = query.bind(page_size as i64).bind(offset as i64);
+    query = query.bind(i64::from(page.page_size)).bind(page.offset);
 
     let rows = query
         .fetch_all(&state.pool)
@@ -114,7 +220,7 @@ pub async fn list_tasks(
         .map_err(|e| BffError::Internal(format!("failed to list tasks: {}", e)))?;
 
     let total = total_count as u64;
-    let total_pages = total.div_ceil(page_size);
+    let total_pages = total.div_ceil(u64::from(page.page_size));
 
     let items: Vec<Value> = rows
         .into_iter()
@@ -141,15 +247,78 @@ pub async fn list_tasks(
     Ok(Json(json!({
         "items": items,
         "page": {
-            "page": page,
-            "page_size": page_size,
+            "page": page.page,
+            "page_size": page.page_size,
             "total_items": total,
             "total_pages": total_pages,
         },
         "filters": {
-            "applied": {}
+            "applied": applied
+        },
+        "sort": {
+            "field": sort.field,
+            "direction": sort.direction.as_str(),
         },
     })))
+}
+
+fn task_sort_clause(sort: &mut SortState) -> Result<(String, String), BffError> {
+    let key = sort.field.trim().to_ascii_lowercase();
+    let (canonical, expression, nullable) = match key.as_str() {
+        "started_unix_ms" | "startedunixms" | "started" | "started_at" | "startedat"
+        | "requested_at" | "requestedat" => (
+            "started_unix_ms",
+            "CAST(strftime('%s', requested_at) AS INTEGER)",
+            true,
+        ),
+        "finished_unix_ms" | "finishedunixms" | "finished" | "completed_at"
+        | "completedat" | "completed" => (
+            "finished_unix_ms",
+            "CAST(strftime('%s', completed_at) AS INTEGER)",
+            true,
+        ),
+        "duration" | "ops_duration" | "opsduration" => (
+            "duration",
+            "CASE WHEN completed_at IS NOT NULL AND completed_at <> '' AND requested_at IS NOT NULL AND requested_at <> '' THEN (julianday(completed_at) - julianday(requested_at)) END",
+            true,
+        ),
+        "status" => ("status", "status", false),
+        "operation" | "operation_type" | "operationtype" => {
+            ("operation", "LOWER(operation_type)", false)
+        }
+        "task_id" | "taskid" | "operation_id" | "operationid" | "id" => {
+            ("task_id", "operation_id", false)
+        }
+        "resource_kind" | "resourcekind" | "resource" => {
+            ("resource_kind", "LOWER(resource_kind)", false)
+        }
+        "resource_id" | "resourceid" => {
+            ("resource_id", "LOWER(COALESCE(resource_id, ''))", false)
+        }
+        "actor" | "requested_by" | "requestedby" => {
+            ("actor", "LOWER(COALESCE(requested_by, ''))", false)
+        }
+        _ => {
+            return Err(BffError::BadRequest(format!(
+                "unsupported task sort field '{}': supported fields are task_id, operation, status, resource_kind, resource_id, actor, started_unix_ms, finished_unix_ms, duration",
+                sort.field
+            )))
+        }
+    };
+    // Apply the default direction against the canonical field after aliases
+    // such as `started`/`requested_at` have been resolved. Otherwise aliases of
+    // the descending default field would fall back to ascending.
+    if !sort.direction_explicit {
+        sort.direction = if canonical == "started_unix_ms" {
+            SortDirection::Desc
+        } else {
+            SortDirection::Asc
+        };
+    }
+    Ok((
+        canonical.to_string(),
+        order_by_clause(expression, sort.direction, nullable, "operation_id"),
+    ))
 }
 
 pub async fn get_task(
