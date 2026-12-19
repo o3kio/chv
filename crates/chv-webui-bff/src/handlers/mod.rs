@@ -10,6 +10,7 @@ pub mod health;
 pub mod hypervisor_settings;
 pub mod images;
 pub mod imports;
+pub mod list_query;
 pub mod maintenance;
 pub mod metrics;
 pub mod migrations;

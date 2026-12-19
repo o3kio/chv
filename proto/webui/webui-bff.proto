@@ -6,10 +6,18 @@ message PageMeta {
   uint32 page = 1;
   uint32 page_size = 2;
   uint64 total_items = 3;
+  uint64 total_pages = 4;
 }
 
 message FilterMeta {
   map<string, string> applied = 1;
+}
+
+// Canonical, allowlisted list sort echoed by list responses. Direction is
+// always "asc" or "desc"; field is the canonical item field name.
+message ListSort {
+  string field = 1;
+  string direction = 2;
 }
 
 message OverviewRequest {}
@@ -48,6 +56,7 @@ message ListNodesRequest {
   uint32 page = 1;
   uint32 page_size = 2;
   map<string, string> filters = 3;
+  ListSort sort = 4;
 }
 
 message NodeListItem {
@@ -70,6 +79,7 @@ message ListNodesResponse {
   repeated NodeListItem items = 1;
   PageMeta page = 2;
   FilterMeta filters = 3;
+  ListSort sort = 4;
 }
 
 message GetNodeRequest {
@@ -105,6 +115,7 @@ message ListVmsRequest {
   uint32 page = 1;
   uint32 page_size = 2;
   map<string, string> filters = 3;
+  ListSort sort = 4;
 }
 
 message VmListItem {
@@ -124,6 +135,7 @@ message ListVmsResponse {
   repeated VmListItem items = 1;
   PageMeta page = 2;
   FilterMeta filters = 3;
+  ListSort sort = 4;
 }
 
 message GetVmRequest {
@@ -254,6 +266,7 @@ message ListTasksRequest {
   uint32 page = 1;
   uint32 page_size = 2;
   map<string, string> filters = 3;
+  ListSort sort = 4;
 }
 
 message TaskListItem {
@@ -271,6 +284,7 @@ message ListTasksResponse {
   repeated TaskListItem items = 1;
   PageMeta page = 2;
   FilterMeta filters = 3;
+  ListSort sort = 4;
 }
 
 message ClusterListItem {

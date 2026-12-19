@@ -2,10 +2,16 @@ export type PageMeta = {
 	page: number;
 	page_size: number;
 	total_items: number;
+	total_pages?: number;
 };
 
 export type FilterMeta = {
 	applied: Record<string, string>;
+};
+
+export type ListSort = {
+	field: string;
+	direction: 'asc' | 'desc';
 };
 
 export type HealthTile = {
@@ -63,6 +69,7 @@ export type ListNodesRequest = {
 	page: number;
 	page_size: number;
 	filters: Record<string, string>;
+	sort?: ListSort;
 };
 
 export type NodePlacementProjection = {
@@ -105,6 +112,7 @@ export type ListNodesResponse = {
 	items: NodeListItem[];
 	page: PageMeta;
 	filters: FilterMeta;
+	sort?: ListSort;
 };
 
 export type GetNodeRequest = {
@@ -183,6 +191,7 @@ export type ListVmsRequest = {
 	page: number;
 	page_size: number;
 	filters: Record<string, string>;
+	sort?: ListSort;
 };
 
 export type VmListItem = {
@@ -211,6 +220,7 @@ export type ListVmsResponse = {
 	items: VmListItem[];
 	page: PageMeta;
 	filters: FilterMeta;
+	sort?: ListSort;
 };
 
 export type GetVmRequest = {
@@ -527,6 +537,7 @@ export type ListTasksRequest = {
 	page: number;
 	page_size: number;
 	filters: Record<string, string>;
+	sort?: ListSort;
 };
 
 export type TaskListItem = {
@@ -549,6 +560,7 @@ export type ListTasksResponse = {
 	items: TaskListItem[];
 	page: PageMeta;
 	filters: FilterMeta;
+	sort?: ListSort;
 };
 
 export type GetTaskRequest = {

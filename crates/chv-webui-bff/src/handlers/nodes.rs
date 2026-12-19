@@ -1,9 +1,14 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::{require_admin, require_operator_or_admin, BearerToken};
+use crate::handlers::list_query::{
+    normalize_query_filter, normalize_token_filter, order_by_clause, parse_filters, parse_page,
+    parse_sort, push_contains_filter, SortDirection, SortState,
+};
 use crate::router::AppState;
 use crate::BffError;
 use chv_controlplane_store::{
@@ -21,31 +26,132 @@ pub async fn list_nodes(
     State(state): State<AppState>,
     axum::Json(payload): axum::Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, BffError> {
-    let page = payload
-        .get("page")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(1)
-        .max(1);
-    let page_size = payload
-        .get("page_size")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(50)
-        .clamp(1, 200);
+    let page = parse_page(&payload);
+    let raw_sort = parse_sort(&payload, "node_id", SortDirection::Asc)?;
+    let (sort_field, order_clause) = node_sort_clause(&raw_sort)?;
+    let sort = SortState {
+        field: sort_field,
+        direction: raw_sort.direction,
+    };
+    let filters = parse_filters(&payload)?;
+
+    let mut where_sql = String::from(" WHERE n.removed_at IS NULL");
+    let mut bindings: Vec<String> = Vec::new();
+    let mut applied: BTreeMap<String, String> = BTreeMap::new();
+
+    for (raw_key, raw_value) in &filters {
+        match raw_key.to_ascii_lowercase().as_str() {
+            "query" => {
+                if let Some(query) = normalize_query_filter(raw_value) {
+                    let predicate = push_contains_filter(
+                        &["n.node_id", "n.display_name", "n.hostname"],
+                        &query,
+                        &mut bindings,
+                    );
+                    where_sql.push_str(" AND ");
+                    where_sql.push_str(&predicate);
+                    applied.insert("query".to_string(), query);
+                }
+            }
+            "state" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    match token.as_str() {
+                        "online" | "ready" => {
+                            where_sql.push_str(
+                                " AND (LOWER(COALESCE(nos.observed_state, 'Unknown')) LIKE '%ready' OR LOWER(COALESCE(nos.observed_state, 'Unknown')) = 'online')",
+                            );
+                        }
+                        "offline" => {
+                            where_sql.push_str(
+                                " AND LOWER(COALESCE(nos.observed_state, 'Unknown')) = 'unreachable'",
+                            );
+                        }
+                        "error" => {
+                            where_sql.push_str(
+                                " AND LOWER(COALESCE(nos.observed_state, 'Unknown')) = 'failed'",
+                            );
+                        }
+                        "hostready" | "storageready" | "networkready" | "tenantready"
+                        | "degraded" | "draining" | "maintenance" | "failed" | "unreachable"
+                        | "discovered" | "bootstrapping" | "unknown" => {
+                            bindings.push(token.clone());
+                            where_sql.push_str(
+                                " AND LOWER(COALESCE(nos.observed_state, 'Unknown')) = ?",
+                            );
+                        }
+                        _ => {
+                            return Err(BffError::BadRequest(format!(
+                                "invalid node state filter '{raw_value}': expected one of HostReady, StorageReady, NetworkReady, TenantReady, Degraded, Draining, Maintenance, Failed, Unreachable, Discovered, Bootstrapping, Unknown, online, ready, offline, error"
+                            )))
+                        }
+                    }
+                    applied.insert("state".to_string(), token);
+                }
+            }
+            "maintenance" => {
+                if let Some(token) = normalize_token_filter(raw_value) {
+                    match token.as_str() {
+                        "true" => where_sql.push_str(
+                            " AND COALESCE(nds.desired_state = 'Maintenance', 0) = 1",
+                        ),
+                        "false" => where_sql.push_str(
+                            " AND COALESCE(nds.desired_state = 'Maintenance', 0) = 0",
+                        ),
+                        _ => {
+                            return Err(BffError::BadRequest(format!(
+                                "invalid node maintenance filter '{raw_value}': expected 'true' or 'false'"
+                            )))
+                        }
+                    }
+                    applied.insert("maintenance".to_string(), token);
+                }
+            }
+            _ => {
+                return Err(BffError::BadRequest(format!(
+                    "unsupported node filter '{raw_key}': supported filters are query, state, maintenance"
+                )))
+            }
+        }
+    }
+
     // This route renders derived facts (`operator_health`,
     // `placement_projection`, `identity_revoked`, evidence age) from the
     // current clock and denylist. Caching the rendered body would serve a
     // stale `Healthy`/`schedulable: true` across a D-CL3 boundary or a
     // revocation, so the list is always rebuilt. `get_node` is uncached for
-    // the same reason.
-    let offset = (page - 1) * page_size;
-    let total_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE removed_at IS NULL")
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to count nodes: {}", e)))?;
-    let total_pages = (total_count as u64).div_ceil(page_size);
+    // the same reason. Because every request is rebuilt from the database,
+    // one query/caller can never observe another query/caller's results.
+    let from_sql = r#"
+        FROM nodes n
+        LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
+        LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
+        LEFT JOIN node_inventory ni ON n.node_id = ni.node_id
+        LEFT JOIN (
+            SELECT resource_id, COUNT(*) AS active_tasks
+            FROM operations
+            WHERE resource_kind = 'node'
+              AND status IN ('Pending', 'Accepted', 'Running')
+            GROUP BY resource_id
+        ) task_counts ON n.node_id = task_counts.resource_id
+        LEFT JOIN (
+            SELECT node_id, COUNT(*) AS alerts
+            FROM alerts
+            WHERE status IN ('open','firing')
+            GROUP BY node_id
+        ) alert_counts ON n.node_id = alert_counts.node_id
+    "#;
+    let count_sql = format!("SELECT COUNT(*) {from_sql} {where_sql}");
+    let mut count_query = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql.as_str()));
+    for binding in &bindings {
+        count_query = count_query.bind(binding.clone());
+    }
+    let total_count = count_query
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to count nodes: {}", e)))?;
+    let total_pages = (total_count as u64).div_ceil(u64::from(page.page_size));
 
-    let rows = sqlx::query_as::<_, NodeRow>(
+    let select_sql = format!(
         r#"
         SELECT
             n.node_id,
@@ -108,33 +214,22 @@ pub async fn list_nodes(
                     AND r.certificate_serial = n.server_certificate_serial
                 )
             ) THEN 1 ELSE 0 END AS identity_revoked
-        FROM nodes n
-        LEFT JOIN node_observed_state nos ON n.node_id = nos.node_id
-        LEFT JOIN node_desired_state nds ON n.node_id = nds.node_id
-        LEFT JOIN node_inventory ni ON n.node_id = ni.node_id
-        LEFT JOIN (
-            SELECT resource_id, COUNT(*) AS active_tasks
-            FROM operations
-            WHERE resource_kind = 'node'
-              AND status IN ('Pending', 'Accepted', 'Running')
-            GROUP BY resource_id
-        ) task_counts ON n.node_id = task_counts.resource_id
-        LEFT JOIN (
-            SELECT node_id, COUNT(*) AS alerts
-            FROM alerts
-            WHERE status IN ('open','firing')
-            GROUP BY node_id
-        ) alert_counts ON n.node_id = alert_counts.node_id
-        WHERE n.removed_at IS NULL
-        ORDER BY n.node_id
+        {from_sql}
+        {where_sql}
+        ORDER BY {order_clause}
         LIMIT ? OFFSET ?
-        "#,
-    )
-    .bind(page_size as i64)
-    .bind(offset as i64)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to list nodes: {}", e)))?;
+        "#
+    );
+
+    let mut query = sqlx::query_as::<_, NodeRow>(sqlx::AssertSqlSafe(select_sql.as_str()));
+    for binding in bindings {
+        query = query.bind(binding);
+    }
+    query = query.bind(i64::from(page.page_size)).bind(page.offset);
+    let rows = query
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to list nodes: {}", e)))?;
 
     let items: Vec<serde_json::Value> = rows
         .into_iter()
@@ -170,16 +265,69 @@ pub async fn list_nodes(
     let response = Json(json!({
         "items": items,
         "page": {
-            "page": page,
-            "page_size": page_size,
+            "page": page.page,
+            "page_size": page.page_size,
             "total_items": total_count,
             "total_pages": total_pages,
         },
         "filters": {
-            "applied": {}
+            "applied": applied
+        },
+        "sort": {
+            "field": sort.field,
+            "direction": sort.direction.as_str(),
         },
     }));
     Ok(response)
+}
+
+fn node_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
+    let key = sort.field.trim().to_ascii_lowercase();
+    let (canonical, expression, nullable) = match key.as_str() {
+        "node_id" | "nodeid" | "id" => ("node_id", "n.node_id", false),
+        "name" | "display_name" | "displayname" => ("name", "LOWER(n.display_name)", false),
+        "cluster" => ("cluster", "''", false),
+        "state" => (
+            "state",
+            "LOWER(COALESCE(nos.observed_state, 'Unknown'))",
+            false,
+        ),
+        "health" => (
+            "health",
+            "LOWER(COALESCE(nos.health_status, 'unknown'))",
+            false,
+        ),
+        "cpu" | "cpu_threads" | "cputhreads" | "cpu_count" | "cpucount" => {
+            ("cpu", "ni.cpu_count", true)
+        }
+        "memory" | "memory_bytes" | "memorybytes" => ("memory", "ni.memory_bytes", true),
+        "storage" | "disk" | "disk_bytes" | "diskbytes" => ("storage", "ni.disk_bytes", true),
+        "version" => ("version", "LOWER(COALESCE(n.agent_version, ''))", false),
+        "maintenance" => (
+            "maintenance",
+            "CASE WHEN COALESCE(nds.desired_state = 'Maintenance', 0) = 1 THEN 1 ELSE 0 END",
+            false,
+        ),
+        "active_tasks" | "activetasks" => {
+            ("active_tasks", "COALESCE(task_counts.active_tasks, 0)", false)
+        }
+        "alerts" => ("alerts", "COALESCE(alert_counts.alerts, 0)", false),
+        "hypervisor_capabilities" | "hypervisorcapabilities" | "capabilities" => (
+            "hypervisor_capabilities",
+            "LOWER(COALESCE(ni.hypervisor_capabilities, ''))",
+            false,
+        ),
+        _ => {
+            return Err(BffError::BadRequest(format!(
+                "unsupported node sort field '{}': supported fields are node_id, name, cluster, state, health, cpu, memory, storage, version, maintenance, active_tasks, alerts, hypervisor_capabilities",
+                sort.field
+            )))
+        }
+    };
+    Ok((
+        canonical.to_string(),
+        order_by_clause(expression, sort.direction, nullable, "n.node_id"),
+    ))
 }
 
 pub async fn get_node(
