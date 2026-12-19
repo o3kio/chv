@@ -3043,12 +3043,22 @@ describe('task-get response normalization', () => {
 		const cases = [
 			'MY_VAR="line1\ntop-secret-value"\nstatus=ok',
 			'MY_VAR=foo \\\ntop-secret-value\nstatus=ok',
+			'MY_VAR=x"line1\ntop-secret-value"',
+			"MY_VAR=x'line1\ntop-secret-value'",
 			'MY_VAR=$(echo top-secret-value)\nstatus=ok',
 			'MY_VAR=$(echo hi\ntop-secret-value)\nstatus=ok',
 			"MY_VAR=$'line1\ntop-secret-value'\nstatus=ok",
 			'MY_VAR=$"line1\ntop-secret-value"\nstatus=ok',
 			'my_var="line1\ntop-secret-value"\nstatus=ok',
 			'MY_VAR=(a b)\ntop-secret-value',
+			'MY_VAR[a[0]]=$(echo top-secret-value)',
+			'MY_VAR["a]b"]=$(echo top-secret-value)',
+			"MY_VAR['a]b']=$(echo top-secret-value)",
+			'MY_VAR=foo; echo top-secret-value',
+			'MY_VAR=foo && echo top-secret-value',
+			'MY_VAR=foo || echo top-secret-value',
+			'MY_VAR=foo & echo top-secret-value',
+			'MY_VAR=foo | cat',
 			'MY_VAR=${HOME:-top-secret-value}\nstatus=ok',
 			'MY_VAR=<(echo top-secret-value)\nstatus=ok',
 			'MY_VAR=$((1 + 2))\nstatus=ok',
@@ -3058,7 +3068,9 @@ describe('task-get response normalization', () => {
 			'foo/bar() {\n echo top-secret-value\n}\nstatus=ok',
 			'if true; then foo() {\n echo top-secret-value\n}; fi\nstatus=ok',
 			'function foo/bar() {\n echo top-secret-value\n}\nstatus=ok',
-			'then foo.bar-baz() {\n echo top-secret-value\n}\nstatus=ok'
+			'then foo.bar-baz() {\n echo top-secret-value\n}\nstatus=ok',
+			'time -p foo() {\n echo top-secret-value\n}',
+			'time -p function foo {\n echo top-secret-value\n}'
 		];
 		for (const input of cases) {
 			const cleaned = sanitizeDiagnosticText(input);
@@ -3082,6 +3094,12 @@ describe('task-get response normalization', () => {
 		);
 		expect(sanitizeDiagnosticText('HOME=/root')).toBe('[redacted environment entry]');
 		expect(sanitizeDiagnosticText('PATH=/usr/bin')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('LESSOPEN=|lesspipe %s')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('LS_COLORS=di=1;34')).toBe(
+			'[redacted environment entry]'
+		);
 		expect(sanitizeDiagnosticText('Authorization: Bearer top-secret')).toBe(
 			'Authorization: [redacted]'
 		);
