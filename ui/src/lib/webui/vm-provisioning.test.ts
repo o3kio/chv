@@ -14,10 +14,12 @@ import {
 	effectiveOverride,
 	formatMemoryMb,
 	hasFieldErrors,
+	isLegacyCompatibleNetwork,
 	matchingPresetId,
 	normalizeProvisioningImages,
 	normalizeProvisioningNetworks,
 	normalizeProvisioningNodes,
+	storageClassEmptyMessage,
 	validateCloudInitYaml,
 	validateGuestAccess,
 	validateHypervisorOverrides,
@@ -54,6 +56,14 @@ const network: ProvisioningNetwork = {
 	dhcp_enabled: true,
 	ipam_mode: 'internal',
 	is_default: true,
+	network_class: 'bridge',
+	vlan_id: null,
+	l2_segment_id: '',
+	mtu: null,
+	dhcp_mode: 'chv',
+	role: 'tenant',
+	migratable: false,
+	untagged: false,
 	uplink_iface: ''
 };
 
@@ -204,9 +214,32 @@ describe('vm-provisioning defaults and deliberate selection', () => {
 				dhcp_enabled: true,
 				ipam_mode: 'internal',
 				is_default: true,
-				uplink_iface: 'eth0'
+				network_class: 'vlan-access',
+				vlan_id: 200,
+				l2_segment_id: 'rack-a/leaf1',
+				mtu: 1400,
+				dhcp_mode: 'external',
+				role: 'tenant',
+				migratable: true,
+				untagged: false,
+				uplink_iface: 'eth1',
+				uplink: 'legacy-eth1'
 			}
 		]);
+		expect(networks[0]).toMatchObject({
+			network_class: 'vlan-access',
+			vlan_id: 200,
+			l2_segment_id: 'rack-a/leaf1',
+			mtu: 1400,
+			dhcp_mode: 'external',
+			role: 'tenant',
+			migratable: true,
+			untagged: false,
+			uplink_iface: 'eth1'
+		});
+		expect(
+			normalizeProvisioningNetworks([{ network_id: 'net-2', uplink: 'legacy' }])[0].uplink_iface
+		).toBe('legacy');
 		const info = describeNetworkSelection('net-1', networks);
 		expect(info.description).toContain('0 instances attached');
 		expect(info.description).toContain('public');
@@ -330,7 +363,7 @@ describe('vm-provisioning inheritance and effective values', () => {
 	it('describes placement compatibility from real host capacity, storage and network capabilities', () => {
 		const capable = node({
 			storage_classes: ['local', 'ceph'],
-			network_capabilities: ['vlan-uplink:eth1']
+			network_capabilities: ['bridge', 'vlan-uplink:eth1']
 		});
 		expect(
 			assessPlacement('auto', [capable], {
@@ -410,6 +443,91 @@ describe('vm-provisioning inheritance and effective values', () => {
 		expect(empty.error).toContain('No hosts are enrolled');
 	});
 
+	it('mirrors legacy bridge compatibility and refuses post-E03 intent on empty-capability hosts', () => {
+		expect(isLegacyCompatibleNetwork(network)).toBe(true);
+		expect(isLegacyCompatibleNetwork({ ...network, network_class: '' })).toBe(true);
+		expect(isLegacyCompatibleNetwork({ ...network, mtu: 1500, dhcp_mode: '', role: '' })).toBe(true);
+		expect(isLegacyCompatibleNetwork({ ...network, mtu: 1400 })).toBe(false);
+		expect(isLegacyCompatibleNetwork({ ...network, dhcp_mode: 'external' })).toBe(false);
+		expect(isLegacyCompatibleNetwork({ ...network, role: 'infra' })).toBe(false);
+		expect(isLegacyCompatibleNetwork({ ...network, migratable: true })).toBe(false);
+		expect(isLegacyCompatibleNetwork({ ...network, l2_segment_id: 'rack-a' })).toBe(false);
+		expect(isLegacyCompatibleNetwork({ ...network, vlan_id: 100 })).toBe(false);
+		expect(isLegacyCompatibleNetwork({ ...network, uplink_iface: 'eth1' })).toBe(false);
+
+		const legacyHost = node({ network_capabilities: [] });
+		const request = { vcpu: 2, memoryMb: 2048, volumeSizeGb: 10, storageClass: 'local' };
+		expect(
+			assessPlacement('auto', [legacyHost], { ...request, network }).eligibleNodeIds
+		).toEqual(['node-1']);
+
+		const vlanNetwork = { ...network, network_class: 'vlan-access' };
+		const vlan = assessPlacement('auto', [legacyHost], { ...request, network: vlanNetwork });
+		expect(vlan.eligibleNodeIds).toEqual([]);
+		expect(vlan.ineligible[0].reasons.join(' ')).toContain('legacy bridge-only host');
+		expect(vlan.error).toContain('No eligible host');
+		expect(vlan.error).toContain('hv-01');
+
+		const postE03 = assessPlacement('auto', [legacyHost], {
+			...request,
+			network: { ...network, mtu: 1400 }
+		});
+		expect(postE03.ineligible[0].reasons.join(' ')).toContain('post-E03 intent');
+		const pinnedLegacy = assessPlacement('node-1', [legacyHost], {
+			...request,
+			network: { ...network, l2_segment_id: 'rack-a' }
+		});
+		expect(pinnedLegacy.mode).toBe('pinned');
+		expect(pinnedLegacy.error).toContain('Cannot pin to hv-01');
+		expect(pinnedLegacy.error).toContain('post-E03 intent');
+	});
+
+	it('requires an exact advertised network class and fails closed on uplinks', () => {
+		const classedHost = node({
+			network_capabilities: ['Bridge', 'vlan-access', 'vlan-uplink:ETH1']
+		});
+		const request = { vcpu: 2, memoryMb: 2048, volumeSizeGb: 10, storageClass: 'local' };
+
+		expect(
+			assessPlacement('auto', [classedHost], {
+				...request,
+				network: { ...network, network_class: 'bridge' }
+			}).eligibleNodeIds
+		).toEqual(['node-1']);
+		expect(
+			assessPlacement('auto', [classedHost], {
+				...request,
+				network: { ...network, network_class: 'VLAN-ACCESS', uplink_iface: 'eth1' }
+			}).eligibleNodeIds
+		).toEqual(['node-1']);
+		const mismatch = assessPlacement('auto', [classedHost], {
+			...request,
+			network: { ...network, network_class: 'vxlan' }
+		});
+		expect(mismatch.ineligible[0].reasons.join(' ')).toContain('does not advertise network class vxlan');
+		expect(mismatch.ineligible[0].reasons.join(' ')).toContain('vlan-access');
+
+		// An empty-capability legacy host cannot satisfy a required uplink.
+		const legacyUplink = assessPlacement('auto', [node({ network_capabilities: [] })], {
+			...request,
+			network: { ...network, uplink_iface: 'eth1' }
+		});
+		expect(legacyUplink.eligibleNodeIds).toEqual([]);
+		expect(legacyUplink.ineligible[0].reasons.join(' ')).toContain(
+			'does not advertise uplink eth1 required by the selected network (advertised: none)'
+		);
+
+		// A post-E03 host advertising a different uplink also refuses the request.
+		const wrongUplink = assessPlacement('auto', [classedHost], {
+			...request,
+			network: { ...network, network_class: 'vlan-access', uplink_iface: 'eth9' }
+		});
+		expect(wrongUplink.eligibleNodeIds).toEqual([]);
+		expect(wrongUplink.ineligible[0].reasons.join(' ')).toContain(
+			'does not advertise uplink eth9 required by the selected network'
+		);
+	});
+
 	it('only offers advertised canonical storage classes and formats memory labels', () => {
 		expect(
 			availableStorageClasses([
@@ -417,6 +535,8 @@ describe('vm-provisioning inheritance and effective values', () => {
 				node({ node_id: 'node-2', storage_classes: ['iscsi'] })
 			])
 		).toEqual(['local', 'iscsi', 'ceph', 'lvm']);
+		expect(storageClassEmptyMessage(true)).toContain('only NFS storage');
+		expect(storageClassEmptyMessage(false)).toContain('No host currently advertises');
 		expect(formatMemoryMb(2048)).toBe('2 GB');
 	});
 });

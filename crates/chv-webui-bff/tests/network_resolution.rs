@@ -868,3 +868,75 @@ async fn vm_create_accepts_post_e03_bridge_intent_on_post_e03_agent() {
     );
     assert!(vm_id.is_some());
 }
+
+#[tokio::test]
+async fn network_list_and_detail_emit_network_class_and_l2_fields() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    let net_id = create_network(&state, &token, "vlan-200", "10.42.200.0/24").await;
+
+    sqlx::query(
+        "UPDATE networks SET network_class = 'vlan-access', vlan_id = 200, \
+         uplink_iface = 'eno1', l2_segment_id = 'rack-a/leaf1', mtu = 1400, \
+         dhcp_mode = 'external', role = 'tenant', migratable = 1, untagged = 0 \
+         WHERE network_id = ?",
+    )
+    .bind(&net_id)
+    .execute(&state.pool)
+    .await
+    .expect("set E03 network fields");
+
+    let (status, list) = post_with_token(
+        state.clone(),
+        "/v1/networks",
+        &token,
+        r#"{"page":1,"page_size":50}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list body: {list}");
+    let item = list["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|item| item["network_id"].as_str() == Some(net_id.as_str()))
+        .expect("created network in list");
+    assert_eq!(
+        item["network_class"].as_str(),
+        Some("vlan-access"),
+        "{item}"
+    );
+    assert_eq!(item["vlan_id"].as_i64(), Some(200), "{item}");
+    assert_eq!(item["uplink_iface"].as_str(), Some("eno1"), "{item}");
+    assert_eq!(
+        item["l2_segment_id"].as_str(),
+        Some("rack-a/leaf1"),
+        "{item}"
+    );
+    assert_eq!(item["mtu"].as_i64(), Some(1400), "{item}");
+    assert_eq!(item["dhcp_mode"].as_str(), Some("external"), "{item}");
+    assert_eq!(item["role"].as_str(), Some("tenant"), "{item}");
+    assert_eq!(item["migratable"].as_bool(), Some(true), "{item}");
+    assert_eq!(item["untagged"].as_bool(), Some(false), "{item}");
+
+    let (status, detail) = post_with_token(
+        state.clone(),
+        "/v1/networks/get",
+        &token,
+        &format!(r#"{{"network_id":"{net_id}"}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "detail body: {detail}");
+    let detail = &detail["detail"];
+    assert_eq!(
+        detail["network_class"].as_str(),
+        Some("vlan-access"),
+        "{detail}"
+    );
+    assert_eq!(detail["vlan_id"].as_i64(), Some(200), "{detail}");
+    assert_eq!(detail["uplink_iface"].as_str(), Some("eno1"), "{detail}");
+    assert_eq!(
+        detail["l2_segment_id"].as_str(),
+        Some("rack-a/leaf1"),
+        "{detail}"
+    );
+}

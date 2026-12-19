@@ -793,6 +793,7 @@ export interface UpdateNetworkInput {
 export interface NetworkListItem {
 	network_id: string;
 	name: string;
+	network_class?: string | null;
 	exposure: string;
 	health: string;
 	attached_vms: number;
@@ -817,6 +818,7 @@ export interface NetworkListItem {
 export interface NetworkDetailModel {
 	network_id: string;
 	name: string;
+	network_class?: string | null;
 	scope: string;
 	health: string;
 	exposure: string;

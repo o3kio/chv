@@ -290,6 +290,27 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 			step1.getByText('Shared memory must be On when IOMMU is enabled for this instance.')
 		).toBeVisible();
 		await expect(step1.getByRole('button', { name: 'Next', exact: true })).toBeDisabled();
+
+		// Collapsing the expert panel keeps the error visible and offers a focus path.
+		await step1.getByRole('button', { name: /Advanced options — Hypervisor overrides/ }).click();
+		await expect(step1.locator('#advanced-options-toggle')).toHaveAttribute('aria-expanded', 'false');
+		const advancedSummary = step1.locator('#advanced-overrides-error-summary');
+		await expect(advancedSummary).toBeVisible();
+		await expect(advancedSummary).toContainText(
+			'Shared memory must be On when IOMMU is enabled for this instance.'
+		);
+		await expect(step1.locator('#advanced-options-toggle')).toHaveAttribute(
+			'aria-describedby',
+			'advanced-overrides-error-summary'
+		);
+		await step1.getByRole('button', { name: 'Review advanced options' }).click();
+		await expect(step1.locator('#advanced-options-toggle')).toHaveAttribute('aria-expanded', 'true');
+		await expect(page.locator('#override-memory_shared')).toBeFocused();
+		await expect(page.locator('#override-memory_shared')).toHaveAttribute(
+			'aria-describedby',
+			'override-error-memory_shared'
+		);
+
 		await step1.locator('#override-memory_shared').selectOption('true');
 		await expect(
 			step1.getByText('Shared memory must be On when IOMMU is enabled for this instance.')
@@ -465,6 +486,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(modal.getByText(/Explicit auto-create default network/)).toBeVisible();
 
 		await expect(modal.getByText(/No hosts are enrolled for placement/)).toBeVisible();
+		await expect(modal.getByText(/No host currently advertises a storage class/)).toBeVisible();
 		await expect(modal.getByRole('button', { name: 'Retry hosts' })).toBeVisible();
 		const nodesLink = modal.getByRole('link', { name: 'Open Nodes' });
 		await expect(nodesLink).toHaveAttribute('href', '/nodes');
@@ -473,6 +495,34 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 
 		await expect(modal.getByRole('button', { name: 'Next', exact: true })).toBeDisabled();
 		await expect(page.locator('#vm-name')).toHaveValue('preserve-me');
+	});
+
+	test('NFS-only host inventory explains the unsupported storage class distinctly from an empty inventory', async ({
+		page
+	}) => {
+		await setupProvisioningHarness(page, {
+			nodes: {
+				items: [
+					nodeItem({
+						node_id: 'node-1',
+						name: 'hv-01',
+						storage_classes: ['nfs']
+					})
+				],
+				page: { page: 1, page_size: 50, total_items: 1 },
+				filters: { applied: {} }
+			}
+		});
+		await gotoVms(page);
+		const modal = await openWizard(page);
+		await expect(
+			modal.getByText(
+				/Hosts advertise only NFS storage, which is not selectable in this guided flow/
+			)
+		).toBeVisible();
+		await expect(modal.getByText(/No host currently advertises a storage class/)).toHaveCount(0);
+		await expect(modal.getByText(/NFS boot volumes require an export linkage/)).toHaveCount(0);
+		await expect(page.locator('#vm-storage-class option[value="nfs"]')).toHaveCount(0);
 	});
 
 	test('targeted prerequisite retry recovers each failed request while preserving entered values', async ({
@@ -618,6 +668,100 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(modal.getByText(/Pinned to hv-01/)).toBeVisible();
 		await expect(modal.getByText(/Host allocatable resources: 12 vCPU, 32 GB memory/)).toBeVisible();
 		await expect(modal.getByRole('button', { name: 'Next', exact: true })).toBeEnabled();
+	});
+
+	test('network class and uplink placement matches advertised host capabilities and explains refusals', async ({
+		page
+	}) => {
+		const classNetwork = {
+			items: [
+				{
+					network_id: 'net-vlan',
+					name: 'vlan-200',
+					health: 'healthy',
+					exposure: 'private',
+					attached_vms: 1,
+					dhcp_enabled: true,
+					ipam_mode: 'internal',
+					is_default: true,
+					network_class: 'vlan-access',
+					vlan_id: 200,
+					uplink_iface: 'eth1',
+					l2_segment_id: 'rack-a/leaf1',
+					mtu: 1500,
+					dhcp_mode: 'chv',
+					role: 'tenant',
+					migratable: false,
+					untagged: false
+				}
+			],
+			page: { page: 1, page_size: 50, total_items: 1 },
+			filters: { applied: {} }
+		};
+		const classNodes = {
+			items: [
+				nodeItem({
+					node_id: 'node-legacy',
+					name: 'hv-legacy',
+					storage_classes: ['local'],
+					network_capabilities: []
+				}),
+				nodeItem({
+					node_id: 'node-wrong-class',
+					name: 'hv-wrong-class',
+					storage_classes: ['local'],
+					network_capabilities: ['bridge', 'vlan-uplink:eth1']
+				}),
+				nodeItem({
+					node_id: 'node-wrong-uplink',
+					name: 'hv-wrong-uplink',
+					storage_classes: ['local'],
+					network_capabilities: ['vlan-access', 'vlan-uplink:eth0']
+				}),
+				nodeItem({
+					node_id: 'node-ready',
+					name: 'hv-vlan',
+					storage_classes: ['local'],
+					network_capabilities: ['vlan-access', 'vlan-uplink:eth1']
+				})
+			],
+			page: { page: 1, page_size: 50, total_items: 4 },
+			filters: { applied: {} }
+		};
+		await setupProvisioningHarness(page, { networks: classNetwork, nodes: classNodes });
+		await gotoVms(page);
+		const modal = await openWizard(page);
+		await page.locator('#vm-name').fill('vlan-placement');
+		await expect(page.locator('#vm-network')).toHaveValue('net-vlan');
+
+		await expect(modal.getByText(/Automatic — least allocated \(1 eligible host\)/)).toBeVisible();
+		await expect(modal.getByText(/Current eligible hosts: hv-vlan:/)).toBeVisible();
+		await expect(
+			modal.getByText(
+				/hv-legacy \(node-legacy\): host is a legacy bridge-only host and cannot offer network class vlan-access/
+			)
+		).toBeVisible();
+		await expect(
+			modal.getByText(/hv-legacy \(node-legacy\):.*does not advertise uplink eth1 required by the selected network \(advertised: none\)/)
+		).toBeVisible();
+		await expect(
+			modal.getByText(
+				/hv-wrong-class \(node-wrong-class\): does not advertise network class vlan-access \(advertised: bridge, vlan-uplink:eth1\)/
+			)
+		).toBeVisible();
+		await expect(
+			modal.getByText(
+				/hv-wrong-uplink \(node-wrong-uplink\): does not advertise uplink eth1 required by the selected network \(advertised: vlan-access, vlan-uplink:eth0\)/
+			)
+		).toBeVisible();
+		await expect(page.locator('#vm-placement option[value="node-wrong-class"]')).toBeDisabled();
+		await expect(page.locator('#vm-placement option[value="node-wrong-uplink"]')).toBeDisabled();
+		await expect(page.locator('#vm-placement option[value="node-ready"]')).toContainText(
+			'hv-vlan'
+		);
+		await expect(modal.getByRole('button', { name: 'Next', exact: true })).toBeEnabled();
+		await page.locator('#vm-placement').selectOption('node-ready');
+		await expect(modal.getByText(/Pinned to hv-vlan/)).toBeVisible();
 	});
 
 	test('invalid resources, SSH keys and contradictory cloud-init get field-level feedback', async ({

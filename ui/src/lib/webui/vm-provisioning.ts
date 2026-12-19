@@ -38,6 +38,14 @@ export interface ProvisioningNetwork {
 	dhcp_enabled: boolean;
 	ipam_mode: string;
 	is_default: boolean;
+	network_class: string;
+	vlan_id: number | null;
+	l2_segment_id: string;
+	mtu: number | null;
+	dhcp_mode: string;
+	role: string;
+	migratable: boolean;
+	untagged: boolean;
 	uplink_iface: string;
 }
 
@@ -153,6 +161,15 @@ function asNumber(value: unknown, fallback = 0): number {
 	return Number.isFinite(number) ? number : fallback;
 }
 
+function asNullableNumber(value: unknown): number | null {
+	if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+	if (typeof value === 'string' && value.trim() !== '') {
+		const number = Number(value);
+		return Number.isFinite(number) ? number : null;
+	}
+	return null;
+}
+
 function asBoolean(value: unknown, fallback = false): boolean {
 	return typeof value === 'boolean' ? value : fallback;
 }
@@ -191,6 +208,14 @@ export function normalizeProvisioningNetworks(items: unknown[]): ProvisioningNet
 			dhcp_enabled: asBoolean(item.dhcp_enabled, true),
 			ipam_mode: asString(item.ipam_mode, 'internal'),
 			is_default: asBoolean(item.is_default),
+			network_class: asString(item.network_class),
+			vlan_id: asNullableNumber(item.vlan_id),
+			l2_segment_id: asString(item.l2_segment_id),
+			mtu: asNullableNumber(item.mtu),
+			dhcp_mode: asString(item.dhcp_mode),
+			role: asString(item.role),
+			migratable: asBoolean(item.migratable),
+			untagged: asBoolean(item.untagged),
 			uplink_iface: asString(item.uplink_iface, asString(item.uplink))
 		};
 	});
@@ -699,9 +724,61 @@ export function advertisesUnsupportedStorageClass(nodes: ProvisioningNode[]): bo
 	);
 }
 
+export function storageClassEmptyMessage(hasNfsNotice: boolean): string {
+	return hasNfsNotice
+		? 'Hosts advertise only NFS storage, which is not selectable in this guided flow; the control plane uses the host default (local) backend.'
+		: 'No host currently advertises a storage class; the control plane uses the host default (local) backend.';
+}
+
 export interface CompatibilityRequest extends VmResourceValues {
 	storageClass: string;
 	network: ProvisioningNetwork | null;
+}
+
+/**
+ * Mirrors BFF `NetworkBindingRow::legacy_compatible`: a pre-E03 agent with an
+ * empty capability list may only be asked to realize this exact bridge shape.
+ */
+export function isLegacyCompatibleNetwork(network: ProvisioningNetwork): boolean {
+	const className = network.network_class.trim().toLowerCase();
+	const dhcpMode = network.dhcp_mode.trim().toLowerCase();
+	const role = network.role.trim().toLowerCase();
+	return (
+		(className === '' || className === 'bridge') &&
+		(dhcpMode === '' || dhcpMode === 'chv') &&
+		(network.mtu === null || network.mtu === undefined || network.mtu === 1500) &&
+		(role === '' || role === 'tenant') &&
+		!network.migratable &&
+		network.l2_segment_id.trim() === '' &&
+		(network.vlan_id === null || network.vlan_id === undefined) &&
+		network.uplink_iface.trim() === ''
+	);
+}
+
+/**
+ * Mirrors `node_offers_network_class` in placement.rs: an empty advertised
+ * list means the legacy bridge-only agent and only admits a bridge/classless
+ * legacy-compatible network; a non-empty list binds every requested class by
+ * exact case-insensitive match, and no requested class is unconstrained.
+ */
+function nodeOffersNetworkClass(
+	advertised: string[],
+	requestedClass: string,
+	legacyCompatible: boolean
+): boolean {
+	const requested = requestedClass.trim();
+	if (advertised.length === 0) {
+		const isBridge = requested === '' || requested.toLowerCase() === 'bridge';
+		return isBridge && legacyCompatible;
+	}
+	if (requested === '') return true;
+	return advertised.some((cap) => cap.trim().toLowerCase() === requested.toLowerCase());
+}
+
+/** Mirrors `node_offers_network_uplink`: exact `vlan-uplink:<name>` required, fail closed. */
+function nodeOffersNetworkUplink(advertised: string[], requestedUplink: string): boolean {
+	const wanted = `vlan-uplink:${requestedUplink.trim()}`.toLowerCase();
+	return advertised.some((cap) => cap.trim().toLowerCase() === wanted);
 }
 
 export function evaluateNodeCompatibility(
@@ -739,15 +816,29 @@ export function evaluateNodeCompatibility(
 			);
 		}
 	}
-	const uplink = request.network?.uplink_iface?.trim();
-	if (uplink && node.network_capabilities.length > 0) {
-		const wanted = `vlan-uplink:${uplink}`;
-		const hasUplink = node.network_capabilities.some(
-			(cap) => cap.trim().toLowerCase() === wanted.toLowerCase()
-		);
-		if (!hasUplink) {
+	const network = request.network;
+	if (network) {
+		const advertised = node.network_capabilities;
+		const requestedClass = network.network_class.trim();
+		if (!nodeOffersNetworkClass(advertised, requestedClass, isLegacyCompatibleNetwork(network))) {
+			if (advertised.length === 0) {
+				const nonBridgeClass =
+					requestedClass !== '' && requestedClass.toLowerCase() !== 'bridge';
+				reasons.push(
+					nonBridgeClass
+						? `host is a legacy bridge-only host and cannot offer network class ${requestedClass} (host advertises no network capabilities)`
+						: 'host is a legacy bridge-only host and the selected network carries post-E03 intent (dhcp_mode, mtu, role, l2_segment_id, migratable, vlan, or an uplink)'
+				);
+			} else {
+				reasons.push(
+					`does not advertise network class ${requestedClass} (advertised: ${advertised.join(', ')})`
+				);
+			}
+		}
+		const uplink = network.uplink_iface.trim();
+		if (uplink && !nodeOffersNetworkUplink(advertised, uplink)) {
 			reasons.push(
-				`does not advertise uplink ${uplink} required by the selected network`
+				`does not advertise uplink ${uplink} required by the selected network (advertised: ${advertised.length > 0 ? advertised.join(', ') : 'none'})`
 			);
 		}
 	}

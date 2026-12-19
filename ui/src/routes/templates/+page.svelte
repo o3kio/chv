@@ -17,7 +17,8 @@ import Button from '#lib/components/primitives/Button.svelte';
   import CloudInitModalViewer from '#lib/components/shell/CloudInitModalViewer.svelte';
   import CloudInitModalEditor from '#lib/components/shell/CloudInitModalEditor.svelte';
   import { getPageDefinition } from '#lib/shell/app-shell.ts';
-  import type { VMTemplate, CloudInitTemplate, Image, Network, VM } from '#lib/api/types.ts';
+  import { TemplatesLibraryController } from '#lib/webui/templates-library.svelte.ts';
+  import type { VMTemplate, CloudInitTemplate } from '#lib/api/types.ts';
   import ConfirmDialog from '#lib/components/shared/ConfirmDialog.svelte';
   import TemplatesTable from '#lib/components/templates/TemplatesTable.svelte';
   import TemplatesSidebar from '#lib/components/templates/TemplatesSidebar.svelte';
@@ -25,14 +26,13 @@ import Button from '#lib/components/primitives/Button.svelte';
 
   const client = createAPIClient();
   const pageDef = getPageDefinition('/images'); // Reusing Images definition as it covers library
-
-  let vmTemplates = $state<VMTemplate[]>([]);
-  let cloudInitTemplates = $state<CloudInitTemplate[]>([]);
-  let images = $state<Image[]>([]);
-  let networks = $state<Network[]>([]);
-  let vms = $state<VM[]>([]);
-  let loading = $state(true);
-  let error = $state('');
+  const library = new TemplatesLibraryController({
+    listVMTemplates: () => client.listVMTemplates(),
+    listCloudInitTemplates: () => client.listCloudInitTemplates(),
+    loadImages: () => loadImagesFromBff(getStoredToken() ?? undefined),
+    loadNetworks: () => loadNetworksFromBff(getStoredToken() ?? undefined),
+    loadVms: () => loadVmsFromBff(getStoredToken() ?? undefined)
+  });
   let activeTab = $state<'vm' | 'cloudinit'>('vm');
 
   // Modal states
@@ -72,7 +72,7 @@ import Button from '#lib/components/primitives/Button.svelte';
       newTemplateDescription = '';
       selectedVMId = '';
       selectedCloudInitId = '';
-      await loadData();
+      await library.loadAll();
     } catch (err: any) {
       // Error already toasted by mutateWithRefresh
     } finally {
@@ -93,32 +93,10 @@ import Button from '#lib/components/primitives/Button.svelte';
     { key: 'variables', label: 'Variables' }
   ];
 
-  async function loadData() {
-    loading = true;
-    try {
-      const [vmTemps, cloudTemps, imgs, nets, vmList] = await Promise.all([
-        client.listVMTemplates(),
-        client.listCloudInitTemplates(),
-        loadImagesFromBff(getStoredToken() ?? undefined),
-        loadNetworksFromBff(getStoredToken() ?? undefined),
-        loadVmsFromBff(getStoredToken() ?? undefined)
-      ]);
-      vmTemplates = vmTemps ?? [];
-      cloudInitTemplates = cloudTemps ?? [];
-      images = imgs ?? [];
-      networks = nets ?? [];
-      vms = vmList ?? [];
-    } catch (err: any) {
-      error = err.message || 'Could not load templates and images';
-    } finally {
-      loading = false;
-    }
-  }
-
-  onMount(loadData);
+  onMount(() => void library.loadAll());
 
   async function refreshTemplates() {
-    await loadData();
+    await library.loadTemplates();
   }
 
   function cloneTemplate(template: VMTemplate) {
@@ -149,22 +127,22 @@ import Button from '#lib/components/primitives/Button.svelte';
   <div class="inventory-metrics">
     <CompactMetricCard
       label="Instance templates"
-      value={vmTemplates.length}
+      value={library.vmTemplates.length}
       color="neutral"
     />
     <CompactMetricCard
       label="Cloud-init scripts"
-      value={cloudInitTemplates.length}
+      value={library.cloudInitTemplates.length}
       color="primary"
     />
     <CompactMetricCard
       label="Images"
-      value={images.length}
+      value={library.images.length}
       color="neutral"
     />
     <CompactMetricCard
       label="Networks"
-      value={networks.length}
+      value={library.networks.length}
       color="neutral"
     />
   </div>
@@ -184,11 +162,11 @@ import Button from '#lib/components/primitives/Button.svelte';
     <div id="panel-templates" role="tabpanel" aria-labelledby="tab-{activeTab}" class="contents">
       <TemplatesTable
         {activeTab}
-        {loading}
-        {error}
-        {vmTemplates}
-        {cloudInitTemplates}
-        {images}
+        loading={library.loading}
+        error={library.error}
+        vmTemplates={library.vmTemplates}
+        cloudInitTemplates={library.cloudInitTemplates}
+        images={library.images}
         {vmColumns}
         {ciColumns}
         {cloneTemplate}
@@ -202,8 +180,14 @@ import Button from '#lib/components/primitives/Button.svelte';
   <CreateFromTemplate
     bind:open={createFromTemplateOpen}
     template={selectedTemplate}
-    {images}
-    {networks}
+    images={library.images}
+    imagesStatus={library.imagesStatus}
+    imagesError={library.imagesError}
+    networks={library.networks}
+    networksStatus={library.networksStatus}
+    networksError={library.networksError}
+    onRetryImages={() => void library.loadImages()}
+    onRetryNetworks={() => void library.loadNetworks()}
     onSuccess={refreshTemplates}
   />
 {/if}
@@ -230,8 +214,8 @@ import Button from '#lib/components/primitives/Button.svelte';
   bind:selectedVMId
   bind:selectedCloudInitId
   {creatingTemplate}
-  {vms}
-  {cloudInitTemplates}
+  vms={library.vms}
+  cloudInitTemplates={library.cloudInitTemplates}
   {handleCreateVMTemplate}
 />
 

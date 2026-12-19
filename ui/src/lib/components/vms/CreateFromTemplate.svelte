@@ -9,8 +9,14 @@
 	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 	import { normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
 	import { createVmOperationContext } from '#lib/webui/vm-operation-context.ts';
-	import { validateCloudInitYaml, validateVmName } from '#lib/webui/vm-provisioning.ts';
+	import {
+		validateCloudInitYaml,
+		validateVmName,
+		type PrerequisiteStatus
+	} from '#lib/webui/vm-provisioning.ts';
+	import { buildTemplateCloneCloudInitPayload } from '#lib/webui/template-clone.ts';
 	import OperationOutcomeNotice from './OperationOutcomeNotice.svelte';
+	import TemplateCloneSummary from './TemplateCloneSummary.svelte';
 	import TemplateCloudInitSection from './TemplateCloudInitSection.svelte';
 	import type { VMTemplate, Image, Network } from '#lib/api/types.ts';
 
@@ -19,6 +25,12 @@
 		template?: VMTemplate | null;
 		images?: Image[];
 		networks?: Network[];
+		imagesStatus?: PrerequisiteStatus;
+		imagesError?: string;
+		networksStatus?: PrerequisiteStatus;
+		networksError?: string;
+		onRetryImages?: () => void;
+		onRetryNetworks?: () => void;
 		onSuccess?: () => void;
 	}
 
@@ -27,6 +39,12 @@
 		template = null,
 		images = [],
 		networks = [],
+		imagesStatus = 'ready',
+		imagesError = '',
+		networksStatus = 'ready',
+		networksError = '',
+		onRetryImages,
+		onRetryNetworks,
 		onSuccess
 	}: Props = $props();
 
@@ -37,6 +55,9 @@
 	let cloudInitVars = $state<Record<string, string>>({});
 	let customUserData = $state('');
 	let useCustomUserData = $state(false);
+	let renderedPreview = $state('');
+	let previewError = $state('');
+	let previewLoading = $state(false);
 	let submitting = $state(false);
 	let formError = $state('');
 	let nameError = $state('');
@@ -61,19 +82,17 @@
 			(customUserData.trim() !== '' &&
 				customUserData.trim() !== (template?.cloud_init_config ?? '').trim())
 	);
-	const templateImage = $derived(images.find((image) => image.id === template?.image_id));
-	const templateNetwork = $derived(networks.find((network) => network.id === template?.network_id));
-	const missingImage = $derived(
-		Boolean(template?.image_id) &&
-			template?.image_id !== 'default' &&
-			images.length > 0 &&
-			!templateImage
-	);
-	const missingNetwork = $derived(
-		Boolean(template?.network_id) &&
-			template?.network_id !== 'default' &&
-			networks.length > 0 &&
-			!templateNetwork
+	const cloudInitPayload = $derived(
+		buildTemplateCloneCloudInitPayload({
+			useCustomUserData,
+			customUserData,
+			cloudInitTemplateId,
+			cloudInitVars,
+			renderedPreview,
+			previewLoading,
+			previewError,
+			templateDefaultUserData: template?.cloud_init_config ?? ''
+		})
 	);
 
 	function resetForm() {
@@ -82,6 +101,9 @@
 		cloudInitVars = {};
 		customUserData = '';
 		useCustomUserData = false;
+		renderedPreview = '';
+		previewError = '';
+		previewLoading = false;
 		submitting = false;
 		formError = '';
 		nameError = '';
@@ -118,6 +140,10 @@
 			formError = 'No template selected';
 			return;
 		}
+		if (cloudInitPayload.error) {
+			formError = cloudInitPayload.error;
+			return;
+		}
 		if (customUserDataError) {
 			formError = 'Fix the highlighted cloud-init configuration before creating the instance.';
 			return;
@@ -133,8 +159,8 @@
 				() =>
 					client.cloneFromTemplate(template.id, {
 						name: name.trim(),
-						variables: useCustomUserData ? {} : cloudInitVars,
-						custom_user_data: useCustomUserData ? customUserData : undefined
+						variables: cloudInitPayload.variables,
+						custom_user_data: cloudInitPayload.custom_user_data
 					}),
 				{
 					patterns: ['vms:'],
@@ -195,33 +221,17 @@
 		<OperationOutcomeNotice entry={outcome} fallbackTarget={outcomeTarget} />
 	{:else if template}
 		<div class="space-y-5">
-			<div class="bg-chrome rounded-lg p-4">
-				<h3 class="text-sm font-semibold text-ink mb-2">Template: {template.name}</h3>
-				<div class="grid grid-cols-2 gap-2 text-sm">
-					<div class="text-muted">Resources:</div>
-					<div class="text-ink">{template.vcpu} vCPU, {template.memory_mb} MB</div>
-					<div class="text-muted">Image:</div>
-					<div class="text-ink">
-						{templateImage?.name || template.image_id || 'default'}
-						{#if missingImage}
-							<span class="block text-xs text-warning">
-								Referenced image is not in the current inventory.
-								<a class="underline" href="/images" target="_blank" rel="noopener">Open Images</a>
-							</span>
-						{/if}
-					</div>
-					<div class="text-muted">Network:</div>
-					<div class="text-ink">
-						{templateNetwork?.name || template.network_id || 'default'}
-						{#if missingNetwork}
-							<span class="block text-xs text-warning">
-								Referenced network is not in the current inventory.
-								<a class="underline" href="/networks" target="_blank" rel="noopener">Open Networks</a>
-							</span>
-						{/if}
-					</div>
-				</div>
-			</div>
+			<TemplateCloneSummary
+				{template}
+				{images}
+				{networks}
+				{imagesStatus}
+				{imagesError}
+				{networksStatus}
+				{networksError}
+				{onRetryImages}
+				{onRetryNetworks}
+			/>
 			{#if formError}
 				<div class="rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
 					{formError}
@@ -244,6 +254,10 @@
 				bind:cloudInitVars
 				bind:customUserData
 				bind:useCustomUserData
+				bind:renderedPreview
+				bind:previewError
+				bind:previewLoading
+				reviewedPayload={cloudInitPayload.reviewedUserData}
 				{customUserDataError}
 				{submitting}
 			/>
@@ -265,7 +279,7 @@
 			<button
 				type="button"
 				onclick={handleSubmit}
-				disabled={submitting || !name.trim() || Boolean(customUserDataError)}
+				disabled={submitting || !name.trim() || Boolean(customUserDataError) || Boolean(cloudInitPayload.error)}
 				class="px-4 py-2 rounded-sm bg-(--action-primary-bg) text-(--action-primary-text) font-medium hover:bg-(--action-primary-bg-hover) transition-colors disabled:bg-(--content-disabled-bg) disabled:text-(--content-disabled-text) disabled:cursor-not-allowed flex items-center gap-2"
 			>
 				{#if submitting}

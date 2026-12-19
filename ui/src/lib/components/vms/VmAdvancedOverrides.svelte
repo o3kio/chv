@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import {
 		HYPERVISOR_OVERRIDE_DEFINITIONS,
 		effectiveOverride,
@@ -46,15 +47,28 @@
 		if (source === 'global') return 'inherited global';
 		return 'inherited value unavailable';
 	}
+
+	const errorEntries = $derived(
+		Object.entries(errors).filter((entry): entry is [string, string] => Boolean(entry[1]))
+	);
+
+	async function reviewAdvancedErrors() {
+		advancedOpen = true;
+		await tick();
+		const firstKey = errorEntries[0]?.[0];
+		if (firstKey) document.getElementById(`override-${firstKey}`)?.focus();
+	}
 </script>
 
 <div class="pt-2">
 	<button
 		type="button"
+		id="advanced-options-toggle"
 		onclick={() => (advancedOpen = !advancedOpen)}
 		class="flex items-center gap-2 text-sm font-medium text-primary hover:text-primary/80 transition-colors"
 		disabled={submitting}
 		aria-expanded={advancedOpen}
+		aria-describedby={!advancedOpen && errorEntries.length > 0 ? 'advanced-overrides-error-summary' : undefined}
 	>
 		<span>Advanced options — Hypervisor overrides (expert)</span>
 		{#if advancedOpen}
@@ -63,6 +77,24 @@
 			<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
 		{/if}
 	</button>
+
+	{#if !advancedOpen && errorEntries.length > 0}
+		<div
+			id="advanced-overrides-error-summary"
+			class="mt-2 rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger"
+			role="alert"
+		>
+			<p class="font-medium">Advanced options need attention before continuing:</p>
+			<ul class="mt-1 list-disc pl-4">
+				{#each errorEntries as [key, message]}
+					<li data-override-error-summary={key}>{message}</li>
+				{/each}
+			</ul>
+			<button type="button" class="mt-1 underline font-medium" onclick={reviewAdvancedErrors}>
+				Review advanced options
+			</button>
+		</div>
+	{/if}
 
 	{#if advancedOpen}
 		<div class="mt-3 space-y-3 rounded-sm border border-line bg-chrome/40 p-3">
@@ -125,6 +157,7 @@
 								class="h-8 rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 text-sm"
 								disabled={submitting}
 								aria-invalid={Boolean(errors[item.key])}
+								aria-describedby={errors[item.key] ? `override-error-${item.key}` : undefined}
 							>
 								<option value="">Inherit global ({inheritedLabel(item.key)})</option>
 								<option value="true">On</option>
@@ -141,6 +174,7 @@
 								class="h-8 rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 text-sm"
 								disabled={submitting}
 								aria-invalid={Boolean(errors[item.key])}
+								aria-describedby={errors[item.key] ? `override-error-${item.key}` : undefined}
 							>
 								<option value="">Inherit global ({inheritedLabel(item.key)})</option>
 								{#each item.options ?? [] as option}
@@ -160,6 +194,7 @@
 								class="h-8 w-56 rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 text-sm"
 								disabled={submitting}
 								aria-invalid={Boolean(errors[item.key])}
+								aria-describedby={errors[item.key] ? `override-error-${item.key}` : undefined}
 							/>
 						{/if}
 					</div>
@@ -167,7 +202,7 @@
 						Effective: {effective.display} ({sourceLabel(effective.source)}). {item.consequence}
 					</p>
 					{#if errors[item.key]}
-						<p class="text-xs text-danger" role="alert">{errors[item.key]}</p>
+						<p id={`override-error-${item.key}`} class="text-xs text-danger" role="alert">{errors[item.key]}</p>
 					{/if}
 				</div>
 			{/each}

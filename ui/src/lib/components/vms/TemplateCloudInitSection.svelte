@@ -12,6 +12,10 @@
 		useCustomUserData: boolean;
 		customUserDataError?: string;
 		submitting: boolean;
+		renderedPreview?: string;
+		previewError?: string;
+		previewLoading?: boolean;
+		reviewedPayload?: string;
 	}
 
 	let {
@@ -20,7 +24,11 @@
 		customUserData = $bindable(),
 		useCustomUserData = $bindable(),
 		customUserDataError,
-		submitting
+		submitting,
+		renderedPreview = $bindable(''),
+		previewError = $bindable(''),
+		previewLoading = $bindable(false),
+		reviewedPayload
 	}: Props = $props();
 
 	const client = createAPIClient({ token: getStoredToken() ?? undefined });
@@ -28,9 +36,8 @@
 	let loadingTemplates = $state(true);
 	let templatesError = $state('');
 	let loadRequest = 0;
-	let renderedPreview = $state('');
-	let previewError = $state('');
 	let previewRequest = 0;
+	let previewNonce = $state(0);
 	let showPreview = $state(false);
 
 	onMount(() => {
@@ -61,29 +68,39 @@
 	$effect(() => {
 		if (useCustomUserData || !cloudInitTemplateId) {
 			previewRequest += 1;
-			renderedPreview = customUserData;
+			previewLoading = false;
 			previewError = '';
+			renderedPreview = useCustomUserData ? customUserData : '';
 			return;
 		}
+		const selectedId = cloudInitTemplateId;
+		const variables = cloudInitVars;
+		previewNonce;
 		const request = ++previewRequest;
+		previewLoading = true;
 		previewError = '';
-		void renderPreview(request);
+		renderedPreview = '';
+		void renderPreview(request, selectedId, variables);
 	});
 
-	async function renderPreview(request: number) {
+	async function renderPreview(
+		request: number,
+		templateId: string,
+		variables: Record<string, string>
+	) {
 		try {
-			const result = await client.renderCloudInitTemplate(cloudInitTemplateId, {
-				variables: cloudInitVars
-			});
+			const result = await client.renderCloudInitTemplate(templateId, { variables });
 			if (request !== previewRequest) return;
-			renderedPreview = result.rendered;
+			renderedPreview = result.rendered ?? '';
+			previewLoading = false;
 		} catch (error) {
 			if (request !== previewRequest) return;
 			renderedPreview = '';
 			previewError =
 				error instanceof Error && error.message
-					? `Could not render template preview: ${error.message}`
+					? error.message
 					: 'Could not render template preview.';
+			previewLoading = false;
 		}
 	}
 </script>
@@ -156,6 +173,28 @@
 					{/each}
 				</div>
 			{/if}
+			{#if cloudInitTemplateId}
+				<div class="mt-4">
+					<h4 class="text-xs font-medium text-muted uppercase tracking-wide">
+						Exact cloud-init script to be submitted
+					</h4>
+					{#if previewLoading}
+						<p class="mt-2 text-xs text-muted" role="status">Rendering selected cloud-init template…</p>
+					{:else if previewError}
+						<div class="mt-2 rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-xs text-danger" role="alert">
+							<p>Could not render selected cloud-init template: {previewError}</p>
+							<button type="button" class="mt-1 underline" onclick={() => (previewNonce += 1)}>
+								Retry preview
+							</button>
+						</div>
+					{:else}
+						<pre
+							data-testid="exact-cloud-init-payload"
+							class="mt-2 rounded-sm bg-(--sidebar-bg) text-(--sidebar-text) p-4 overflow-auto max-h-64 text-xs font-mono whitespace-pre-wrap"
+						>{renderedPreview || '(empty cloud-config script)'}</pre>
+					{/if}
+				</div>
+			{/if}
 		{/if}
 	{:else}
 		<FormField
@@ -190,7 +229,7 @@
 				<p class="mt-2 text-xs text-danger" role="alert">{previewError}</p>
 			{/if}
 			<div class="mt-2 rounded-sm bg-(--sidebar-bg) text-(--sidebar-text) p-4 overflow-auto max-h-64">
-				<pre class="text-xs text-neutral-300 font-mono whitespace-pre-wrap">{renderedPreview || customUserData || '# No configuration'}</pre>
+				<pre class="text-xs text-neutral-300 font-mono whitespace-pre-wrap">{reviewedPayload ?? (renderedPreview || customUserData || '# No configuration')}</pre>
 			</div>
 		{/if}
 	</div>

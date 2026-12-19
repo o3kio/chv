@@ -6,6 +6,7 @@
 	import {
 		VM_PRESETS,
 		formatMemoryMb,
+		storageClassEmptyMessage,
 		type HypervisorSettingsState,
 		type ImageSelection,
 		type OverrideMap,
@@ -171,8 +172,7 @@
 		</select>
 		{#if storageClasses.length === 0}
 			<p class="text-xs text-muted mt-1">
-				No host currently advertises a storage class; the control plane uses the host default
-				(local) backend.
+				{storageClassEmptyMessage(hasNfsNotice)}
 			</p>
 		{:else}
 			<p class="text-xs text-muted mt-1">
@@ -180,7 +180,7 @@
 				capability for the chosen class.
 			</p>
 		{/if}
-		{#if hasNfsNotice}
+		{#if hasNfsNotice && storageClasses.length > 0}
 			<p class="text-xs text-warning mt-1">
 				A host advertises NFS, but NFS boot volumes require an export linkage not configured in
 				this guided flow, so NFS is not offered here.
