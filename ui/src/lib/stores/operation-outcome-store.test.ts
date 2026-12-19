@@ -77,7 +77,6 @@ describe('OperationOutcomeStore', () => {
 
 	it('deduplicates repeated terminal failure notifications as well as success', () => {
 		vi.spyOn(toast, 'info').mockImplementation(() => {});
-		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
 		const store = new OperationOutcomeStore();
 		accept(store, 'op-fail');
 		const task = {
@@ -94,7 +93,11 @@ describe('OperationOutcomeStore', () => {
 		store.recordTerminalTask({ ...task, status: 'Failed' });
 
 		expect(store.byOperationId('op-fail')?.phase).toBe('terminal-failure');
-		expect(errorSpy).toHaveBeenCalledTimes(1);
+		const matchingToasts = toast.toasts.filter((t) => t.key === 'op:op-fail');
+		expect(matchingToasts).toHaveLength(1);
+		expect(matchingToasts[0]?.message).toContain('Failed');
+		expect(matchingToasts[0]?.message).toContain('AGENT_REJECTED');
+		expect(matchingToasts[0]?.message).toContain('boot refused');
 	});
 
 	it('treats an explicit recorded cancellation replay as terminal-cancelled evidence', () => {
@@ -270,7 +273,6 @@ describe('OperationOutcomeStore', () => {
 
 	it('does not downgrade a terminal task event that arrives before the accepted response', () => {
 		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
-		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
 		const store = new OperationOutcomeStore();
 		const context = {
 			action: 'CreateVm',
@@ -305,7 +307,10 @@ describe('OperationOutcomeStore', () => {
 			targetLabel: 'web-1'
 		});
 		expect(infoSpy).not.toHaveBeenCalled();
-		expect(successSpy).toHaveBeenCalledTimes(1);
+		const matchingToasts = toast.toasts.filter((t) => t.key === 'op:op-race');
+		expect(matchingToasts).toHaveLength(1);
+		expect(matchingToasts[0]?.message).toContain('Create VM');
+		expect(matchingToasts[0]?.message).toContain('web-1');
 	});
 
 	it('cleans the pending request key on duplicate terminal delivery even without a recorded status', () => {
@@ -410,7 +415,6 @@ describe('OperationOutcomeStore', () => {
 
 	it('retains cause and idempotency details when terminal evidence arrives before the HTTP response', () => {
 		vi.spyOn(toast, 'info').mockImplementation(() => {});
-		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
 		const store = new OperationOutcomeStore();
 		const context = {
 			action: 'CreateVm',
@@ -455,8 +459,165 @@ describe('OperationOutcomeStore', () => {
 		});
 		expect(entry?.message).toContain('HTTP_REPLAY_CODE');
 		expect(entry?.message).toContain('http replay cause');
+		expect(entry?.message).toContain('web-1');
 		expect(store.byKey(requestKey)).toBeUndefined();
-		expect(errorSpy).toHaveBeenCalledTimes(1);
+		const matchingToasts = toast.toasts.filter((t) => t.key === 'op:op-race-detail');
+		expect(matchingToasts).toHaveLength(1);
+		expect(matchingToasts[0]?.message).toContain('HTTP_REPLAY_CODE');
+		expect(matchingToasts[0]?.message).toContain('http replay cause');
+		expect(matchingToasts[0]?.message).toContain('web-1');
+	});
+
+	it('refreshes the keyed terminal toast when late HTTP context enriches label and target', () => {
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const requestKey = store.begin(context);
+		store.recordTerminalTask({
+			task_id: 'op-context',
+			status: 'Failed',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		});
+		const before = toast.toasts.filter((t) => t.key === 'op:op-context');
+		expect(before).toHaveLength(1);
+		expect(before[0]?.message).not.toContain('Create VM');
+		expect(before[0]?.message).not.toContain('web-1');
+
+		const normalized = normalizeMutationResponse(
+			{ accepted: true, task_id: 'op-context', vm_id: 'vm-1' },
+			context
+		);
+		const entry = store.recordAccepted(context, normalized, { vm_id: 'vm-1' }, requestKey);
+
+		expect(entry?.message).toContain('Create VM');
+		expect(entry?.message).toContain('web-1');
+		const matchingToasts = toast.toasts.filter((t) => t.key === 'op:op-context');
+		expect(matchingToasts).toHaveLength(1);
+		expect(matchingToasts[0]?.message).toContain('Create VM');
+		expect(matchingToasts[0]?.message).toContain('web-1');
+	});
+
+	it('retains authoritative terminal recorded status when a legacy accepted response arrives late', () => {
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const requestKey = store.begin(context);
+		store.recordTerminalTask({
+			task_id: 'op-stale-status',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		});
+		const normalized = normalizeMutationResponse(
+			{ task_id: 'op-stale-status', status: 'Accepted', vm_id: 'vm-1' },
+			context
+		);
+		expect(normalized.recordedStatus).toBe('Accepted');
+
+		const entry = store.recordAccepted(context, normalized, { vm_id: 'vm-1' }, requestKey);
+
+		expect(entry).toMatchObject({
+			phase: 'terminal-success',
+			recordedStatus: 'Succeeded'
+		});
+		expect(entry?.message).not.toContain('recorded status: Accepted');
+		const matchingToasts = toast.toasts.filter((t) => t.key === 'op:op-stale-status');
+		expect(matchingToasts).toHaveLength(1);
+		expect(matchingToasts[0]?.message).not.toContain('recorded status: Accepted');
+	});
+
+	it('ignores a non-terminal recorded status when recordTerminalOutcome enriches a terminal entry', () => {
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const normalized = normalizeMutationResponse(
+			{
+				accepted: true,
+				task_id: 'op-terminal-guard',
+				vm_id: 'vm-1',
+				recorded_status: 'Failed'
+			},
+			context
+		);
+		store.recordAccepted(context, normalized, { vm_id: 'vm-1' });
+		store.recordAccepted(
+			context,
+			{
+				...normalized,
+				recordedStatus: 'Accepted',
+				operation: { ...normalized.operation, operationId: 'op-terminal-guard', recordedStatus: 'Accepted' }
+			},
+			{ vm_id: 'vm-1' }
+		);
+
+		expect(store.byOperationId('op-terminal-guard')).toMatchObject({
+			phase: 'terminal-failure',
+			recordedStatus: 'Failed'
+		});
+		expect(store.byOperationId('op-terminal-guard')?.message).not.toContain(
+			'recorded status: Accepted'
+		);
+	});
+
+	it('retains idempotency metadata for accepted-without-reference outcomes through refresh failures', () => {
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateNetwork',
+			actionLabel: 'Create network',
+			targetKind: 'network',
+			targetId: 'net-1',
+			targetLabel: 'net',
+			allowMissingOperationReference: true
+		};
+		const raw = {
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			recorded_status: 'Accepted',
+			next_refresh_path: '/api/v1/tasks/unknown',
+			retried_after: 'op-previous'
+		};
+		const normalized = normalizeMutationResponse(raw, context);
+		expect(normalized.disposition).toBe('accepted-without-reference');
+
+		const accepted = store.recordAcceptedWithoutReference(context, normalized, raw);
+		expect(accepted).toMatchObject({
+			phase: 'ambiguous',
+			operationId: null,
+			recordedStatus: 'Accepted',
+			nextRefreshPath: '/api/v1/tasks/unknown',
+			retriedAfter: 'op-previous'
+		});
+
+		store.recordRefreshUnknown(context, null, 'inventory 503', accepted?.key);
+		expect(store.byKey(accepted?.key)).toMatchObject({
+			phase: 'refresh-unknown',
+			recordedStatus: 'Accepted',
+			nextRefreshPath: '/api/v1/tasks/unknown',
+			retriedAfter: 'op-previous',
+			refreshError: 'inventory 503'
+		});
 	});
 
 	it('preserves nextRefreshPath and retriedAfter when refresh fails after acceptance', () => {

@@ -88,6 +88,16 @@ function terminalStateForPhase(phase: OperationPhase): NormalizedRecordedState {
 	return 'terminal-failure';
 }
 
+function mergeTerminalRecordedStatus(
+	incoming: string | null | undefined,
+	existing: string | null | undefined
+): string | null {
+	if (incoming && isTerminalOutcomeState(normalizeRecordedStatus(incoming))) {
+		return incoming;
+	}
+	return existing ?? null;
+}
+
 function actionFromContext(ctx: Partial<OperationContext>, fallback?: string | null): string {
 	return ctx.action || fallback || 'Request';
 }
@@ -262,8 +272,10 @@ export class OperationOutcomeStore {
 				targetId: context.targetId ?? existing.targetId,
 				targetLabel: context.targetLabel ?? existing.targetLabel
 			};
-			const recordedStatus =
-				normalized.recordedStatus ?? operation.recordedStatus ?? existing.recordedStatus ?? null;
+			const recordedStatus = mergeTerminalRecordedStatus(
+				normalized.recordedStatus ?? operation.recordedStatus,
+				existing.recordedStatus
+			);
 			const errorCode =
 				normalized.errorCode ?? operation.errorCode ?? existing.errorCode ?? null;
 			const errorMessage =
@@ -288,6 +300,9 @@ export class OperationOutcomeStore {
 					errorMessage
 				})
 			});
+			if (updated && updated.message !== existing.message) {
+				this.notifyTerminal(existing.phase, updated.message, operation.operationId, existing.key);
+			}
 			if (requestKey) this.removeKey(requestKey);
 			return updated ?? existing;
 		}
@@ -348,8 +363,11 @@ export class OperationOutcomeStore {
 			actionLabel: context.actionLabel,
 			...target,
 			message,
+			recordedStatus: normalized.recordedStatus ?? null,
 			errorCode: normalized.errorCode ?? null,
 			errorMessage: normalized.errorMessage ?? null,
+			nextRefreshPath: normalized.nextRefreshPath ?? null,
+			retriedAfter: normalized.retriedAfter ?? null,
 			createdAt: now,
 			updatedAt: now
 		};
@@ -526,8 +544,12 @@ export class OperationOutcomeStore {
 			targetId: target.targetId ?? existing?.targetId,
 			targetLabel: target.targetLabel ?? existing?.targetLabel
 		};
-		const recordedStatus =
-			detail.recordedStatus ?? operation.recordedStatus ?? existing?.recordedStatus ?? null;
+		const recordedStatus = existingTerminal
+			? mergeTerminalRecordedStatus(
+					detail.recordedStatus ?? operation.recordedStatus,
+					existingTerminal.recordedStatus
+				)
+			: (detail.recordedStatus ?? operation.recordedStatus ?? existing?.recordedStatus ?? null);
 		const errorCode = detail.errorCode ?? operation.errorCode ?? existing?.errorCode ?? null;
 		const errorMessage =
 			detail.errorMessage ?? operation.errorMessage ?? existing?.errorMessage ?? null;
@@ -571,17 +593,15 @@ export class OperationOutcomeStore {
 			updatedAt: now
 		};
 		if (detail.requestKey && detail.requestKey !== key) this.removeKey(detail.requestKey);
-		const causeChanged =
-			existing?.errorCode !== entry.errorCode || existing?.errorMessage !== entry.errorMessage;
 		this.put(entry);
 
 		// A terminal notification is delivered once per operation id. Repeated
-		// delivery still merges late detail (for example an error cause that
-		// arrived after an idempotent replay); when the notification text changes,
-		// update the existing keyed toast in place instead of adding a duplicate.
+		// delivery still merges late detail (cause, status, target or label
+		// enrichment); when the notification text changes, update the existing
+		// keyed toast in place instead of adding a duplicate.
 		if (!alreadyNotified) {
 			this.notifyTerminal(phase, message, operationId, key);
-		} else if (existingTerminal && causeChanged) {
+		} else if (existingTerminal && message !== existing?.message) {
 			this.notifyTerminal(phase, message, operationId, key);
 		}
 		return entry;
