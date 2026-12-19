@@ -1,6 +1,6 @@
 # Left Panel Redesign Specification
 
-> **Status (2026-10-03):** implemented and shipped, with drift. The WebUI left panel follows this specification's naming, routes, and instance action model. Two items drifted from the text below. First, the nav tree shows only instances under each host; the host-scoped Networks/Storage/Images links in section 1 did not ship in the left panel. Host-scoped filtered views exist elsewhere via `?node_id={id}` links. Second, the platform is now named CHV; this document predates that naming and retains the historical labels only in the old-label renaming tables below. Verified against `main` at `1fbb2b04` (`ui/src/lib/components/shell/NavInfrastructureTree.svelte`, `ui/src/lib/components/shell/NavGlobalLinks.svelte`, `ui/src/lib/shell/instance-actions.ts`).
+> **Status (2026-12-18):** implemented and shipped, realigned with ADR-048 and P3-UX01. The WebUI left panel follows this specification's naming, routes, and instance action model. Host-scoped Networks/Storage/Images tree links did not ship: the tree shows only hosts and their instances, and host-scoped filtered list views are not implemented (topology actions open the global lists). The platform is named CHV; historical labels are retained only in the old-label rename table. Verified against the shipped shell in `ui/src/lib/components/shell/SidebarNav.svelte`, `NavInfrastructureTree.svelte`, `NavGlobalLinks.svelte`, `ui/src/lib/shell/app-shell.ts`, and `ui/src/lib/shell/operator-vocabulary.ts`.
 
 ## 1. Information Architecture
 
@@ -12,28 +12,37 @@ Control Plane
 
 [ Search resources... ]
 
-INFRASTRUCTURE
+DESIGN
+  Architecture Designer
+  Architectures
+
+OVERVIEW
+  Overview
+
+RESOURCES
 ▾ Default Cloud
   ▾ Hosts
     ▾ <host-name>
       ▾ Instances
         ● <instance-name>  <STATUS>
-      ▾ Networks
-        <network-name>
-      ▾ Storage
-        <pool-name>
-      ▾ Images
-        <image-name>
+  Instances
 
 GLOBAL
   Images
   Networks
-  Storage Pools
+  Volumes
   Tasks
   Events
-  Backups
+  Alerts
   Settings
 ```
+
+Maintenance (`/maintenance`) and Backups (`/backup-jobs`) are not global
+left-panel links in the current shell. `/maintenance` is reachable only by
+direct URL or search (no in-app workflow link). `/backup-jobs` renders a 501
+capability-fence page stating that backup and restore are not available in
+this release; it is not a reachable backup workflow. `/quotas` is reachable
+from the Settings Administration link and search.
 
 ### Naming Rules
 
@@ -41,51 +50,62 @@ GLOBAL
 |-----------|-----------|----------|
 | Default-DC | Default Cloud | Infrastructure root |
 | Nodes | Hosts | Infrastructure tree |
-| Virtual Machines / VMs | Instances | Infrastructure tree + global |
+| Virtual Machines / VMs / workloads | Instances | Infrastructure tree + global |
 | Network Fabric | Networks | Global nav |
-| Storage Pools | Storage Pools | Global nav (unchanged) |
-| Image Library | Images | Global nav |
+| Storage Pools | Volumes | Global nav (#514: phantom pool catalog removed; a Volume is not a storage pool) |
+| Image Library / Templates / Artifacts | Images | Global nav |
 | Operation Pipeline | Tasks | Global nav |
 | Incident Log | Events | Global nav |
-| Data Protection | Backups | Global nav |
-| Maintenance / Upgrades | — | Removed from left panel for MVP |
+| Fleet Overview / Saved Topologies | Overview / Architectures | Design + Overview groups |
+| Data Protection | Backups | Capability-fence page (`/backup-jobs`), not a current global panel link; backup/restore not available in this release |
+| Maintenance / Upgrades | — | Route (`/maintenance`), direct URL/search only, removed from left panel |
 
 ### Topology Objects vs Global Navigation
 
-**Topology objects** (expandable tree nodes under Infrastructure):
+**Topology objects** (expandable tree nodes under Resources):
 - Cloud
 - Host
-- Instance
-- Network (host-scoped link)
-- Storage (host-scoped link)
-- Image (host-scoped link)
+- Instance (nested under its host, plus a direct Instances link)
+
+Networks, Volumes, and Images are global sections, not host-scoped tree nodes.
+Host-scoped filtered list views are not implemented: `/vms`, `/networks`, and
+`/volumes` show the global inventory, and host detail shows the instances
+placed on that host.
 
 **Global navigation entries** (flat links under GLOBAL):
 - Images → `/images`
 - Networks → `/networks`
-- Storage Pools → `/volumes` [Corrected 2026-10-08, #514: was `/storage`; the nav was repointed when the phantom storage-pools catalog was removed — the `/storage` route now 307-redirects to `/volumes`]
+- Volumes → `/volumes` [Corrected 2026-10-08, #514: was `/storage`; the nav was repointed when the phantom storage-pools catalog was removed — the `/storage` route redirects to `/volumes` for bookmarks]
 - Tasks → `/tasks`
 - Events → `/events`
-- Backups → `/backup-jobs`
+- Alerts → `/alerts`
 - Settings → `/settings`
 
 ### Route Mapping
 
 | Object Type | Route Pattern |
 |-------------|---------------|
-| Cloud summary | `/` (fleet overview) |
+| Overview / Cloud summary | `/` |
+| Architecture Designer | `/architectures/new` |
+| Architectures | `/architectures` |
 | Host summary | `/nodes/{hostId}` |
 | Instance summary | `/vms/{instanceId}` |
 | Instance console | `/vms/{instanceId}?tab=console` |
-| Global Images | `/images` |
+| Global Images | `/images` (redirect alias `/templates`) |
 | Global Networks | `/networks` |
-| Global Storage Pools | `/volumes` [Corrected 2026-10-08, #514: was `/storage`, now a 307 redirect] |
-| Global Tasks | `/tasks` |
+| Global Volumes | `/volumes` (redirect alias `/storage`) |
+| Global Tasks | `/tasks` (app-shell metadata alias `/operations`; no standalone route) |
 | Global Events | `/events` |
-| Global Backups | `/backup-jobs` |
-| Global Settings | `/settings` |
+| Global Alerts | `/alerts` |
+| Global Settings | `/settings` (`/quotas` remains the quota-usage page under Settings, linked from Settings → Administration) |
+| Maintenance | `/maintenance` (direct URL/search only) |
+| Global Backups | `/backup-jobs` (501 capability-fence page; backup/restore not available in this release) |
 
-Host-scoped Networks/Storage/Images navigate to the global page with a host filter query parameter: `/networks?node_id={hostId}`.
+Topology canvas host context actions open the global `/vms`, `/networks`, and
+`/volumes` pages, and the topology selection panel opens global `/vms` and
+`/volumes`; neither applies a host filter because host-scoped filtered list
+views did not ship. Host-scoped Images links did not ship either, and the left
+tree itself shows only hosts and their instances.
 
 ## 2. Interaction Model
 
@@ -200,18 +220,45 @@ Host-scoped Networks/Storage/Images navigate to the global page with a host filt
 - Instance status: visible as text (e.g., "RUNNING", "STOPPED") next to the name, not color-only
 - Kebab menu: exposed on hover/focus of instance rows
 
+## 6a. Operator Vocabulary and Progressive Depth
+
+Primary labels follow [`operator-vocabulary.ts`](../../ui/src/lib/shell/operator-vocabulary.ts)
+and [ADR-048](adr/048-webui-navigation-revised.md): Cloud, Host, Instance, Volume,
+Network, Image, Task, Event, Alert. Route identifiers stay legacy-compatible
+(`/nodes`, `/vms`, `/clusters`, `/volumes`).
+
+- Search accepts familiar/legacy synonyms: `vm`/`workload` → Instances,
+  `node`/`server`/`hypervisor` → Hosts, `cluster`/`fabric`/`dc` → Clouds,
+  `storage`/`disk` → Volumes. The complete glossary, including API identifiers
+  and accepted synonyms, is in
+  [`operator-vocabulary.ts`](../../ui/src/lib/shell/operator-vocabulary.ts) and
+  mirrored in the ADR and information-architecture tables.
+- Tasks are mutation operations; Events are immutable audit records. Copy must
+  not use one as a synonym for the other.
+- Volumes are persistent block volumes attached by volume ID, not a storage-pool
+  catalog. Storage class/backend class concepts remain available as expert detail.
+- Page headers show data-backed titles/descriptions/actions only; ornamental
+  static badges ("Operational", "Task-linked") are not rendered.
+- Overview → operational detail → expert detail is the depth order. Stable IDs,
+  backend/storage class, placement policy/inheritance, diagnostics, and raw
+  hypervisor fields belong in operational/expert detail, never the overview.
+  Downtime, public exposure, data retention, and irreversible deletion warnings
+  are never hidden behind progressive disclosure.
+- Unsupported actions are clearly unavailable with a reason; they do not fake
+  success or progress.
+
 ## 7. Backend Gaps
 
 | Gap | Impact | Mitigation |
 |-----|--------|------------|
 | No rename endpoint | Rename action is always disabled | Action definition exposes `disabledReason` |
-| No per-node resource list in inventory store | Networks/Storage/Images under host are links to filtered global views | Navigate with `?node_id={id}` query param |
+| No per-host resource nodes in the left tree and no host-scoped list filters | Left tree lists only hosts and their instances; `/vms`, `/networks`, and `/volumes` are global lists | Topology canvas host actions open the global Instances, Networks, and Volumes lists without host filter parameters; the selection panel opens global Instances and Volumes; host detail shows instances on that host; host-scoped Images did not ship |
 | No explicit "error" state normalization | Error instance actions may be conservative | Treat unknown/error as stopped for action gating |
 
 ## 8. Acceptance Criteria
 
-1. Left panel uses final naming: Cloud, Host, Instance, Network, Storage Pool, Image, Task, Event, Backup.
-2. Old unclear labels removed: Default-DC, Network Fabric, Operation Pipeline, Property Mesh, Mutation Controls, Incident Log, Data Protection.
+1. Left panel uses final naming: Cloud, Host, Instance, Volume, Network, Image, Task, Event, Alert, with legacy routes preserved.
+2. Old unclear labels removed: Default-DC, Network Fabric, Operation Pipeline, Storage Pools, Property Mesh, Mutation Controls, Incident Log, Data Protection.
 3. Infrastructure tree is topology-first (Cloud → Hosts → Host → Instances).
 4. Instance rows show status in text, not only color.
 5. Right-click on an instance opens a context menu.

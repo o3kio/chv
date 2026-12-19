@@ -14,10 +14,10 @@
 	
 	const config = $derived.by(() => {
 		const k = kind.toLowerCase();
-		if (k.includes('vm')) return { icon: Box, href: `/vms/${id}`, label: 'VM' };
+		if (k.includes('vm')) return { icon: Box, href: `/vms/${id}`, label: 'Instance' };
 		if (k.includes('volume')) return { icon: Database, href: `/volumes/${id}`, label: 'Volume' };
 		if (k.includes('network')) return { icon: Network, href: `/networks/${id}`, label: 'Network' };
-		if (k.includes('node') || k.includes('host')) return { icon: Cpu, href: `/nodes/${id}`, label: 'Node' };
+		if (k.includes('node') || k.includes('host')) return { icon: Cpu, href: `/nodes/${id}`, label: 'Host' };
 		return { icon: Box, href: '#', label: kind };
 	});
 </script>

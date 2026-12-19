@@ -49,7 +49,7 @@
 		{ id: 'overview', label: 'Overview', icon: LayoutGrid, href: '/' },
 		{ id: 'global-images', label: 'Images', icon: ImageIcon, href: '/images' },
 		{ id: 'global-networks', label: 'Networks', icon: Network, href: '/networks' },
-		{ id: 'global-storage', label: 'Storage Pools', icon: HardDrive, href: '/volumes' },
+		{ id: 'global-storage', label: 'Volumes', icon: HardDrive, href: '/volumes' },
 		{ id: 'global-alerts', label: 'Alerts', icon: BellRing, href: '/alerts' },
 		{ id: 'settings', label: 'Settings', icon: Settings, href: '/settings' }
 	];
@@ -114,8 +114,8 @@
 					<Database size={20} aria-hidden="true" />
 				</div>
 				<div>
-					<div class="logo-text">CHV Manager</div>
-					<div class="logo-subtitle">Virtualization Platform</div>
+					<div class="logo-text">CHV</div>
+					<div class="logo-subtitle">Control plane</div>
 				</div>
 			</div>
 			<button

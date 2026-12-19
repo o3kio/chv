@@ -119,8 +119,8 @@
         }),
         {
           patterns: ['vms:'],
-          successMessage: 'VM created successfully',
-          errorMessage: 'Failed to create VM',
+          successMessage: 'Instance created',
+          errorMessage: 'Could not create instance',
         }
       );
 
@@ -128,7 +128,7 @@
       onSuccess?.();
       resetForm();
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to create VM';
+      const message = err instanceof Error ? err.message : 'Could not create instance';
       formError = message;
     } finally {
       submitting = false;
@@ -159,7 +159,7 @@
   });
 </script>
 
-<Modal bind:open title="Create VM from Template" closeOnBackdrop={!submitting} width="wide">
+<Modal bind:open title="Create instance from template" closeOnBackdrop={!submitting} width="wide">
   {#if template}
     <div class="space-y-5">
       <!-- Template Info -->
@@ -181,12 +181,12 @@
         </div>
       {/if}
 
-      <!-- VM Name -->
-      <FormField label="VM Name" error={nameError} required labelFor="vm-name">
+      <!-- Instance name -->
+      <FormField label="Instance name" error={nameError} required labelFor="vm-name">
         <Input
           id="vm-name"
           bind:value={name}
-          placeholder="my-new-vm"
+          placeholder="my-instance"
           disabled={submitting}
           onblur={validateName}
         />
@@ -194,7 +194,7 @@
 
       <!-- Cloud-init Configuration -->
       <div class="border-t border-line pt-4">
-        <h3 class="text-sm font-semibold text-ink mb-3">Cloud-init Configuration</h3>
+        <h3 class="text-sm font-semibold text-ink mb-3">Cloud-init configuration</h3>
 
         <!-- Toggle between template and custom -->
         <div class="flex gap-4 mb-4">
@@ -206,7 +206,7 @@
               disabled={submitting}
               class="text-primary"
             />
-            <span class="text-sm text-ink">Use Template</span>
+            <span class="text-sm text-ink">Use template</span>
           </label>
           <label class="flex items-center gap-2 cursor-pointer">
             <input
@@ -216,13 +216,13 @@
               disabled={submitting}
               class="text-primary"
             />
-            <span class="text-sm text-ink">Custom User Data</span>
+            <span class="text-sm text-ink">Custom user data</span>
           </label>
         </div>
 
         {#if !useCustomUserData}
           <!-- Cloud-init Template Selector -->
-          <FormField label="Cloud-init Template" labelFor="cloudinit-template">
+          <FormField label="Cloud-init template" labelFor="cloudinit-template">
             <select
               id="cloudinit-template"
               bind:value={cloudInitTemplateId}
@@ -257,7 +257,7 @@
           {/if}
         {:else}
           <!-- Custom User Data -->
-          <FormField label="Custom User Data" helper="Raw cloud-config YAML" labelFor="custom-userdata">
+          <FormField label="Custom user data" helper="Raw cloud-config YAML" labelFor="custom-userdata">
             <textarea
               id="custom-userdata"
               bind:value={customUserData}
@@ -276,7 +276,7 @@
             onclick={() => showPreview = !showPreview}
             class="text-sm text-primary hover:text-primary/80 font-medium"
           >
-            {showPreview ? 'Hide Preview' : 'Show Preview'}
+            {showPreview ? 'Hide preview' : 'Show preview'}
           </button>
 
           {#if showPreview}
@@ -314,7 +314,7 @@
           <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
         </svg>
       {/if}
-      {submitting ? 'Creating...' : 'Create VM'}
+      {submitting ? 'Creating…' : 'Create instance'}
     </button>
   {/snippet}
 </Modal>

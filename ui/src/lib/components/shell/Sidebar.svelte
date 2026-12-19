@@ -12,8 +12,7 @@
     Activity,
     Bell,
     Settings,
-    ChevronRight,
-    Box
+    ChevronRight
   } from 'lucide-svelte';
 
   export let currentPath = '/';
@@ -22,11 +21,10 @@
     { href: '/', label: 'Overview', icon: LayoutDashboard },
     { href: '/install', label: 'Install', icon: Wrench },
     { href: '/networks', label: 'Networks', icon: Network },
-    { href: '/volumes', label: 'Storage', icon: HardDrive },
+    { href: '/volumes', label: 'Volumes', icon: HardDrive },
     { href: '/images', label: 'Images', icon: ImageIcon },
-    { href: '/vms', label: 'Virtual Machines', icon: Cpu },
-    { href: '/templates', label: 'Templates', icon: Box },
-    { href: '/operations', label: 'Operations', icon: Activity },
+    { href: '/vms', label: 'Instances', icon: Cpu },
+    { href: '/tasks', label: 'Tasks', icon: Activity },
     { href: '/events', label: 'Events', icon: Bell },
     { href: '/settings', label: 'Settings', icon: Settings }
   ];
@@ -82,7 +80,7 @@
         <Cpu size={20} />
       </div>
       <div>
-        <div class="text-[10px] font-bold uppercase tracking-[0.2em] text-(--sidebar-text-muted) leading-none">Antigravity</div>
+        <div class="text-[10px] font-bold uppercase tracking-[0.2em] text-(--sidebar-text-muted) leading-none">CHV</div>
         <div class="mt-1 text-lg font-bold text-(--sidebar-text-strong) tracking-tight">CHV Operator</div>
       </div>
     </div>

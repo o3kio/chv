@@ -33,7 +33,7 @@
 		placeholder="ubuntu-22.04"
 	/>
 
-	<label for="{nodeId}-cpu">vCPU</label>
+	<label for="{nodeId}-cpu">vCPUs</label>
 	<input
 		id="{nodeId}-cpu"
 		type="number"

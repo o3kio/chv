@@ -15,9 +15,9 @@
 </script>
 
 <aside class="support-area">
-	<SectionCard title="Ingestion Pipeline" icon={Download} badgeLabel={String(pendingImages.length)}>
+	<SectionCard title="Importing" icon={Download} badgeLabel={String(pendingImages.length)}>
 		{#if pendingImages.length === 0}
-			<p class="empty-hint">No active artifact transmissions detected.</p>
+			<p class="empty-hint">No image imports in progress.</p>
 		{:else}
 			<ul class="attention-list">
 				{#each pendingImages as img}

@@ -55,9 +55,6 @@ export type OverviewResponse = {
 	unresolved_alerts?: number;
 	maintenance_nodes?: number;
 	capacity_hotspots?: number;
-	cpu_usage_percent?: number;
-	memory_usage_percent?: number;
-	storage_usage_percent?: number;
 	alerts?: { summary: string; scope: string; severity: string }[];
 	recent_tasks?: RecentTask[];
 };

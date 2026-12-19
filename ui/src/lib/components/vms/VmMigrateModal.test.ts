@@ -74,8 +74,8 @@ describe('VmMigrateModal', () => {
 	it('always sends pauseFirst=true: no live path is reachable', async () => {
 		const { onmigrate } = renderModal();
 		await waitForNodes();
-		fireEvent.change(screen.getByLabelText(/target node/i), { target: { value: 'node-b' } });
-		fireEvent.click(screen.getByRole('button', { name: /^Migrate$/i }));
+		fireEvent.change(screen.getByLabelText(/target host/i), { target: { value: 'node-b' } });
+		fireEvent.click(screen.getByRole('button', { name: /^Migrate instance$/i }));
 		expect(onmigrate).toHaveBeenCalledWith('node-b', true);
 		expect(onmigrate).not.toHaveBeenCalledWith('node-b', false);
 	});

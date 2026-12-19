@@ -94,6 +94,6 @@
 				></path>
 			</svg>
 		{/if}
-		{submitting ? 'Creating...' : 'Create VM'}
+		{submitting ? 'Creating…' : 'Create instance'}
 	</button>
 {/if}

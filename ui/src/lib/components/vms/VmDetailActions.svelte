@@ -29,22 +29,22 @@
 			<Button variant="secondary" size="sm" onclick={() => confirmingAction = null}>Cancel</Button>
 		</div>
 	{:else}
-		<button class="vm-action vm-action--primary" type="button" disabled={ps === 'running' || pendingAction !== null} onclick={() => onExecute('start')} title={pendingAction === 'start' ? 'Starting' : 'Start VM'} aria-label={pendingAction === 'start' ? 'Starting VM' : 'Start VM'}>
+		<button class="vm-action vm-action--primary" type="button" disabled={ps === 'running' || pendingAction !== null} onclick={() => onExecute('start')} title={pendingAction === 'start' ? 'Starting' : 'Start instance'} aria-label={pendingAction === 'start' ? 'Starting instance' : 'Start instance'}>
 			<Play size={13} />
 		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'shutdown'} title={pendingAction === 'shutdown' ? 'Shutting down' : 'Shutdown VM'} aria-label={pendingAction === 'shutdown' ? 'Shutting down VM' : 'Shutdown VM'}>
+		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'shutdown'} title={pendingAction === 'shutdown' ? 'Shutting down' : 'Shutdown instance'} aria-label={pendingAction === 'shutdown' ? 'Shutting down instance' : 'Shutdown instance'}>
 			<Power size={13} />
 		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'poweroff'} title={pendingAction === 'poweroff' ? 'Powering off' : 'Poweroff VM'} aria-label={pendingAction === 'poweroff' ? 'Powering off VM' : 'Poweroff VM'}>
+		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'poweroff'} title={pendingAction === 'poweroff' ? 'Powering off' : 'Power off instance'} aria-label={pendingAction === 'poweroff' ? 'Powering off instance' : 'Power off instance'}>
 			<Square size={13} />
 		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'restart'} title={pendingAction === 'restart' ? 'Rebooting' : 'Reboot VM'} aria-label={pendingAction === 'restart' ? 'Rebooting VM' : 'Reboot VM'}>
+		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'restart'} title={pendingAction === 'restart' ? 'Rebooting' : 'Reboot instance'} aria-label={pendingAction === 'restart' ? 'Rebooting instance' : 'Reboot instance'}>
 			<RotateCcw size={13} />
 		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => onMigrate?.()} title="Migrate VM" aria-label="Migrate VM to another node">
+		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => onMigrate?.()} title="Migrate instance" aria-label="Migrate instance to another host">
 			<ArrowRightLeft size={13} />
 		</button>
-		<button class="vm-action vm-action--danger" type="button" disabled={pendingAction !== null} onclick={() => confirmingAction = 'delete'} title={pendingAction === 'delete' ? 'Deleting' : 'Delete VM'} aria-label={pendingAction === 'delete' ? 'Deleting VM' : 'Delete VM'}>
+		<button class="vm-action vm-action--danger" type="button" disabled={pendingAction !== null} onclick={() => confirmingAction = 'delete'} title={pendingAction === 'delete' ? 'Deleting' : 'Delete instance'} aria-label={pendingAction === 'delete' ? 'Deleting instance' : 'Delete instance'}>
 			<Trash2 size={13} />
 		</button>
 	{/if}

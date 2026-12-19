@@ -20,7 +20,7 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 	const items = $derived(model.items);
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Cluster or DC name...' },
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Cloud or datacenter name...' },
 		{
 			key: 'state',
 			label: 'Readiness',
@@ -45,12 +45,12 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Compute Fabric' },
-		{ key: 'datacenter', label: 'Zone' },
-		{ key: 'node_count', label: 'Enrolled Nodes', align: 'center' as const },
+		{ key: 'name', label: 'Cloud' },
+		{ key: 'datacenter', label: 'Datacenter' },
+		{ key: 'node_count', label: 'Hosts', align: 'center' as const },
 		{ key: 'state', label: 'Readiness' },
-		{ key: 'capacity', label: 'Peak Pressure' },
-		{ key: 'active_tasks', label: 'Ops', align: 'right' as const }
+		{ key: 'capacity', label: 'Peak usage' },
+		{ key: 'active_tasks', label: 'Tasks', align: 'right' as const }
 	];
 
 	const rows = $derived(
@@ -58,9 +58,9 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 			const peak = Math.max(item.cpu_percent, item.memory_percent, item.storage_percent);
 			return {
 				...item,
-				capacity: { 
-					label: `${peak}% PRESSURE`, 
-					tone: peak >= 85 ? 'failed' : peak >= 70 ? 'degraded' : peak >= 50 ? 'warning' : 'healthy' 
+				capacity: {
+					label: `${peak}% usage`,
+					tone: peak >= 85 ? 'failed' : peak >= 70 ? 'degraded' : peak >= 50 ? 'warning' : 'healthy'
 				},
 				state: {
 					label: item.state,
@@ -77,27 +77,27 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 	<PageHeaderWithAction page={page} />
 
 	<div class="inventory-metrics">
-		<CompactMetricCard 
-			label="Total Fabrics" 
-			value={items.length} 
+		<CompactMetricCard
+			label="Clouds"
+			value={items.length}
 			color="neutral"
 		/>
-		<CompactMetricCard 
-			label="Nominal Load" 
-			value={items.filter(c => c.state === 'healthy').length} 
+		<CompactMetricCard
+			label="Healthy"
+			value={items.filter(c => c.state === 'healthy').length}
 			color="primary"
 		/>
-		<CompactMetricCard 
-			label="System Alerts" 
-			value={items.reduce((sum, c) => sum + (c.alerts || 0), 0)} 
+		<CompactMetricCard
+			label="Alerts"
+			value={items.reduce((sum, c) => sum + (c.alerts || 0), 0)}
 			color={items.reduce((sum, c) => sum + (c.alerts || 0), 0) > 0 ? 'warning' : 'neutral'}
 		/>
 	</div>
 
 	<div class="inventory-controls">
-		<FilterBar 
-			{filters} 
-			activeFilters={model.filters.current} 
+		<FilterBar
+			{filters}
+			activeFilters={model.filters.current}
 			onFilterChange={handleFilterChange}
 			onClearAll={() => goto(appPage.url.pathname)}
 		/>
@@ -108,14 +108,14 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 			{#if model.state === 'error'}
 				<ErrorState />
 			{:else if model.state === 'empty'}
-				<EmptyInfrastructureState 
-					title="No fabrics cataloged" 
-					description="Adjust your search criteria or enroll a new cluster fabric." 
-					hint="Fabrics represent logical groupings of heterogeneous compute resources."
+				<EmptyInfrastructureState
+					title="No clouds found"
+					description="Adjust your search criteria or enroll a new cloud."
+					hint="Clouds group hosts in a datacenter."
 				/>
 			{:else}
-				<InventoryTable 
-					{columns} 
+				<InventoryTable
+					{columns}
 					rows={rows}
 					rowHref={(row) => `/clusters/${row.cluster_id}`}
 				>
@@ -125,7 +125,7 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 							<div class="fabric-identity">
 								<span class="fabric-name">{row.name}</span>
 								{#if (row as any).is_local}
-									<span class="fabric-tag">EDGE</span>
+									<span class="fabric-tag">Local</span>
 								{/if}
 							</div>
 						{:else if typeof val === 'object' && val?.tone}
@@ -139,9 +139,9 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 		</section>
 
 		<aside class="support-area">
-			<SectionCard title="Priority Inspection" icon={AlertTriangle} badgeLabel={String(attentionClusters.length)}>
+			<SectionCard title="Needs attention" icon={AlertTriangle} badgeLabel={String(attentionClusters.length)}>
 				{#if attentionClusters.length === 0}
-					<p class="empty-hint">All cluster fabrics reporting nominal readiness.</p>
+					<p class="empty-hint">All clouds are healthy.</p>
 				{:else}
 					<ul class="attention-list">
 						{#each attentionClusters as cluster}
@@ -149,7 +149,7 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 								<div class="attention-card">
 									<div class="attention-card__main">
 										<span class="res-name">{cluster.name}</span>
-										<span class="res-issue">{cluster.alerts} anomaly detections</span>
+										<span class="res-issue">{cluster.alerts} alerts</span>
 									</div>
 								</div>
 							</li>
@@ -158,10 +158,10 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 				{/if}
 			</SectionCard>
 
-			<SectionCard title="Fleet Inventory" icon={LayoutGrid}>
+			<SectionCard title="Inventory" icon={LayoutGrid}>
 				<div class="audit-summary">
 					<div class="summary-row">
-						<span>Total Compute Blocks</span>
+						<span>Hosts</span>
 						<span>{items.reduce((sum, c) => sum + c.node_count, 0)}</span>
 					</div>
 				</div>

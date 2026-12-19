@@ -25,7 +25,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const items = $derived(model.items);
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name/OS...' },
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name or OS...' },
 		{
 			key: 'status',
 			label: 'Status',
@@ -54,11 +54,11 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Artifact Name' },
-		{ key: 'os', label: 'Projection/OS' },
-		{ key: 'version', label: 'Rev' },
-		{ key: 'status', label: 'Registry State' },
-		{ key: 'size', label: 'Footprint', align: 'right' as const },
+		{ key: 'name', label: 'Image' },
+		{ key: 'os', label: 'OS' },
+		{ key: 'version', label: 'Version' },
+		{ key: 'status', label: 'Status' },
+		{ key: 'size', label: 'Size', align: 'right' as const },
 		{ key: 'usage_count', label: 'Instances', align: 'center' as const },
 		{ key: '_actions', label: '', align: 'center' as const }
 	];
@@ -82,9 +82,9 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const pageDef = getPageDefinition('/images');
 
 	async function handleDelete(imageId: string, imageName: string, usageCount: number) {
-		let confirmMsg = `Delete artifact "${imageName}"?`;
+		let confirmMsg = `Delete image "${imageName}"?`;
 		if (usageCount > 0) {
-			confirmMsg = `CRITICAL: Artifact "${imageName}" is referenced by ${usageCount} active workloads.\n\nProceed with destructive deletion?`;
+			confirmMsg = `WARNING: Image "${imageName}" is referenced by ${usageCount} instances.\n\nDelete anyway? This cannot be undone.`;
 		}
 		if (!confirm(confirmMsg)) return;
 
@@ -114,7 +114,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 		{#snippet actions()}
 			<Button variant="primary" onclick={() => (modalOpen = true)}>
 				<Plus size={14} />
-				Ingest Image
+				Import image
 			</Button>
 		{/snippet}
 	</PageHeaderWithAction>
@@ -130,17 +130,17 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 	<div class="inventory-metrics">
 		<CompactMetricCard
-			label="Catalog Size"
+			label="Images"
 			value={items.length}
 			color="neutral"
 		/>
 		<CompactMetricCard
-			label="Operational Ready"
+			label="Ready"
 			value={items.filter(i => i.status === 'ready').length}
 			color="primary"
 		/>
 		<CompactMetricCard
-			label="Pending Ingestion"
+			label="Pending"
 			value={items.filter(i => i.status === 'pending').length}
 			color={items.filter(i => i.status === 'pending').length > 0 ? 'warning' : 'neutral'}
 		/>

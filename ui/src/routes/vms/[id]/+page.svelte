@@ -49,8 +49,8 @@
 						patterns: ['vms:'],
 						detailId: vm_id,
 						delayMs: 2000,
-						successMessage: `VM ${vm_id} delete accepted`,
-						errorMessage: 'Mutation failed'
+						successMessage: `Instance ${vm_id} delete accepted`,
+						errorMessage: 'Instance action failed'
 					}
 				);
 			} else {
@@ -62,8 +62,8 @@
 						patterns: ['vms:'],
 						detailId: vm_id,
 						delayMs: 2000,
-						successMessage: `Workload ${action} accepted`,
-						errorMessage: 'Mutation failed'
+						successMessage: `Instance ${action} accepted`,
+						errorMessage: 'Instance action failed'
 					}
 				);
 			}
@@ -95,7 +95,7 @@
 				{
 					patterns: ['vms:'],
 					detailId: vm_id,
-					successMessage: `Migration of VM ${vm_id} accepted`,
+					successMessage: `Migration of instance ${vm_id} accepted`,
 					errorMessage: 'Migration failed'
 				}
 			);
@@ -124,17 +124,17 @@
 		/>
 	{:else if detail.state === 'empty'}
 		<EmptyInfrastructureState
-			title="Workload Identity Unknown"
-			description="The requested virtual entity is not recognized."
-			hint="Return to the VM catalog and refresh the workload inventory."
+			title="Instance not found"
+			description="No instance is recognized with this ID."
+			hint="Return to Instances and refresh the list."
 		/>
 	{:else}
 		<VmDetailHeader
 			title={detail.summary.name}
-			eyebrow={`VM ID ${detail.summary.vm_id}`}
+			eyebrow={`Instance ID ${detail.summary.vm_id}`}
 			statusLabel={reportedPowerLabel(detail.summary)}
 			tone={statusTone(detail.summary)}
-			parentLabel="Virtual machines"
+			parentLabel="Instances"
 			parentHref="/vms"
 			{pendingAction}
 			powerState={actionPowerState(detail.summary)}

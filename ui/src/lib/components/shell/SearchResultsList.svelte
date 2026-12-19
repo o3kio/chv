@@ -154,17 +154,17 @@
 			<kbd
 				class="px-2 py-1 text-xs bg-(--content-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--content-border)"
 			>
-				vm-
+				instance
 			</kbd>
 			<kbd
 				class="px-2 py-1 text-xs bg-(--content-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--content-border)"
 			>
-				image-
+				image
 			</kbd>
 			<kbd
 				class="px-2 py-1 text-xs bg-(--content-surface-muted) text-(--shell-text-secondary) rounded-sm border border-(--content-border)"
 			>
-				network-
+				network
 			</kbd>
 		</div>
 	</div>

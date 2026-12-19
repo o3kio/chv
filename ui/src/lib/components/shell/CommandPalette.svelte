@@ -8,13 +8,13 @@
 	interface Command { id: string; title: string; category: string; href: string; icon: typeof Box; }
 
 	const commands: Command[] = [
-		{ id: 'go-vms', title: 'Go to VMs', category: 'VMs', href: '/vms', icon: Box },
-		{ id: 'go-nodes', title: 'Go to Nodes', category: 'Nodes', href: '/nodes', icon: Server },
-		{ id: 'go-networks', title: 'Go to Networks', category: 'Nodes', href: '/networks', icon: Network },
-		{ id: 'go-volumes', title: 'Go to Volumes', category: 'Nodes', href: '/volumes', icon: HardDrive },
-		{ id: 'go-settings', title: 'Go to Settings', category: 'Settings', href: '/settings', icon: Settings },
-		{ id: 'go-alerts', title: 'Go to Alerts', category: 'Settings', href: '/alerts', icon: Activity },
-		{ id: 'create-vm', title: 'Create VM', category: 'Actions', href: '/vms', icon: Plus },
+		{ id: 'go-vms', title: 'Go to Instances', category: 'Navigation', href: '/vms', icon: Box },
+		{ id: 'go-nodes', title: 'Go to Hosts', category: 'Navigation', href: '/nodes', icon: Server },
+		{ id: 'go-networks', title: 'Go to Networks', category: 'Navigation', href: '/networks', icon: Network },
+		{ id: 'go-volumes', title: 'Go to Volumes', category: 'Navigation', href: '/volumes', icon: HardDrive },
+		{ id: 'go-settings', title: 'Go to Settings', category: 'Navigation', href: '/settings', icon: Settings },
+		{ id: 'go-alerts', title: 'Go to Alerts', category: 'Navigation', href: '/alerts', icon: Activity },
+		{ id: 'create-vm', title: 'Create instance', category: 'Actions', href: '/vms', icon: Plus },
 		{ id: 'create-network', title: 'Create Network', category: 'Actions', href: '/networks', icon: Plus }
 	];
 

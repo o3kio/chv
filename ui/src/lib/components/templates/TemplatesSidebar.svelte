@@ -5,7 +5,7 @@
 
 <aside class="support-area">
   <SectionCard title="Directives" icon={ArrowRight}>
-    <p class="empty-hint">Blueprint library optimized for fabric placement acceleration.</p>
+    <p class="empty-hint">Templates and cloud-init scripts are reusable starting points for creating instances.</p>
   </SectionCard>
 </aside>
 

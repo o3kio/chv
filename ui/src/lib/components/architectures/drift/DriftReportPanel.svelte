@@ -138,7 +138,7 @@
 				data-testid="drift-status-banner"
 			>
 				<strong>{totalFindings} drift {totalFindings === 1 ? 'finding' : 'findings'}.</strong>
-				<span>The live fleet no longer matches the saved topology.</span>
+				<span>Current inventory no longer matches this architecture.</span>
 			</div>
 		{:else if report.status === 'check_failed'}
 			<div
@@ -158,7 +158,7 @@
 				data-testid="drift-status-banner"
 			>
 				<strong>No drift detected.</strong>
-				<span>The live fleet matches the saved topology.</span>
+				<span>Current inventory matches this architecture.</span>
 			</div>
 		{/if}
 

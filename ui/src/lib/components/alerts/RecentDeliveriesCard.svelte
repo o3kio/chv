@@ -20,8 +20,7 @@
 
 <SectionCard title="Recent deliveries" icon={Send}>
 	<p class="text-[10px] text-(--shell-text-muted) mb-2">
-		Notification outbox audit — webhook and Slack deliveries for firing, resolved and
-		acknowledged events.
+		Recent notification deliveries for firing, resolved, and acknowledged alerts.
 	</p>
 	{#if deliveries.length === 0}
 		<p class="text-sm text-(--shell-text-secondary)">

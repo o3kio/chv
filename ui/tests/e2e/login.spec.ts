@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { loginAsAdmin, mockApiResponse, waitForHydration } from './helpers';
+import { loginAsAdmin, mockApiResponse, setupCommonMocks, waitForHydration } from './helpers';
 
 test.describe('Authentication', () => {
 	test('has expected login form', async ({ page }) => {
@@ -45,11 +45,15 @@ test.describe('Authentication', () => {
 			}
 		);
 
+		await setupCommonMocks(page);
 		await page.getByLabel(/operator identity/i).fill('admin');
 		await page.getByLabel(/access credential/i).fill('correct-password');
 		await page.getByRole('button', { name: /authenticate session/i }).click();
 
 		await expect(page).toHaveURL('/');
+		await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+		await expect(page.locator('.cockpit-metrics').getByText('Hosts', { exact: true })).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Summary', exact: true })).toBeVisible();
 
 		// Regression guard for #660: no credential may land in web storage.
 		expect(await page.evaluate(() => localStorage.getItem('chv-api-token'))).toBeNull();
@@ -69,7 +73,13 @@ test.describe('Authentication', () => {
 		// Seed the hint before navigating so the test models arriving with an
 		// existing session rather than racing the login page's onMount probe.
 		await loginAsAdmin(page);
+		await setupCommonMocks(page);
 		await page.goto('/');
-		await expect(page.getByText('Fleet Overview')).toBeVisible();
+		await expect(
+			page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Overview', exact: true })
+		).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+		await expect(page.locator('.cockpit-metrics').getByText('Hosts', { exact: true })).toBeVisible();
+		await expect(page.getByRole('heading', { name: 'Summary', exact: true })).toBeVisible();
 	});
 });

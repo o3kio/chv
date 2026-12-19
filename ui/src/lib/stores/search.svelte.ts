@@ -2,6 +2,7 @@ import { browser } from '$app/env';
 import Fuse from 'fuse.js';
 import type { FuseResultMatch } from 'fuse.js';
 import type { VM, Image, Network } from '#lib/api/types.ts';
+import { OPERATOR_VOCABULARY, searchSynonymKeys } from '#lib/shell/operator-vocabulary.ts';
 
 // Types
 export type SearchItemType = 'vm' | 'image' | 'network' | 'page';
@@ -12,6 +13,7 @@ export interface SearchItem {
   name: string;
   description?: string;
   route?: string;
+  keywords?: string;
   meta?: Record<string, unknown>;
 }
 
@@ -33,28 +35,38 @@ const RECENT_SEARCHES_KEY = 'chv-recent-searches';
 const MAX_RECENT_SEARCHES = 10;
 const DEBOUNCE_MS = 300;
 
+function synonymsFor(key: keyof typeof OPERATOR_VOCABULARY): string {
+  const term = OPERATOR_VOCABULARY[key];
+  return [term.singular, term.plural, ...term.searchSynonyms, ...term.apiIdentifiers].join(' ');
+}
+
 // Page definitions for search
 const pages: SearchItem[] = [
-  { id: 'overview', type: 'page', name: 'Overview', description: 'Fleet health and recent activity', route: '/' },
-  { id: 'clusters', type: 'page', name: 'Clusters', description: 'Datacenters and clusters', route: '/clusters' },
-  { id: 'nodes', type: 'page', name: 'Nodes', description: 'Compute inventory', route: '/nodes' },
-  { id: 'vms', type: 'page', name: 'Virtual Machines', description: 'Manage VMs', route: '/vms' },
-  { id: 'volumes', type: 'page', name: 'Volumes', description: 'Storage inventory', route: '/volumes' },
-  { id: 'images', type: 'page', name: 'Images', description: 'OS images and templates', route: '/images' },
-  { id: 'networks', type: 'page', name: 'Networks', description: 'Network configuration', route: '/networks' },
-  { id: 'tasks', type: 'page', name: 'Tasks', description: 'Task center and operation history', route: '/tasks' },
-  { id: 'events', type: 'page', name: 'Events', description: 'System events and logs', route: '/events' },
-  { id: 'maintenance', type: 'page', name: 'Maintenance', description: 'Maintenance and upgrades', route: '/maintenance' },
-  { id: 'settings', type: 'page', name: 'Settings', description: 'System settings', route: '/settings' }
+  { id: 'overview', type: 'page', name: 'Overview', description: 'Cloud, host, and instance health and recent activity', route: '/', keywords: 'dashboard home overview' },
+  { id: 'clusters', type: 'page', name: OPERATOR_VOCABULARY.cloud.plural, description: OPERATOR_VOCABULARY.cloud.meaning, route: '/clusters', keywords: synonymsFor('cloud') },
+  { id: 'nodes', type: 'page', name: OPERATOR_VOCABULARY.host.plural, description: OPERATOR_VOCABULARY.host.meaning, route: '/nodes', keywords: synonymsFor('host') },
+  { id: 'vms', type: 'page', name: OPERATOR_VOCABULARY.instance.plural, description: OPERATOR_VOCABULARY.instance.meaning, route: '/vms', keywords: synonymsFor('instance') },
+  { id: 'volumes', type: 'page', name: OPERATOR_VOCABULARY.volume.plural, description: OPERATOR_VOCABULARY.volume.meaning, route: '/volumes', keywords: synonymsFor('volume') },
+  { id: 'images', type: 'page', name: OPERATOR_VOCABULARY.image.plural, description: OPERATOR_VOCABULARY.image.meaning, route: '/images', keywords: synonymsFor('image') },
+  { id: 'networks', type: 'page', name: OPERATOR_VOCABULARY.network.plural, description: OPERATOR_VOCABULARY.network.meaning, route: '/networks', keywords: synonymsFor('network') },
+  { id: 'tasks', type: 'page', name: OPERATOR_VOCABULARY.task.plural, description: OPERATOR_VOCABULARY.task.meaning, route: '/tasks', keywords: synonymsFor('task') },
+  { id: 'events', type: 'page', name: OPERATOR_VOCABULARY.event.plural, description: OPERATOR_VOCABULARY.event.meaning, route: '/events', keywords: synonymsFor('event') },
+  { id: 'alerts', type: 'page', name: OPERATOR_VOCABULARY.alert.plural, description: OPERATOR_VOCABULARY.alert.meaning, route: '/alerts', keywords: synonymsFor('alert') },
+  { id: 'maintenance', type: 'page', name: 'Maintenance', description: 'Maintenance windows and host draining', route: '/maintenance', keywords: 'maintenance drain upgrade' },
+  { id: 'settings', type: 'page', name: 'Settings', description: 'Environment, access, hypervisor settings, and quotas', route: '/settings', keywords: 'settings configuration preferences quotas' },
+  { id: 'quotas', type: 'page', name: 'Quotas', description: 'Allocated usage against configured quotas', route: '/quotas', keywords: 'quotas quota limits usage vcpu memory storage networks instances' }
 ];
 
 // Initialize fuse
 function initFuse() {
   fuse = new Fuse(searchIndex, {
+    // Prose descriptions/meanings are display copy, not search vocabulary.
+    // Index only explicit names, IDs, and keyword tokens so incidental
+    // substrings in sentences never surface unrelated pages.
     keys: [
-      { name: 'name', weight: 0.5 },
-      { name: 'id', weight: 0.3 },
-      { name: 'description', weight: 0.2 }
+      { name: 'name', weight: 0.55 },
+      { name: 'id', weight: 0.25 },
+      { name: 'keywords', weight: 0.2 }
     ],
     threshold: 0.3,
     includeScore: true,
@@ -119,6 +131,7 @@ export function buildSearchIndex(data: {
         name: vm.name,
         description: `State: ${vm.actual_state}${vm.ip_address ? ` | IP: ${vm.ip_address}` : ''}`,
         route: `/vms/${vm.id}`,
+        keywords: `${OPERATOR_VOCABULARY.instance.singular} ${OPERATOR_VOCABULARY.instance.plural} ${vm.name} ${vm.actual_state} ${vm.ip_address ?? ''}`,
         meta: {
           state: vm.actual_state,
           ip: vm.ip_address,
@@ -138,6 +151,7 @@ export function buildSearchIndex(data: {
         name: img.name,
         description: `${img.os_family} | ${img.architecture}`,
         route: '/images',
+        keywords: `${OPERATOR_VOCABULARY.image.singular} ${OPERATOR_VOCABULARY.image.plural} ${img.os_family} ${img.architecture} ${img.format}`,
         meta: {
           osFamily: img.os_family,
           arch: img.architecture,
@@ -156,6 +170,7 @@ export function buildSearchIndex(data: {
         name: net.name,
         description: `${net.mode}${net.bridge_name ? ` | ${net.bridge_name}` : ''}${net.cidr ? ` | ${net.cidr}` : ''}`,
         route: '/networks',
+        keywords: `${OPERATOR_VOCABULARY.network.singular} ${OPERATOR_VOCABULARY.network.plural} ${net.mode} ${net.bridge_name ?? ''} ${net.cidr ?? ''}`,
         meta: {
           mode: net.mode,
           bridge: net.bridge_name,
@@ -169,20 +184,67 @@ export function buildSearchIndex(data: {
   initFuse();
 }
 
+function itemTokenMatches(item: SearchItem, normalized: string): boolean {
+  const fields = [item.name, item.id, item.keywords ?? ''];
+  return fields.some((field) => {
+    const lower = field.trim().toLowerCase();
+    if (lower === normalized) return true;
+    return lower
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean)
+      .includes(normalized);
+  });
+}
+
 // Search function with debounce
 export function search(query: string): SearchResult[] {
   searchQuery = query;
-  
+
   if (!fuse || !query.trim()) {
     return [];
   }
-  
-  const results = fuse.search(query);
-  return results.map(r => ({
-    item: r.item,
-    score: r.score ?? 1,
-    matches: r.matches
-  }));
+
+  const normalized = query.trim().toLowerCase();
+  const merged = new Map<string, SearchResult>();
+  const collect = (searchTerm: string) => {
+    for (const r of fuse!.search(searchTerm)) {
+      const key = `${r.item.type}:${r.item.id}`;
+      const existing = merged.get(key);
+      const score = r.score ?? 1;
+      if (!existing || score < existing.score) {
+        merged.set(key, { item: r.item, score, matches: r.matches });
+      }
+    }
+  };
+
+  if (normalized.length >= 3) {
+    collect(query);
+  } else if (normalized.length === 2) {
+    // Two-character queries must match a whole token/field exactly; fuzzy
+    // expansion at this length turns almost any pair of letters into noise.
+    for (const item of searchIndex) {
+      if (itemTokenMatches(item, normalized)) {
+        merged.set(`${item.type}:${item.id}`, { item, score: 0.1 });
+      }
+    }
+  } else {
+    // One-character queries only match an exact indexed name or ID.
+    for (const item of searchIndex) {
+      if (item.name.trim().toLowerCase() === normalized || item.id.trim().toLowerCase() === normalized) {
+        merged.set(`${item.type}:${item.id}`, { item, score: 0 });
+      }
+    }
+  }
+
+  // Accept familiar and legacy synonyms (VM -> Instances, node -> Hosts)
+  // without changing route identifiers. Only inject canonical terms when the
+  // original query actually matched a glossary token/synonym.
+  for (const key of searchSynonymKeys(normalized)) {
+    const term = OPERATOR_VOCABULARY[key];
+    collect(term.plural);
+    collect(term.singular);
+  }
+  return Array.from(merged.values()).sort((a, b) => a.score - b.score);
 }
 
 // Debounced search
@@ -213,7 +275,7 @@ export function getGroupedResults(results: SearchResult[]): Map<SearchItemType, 
 
 // Type labels for display
 export const typeLabels: Record<SearchItemType, string> = {
-  vm: 'VMs',
+  vm: 'Instances',
   image: 'Images',
   network: 'Networks',
   page: 'Pages'

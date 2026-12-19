@@ -61,12 +61,12 @@
 	}
 
 	const columns = [
-		{ key: 'operation', label: 'Operation ID' },
-		{ key: 'status', label: 'State' },
-		{ key: 'resource', label: 'Target' },
-		{ key: 'actor', label: 'Principal' },
-		{ key: 'started', label: 'Timestamp' },
-		{ key: 'duration', label: 'Ops Duration', align: 'right' as const }
+		{ key: 'operation', label: 'Task' },
+		{ key: 'status', label: 'Status' },
+		{ key: 'resource', label: 'Resource' },
+		{ key: 'actor', label: 'Requested by' },
+		{ key: 'started', label: 'Started' },
+		{ key: 'duration', label: 'Duration', align: 'right' as const }
 	];
 
 	const rows = $derived(
@@ -100,32 +100,32 @@
 	<PageHeaderWithAction page={page} />
 
 	<div class="inventory-metrics">
-		<CompactMetricCard 
-			label="Total Mutations" 
-			value={tasks.page.totalItems} 
+		<CompactMetricCard
+			label="Total tasks"
+			value={tasks.page.totalItems}
 			color="neutral"
 		/>
-		<CompactMetricCard 
-			label="Active Ops" 
-			value={items.filter(t => ['running', 'awaiting-operator-input'].includes(normalizeTaskStatus(t.status))).length} 
+		<CompactMetricCard
+			label="Active"
+			value={items.filter(t => ['running', 'awaiting-operator-input'].includes(normalizeTaskStatus(t.status))).length}
 			color="primary"
 		/>
-		<CompactMetricCard 
-			label="Awaiting Input" 
-			value={items.filter(t => normalizeTaskStatus(t.status) === 'awaiting-operator-input').length} 
+		<CompactMetricCard
+			label="Awaiting input"
+			value={items.filter(t => normalizeTaskStatus(t.status) === 'awaiting-operator-input').length}
 			color={items.filter(t => normalizeTaskStatus(t.status) === 'awaiting-operator-input').length > 0 ? 'warning' : 'neutral'}
 		/>
-		<CompactMetricCard 
-			label="Failed" 
-			value={failedCount} 
+		<CompactMetricCard
+			label="Failed"
+			value={failedCount}
 			color={failedCount > 0 ? 'danger' : 'neutral'}
 		/>
 	</div>
 
 	<div class="inventory-controls">
-		<FilterBar 
-			{filters} 
-			activeFilters={tasks.filters.current} 
+		<FilterBar
+			{filters}
+			activeFilters={tasks.filters.current}
 			onFilterChange={handleFilterChange}
 			onClearAll={() => goto(appPage.url.pathname)}
 		/>
@@ -136,14 +136,14 @@
 			{#if tasks.state === 'error'}
 				<ErrorState />
 			{:else if tasks.state === 'empty'}
-				<EmptyInfrastructureState 
-					title="Operation trace empty" 
-					description="Adjust your search criteria or time window." 
-					hint="All control-plane mutations are recorded in the audit registry."
+				<EmptyInfrastructureState
+					title="No tasks match these filters"
+					description="Adjust your search criteria or time window."
+					hint="Tasks are mutation operations. Events are audit records of what happened or was observed."
 				/>
 			{:else}
-				<InventoryTable 
-					{columns} 
+				<InventoryTable
+					{columns}
 					rows={rows}
 				>
 					{#snippet cell({ column, row })}
@@ -172,7 +172,8 @@
 		</section>
 
 		<aside class="support-area">
-			<SectionCard title="Mutation Audit" icon={History}>
+			<SectionCard title="Task summary" icon={History}>
+				<p class="empty-hint">Tasks are mutation operations; Events are audit records of what happened or was observed.</p>
 				<div class="audit-summary">
 					<div class="summary-row">
 						<span>Tasks in view</span>
@@ -185,9 +186,9 @@
 				</div>
 			</SectionCard>
 
-			<SectionCard title="Failed Operations" icon={ShieldAlert} badgeLabel={String(failedTasks.length)}>
+			<SectionCard title="Failed tasks" icon={ShieldAlert} badgeLabel={String(failedTasks.length)}>
 				{#if failedTasks.length === 0}
-					<p class="empty-hint">No operational failures in the current window.</p>
+					<p class="empty-hint">No failed tasks in the current window.</p>
 				{:else}
 					<ul class="attention-list">
 						{#each failedTasks as task (task.task_id)}
@@ -202,7 +203,7 @@
 													label beside the sibling status chips. -->
 												<span class="failure-code" data-testid="task-failure-code">{failure.code}</span>
 											{/if}
-											Failure Registry: {task.task_id.split('-')[0]}
+											Task: {task.task_id}
 										</span>
 										{#if failure?.message}
 											<!-- #502: the agents' verbatim refusal text — rendered

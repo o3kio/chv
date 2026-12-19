@@ -21,20 +21,20 @@
   }: Props = $props();
 </script>
 
-<Modal bind:open title="INGEST_DURABLE_WORKLOAD">
+<Modal bind:open title="Import backup">
   <div class="registry-form">
     <div class="protocol-hint">
-       <span>PROTOCOL: WORKLOAD_INGESTION_V1</span>
-       <p>Verify artifact checksum before initiating transmission.</p>
+       <span>Backup import</span>
+       <p>Verify the checksum before starting the import.</p>
     </div>
 
     <div class="form-group">
-      <label for="vm-name">INGEST_IDENTIFIER</label>
-      <input id="vm-name" type="text" bind:value={importName} placeholder="e.g. IMPORT_VECT-4" />
+      <label for="vm-name">Instance name</label>
+      <input id="vm-name" type="text" bind:value={importName} placeholder="e.g. restored-instance" />
     </div>
 
     <div class="form-group">
-      <label for="import-file">SOURCE_ARTIFACT (.qcow2, .ova)</label>
+      <label for="import-file">Source file (.qcow2, .ova)</label>
       <input id="import-file" type="file" onchange={handleFileSelect} class="file-ingest" />
     </div>
   </div>

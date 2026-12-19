@@ -47,7 +47,7 @@
 		}
 
 		if (activeTab === 'local' && !fileInput) {
-			formError = 'Please select a local file to upload';
+			formError = 'Select a local file to upload';
 			return;
 		}
 
@@ -67,7 +67,7 @@
 					{
 						patterns: ['images:'],
 						successMessage: 'Image import started',
-						errorMessage: 'Action failed',
+						errorMessage: 'Could not import image',
 					}
 				);
 			} else {
@@ -84,7 +84,7 @@
 					{
 						patterns: ['images:'],
 						successMessage: 'Image metadata registered. Copy the file to /var/lib/chv/images/ to complete.',
-						errorMessage: 'Action failed',
+						errorMessage: 'Could not import image',
 					}
 				);
 			}
@@ -93,7 +93,7 @@
 			reset();
 			onSuccess?.();
 		} catch (e: any) {
-			formError = e.message || 'Action failed';
+			formError = e.message || 'Could not import image';
 		} finally {
 			submitting = false;
 		}
@@ -112,7 +112,7 @@
 	});
 </script>
 
-<Modal bind:open title="Import Image">
+<Modal bind:open title="Import image">
 	<div class="tabs flex border-b border-line mb-4" role="tablist" aria-label="Import method">
 		<button 
 			type="button"
@@ -134,7 +134,7 @@
 			class="px-4 py-2 text-sm font-medium {activeTab === 'local' ? 'border-b-2 border-accent text-accent' : 'text-muted'}"
 			onclick={() => activeTab = 'local'}
 		>
-			Local File
+			Local file
 		</button>
 	</div>
 
@@ -149,7 +149,7 @@
 		</FormField>
 
 		{#if activeTab === 'remote'}
-			<FormField label="Source URL" required helper="URL to qcow2 image">
+			<FormField label="Source URL" required helper="URL to a qcow2 image">
 				<Input bind:value={sourceUrl} placeholder="https://cloud-images.ubuntu.com/..." />
 			</FormField>
 
@@ -157,7 +157,7 @@
 				<Input bind:value={checksum} placeholder="sha256:abc123..." />
 			</FormField>
 		{:else}
-			<FormField label="Select File" required helper="Select a .qcow2 or .img file">
+			<FormField label="Select file" required helper="Select a .qcow2, .img, or .raw file">
 				<input 
 					type="file" 
 					accept=".qcow2,.img,.raw"
@@ -168,7 +168,7 @@
 		{/if}
 
 		<div class="grid grid-cols-2 gap-4">
-			<FormField label="OS Family">
+			<FormField label="OS family">
 				<select bind:value={osFamily} class="w-full border border-(--content-control-border) bg-(--content-surface) text-(--content-text) rounded-sm px-3 py-2 text-sm">
 					<option value="linux">Linux</option>
 				</select>
@@ -184,7 +184,7 @@
 
 		<FormField label="Format">
 			<Input value="qcow2" disabled />
-			<p class="text-xs text-muted mt-1">Images are normalized to qcow2 for MVP-1</p>
+			<p class="text-xs text-muted mt-1">Images are normalized to qcow2.</p>
 		</FormField>
 		</div>
 	</form>
@@ -192,7 +192,7 @@
 	{#snippet footer()}
 		<button type="button" onclick={() => (open = false)} class="button-secondary px-4 py-2 rounded-sm text-sm">Cancel</button>
 		<button type="button" onclick={handleSubmit} disabled={submitting} class="button-primary px-4 py-2 rounded-sm text-sm">
-			{submitting ? 'Processing...' : (activeTab === 'remote' ? 'Start Import' : 'Upload Image')}
+			{submitting ? 'Importing…' : (activeTab === 'remote' ? 'Start import' : 'Import image')}
 		</button>
 	{/snippet}
 </Modal>

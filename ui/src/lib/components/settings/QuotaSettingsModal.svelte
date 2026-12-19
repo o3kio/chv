@@ -70,10 +70,10 @@
     }
 
     if (maxVms < 0) {
-      errors.maxVms = 'Max VMs must be 0 or greater';
+      errors.maxVms = 'Max instances must be 0 or greater';
     }
     if (maxCpu < 0) {
-      errors.maxCpu = 'Max CPU must be 0 or greater';
+      errors.maxCpu = 'Max vCPUs must be 0 or greater';
     }
     if (maxMemoryGb < 0) {
       errors.maxMemoryGb = 'Max memory must be 0 or greater';
@@ -111,8 +111,8 @@
         await mutateWithRefresh(
           () => client.updateQuota(quota.user_id, data),
           {
-            successMessage: 'Quota updated successfully',
-            errorMessage: 'Failed to save quota',
+            successMessage: 'Quota updated',
+            errorMessage: 'Could not save quota',
           }
         );
       } else {
@@ -122,8 +122,8 @@
             ...data
           }),
           {
-            successMessage: 'Quota created successfully',
-            errorMessage: 'Failed to save quota',
+            successMessage: 'Quota created',
+            errorMessage: 'Could not save quota',
           }
         );
       }
@@ -131,7 +131,7 @@
       open = false;
       onSuccess?.();
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to save quota';
+      const message = err instanceof Error ? err.message : 'Could not save quota';
       formError = message;
     } finally {
       submitting = false;
@@ -145,7 +145,7 @@
   }
 </script>
 
-<Modal bind:open title={isEditing ? 'Edit Quota' : 'Create Quota'} closeOnBackdrop={!submitting}>
+<Modal bind:open title={isEditing ? 'Edit quota' : 'Create quota'} closeOnBackdrop={!submitting}>
   <form id="quota-form" class="space-y-5" onsubmit={handleSubmit}>
     {#if formError}
       <div
@@ -177,7 +177,7 @@
     {/if}
 
     <div class="grid grid-cols-2 gap-4">
-      <FormField label="Max VMs" error={errors.maxVms} required labelFor="quota-vms">
+      <FormField label="Max instances" error={errors.maxVms} required labelFor="quota-vms">
         <Input
           id="quota-vms"
           type="number"
@@ -187,7 +187,7 @@
         />
       </FormField>
 
-      <FormField label="Max CPU Cores" error={errors.maxCpu} required labelFor="quota-cpu">
+      <FormField label="Max vCPUs" error={errors.maxCpu} required labelFor="quota-cpu">
         <Input
           id="quota-cpu"
           type="number"
@@ -233,9 +233,9 @@
     </FormField>
 
     <div class="rounded-sm bg-(--status-warning-bg) border border-(--status-warning-border) px-3 py-2 text-sm text-(--status-warning-text)">
-      <p class="font-medium mb-1">Default Values</p>
+      <p class="font-medium mb-1">Defaults</p>
       <p class="text-xs">
-        VMs: 10, CPU: 20, Memory: 64GB, Storage: 500GB, Networks: 5
+        Instances: 10, vCPUs: 20, Memory: 64 GB, Storage: 500 GB, Networks: 5
       </p>
     </div>
   </form>

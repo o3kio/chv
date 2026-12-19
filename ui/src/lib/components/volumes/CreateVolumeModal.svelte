@@ -64,7 +64,7 @@
 		} catch (e) {
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
-			console.error('Failed to load nodes', e);
+			console.error('Failed to load hosts', e);
 		} finally {
 			loadingNodes = false;
 		}
@@ -121,7 +121,7 @@
 	});
 </script>
 
-<Modal bind:open title="Allocate Block" closeOnBackdrop={!submitting}>
+<Modal bind:open title="Create volume" closeOnBackdrop={!submitting}>
 	<form id="create-volume-form" onsubmit={handleSubmit} class="space-y-5">
 		{#if formError}
 			<div class="rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
@@ -140,29 +140,29 @@
 		</FormField>
 
 		<FormField
-			label="Node"
+			label="Host"
 			error={errors.nodeId}
 			required
-			helper="Standalone volumes are placed on the chosen node at create time"
+			helper="Standalone volumes are placed on the chosen host at create time"
 			labelFor="volume-node"
 		>
 			{#if loadingNodes}
-				<div class="text-sm text-muted">Loading nodes...</div>
+				<div class="text-sm text-muted">Loading hosts...</div>
 			{:else if nodeOptions.length === 0}
 				<Input
 					id="volume-node"
 					bind:value={nodeId}
-					placeholder="node id"
+					placeholder="host ID"
 					disabled={submitting}
 					onblur={() => validateField('nodeId')}
 				/>
-				<p class="text-xs text-muted mt-1">No nodes returned by the BFF — enter a node id manually.</p>
+				<p class="text-xs text-muted mt-1">No hosts returned — enter a host ID manually.</p>
 			{:else}
 				<Select
 					id="volume-node"
 					bind:value={nodeId}
 					options={nodeOptions}
-					placeholder="Select a node..."
+					placeholder="Select a host..."
 					error={errors.nodeId}
 					disabled={submitting}
 				/>
@@ -188,9 +188,9 @@
 		</FormField>
 
 		<FormField
-			label="Storage Class"
+			label="Storage class"
 			error={errors.storageClass}
-			helper="Optional — the node default is local"
+			helper="Optional — backend class such as local, iscsi, ceph, lvm, or nfs. Defaults to local."
 			labelFor="volume-storage-class"
 		>
 			<Select
@@ -229,7 +229,7 @@
 					<path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
 				</svg>
 			{/if}
-			{submitting ? 'Allocating...' : 'Allocate Block'}
+			{submitting ? 'Creating...' : 'Create volume'}
 		</button>
 	{/snippet}
 </Modal>

@@ -52,9 +52,9 @@
 			const res = await updateHypervisorSettings(patch, token);
 			settings = res.settings;
 			selectedProfileId = res.settings.profile_id ?? '';
-			toast.success('Registry updated');
+			toast.success('Hypervisor settings saved');
 		} catch (err: any) {
-			toast.error(err.message || 'Registry update failed');
+			toast.error(err.message || 'Could not save hypervisor settings');
 		} finally {
 			saving = false;
 		}
@@ -79,7 +79,7 @@
 				() => applyHypervisorProfile(profileId, token),
 				{
 					successMessage: 'Profile applied',
-					errorMessage: 'Profile application failed',
+					errorMessage: 'Could not apply hypervisor profile',
 				}
 			);
 			settings = res.settings;
@@ -117,11 +117,10 @@
 	const pageDef = {
 		href: '/settings/hypervisor',
 		navLabel: 'Hypervisor',
-		title: 'Fabric Infrastructure',
-		eyebrow: 'SET_INFRA_REGISTRY',
-		description: 'Low-level hypervisor parameters and global fabric posture.',
-		icon: Settings,
-		badges: [{ label: 'ADMIN_ONLY', tone: 'warning' as const }, { label: 'GLOBAL_SCOPE', tone: 'healthy' as const }]
+		title: 'Hypervisor settings',
+		eyebrow: 'Settings / Expert detail',
+		description: 'Expert detail for hypervisor parameters and global defaults. Applies to new instances as reported by the control plane.',
+		icon: Settings
 	};
 </script>
 
@@ -131,64 +130,64 @@
 			{#if saving}
 				<div class="save-status">
 					<Activity size={12} class="animate-pulse" />
-					<span>SYNCING...</span>
+					<span>Saving…</span>
 				</div>
 			{/if}
 		{/snippet}
 	</PageHeaderWithAction>
 
 	{#if data.hypervisor?.state === 'error'}
-		<ErrorState title="Fabric registry unreachable" description="Failed to retrieve hypervisor configuration from the control plane." />
+		<ErrorState title="Hypervisor settings unavailable" description="Could not load hypervisor settings from the control plane." />
 	{:else if !settings}
 		<div class="skeleton-grid" aria-busy="true" aria-label="Loading hypervisor settings"></div>
 	{:else}
 		<div class="inventory-metrics">
-			<CompactMetricCard label="CPU Integrity" value={settings.cpu_nested ? 'NESTED_ON' : 'NESTED_OFF'} color={settings.cpu_nested ? 'primary' : undefined} />
-			<CompactMetricCard label="Security Sandbox" value={settings.landlock_enable ? 'LANDLOCK_ON' : 'LANDLOCK_OFF'} color={settings.landlock_enable ? 'primary' : undefined} />
-			<CompactMetricCard label="Memory Epoch" value={settings.memory_hugepages ? 'HUGE_PAGES' : 'STD_PAGES'} />
-			<CompactMetricCard label="Policy Profile" value={profiles.find(p => p.id === settings?.profile_id)?.name ?? 'CUSTOM_VARS'} color="primary" />
+			<CompactMetricCard label="Nested virtualization" value={settings.cpu_nested ? 'On' : 'Off'} color={settings.cpu_nested ? 'primary' : undefined} />
+			<CompactMetricCard label="Landlock sandbox" value={settings.landlock_enable ? 'On' : 'Off'} color={settings.landlock_enable ? 'primary' : undefined} />
+			<CompactMetricCard label="Huge pages" value={settings.memory_hugepages ? 'On' : 'Off'} />
+			<CompactMetricCard label="Profile" value={profiles.find(p => p.id === settings?.profile_id)?.name ?? 'Custom'} color="primary" />
 		</div>
 
 		<main class="inventory-main">
 			<div class="settings-content">
-				<SectionCard title="Compute Fabric" icon={Cpu}>
+				<SectionCard title="CPU" icon={Cpu}>
 					<div class="params-grid">
-						<HypervisorToggle checked={settings.cpu_nested} label="NESTED_VIRTUALIZATION" description="Enable recursive guest execution for hypervisor-as-a-service." onchange={(v) => handleToggle('cpu_nested', v)} />
-						<HypervisorToggle checked={settings.cpu_amx} label="AMX_ACCELERATION" description="Enable Advanced Matrix Extensions for compute-dense workloads." onchange={(v) => handleToggle('cpu_amx', v)} />
-						<HypervisorToggle checked={settings.cpu_kvm_hyperv} label="HYPERV_ENLIGHTENMENTS" description="Enable KVM Hyper-V parity for optimized guest telemetry." onchange={(v) => handleToggle('cpu_kvm_hyperv', v)} />
+						<HypervisorToggle checked={settings.cpu_nested} label="Nested virtualization" description="Allow guests to run virtual machines (KVM nested virtualization)." onchange={(v) => handleToggle('cpu_nested', v)} />
+						<HypervisorToggle checked={settings.cpu_amx} label="AMX acceleration" description="Enable Advanced Matrix Extensions for compute-dense instances." onchange={(v) => handleToggle('cpu_amx', v)} />
+						<HypervisorToggle checked={settings.cpu_kvm_hyperv} label="Hyper-V enlightenments" description="Enable KVM Hyper-V enlightenment features for Windows guests." onchange={(v) => handleToggle('cpu_kvm_hyperv', v)} />
 					</div>
 				</SectionCard>
 
-				<SectionCard title="Memory Architecture" icon={MemoryStick}>
+				<SectionCard title="Memory" icon={MemoryStick}>
 					<div class="params-grid">
-						<HypervisorToggle checked={settings.memory_mergeable} label="KSM_DEDUPLICATION" description="Enable kernel same-page merging for memory density." onchange={(v) => handleToggle('memory_mergeable', v)} />
-						<HypervisorToggle checked={settings.memory_hugepages} label="HUGEPAGE_ALLOCATION" description="Enable large page backings for high-performance TLB usage." onchange={(v) => handleToggle('memory_hugepages', v)} />
-						<HypervisorToggle checked={settings.memory_shared} label="SHARED_MEMORY" description="Allow memory sharing between host and guest processes." onchange={(v) => handleToggle('memory_shared', v)} />
-						<HypervisorToggle checked={settings.memory_prefault} label="MEMORY_PREFAULT" description="Pre-fault guest memory at allocation time to avoid runtime faults." onchange={(v) => handleToggle('memory_prefault', v)} />
+						<HypervisorToggle checked={settings.memory_mergeable} label="KSM memory deduplication" description="Enable kernel same-page merging (KSM) to increase memory density." onchange={(v) => handleToggle('memory_mergeable', v)} />
+						<HypervisorToggle checked={settings.memory_hugepages} label="Huge pages" description="Back guest memory with huge pages for TLB performance." onchange={(v) => handleToggle('memory_hugepages', v)} />
+						<HypervisorToggle checked={settings.memory_shared} label="Shared memory" description="Allow memory sharing between host and guest processes." onchange={(v) => handleToggle('memory_shared', v)} />
+						<HypervisorToggle checked={settings.memory_prefault} label="Memory prefault" description="Pre-fault guest memory at allocation time to avoid runtime faults." onchange={(v) => handleToggle('memory_prefault', v)} />
 					</div>
 				</SectionCard>
 
-				<SectionCard title="Device Fabric & IO" icon={Plug}>
+				<SectionCard title="Devices and I/O" icon={Plug}>
 					<div class="params-grid">
-						<HypervisorToggle checked={settings.iommu} label="IOMMU_TRANSLATION" description="Enable hardware-level I/O virtualization and mapping." onchange={(v) => handleToggle('iommu', v)} />
-						<HypervisorToggle checked={settings.watchdog} label="WATCHDOG_TIMER" description="Enable guest watchdog for automatic crash recovery." onchange={(v) => handleToggle('watchdog', v)} />
-						<HypervisorToggle checked={settings.pvpanic} label="PVPANIC_DEVICE" description="Enable paravirtualized panic notification for clean shutdowns." onchange={(v) => handleToggle('pvpanic', v)} />
-						<HypervisorTextField label="RNG_IDENTITY_SOURCE" value={settings.rng_src} onchange={(v) => handleStringChange('rng_src', v)} />
+						<HypervisorToggle checked={settings.iommu} label="IOMMU" description="Enable hardware I/O virtualization and DMA remapping." onchange={(v) => handleToggle('iommu', v)} />
+						<HypervisorToggle checked={settings.watchdog} label="Watchdog" description="Enable a guest watchdog for automatic crash recovery." onchange={(v) => handleToggle('watchdog', v)} />
+						<HypervisorToggle checked={settings.pvpanic} label="PV panic device" description="Enable paravirtualized panic notification for clean shutdowns." onchange={(v) => handleToggle('pvpanic', v)} />
+						<HypervisorTextField label="RNG source" value={settings.rng_src} onchange={(v) => handleStringChange('rng_src', v)} />
 					</div>
 				</SectionCard>
 
-				<SectionCard title="Serial & Protocol" icon={Monitor}>
+				<SectionCard title="Serial and console" icon={Monitor}>
 					<div class="params-grid">
-						<HypervisorSelectField label="SERIAL_FABRIC_MODE" value={settings.serial_mode} options={[{ value: 'Socket', label: 'Socket' }, { value: 'Pty', label: 'Pty' }, { value: 'File', label: 'File' }, { value: 'Off', label: 'Off' }]} onchange={(v) => handleStringChange('serial_mode', v)} />
-						<HypervisorSelectField label="CONSOLE_FABRIC_MODE" value={settings.console_mode} options={[{ value: 'Pty', label: 'Pty' }, { value: 'File', label: 'File' }, { value: 'Off', label: 'Off' }]} onchange={(v) => handleStringChange('console_mode', v)} />
-						<HypervisorTextField label="TPM_TYPE" value={settings.tpm_type ?? ''} onchange={(v) => handleStringChange('tpm_type', v || null as any)} />
-						<HypervisorTextField label="TPM_SOCKET_PATH" value={settings.tpm_socket_path ?? ''} onchange={(v) => handleStringChange('tpm_socket_path', v || null as any)} />
+						<HypervisorSelectField label="Serial mode" value={settings.serial_mode} options={[{ value: 'Socket', label: 'Socket' }, { value: 'Pty', label: 'Pty' }, { value: 'File', label: 'File' }, { value: 'Off', label: 'Off' }]} onchange={(v) => handleStringChange('serial_mode', v)} />
+						<HypervisorSelectField label="Console mode" value={settings.console_mode} options={[{ value: 'Pty', label: 'Pty' }, { value: 'File', label: 'File' }, { value: 'Off', label: 'Off' }]} onchange={(v) => handleStringChange('console_mode', v)} />
+						<HypervisorTextField label="TPM type" value={settings.tpm_type ?? ''} onchange={(v) => handleStringChange('tpm_type', v || null as any)} />
+						<HypervisorTextField label="TPM socket path" value={settings.tpm_socket_path ?? ''} onchange={(v) => handleStringChange('tpm_socket_path', v || null as any)} />
 					</div>
 				</SectionCard>
 
-				<SectionCard title="Security Hardening" icon={Shield}>
+				<SectionCard title="Security" icon={Shield}>
 					<div class="params-grid">
-						<HypervisorToggle checked={settings.landlock_enable} label="LANDLOCK_SANDBOX" description="Enable Landlock LSM sandboxing for workload isolation." onchange={(v) => handleToggle('landlock_enable', v)} />
+						<HypervisorToggle checked={settings.landlock_enable} label="Landlock sandbox" description="Enable Landlock LSM sandboxing for instance isolation." onchange={(v) => handleToggle('landlock_enable', v)} />
 					</div>
 				</SectionCard>
 			</div>

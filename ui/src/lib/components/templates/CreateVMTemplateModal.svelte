@@ -42,7 +42,7 @@
   >
     <div class="bg-(--content-surface) rounded-lg shadow-lg w-full max-w-lg mx-4">
       <div class="flex items-center justify-between px-6 py-4 border-b border-line">
-        <h2 id="create-template-title" class="text-lg font-semibold text-ink">Create VM Template</h2>
+        <h2 id="create-template-title" class="text-lg font-semibold text-ink">Create template</h2>
         <button
           type="button"
           onclick={() => open = false}
@@ -56,7 +56,7 @@
       <div class="p-6 space-y-4">
         <div>
           <label for="template-name" class="block text-sm font-medium text-ink mb-1">
-            Template Name <span class="text-danger">*</span>
+            Template name <span class="text-danger">*</span>
           </label>
           <input
             id="template-name"
@@ -82,26 +82,26 @@
 
         <div>
           <label for="source-vm" class="block text-sm font-medium text-ink mb-1">
-            Source VM <span class="text-danger">*</span>
+            Source instance <span class="text-danger">*</span>
           </label>
           <select
             id="source-vm"
             bind:value={selectedVMId}
             class="w-full h-9 rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 text-sm focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
           >
-            <option value="">Select a VM...</option>
+            <option value="">Select an instance…</option>
             {#each vms as vm}
-              <option value={vm.id}>{vm.name} ({vm.vcpu} vCPU, {vm.memory_mb} MB)</option>
+              <option value={vm.id}>{vm.name} ({vm.vcpu} vCPUs, {vm.memory_mb} MB allocated memory)</option>
             {/each}
           </select>
           {#if vms.length === 0}
-            <p class="text-xs text-muted mt-1">No VMs available. Create a VM first to use as a template.</p>
+            <p class="text-xs text-muted mt-1">No instances available. Create an instance first to use as a template.</p>
           {/if}
         </div>
 
         <div>
           <label for="cloud-init-template" class="block text-sm font-medium text-ink mb-1">
-            Default Cloud-init Template (Optional)
+            Default cloud-init template (optional)
           </label>
           <select
             id="cloud-init-template"
@@ -114,7 +114,7 @@
             {/each}
           </select>
           <p class="text-xs text-muted mt-1">
-            This cloud-init config will be used by default when cloning from this template.
+            This cloud-init configuration is used by default when cloning from this template.
           </p>
         </div>
       </div>
@@ -139,9 +139,9 @@
               <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
               <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
             </svg>
-            Creating...
+            Creating…
           {:else}
-            Create Template
+            Create template
           {/if}
         </button>
       </div>

@@ -5,8 +5,8 @@ import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.sve
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
-	import { 
-		Blocks, AlertTriangle, Server, 
+	import {
+		Blocks, AlertTriangle, Server,
 		History, ShieldCheck, Gauge
 	} from 'lucide-svelte';
 	import type { PageData } from './$types';
@@ -27,60 +27,60 @@ import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.sve
 
 	const basicProps = $derived([
 		{ label: 'Datacenter', value: summary.datacenter },
-		{ label: 'Fabric ID', value: summary.clusterId },
-		{ label: 'Managed Nodes', value: String(summary.nodeCount) },
-		{ label: 'Version Skew', value: summary.versionSkew ? 'NON_UNIFORM' : 'UNIFORM' }
+		{ label: 'Cloud ID', value: summary.clusterId },
+		{ label: 'Hosts', value: String(summary.nodeCount) },
+		{ label: 'Host version skew', value: summary.versionSkew ? 'Mixed' : 'Uniform' }
 	]);
 </script>
 
 <div class="inventory-page">
 	{#if detail.state === 'error'}
-		<ErrorState title="Fabric record unreachable" description="Failed to retrieve aggregate cluster metrics from the control plane." />
+		<ErrorState title="Cloud details unavailable" description="Could not load this cloud from the control plane." />
 	{:else}
 		<ResourceDetailHeader
 			title={summary.name}
-			eyebrow="COMPUTE_FABRIC // {summary.clusterId}"
+			eyebrow="Cloud ID {summary.clusterId}"
 			statusLabel={summary.state}
 			tone={normalizeTone(summary.state)}
-			parentLabel="Clusters"
+			parentLabel="Clouds"
 			parentHref="/clusters"
 		>
 		</ResourceDetailHeader>
 
 		<div class="inventory-metrics">
-			<CompactMetricCard 
-				label="Aggregate CPU" 
-				value="{summary.cpuPercent}%" 
-				color={summary.cpuPercent > 80 ? 'warning' : 'primary'} 
+			<CompactMetricCard
+				label="CPU usage"
+				value="{summary.cpuPercent}%"
+				color={summary.cpuPercent > 80 ? 'warning' : 'primary'}
 			/>
-			<CompactMetricCard 
-				label="Aggregate RAM" 
-				value="{summary.memoryPercent}%" 
-				color={summary.memoryPercent > 80 ? 'warning' : 'primary'} 
+			<CompactMetricCard
+				label="Memory usage"
+				value="{summary.memoryPercent}%"
+				color={summary.memoryPercent > 80 ? 'warning' : 'primary'}
 			/>
-			<CompactMetricCard 
-				label="Fabric Storage" 
-				value="{summary.storagePercent}%" 
-				color={summary.storagePercent > 80 ? 'warning' : 'primary'} 
+			<CompactMetricCard
+				label="Storage usage"
+				value="{summary.storagePercent}%"
+				color={summary.storagePercent > 80 ? 'warning' : 'primary'}
 			/>
-			<CompactMetricCard 
-				label="Anomaly Count" 
-				value={summary.alerts} 
-				color={summary.alerts > 0 ? 'warning' : 'neutral'} 
+			<CompactMetricCard
+				label="Alerts"
+				value={summary.alerts}
+				color={summary.alerts > 0 ? 'warning' : 'neutral'}
 			/>
 		</div>
 
 		<main class="inventory-main">
 			<div class="detail-content">
-				<SectionCard title="System Parameters" icon={Blocks}>
+				<SectionCard title="Cloud details" icon={Blocks}>
 					<PropertyGrid properties={basicProps} columns={2} />
 				</SectionCard>
 
-				<SectionCard title="Resource Pressure Audit" icon={Gauge}>
+				<SectionCard title="Resource usage" icon={Gauge}>
 					<div class="capacity-audit">
 						<div class="audit-row">
 							<div class="audit-info">
-								<span class="label">CPU_CLUSTER_PRESSURE</span>
+								<span class="label">CPU usage</span>
 								<span class="val">{summary.cpuPercent}%</span>
 							</div>
 							<div class="audit-bar-track">
@@ -89,7 +89,7 @@ import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.sve
 						</div>
 						<div class="audit-row">
 							<div class="audit-info">
-								<span class="label">MEMORY_CLUSTER_PRESSURE</span>
+								<span class="label">Memory usage</span>
 								<span class="val">{summary.memoryPercent}%</span>
 							</div>
 							<div class="audit-bar-track">
@@ -98,7 +98,7 @@ import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.sve
 						</div>
 						<div class="audit-row">
 							<div class="audit-info">
-								<span class="label">STORAGE_GRID_PRESSURE</span>
+								<span class="label">Storage usage</span>
 								<span class="val">{summary.storagePercent}%</span>
 							</div>
 							<div class="audit-bar-track">
@@ -108,33 +108,33 @@ import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.sve
 					</div>
 				</SectionCard>
 
-				<SectionCard title="Async Reporting" icon={Server}>
-					<p class="empty-hint">Workload counts and health are not reported by the cluster list API.</p>
+				<SectionCard title="Instances" icon={Server}>
+					<p class="empty-hint">Instance counts and health are not reported by the cloud list API.</p>
 				</SectionCard>
 			</div>
 
 			<aside class="support-area">
-				<SectionCard title="Operational Sync" icon={History} badgeLabel={String(summary.activeTasks)}>
+				<SectionCard title="Active tasks" icon={History} badgeLabel={String(summary.activeTasks)}>
 					{#if summary.activeTasks === 0}
-						<p class="empty-hint">No active mutation tasks for this cluster fabric.</p>
+						<p class="empty-hint">No active tasks for this cloud.</p>
 					{:else}
 						<div class="mini-activity">
-							<p>Multiple concurrent operations detected.</p>
-							<a href={`/tasks?query=${encodeURIComponent(summary.clusterId)}`} class="view-link">OPEN_TASK_AUDIT</a>
+							<p>{summary.activeTasks} active tasks for this cloud.</p>
+							<a href={`/tasks?query=${encodeURIComponent(summary.clusterId)}`} class="view-link">View tasks</a>
 						</div>
 					{/if}
 				</SectionCard>
 
-				<SectionCard title="Health Propagation" icon={AlertTriangle} badgeLabel={String(summary.alerts)} badgeTone={summary.alerts > 0 ? 'warning' : 'neutral'}>
+				<SectionCard title="Alerts" icon={AlertTriangle} badgeLabel={String(summary.alerts)} badgeTone={summary.alerts > 0 ? 'warning' : 'neutral'}>
 					{#if summary.alerts === 0}
 						<div class="safety-sign">
 							<ShieldCheck size={16} />
-							<span>NO ACTIVE ALERTS</span>
+							<span>No active alerts</span>
 						</div>
 					{:else}
 						<div class="mini-activity">
-							<p>{summary.alerts} active anomalies requiring inspection.</p>
-							<a href={`/events?query=${encodeURIComponent(summary.clusterId)}`} class="view-link">OPEN_INCIDENT_LOG</a>
+							<p>{summary.alerts} active alerts need attention.</p>
+							<a href={`/events?query=${encodeURIComponent(summary.clusterId)}`} class="view-link">View events</a>
 						</div>
 					{/if}
 				</SectionCard>

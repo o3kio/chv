@@ -59,7 +59,7 @@
 				() => mutateNode({ node_id, action, ...options }, token),
 				{
 					patterns: ['nodes:'],
-					successMessage: `Node ${action.replace('_', ' ')} accepted`,
+					successMessage: `Host action accepted`,
 					errorMessage: 'Action failed',
 				}
 			);
@@ -88,21 +88,21 @@
 	}
 
 	const postureProps = $derived([
-		{ label: 'Control State', value: detail.summary.state },
+		{ label: 'Lifecycle state', value: detail.summary.state },
 		{ label: 'Health', value: detail.summary.health },
-		{ label: 'Storage', value: detail.summary.storage },
+		{ label: 'Storage capacity', value: detail.summary.storage },
 		{ label: 'Network', value: detail.summary.network },
-		{ label: 'KVM Capability', value: detail.summary.hypervisor_capabilities?.includes('kvm') ? 'Enabled' : 'Unavailable' }
+		{ label: 'KVM', value: detail.summary.hypervisor_capabilities?.includes('kvm') ? 'Enabled' : 'Unavailable' }
 	]);
 
 	const configProps = $derived(detail.configuration.map(c => ({ label: c.label, value: c.value })));
 
 	const vmColumns = [
-		{ key: 'name', label: 'Workload Identity' },
-		{ key: 'power_state', label: 'Power', align: 'center' as const },
-		{ key: 'health', label: 'Safety', align: 'center' as const },
-		{ key: 'cpu', label: 'Core Alloc', align: 'right' as const },
-		{ key: 'memory', label: 'RAM Reserv', align: 'right' as const }
+		{ key: 'name', label: 'Instance' },
+		{ key: 'power_state', label: 'Power state', align: 'center' as const },
+		{ key: 'health', label: 'Health', align: 'center' as const },
+		{ key: 'cpu', label: 'Allocated vCPUs', align: 'right' as const },
+		{ key: 'memory', label: 'Allocated memory', align: 'right' as const }
 	];
 
 	const vmRows = $derived(detail.hosted_vms.map(v => {
@@ -129,16 +129,16 @@
 
 <div class="inventory-page">
 	{#if detail.state === 'error'}
-		<ErrorState title="Host record unreachable" description="The control plane could not assemble host telemetry." />
+		<ErrorState title="Host details unavailable" description="The control plane could not load this host's details." />
 	{:else if detail.state === 'empty'}
-		<EmptyInfrastructureState title="Host Identity Unknown" description="The requested node ID does not exist." />
+		<EmptyInfrastructureState title="Host not found" description="No host exists with this host ID." />
 	{:else}
 		<ResourceDetailHeader 
 			title={detail.summary.name} 
-			eyebrow="PHYSICAL_NODE // {detail.summary.node_id}"
+			eyebrow="Host ID {detail.summary.node_id}"
 			statusLabel={detail.summary.state}
 			tone={normalizeTone(detail.summary.state)}
-			parentLabel="Nodes"
+			parentLabel="Hosts"
 			parentHref="/nodes"
 		>
 			{#snippet actions()}
@@ -153,19 +153,19 @@
 		</ResourceDetailHeader>
 
 		<div class="inventory-metrics">
-			<CompactMetricCard label="CPU" value={detail.summary.cpu} color="primary" />
-			<CompactMetricCard label="Memory" value={detail.summary.memory} color="primary" />
-			<CompactMetricCard label="Storage" value={detail.summary.storage} color="neutral" />
+			<CompactMetricCard label="CPU capacity" value={detail.summary.cpu} color="primary" />
+			<CompactMetricCard label="Memory capacity" value={detail.summary.memory} color="primary" />
+			<CompactMetricCard label="Storage capacity" value={detail.summary.storage} color="neutral" />
 			<CompactMetricCard label="Network" value={detail.summary.network} color="neutral" />
 		</div>
 
 		<main class="inventory-main">
 			<section class="detail-content">
-				<SectionCard title="Node Overview" icon={Activity}>
+				<SectionCard title="Host summary" icon={Activity}>
 					<PropertyGrid properties={postureProps} columns={2} />
 				</SectionCard>
 
-				<SectionCard title="Node Metrics" icon={Activity}>
+				<SectionCard title="Host metrics" icon={Activity}>
 					<TargetMonitoringPanel
 						targetKind="node"
 						targetId={detail.summary.node_id}
@@ -183,9 +183,9 @@
 					/>
 				</SectionCard>
 
-				<SectionCard title="Resident Workloads" icon={Box} badgeLabel={String(detail.hosted_vms.length)}>
+				<SectionCard title="Instances on this host" icon={Box} badgeLabel={String(detail.hosted_vms.length)}>
 					{#if detail.hosted_vms.length === 0}
-						<p class="empty-hint">No virtual instances currently pinned to this host fabric.</p>
+						<p class="empty-hint">No instances are placed on this host.</p>
 					{:else}
 						<InventoryTable 
 							columns={vmColumns} 
@@ -205,13 +205,13 @@
 					{/if}
 				</SectionCard>
 
-				<SectionCard title="Mutation Audit" icon={Activity}>
+				<SectionCard title="Recent tasks" icon={Activity}>
 					<TaskTimeline tasks={timelineTasks} />
 				</SectionCard>
 			</section>
 
 			<aside class="support-area">
-				<SectionCard title="Reported Health" icon={ShieldCheck}>
+				<SectionCard title="Health" icon={ShieldCheck}>
 					{#if detail.summary.health === 'healthy'}
 						<div class="safety-sign">
 							<ShieldCheck size={16} />
@@ -225,13 +225,13 @@
 					{/if}
 				</SectionCard>
 
-				<SectionCard title="Host Metadata">
+				<SectionCard title="Host details">
 					<PropertyGrid 
 						columns={1}
 						properties={[
-							{ label: 'OS Build', value: detail.summary.version },
-							{ label: 'Uptime Seq', value: detail.summary.uptime || '—' },
-							{ label: 'Last Sync', value: detail.summary.last_checkin || '—' }
+							{ label: 'Version', value: detail.summary.version },
+							{ label: 'Uptime', value: detail.summary.uptime || '—' },
+							{ label: 'Last check-in', value: detail.summary.last_checkin || '—' }
 						]} 
 					/>
 				</SectionCard>

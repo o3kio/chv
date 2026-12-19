@@ -41,15 +41,15 @@
   const contextNames: Record<string, string> = {
     'global': 'Global Shortcuts',
     'navigation': 'Navigation',
-    'vms': 'VM List',
-    'vm-detail': 'VM Detail'
+    'vms': 'Instance list',
+    'vm-detail': 'Instance detail'
   };
 
   const contextDescriptions: Record<string, string> = {
     'global': 'Available everywhere',
     'navigation': 'Quick navigation between pages',
-    'vms': 'When viewing VM list',
-    'vm-detail': 'When viewing a specific VM'
+    'vms': 'When viewing the instance list',
+    'vm-detail': 'When viewing a specific instance'
   };
 
   function handleClose() {

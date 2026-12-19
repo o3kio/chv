@@ -53,7 +53,7 @@
 	<h1 id="create-arch-heading" class="form-heading">New architecture</h1>
 	<p class="form-subheading">
 		Start with a name and an environment. You can sketch the topology in the
-		designer once it lands in Phase 2.
+		designer after creating it.
 	</p>
 
 	<div class="field">
@@ -74,7 +74,7 @@
 			<p id="arch-name-error" class="field-error">{nameError}</p>
 		{:else}
 			<p id="arch-name-hint" class="field-hint">
-				Used as the slug across YAML and the designer. 3–64 chars.
+				Used as the identifier in YAML and the designer. 3–64 characters.
 			</p>
 		{/if}
 	</div>

@@ -64,14 +64,15 @@ export const mockOverview = {
 	nodes_total: 1,
 	nodes_degraded: 0,
 	vms_running: 1,
+	vms_desired_running: 1,
+	vms_observed_running: 1,
+	vms_observed_known: 2,
+	vms_observed_unknown: 0,
 	vms_total: 2,
 	active_tasks: 0,
 	unresolved_alerts: 0,
 	maintenance_nodes: 0,
 	capacity_hotspots: 0,
-	cpu_usage_percent: 25,
-	memory_usage_percent: 40,
-	storage_usage_percent: 15,
 	alerts: [],
 	recent_tasks: []
 };
@@ -125,7 +126,23 @@ export const mockNodes = {
 			maintenance: false,
 			active_tasks: 0,
 			alerts: 0,
-			hypervisor_capabilities: ['kvm']
+			hypervisor_capabilities: ['kvm'],
+			schedulable: true,
+			placement: {
+				schedulable: true,
+				derived_health: 'healthy',
+				evidence_age_seconds: 0,
+				inventory_age_seconds: 0,
+				cpu_threads: 16,
+				memory_bytes: 68719476736,
+				cpu_committed: 4,
+				memory_committed: 34359738368,
+				cpu_free: 12,
+				memory_free: 34359738368,
+				storage_classes: [],
+				network_capabilities: [],
+				labels: {}
+			}
 		}
 	],
 	page: { page: 1, page_size: 50, total_items: 1 },
@@ -153,7 +170,7 @@ export const mockNodeDetail = {
 	},
 	sections: [
 		{ id: 'summary', label: 'Summary' },
-		{ id: 'vms', label: 'VMs', count: 2 },
+		{ id: 'vms', label: 'Instances', count: 2 },
 		{ id: 'tasks', label: 'Tasks', count: 0 },
 		{ id: 'configuration', label: 'Configuration' }
 	],
@@ -163,10 +180,10 @@ export const mockNodeDetail = {
 	],
 	recentTasks: [],
 	configuration: [
-		{ label: 'Node ID', value: 'node-1' },
+		{ label: 'Host ID', value: 'node-1' },
 		{ label: 'Version', value: 'v1.0.0' },
-		{ label: 'CPU', value: '16' },
-		{ label: 'Memory', value: '64 GB' },
+		{ label: 'CPU capacity', value: '16' },
+		{ label: 'Memory capacity', value: '64 GB' },
 		{ label: 'Storage backend', value: 'zfs' }
 	]
 };
@@ -258,4 +275,23 @@ export const mockImages = {
 	],
 	page: { page: 1, page_size: 50, total_items: 1 },
 	filters: { applied: {} }
+};
+
+export const mockUsageWithQuota = {
+	quota: {
+		id: 'quota-1',
+		user_id: 'user-1',
+		max_vms: 10,
+		max_cpu: 20,
+		max_memory_gb: 64,
+		max_storage_gb: 500,
+		max_networks: 5
+	},
+	usage: {
+		vms: 2,
+		cpus: 4,
+		memory_gb: 8,
+		storage_gb: 20,
+		networks: 1
+	}
 };

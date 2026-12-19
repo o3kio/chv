@@ -46,10 +46,6 @@ export type OverviewModel = {
 	unresolved_alerts: number;
 	maintenance_nodes: number;
 	capacity_hotspots: number;
-	/** Absent when the control plane does not report fleet utilisation. */
-	cpu_usage_percent?: number;
-	memory_usage_percent?: number;
-	storage_usage_percent?: number;
 	alerts: OverviewAlert[];
 	recent_tasks: OverviewTask[];
 	state: 'ready' | 'loading' | 'empty' | 'error';
@@ -96,9 +92,6 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 		unresolved_alerts: res.unresolved_alerts ?? 0,
 		maintenance_nodes: res.maintenance_nodes ?? 0,
 		capacity_hotspots: res.capacity_hotspots ?? 0,
-		cpu_usage_percent: res.cpu_usage_percent,
-		memory_usage_percent: res.memory_usage_percent,
-		storage_usage_percent: res.storage_usage_percent,
 		alerts: (res.alerts ?? []).map((alert) => ({
 			summary: alert.summary,
 			scope: alert.scope,
@@ -138,34 +131,25 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 // Panel helpers
 // ------------------------------------------------------------------
 
-export type PanelId = 'briefing' | 'attention' | 'pipeline' | 'capacity';
+export type PanelId = 'briefing' | 'attention' | 'pipeline';
 
 export const dashboardPanelStorageKey = 'chv.fleet-overview.panels.v1';
 
 export const defaultPanelState: Record<PanelId, boolean> = {
 	briefing: true,
 	attention: true,
-	pipeline: true,
-	capacity: true
+	pipeline: true
 };
 
 export const dashboardPanels: { id: PanelId; label: string }[] = [
-	{ id: 'briefing', label: 'Fleet Briefing' },
-	{ id: 'attention', label: 'Immediate Attention' },
-	{ id: 'pipeline', label: 'Operation Pipeline' },
-	{ id: 'capacity', label: 'Capacity Pressure' }
+	{ id: 'briefing', label: 'Summary' },
+	{ id: 'attention', label: 'Needs attention' },
+	{ id: 'pipeline', label: 'Active tasks' }
 ];
 
 // ------------------------------------------------------------------
 // Display helpers
 // ------------------------------------------------------------------
-
-export function getPressureState(value: number): string {
-	if (value >= 90) return 'Critical';
-	if (value >= 75) return 'Pressure';
-	if (value >= 45) return 'Warm';
-	return 'Idle';
-}
 
 export interface RecentTaskViewModel {
 	task_id: string;
@@ -226,57 +210,28 @@ export function buildFleetBriefing(
 ): FleetBriefingItem[] {
 	return [
 		{
-			label: 'Control-plane reach',
-			value: `${nodes.length} reporting nodes`,
+			label: 'Host reporting',
+			value: `${nodes.length} reporting hosts`,
 			note:
 				overview.nodes_degraded > 0
-					? `${overview.nodes_degraded} node signals need review`
-					: 'Fleet reporting is stable'
+					? `${overview.nodes_degraded} hosts need review`
+					: 'Host reporting is stable'
 		},
 		{
-			label: 'Workload posture',
+			label: 'Instance state',
 			value: `${overview.vms_running} active of ${overview.vms_total || vms.length}`,
 			note:
 				overview.unresolved_alerts > 0
-					? `${overview.unresolved_alerts} unresolved operator alerts`
-					: 'No blocking workload alarms'
+					? `${overview.unresolved_alerts} unresolved alerts`
+					: 'No blocking instance alerts'
 		},
 		{
-			label: 'Execution queue',
-			value: `${overview.active_tasks || 0} active operations`,
+			label: 'Active tasks',
+			value: `${overview.active_tasks || 0} active tasks`,
 			note:
 				overview.recent_tasks.length > 0
-					? `Latest activity: ${overview.recent_tasks[0].operation}`
-					: 'No recent task churn'
+					? `Latest task: ${overview.recent_tasks[0].operation}`
+					: 'No recent tasks'
 		}
 	];
-}
-
-export interface PressureCard {
-	label: string;
-	value: string;
-	width: number;
-	state: string;
-}
-
-export function buildPressureCards(overview: OverviewModel): PressureCard[] {
-	const cards: PressureCard[] = [];
-
-	const addCard = (label: string, value: number | undefined) => {
-		// The control plane does not always report utilisation; omit those
-		// cards instead of rendering a fabricated 0% / Idle signal.
-		if (typeof value !== 'number' || Number.isNaN(value)) return;
-		cards.push({
-			label,
-			value: `${Math.round(value)}%`,
-			width: Math.max(0, Math.min(100, value)),
-			state: getPressureState(value)
-		});
-	};
-
-	addCard('CPU envelope', overview.cpu_usage_percent);
-	addCard('Memory envelope', overview.memory_usage_percent);
-	addCard('Storage pressure', overview.storage_usage_percent);
-
-	return cards;
 }

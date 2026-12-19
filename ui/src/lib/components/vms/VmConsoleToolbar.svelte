@@ -35,7 +35,7 @@
 			<span class="status-dot" class:connected></span>
 			{statusText}
 		</span>
-		<span class="console-meta">VM {vmId}</span>
+		<span class="console-meta">Instance {vmId}</span>
 	</div>
 	<div class="toolbar-right">
 		<button

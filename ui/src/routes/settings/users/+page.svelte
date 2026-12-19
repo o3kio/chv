@@ -10,8 +10,7 @@
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { listUsers, createUser, updateUser, deleteUser, type UserItem } from '#lib/bff/users.ts';
-	import type { ShellTone } from '#lib/shell/app-shell.ts';
-	import type { PageData } from './$types';
+		import type { PageData } from './$types';
 	import UserTable from '#lib/components/settings/UserTable.svelte';
 	import UserEditModal from '#lib/components/settings/UserEditModal.svelte';
 	import UserSupportPanel from '#lib/components/settings/UserSupportPanel.svelte';
@@ -45,14 +44,12 @@
 	});
 
 	const pageDef = {
-		title: 'Access Control Matrix',
-		eyebrow: 'SET_IDENTITY_REGISTRY',
-		description: 'Manage operator identities, RBAC assignments, and control plane access.',
-		icon: Users,
-		badges: [
-			{ label: 'ADMIN_ONLY', tone: 'warning' as ShellTone },
-			{ label: 'AUDITABLE', tone: 'healthy' as ShellTone }
-		]
+		href: '/settings/users',
+		navLabel: 'Users',
+		title: 'Users',
+		eyebrow: 'Settings / Access',
+		description: 'Manage users, roles, and access to the control plane.',
+		icon: Users
 	};
 
 	async function reloadUsers() {
@@ -63,7 +60,7 @@
 			users = res.items ?? [];
 		} catch (err: any) {
 			error = true;
-			toast.error('Identity registry sync failed');
+			toast.error('Could not refresh users');
 		} finally {
 			loading = false;
 		}
@@ -81,8 +78,8 @@
 	}
 
 	async function handleCreateSave(payload: { username?: string; password: string; role: string; display_name: string; email: string }) {
-		if (!payload.username?.trim()) { createForm.error = 'IDENTITY_ID_REQUIRED'; return; }
-		if (payload.password.length < 8) { createForm.error = 'PWD_MIN_LENGTH_ERR'; return; }
+		if (!payload.username?.trim()) { createForm.error = 'Username is required'; return; }
+		if (payload.password.length < 8) { createForm.error = 'Password must be at least 8 characters'; return; }
 		const username = payload.username;
 		createForm.submitting = true;
 		try {
@@ -93,15 +90,15 @@
 					email: payload.email.trim() || undefined
 				}, token),
 				{
-					successMessage: 'Identity created',
-					errorMessage: 'Identity creation failed',
+					successMessage: 'User created',
+					errorMessage: 'Could not create user',
 					skipRefresh: true,
 				}
 			);
 			createOpen = false;
 			await reloadUsers();
 		} catch (err: any) {
-			createForm.error = err.message || 'Identity creation failed';
+			createForm.error = err.message || 'Could not create user';
 		} finally { createForm.submitting = false; }
 	}
 
@@ -118,15 +115,15 @@
 					password: payload.password.trim() || undefined
 				}, token),
 				{
-					successMessage: 'Identity updated',
-					errorMessage: 'Identity update failed',
+					successMessage: 'User updated',
+					errorMessage: 'Could not update user',
 					skipRefresh: true,
 				}
 			);
 			editOpen = false;
 			await reloadUsers();
 		} catch (err: any) {
-			editForm.error = err.message || 'Identity update failed';
+			editForm.error = err.message || 'Could not update user';
 		} finally { editForm.submitting = false; }
 	}
 
@@ -137,8 +134,8 @@
 			await mutateWithRefresh(
 				() => deleteUser(user.user_id, token),
 				{
-					successMessage: 'Identity purged',
-					errorMessage: 'Identity purge failed',
+					successMessage: 'User deleted',
+					errorMessage: 'Could not delete user',
 					skipRefresh: true,
 				}
 			);
@@ -157,18 +154,18 @@
 			<div class="header-actions">
 				<Button variant="primary" onclick={openCreate}>
 					<Plus size={14} />
-					ADD_IDENTITY
+					Add user
 				</Button>
 			</div>
 		{/snippet}
 	</PageHeaderWithAction>
 
 	{#if error}
-		<ErrorState title="Identity registry unreachable" description="Failed to load operator records from the control plane." />
+		<ErrorState title="Users unavailable" description="Could not load users from the control plane." />
 	{:else}
 		<div class="inventory-metrics">
-			<CompactMetricCard label="Total Identities" value={users.length} color="primary" />
-			<CompactMetricCard label="Admin Principals" value={adminCount} color="warning" />
+			<CompactMetricCard label="Users" value={users.length} color="primary" />
+			<CompactMetricCard label="Admins" value={adminCount} color="warning" />
 		</div>
 
 		<main class="inventory-main">
@@ -201,19 +198,10 @@
 
 <ConfirmAction
 	bind:open={deleteOpen}
-	title="PURGE_IDENTITY"
-	description={selectedUser ? `Permanent removal of principal "${selectedUser.username}". Continue?` : ''}
+	title="Delete user"
+	description={selectedUser ? `Delete user "${selectedUser.username}"? This permanently removes access and cannot be undone.` : ''}
 	actionType="delete"
-	confirmText="PURGE_PRINCIPAL"
-	onConfirm={handleDelete}
-/>
-
-<ConfirmAction
-	bind:open={deleteOpen}
-	title="Delete User"
-	description={selectedUser ? `Delete user "${selectedUser.username}"? This action cannot be undone.` : ''}
-	actionType="delete"
-	confirmText="Delete User"
+	confirmText="Delete user"
 	onConfirm={handleDelete}
 />
 

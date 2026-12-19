@@ -41,15 +41,15 @@ function buildConfiguration(summary: VolumeSummary): Array<{ label: string; valu
 	return [
 		{ label: 'Volume ID', value: summary.volume_id },
 		{ label: 'Name', value: summary.name },
-		{ label: 'Node ID', value: summary.node_id },
+		{ label: 'Host ID', value: summary.node_id },
 		{ label: 'Size', value: summary.size },
 		{ label: 'Status', value: summary.status },
 		{ label: 'Health', value: summary.health },
-		{ label: 'Volume Kind', value: summary.volume_kind },
-		{ label: 'Storage Class', value: summary.storage_class },
-		{ label: 'Device Name', value: summary.device_name },
-		{ label: 'Read Only', value: summary.read_only ? 'Yes' : 'No' },
-		{ label: 'Attached VM', value: summary.attached_vm_name || summary.attached_vm_id || '-' }
+		{ label: 'Volume kind', value: summary.volume_kind },
+		{ label: 'Storage class', value: summary.storage_class },
+		{ label: 'Device', value: summary.device_name },
+		{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' },
+		{ label: 'Attached instance', value: summary.attached_vm_name || summary.attached_vm_id || '-' }
 	];
 }
 

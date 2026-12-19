@@ -40,7 +40,7 @@ export const PALETTE: ReadonlyArray<PaletteEntry> = [
 	{
 		kind: 'datastore',
 		label: 'Datastore',
-		description: 'Storage backend for instance disks.',
+		description: 'Storage backend (pool, backend class, or path) for instance volumes.',
 		icon: 'database'
 	},
 	{
@@ -58,7 +58,7 @@ export const PALETTE: ReadonlyArray<PaletteEntry> = [
 	{
 		kind: 'instance',
 		label: 'Instance',
-		description: 'Running VM placed on a host.',
+		description: 'Instance placed on a host.',
 		icon: 'box'
 	},
 	{

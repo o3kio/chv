@@ -29,11 +29,11 @@
 <Modal bind:open title="DEFINE_PROTECTION_POLICY">
   <div class="registry-form">
     <div class="form-group">
-      <label for="vm-select">TARGET_COMPUTE_NODE</label>
+      <label for="vm-select">Instance</label>
       <select id="vm-select" bind:value={selectedVMId}>
-        <option value="">SELECT_WORKLOAD...</option>
+        <option value="">Select an instance…</option>
         {#each vms as vm}
-          <option value={vm.vm_id}>{vm.name} // {vm.cpu} {vm.memory}</option>
+          <option value={vm.vm_id}>{vm.name} — {vm.cpu} vCPUs, {vm.memory}</option>
         {/each}
       </select>
     </div>

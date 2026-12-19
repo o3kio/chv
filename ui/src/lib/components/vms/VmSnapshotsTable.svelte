@@ -53,8 +53,8 @@
 {:else if snapshots.length === 0}
 	<EmptyInfrastructureState
 		title="No Snapshots"
-		description="This VM has no snapshots."
-		hint="Create a snapshot to preserve the current VM state."
+		description="This instance has no snapshots."
+		hint="Create a snapshot to preserve the current instance state."
 	/>
 {:else}
 	{#if loading}

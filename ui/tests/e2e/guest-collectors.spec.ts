@@ -254,9 +254,9 @@ test('renders dimensioned filesystem, process and check telemetry', async ({ pag
 	await expect(pgRow).toContainText('stale');
 
 	// Data is present: the honest empty states must NOT be shown.
-	await expect(fsCard.getByText(/No filesystem telemetry/i)).toHaveCount(0);
+	await expect(fsCard.getByText(/No filesystem metrics/i)).toHaveCount(0);
 	await expect(checksCard.getByText(/No checks configured/i)).toHaveCount(0);
-	await expect(procCard.getByText(/No process telemetry/i)).toHaveCount(0);
+	await expect(procCard.getByText(/No process metrics/i)).toHaveCount(0);
 });
 
 test('does not leak one VM guest telemetry onto another VM page', async ({ page }) => {
@@ -303,7 +303,7 @@ test('does not leak one VM guest telemetry onto another VM page', async ({ page 
 	}
 
 	// vm-2 gets its own honest empty states instead.
-	await expect(guestCard(page, 'Guest filesystems').getByText(/No filesystem telemetry/i)).toBeVisible();
+	await expect(guestCard(page, 'Guest filesystems').getByText(/No filesystem metrics/i)).toBeVisible();
 	await expect(guestCard(page, 'Guest checks').getByText(/No checks configured/i)).toBeVisible();
-	await expect(guestCard(page, 'Guest processes').getByText(/No process telemetry/i)).toBeVisible();
+	await expect(guestCard(page, 'Guest processes').getByText(/No process metrics/i)).toBeVisible();
 });

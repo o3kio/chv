@@ -220,7 +220,7 @@
 	});
 </script>
 
-<Modal bind:open title={editMode ? 'Edit Network' : 'Create Network'} width="wide" closeOnBackdrop={!submitting}>
+<Modal bind:open title={editMode ? 'Edit network' : 'Create network'} width="wide" closeOnBackdrop={!submitting}>
 	<form id="create-network-form" onsubmit={handleSubmit} class="space-y-5">
 		{#if formError}
 			<div class="rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
@@ -301,7 +301,7 @@
 					<path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
 				</svg>
 			{/if}
-			{submitting ? (editMode ? 'Saving...' : 'Creating...') : (editMode ? 'Save Changes' : 'Create Network')}
+			{submitting ? (editMode ? 'Saving...' : 'Creating...') : (editMode ? 'Save changes' : 'Create network')}
 		</button>
 	{/snippet}
 </Modal>

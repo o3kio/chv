@@ -54,7 +54,7 @@
 	</div>
 
 	<p class="meta" data-testid="netbox-dry-run-meta">
-		Projection of applied version {plan.architecture_version}
+		Planned projection for applied version {plan.architecture_version}
 		(mapping {plan.mapping_version}, retention {plan.retention === 'delete' ? 'delete' : 'mark stale'})
 	</p>
 

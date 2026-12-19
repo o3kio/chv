@@ -14,7 +14,7 @@ class SelectionStore {
 		type: 'fleet',
 		id: null,
 		parentId: null,
-		label: 'Global Fleet'
+		label: 'All resources'
 	});
 
 	get active() {
@@ -30,7 +30,7 @@ class SelectionStore {
 			type: 'fleet',
 			id: null,
 			parentId: null,
-			label: 'Global Fleet'
+			label: 'All resources'
 		};
 	}
 }

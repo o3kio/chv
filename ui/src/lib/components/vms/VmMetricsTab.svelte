@@ -21,18 +21,18 @@
 	}: Props = $props();
 </script>
 
-<SectionCard title="VM Metrics" icon={BarChart3}>
+<SectionCard title="Instance details" icon={BarChart3}>
 	<div class="metrics-grid">
 		<div class="metric-card">
-			<span class="metric-label">CPU Assigned</span>
+			<span class="metric-label">vCPUs</span>
 			<span class="metric-value">{cpu || '—'}</span>
 		</div>
 		<div class="metric-card">
-			<span class="metric-label">Memory Assigned</span>
+			<span class="metric-label">Allocated memory</span>
 			<span class="metric-value">{memory || '—'}</span>
 		</div>
 		<div class="metric-card">
-			<span class="metric-label">Reported Power State</span>
+			<span class="metric-label">Reported power state</span>
 			<span class="metric-value">{powerState || '—'}</span>
 		</div>
 		<div class="metric-card">
@@ -40,11 +40,11 @@
 			<span class="metric-value">{health || '—'}</span>
 		</div>
 		<div class="metric-card">
-			<span class="metric-label">Attached Volumes</span>
+			<span class="metric-label">Attached volumes</span>
 			<span class="metric-value">{attachedVolumes.length}</span>
 		</div>
 		<div class="metric-card">
-			<span class="metric-label">Attached NICs</span>
+			<span class="metric-label">Attached networks</span>
 			<span class="metric-value">{attachedNics.length}</span>
 		</div>
 	</div>

@@ -2,13 +2,15 @@
 	height: 100%;
 	display: flex;
 	flex-direction: column;
+	gap: 0.75rem;
 }
 
 .cockpit-layout {
 	display: flex;
 	flex-direction: column;
 	gap: 0.75rem;
-	height: 100%;
+	flex: 1;
+	min-height: 0;
 }
 
 .cockpit-metrics {
@@ -202,51 +204,6 @@
 	grid-template-columns: auto 1fr;
 	align-items: start;
 	color: var(--color-success);
-}
-
-.capacity-preview {
-	display: flex;
-	flex-direction: column;
-	gap: 0.75rem;
-}
-
-.cap-item {
-	display: flex;
-	flex-direction: column;
-	gap: var(--space-1);
-}
-
-.cap-header {
-	display: flex;
-	justify-content: space-between;
-	font-size: 9px;
-	font-weight: 600;
-	color: var(--content-muted);
-	text-transform: uppercase;
-}
-
-.cap-bar {
-	height: 4px;
-	background: var(--content-border);
-	border-radius: 999px;
-	overflow: hidden;
-}
-
-.cap-fill {
-	height: 100%;
-	background: var(--color-primary);
-}
-
-.cap-fill--warm {
-	background: var(--color-info);
-}
-
-.cap-fill--pressure {
-	background: var(--color-warning);
-}
-
-.cap-fill--critical {
-	background: var(--color-danger);
 }
 
 @media (max-width: 1100px) {

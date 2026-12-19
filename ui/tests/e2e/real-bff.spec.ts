@@ -76,13 +76,13 @@ test.describe('Real Rust BFF', () => {
 
 		// The seeded database is empty, so a correct real-BFF response drives
 		// the honest empty state. A serde drift or a failed /v1/overview call
-		// renders the "Telemetry Failure" error state instead. Wait for the
+		// renders the "Overview unavailable" error state instead. Wait for the
 		// loading state to settle first: asserting count(0) while the panel is
 		// still loading would pass without proving the real response parsed.
-		await expect(page.getByText('Indexing topology...')).toHaveCount(0);
-		await expect(page.getByText('Fleet Overview')).toBeVisible();
-		await expect(page.getByText('Empty Fleet')).toBeVisible();
-		await expect(page.getByText('Telemetry Failure')).toHaveCount(0);
+		await expect(page.getByText('Loading overview...')).toHaveCount(0);
+		await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+		await expect(page.getByText('No resources yet')).toBeVisible();
+		await expect(page.getByText('Overview unavailable')).toHaveCount(0);
 	});
 
 	test('real BFF serializes the documented overview contract as JSON', async ({ request }) => {
@@ -135,7 +135,7 @@ test.describe('Real Rust BFF', () => {
 
 		await expect(page.locator('.login-error')).toBeVisible();
 		await expect(page).toHaveURL('/login');
-		await expect(page.getByText('Empty Fleet')).toHaveCount(0);
-		await expect(page.getByText('Telemetry Failure')).toHaveCount(0);
+		await expect(page.getByText('No resources yet')).toHaveCount(0);
+		await expect(page.getByText('Overview unavailable')).toHaveCount(0);
 	});
 });

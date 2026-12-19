@@ -87,7 +87,7 @@ export function validateVolumeCreateInput(input: VolumeCreateInput): VolumeCreat
 	// (fail-open — the server accepts and the task surfaces the
 	// failure).
 	if (input.nodeId.trim() === '') {
-		errors.nodeId = 'Node is required';
+		errors.nodeId = 'Host is required';
 	}
 	const capacityError = validateCapacityBytes(gibToCapacityBytes(input.sizeGib));
 	if (capacityError) errors.size = capacityError;

@@ -15,14 +15,14 @@
 	{#if isHealthy}
 		<ShieldCheck size={14} class="text-success" />
 		<div class="flex flex-col gap-0.5">
-			<span class="text-[10px] font-extrabold text-(--content-text)">STATUS: {(status || actual_state || 'unknown').toUpperCase()}</span>
+			<span class="text-[10px] font-extrabold text-(--content-text)">Status: {(status || actual_state || 'unknown').toUpperCase()}</span>
 			<span class="text-[10px] text-(--content-muted)">Reported by the inspected resource record.</span>
 		</div>
 	{:else}
 		<AlertTriangle size={14} class="text-warning" />
 		<div class="flex flex-col gap-0.5">
-			<span class="text-[10px] font-extrabold text-(--content-text)">STATUS: {(status || actual_state || 'unknown').toUpperCase()}</span>
-			<span class="text-[10px] text-(--content-muted)">Inspected record is not reporting a healthy/running state.</span>
+			<span class="text-[10px] font-extrabold text-(--content-text)">Status: {(status || actual_state || 'unknown').toUpperCase()}</span>
+			<span class="text-[10px] text-(--content-muted)">The inspected record is not reporting a healthy/running state.</span>
 		</div>
 	{/if}
 </div>

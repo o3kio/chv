@@ -1,6 +1,7 @@
 <script lang="ts">
 	import FormField from '#lib/components/shared/FormField.svelte';
 	import Input from '#lib/components/primitives/TextInput.svelte';
+	import { formatBytes } from '#lib/utils/table.svelte.ts';
 
 	interface Props {
 		name: string;
@@ -52,25 +53,25 @@
 	}: Props = $props();
 
 	const booleanOverrides = [
-		{ key: 'cpu_nested', label: 'Nested Virtualization' },
-		{ key: 'cpu_amx', label: 'AMX Acceleration' },
-		{ key: 'cpu_kvm_hyperv', label: 'Hyper-V Enlightenments' },
-		{ key: 'memory_mergeable', label: 'KSM Deduplication' },
-		{ key: 'memory_hugepages', label: 'Hugepages' },
-		{ key: 'memory_shared', label: 'Shared Memory' },
-		{ key: 'memory_prefault', label: 'Memory Prefault' },
+		{ key: 'cpu_nested', label: 'Nested virtualization' },
+		{ key: 'cpu_amx', label: 'AMX acceleration' },
+		{ key: 'cpu_kvm_hyperv', label: 'Hyper-V enlightenments' },
+		{ key: 'memory_mergeable', label: 'KSM memory deduplication' },
+		{ key: 'memory_hugepages', label: 'Huge pages' },
+		{ key: 'memory_shared', label: 'Shared memory' },
+		{ key: 'memory_prefault', label: 'Memory prefault' },
 		{ key: 'iommu', label: 'IOMMU' },
 		{ key: 'watchdog', label: 'Watchdog' },
-		{ key: 'landlock_enable', label: 'Landlock Sandbox' },
-		{ key: 'pvpanic', label: 'PvPanic Device' }
+		{ key: 'landlock_enable', label: 'Landlock sandbox' },
+		{ key: 'pvpanic', label: 'PV panic device' }
 	];
 
 	const textOverrides = [
-		{ key: 'rng_src', label: 'RNG Source' },
-		{ key: 'serial_mode', label: 'Serial Mode' },
-		{ key: 'console_mode', label: 'Console Mode' },
-		{ key: 'tpm_type', label: 'TPM Type' },
-		{ key: 'tpm_socket_path', label: 'TPM Socket Path' }
+		{ key: 'rng_src', label: 'RNG source' },
+		{ key: 'serial_mode', label: 'Serial mode' },
+		{ key: 'console_mode', label: 'Console mode' },
+		{ key: 'tpm_type', label: 'TPM type' },
+		{ key: 'tpm_socket_path', label: 'TPM socket path' }
 	];
 </script>
 
@@ -79,7 +80,7 @@
 		<Input
 			id="vm-name"
 			bind:value={name}
-			placeholder="my-vm"
+			placeholder="my-instance"
 			disabled={submitting}
 			data-focus-initial
 			onblur={onNameBlur}
@@ -149,7 +150,7 @@
 			<option value="auto">Automatic — least allocated</option>
 			{#each nodes.filter((n) => n.schedulable) as node}
 				<option value={node.node_id}>
-					{node.name} ({node.cpu_free} vCPU, {node.memory_free} B free)
+					{node.name} ({node.cpu_free} free vCPUs, {formatBytes(node.memory_free)} free memory)
 				</option>
 			{/each}
 		</select>
@@ -189,7 +190,7 @@
 		</FormField>
 	</div>
 
-	<FormField label="Disk Size (GB)" labelFor="vm-disk-size">
+	<FormField label="Boot volume size (GB)" labelFor="vm-disk-size">
 		<Input
 			id="vm-disk-size"
 			type="number"
@@ -208,7 +209,7 @@
 			class="flex items-center gap-2 text-sm font-medium text-primary hover:text-primary/80 transition-colors"
 			disabled={submitting}
 		>
-			<span>Advanced Hypervisor Overrides</span>
+			<span>Hypervisor overrides (expert)</span>
 			{#if advancedOpen}
 				<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>
 			{:else}
@@ -218,11 +219,11 @@
 
 		{#if advancedOpen}
 			<div class="mt-3 space-y-3 rounded-sm border border-line bg-chrome/40 p-3">
-				<p class="text-xs text-muted">Select "Inherit" to use the global setting, or explicitly override for this VM.</p>
+				<p class="text-xs text-muted">Select "Inherit global" to use the global setting, or override for this instance.</p>
 
 				<div class="flex items-center justify-between gap-3 border-b border-line pb-3">
 					<span class="text-sm text-ink">
-						Vsock Monitoring Transport
+						Vsock monitoring transport
 						<span class="block text-xs text-muted">
 							Attach a virtio-vsock device for guest monitoring without a management network
 						</span>

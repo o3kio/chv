@@ -12,11 +12,11 @@ import Button from '#lib/components/primitives/Button.svelte';
   import ErrorState from '#lib/components/shell/ErrorState.svelte';
   import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
   import QuotaSettingsModal from '#lib/components/settings/QuotaSettingsModal.svelte';
-  import { getPageDefinition } from '#lib/shell/app-shell.ts';
   import type { UsageWithQuota, Quota, UserInfo } from '#lib/api/types.ts';
 
   const client = createAPIClient();
-  const pageDef = getPageDefinition('/overview'); // Reusing overview as it contains quota context
+  const pageDef = { href: '/quotas', navLabel: 'Quotas', title: 'Quotas', eyebrow: 'Settings / Resource quotas',
+    description: 'Allocated usage against configured quotas for instances, vCPUs, memory, storage, and networks.', icon: Settings };
 
   let usageData = $state<UsageWithQuota | null>(null);
   let users = $state<UserInfo[]>([]);
@@ -27,11 +27,11 @@ import Button from '#lib/components/primitives/Button.svelte';
   let isAdmin = $state(getStoredRole() === 'admin');
 
   const resources = [
-    { key: 'vms', label: 'WORKLOAD_INSTANCES', icon: Server },
-    { key: 'cpus', label: 'COMPUTE_CORES', icon: Cpu },
-    { key: 'memory_gb', label: 'MEMORY_ALLOCATION', icon: HardDrive, unit: 'GB' },
-    { key: 'storage_gb', label: 'STORAGE_ALLOCATION', icon: HardDrive, unit: 'GB' },
-    { key: 'networks', label: 'NETWORK_REGISTRY', icon: Network },
+    { key: 'vms', label: 'Instances', icon: Server },
+    { key: 'cpus', label: 'vCPUs', icon: Cpu },
+    { key: 'memory_gb', label: 'Memory (GB)', icon: HardDrive, unit: ' GB' },
+    { key: 'storage_gb', label: 'Storage (GB)', icon: HardDrive, unit: ' GB' },
+    { key: 'networks', label: 'Networks', icon: Network },
   ] as const;
 
   type ResourceKey = typeof resources[number]['key'];
@@ -60,7 +60,7 @@ import Button from '#lib/components/primitives/Button.svelte';
         }
       }
     } catch (err: any) {
-      error = err.message || 'Usage registry unavailable';
+      error = err.message || 'Could not load quota usage';
     } finally {
       loading = false;
     }
@@ -104,12 +104,12 @@ import Button from '#lib/components/primitives/Button.svelte';
         {#if isAdmin}
           <Button variant="secondary" onclick={() => { editingQuota = usageData?.quota || null; showSettingsModal = true; }}>
             <Settings size={14} />
-            Adjust Policy
+            Adjust quota
           </Button>
         {/if}
         <Button variant="primary" onclick={loadQuotaData}>
           <RefreshCcw size={14} />
-          Sync Registry
+          Refresh
         </Button>
       </div>
     {/snippet}
@@ -120,13 +120,13 @@ import Button from '#lib/components/primitives/Button.svelte';
   {:else if error}
     <ErrorState />
   {:else if !usageData}
-     <EmptyInfrastructureState title="Policy records missing" description="Unable to locate resource pressure audit logs." />
+     <EmptyInfrastructureState title="No quota data" description="The control plane did not return usage or quota data." />
   {:else}
     <div class="inventory-metrics">
-      <CompactMetricCard label="Compute Load" value={getPercentage('cpus') + '%'} color={getPercentage('cpus') > 80 ? 'warning' : 'primary'} />
-      <CompactMetricCard label="Memory Load" value="{getPercentage('memory_gb')}%" color={getPercentage('memory_gb') > 80 ? 'warning' : 'primary'} />
-      <CompactMetricCard label="Storage Load" value="{getPercentage('storage_gb')}%" color={getPercentage('storage_gb') > 80 ? 'warning' : 'primary'} />
-      <CompactMetricCard label="Network Assets" value={String(getUsageValue('networks'))} color="neutral" />
+      <CompactMetricCard label="vCPU quota used" value={getPercentage('cpus') + '%'} color={getPercentage('cpus') > 80 ? 'warning' : 'primary'} />
+      <CompactMetricCard label="Memory quota used" value="{getPercentage('memory_gb')}%" color={getPercentage('memory_gb') > 80 ? 'warning' : 'primary'} />
+      <CompactMetricCard label="Storage quota used" value="{getPercentage('storage_gb')}%" color={getPercentage('storage_gb') > 80 ? 'warning' : 'primary'} />
+      <CompactMetricCard label="Networks" value={String(getUsageValue('networks'))} color="neutral" />
     </div>
 
     <main class="inventory-main">
@@ -142,7 +142,7 @@ import Button from '#lib/components/primitives/Button.svelte';
             </div>
             <div class="quota-block__main">
                <div class="val-pair">
-                  <span class="used">{used}</span>
+                  <span class="used">{used}{(resource as any).unit || ''}</span>
                   <span class="sep">/</span>
                   <span class="limit">{max}{(resource as any).unit || ''}</span>
                </div>
@@ -155,18 +155,18 @@ import Button from '#lib/components/primitives/Button.svelte';
       </section>
 
       <aside class="support-area">
-        <SectionCard title="Pressure Audit" icon={Activity}>
+        <SectionCard title="Near quota" icon={Activity}>
           {#if resources.some(r => getPercentage(r.key) > 80)}
             <div class="pressure-list">
                {#each resources.filter(r => getPercentage(r.key) > 80) as r}
                  <div class="pressure-alert">
                     <AlertTriangle size={12} />
-                    <span>{r.label} CAPACITY CRITICAL</span>
+                    <span>{r.label} is above 80% of its quota</span>
                  </div>
                {/each}
             </div>
           {:else}
-             <p class="empty-hint">No resource family is above 80% of its quota.</p>
+             <p class="empty-hint">No resource is above 80% of its quota.</p>
           {/if}
         </SectionCard>
       </aside>

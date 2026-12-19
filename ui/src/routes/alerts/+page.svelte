@@ -123,8 +123,8 @@
 	<div class="inventory-metrics">
 		<CompactMetricCard label="Firing Incidents" value={firingCount} color={firingCount > 0 ? 'danger' : 'neutral'} />
 		<CompactMetricCard label="Pending Incidents" value={pendingCount} color={pendingCount > 0 ? 'warning' : 'neutral'} />
-		<CompactMetricCard label="Active Rules" value={enabledRuleCount} color="primary" />
-		<CompactMetricCard label="Rule Registry" value={ruleTotal} color="neutral" />
+		<CompactMetricCard label="Enabled rules" value={enabledRuleCount} color="primary" />
+		<CompactMetricCard label="Rules" value={ruleTotal} color="neutral" />
 	</div>
 
 	<div class="inventory-controls-strip">
@@ -140,7 +140,7 @@
 				onclick={() => (activeTab = 'incidents')}
 			>
 				<BellRing size={12} />
-				<span>INCIDENTS</span>
+				<span>Incidents</span>
 			</button>
 			<button
 				type="button"
@@ -153,7 +153,7 @@
 				onclick={() => (activeTab = 'rules')}
 			>
 				<Calendar size={12} />
-				<span>RULES</span>
+				<span>Rules</span>
 			</button>
 		</div>
 	</div>

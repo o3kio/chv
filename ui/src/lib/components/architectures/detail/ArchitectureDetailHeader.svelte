@@ -25,7 +25,7 @@
 		</button>
 		<h1 class="page-title" data-testid="architecture-name">{heading}</h1>
 		<p class="page-subtitle">
-			Design the graph, then validate it and check it against the fleet before planning or applying.
+			Design the topology, validate it, and check it against current inventory before planning or applying.
 		</p>
 	</div>
 	<div class="page-header-actions">

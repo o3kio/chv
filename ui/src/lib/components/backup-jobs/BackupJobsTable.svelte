@@ -79,7 +79,7 @@
          {:else if column.key === 'completed_at'}
            <div class="trace-end">
              <span class="timestamp">{row.completed_at ? new Date(String(row.completed_at)).toLocaleTimeString() : '—'}</span>
-             <button type="button" class="trace-dl" title="DOWNLOAD_ARTIFACT" aria-label="Download backup artifact"><Download size={12} /></button>
+             <button type="button" class="trace-dl" title="Download backup" aria-label="Download backup"><Download size={12} /></button>
            </div>
          {:else}
            <span class="cell-text">{(row as Record<string, unknown>)[column.key] ?? '—'}</span>

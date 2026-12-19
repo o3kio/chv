@@ -46,12 +46,6 @@ export async function buildVmsLoad({ searchParams, token }: VmsLoadDeps): Promis
 		currentFilters.health = health;
 	}
 
-	const nodeId = searchParams.get('nodeId');
-	if (nodeId) {
-		filters.nodeId = nodeId;
-		currentFilters.nodeId = nodeId;
-	}
-
 	const req: ListVmsRequest = {
 		page,
 		page_size,

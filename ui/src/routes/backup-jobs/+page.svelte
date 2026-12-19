@@ -21,7 +21,7 @@
         disaster recovery.
       </p>
       <p class="lede">
-        Protect VM disks and volumes with the tooling you already operate, and keep the
+        Protect instance disks and volumes with the tooling you already operate, and keep the
         control-plane SQLite backup runbook (<code>docs/runbooks/control-plane-dr.md</code>)
         for control-plane recovery. The supported envelope and the full list of operator
         responsibilities are in <code>docs/DEPLOYMENT-ARCHITECTURE.md</code> §7.

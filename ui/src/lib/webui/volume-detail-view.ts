@@ -46,17 +46,17 @@ export function buildVolumeDetailView(
 			{ label: 'Status', value: summary.status, tone: propertyTone(summary.status) },
 			{ label: 'Health', value: summary.health, tone: propertyTone(summary.health) },
 			{ label: 'Size', value: summary.size },
-			{ label: 'Node', value: summary.node_id }
+			{ label: 'Host', value: summary.node_id }
 		],
 		attachmentProps: [
 			{
-				label: 'Attached VM',
+				label: 'Attached instance',
 				value: summary.attached_vm_name || '-',
 				subtext: summary.attached_vm_id || 'None'
 			},
-			{ label: 'Device Path', value: summary.device_name || 'N/A' },
-			{ label: 'Read Only', value: summary.read_only ? 'Yes' : 'No' },
-			{ label: 'Storage Class', value: summary.storage_class || '—' }
+			{ label: 'Device', value: summary.device_name || 'N/A' },
+			{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' },
+			{ label: 'Storage class', value: summary.storage_class || '—' }
 		],
 		configProps: configuration.map((item) => ({ label: item.label, value: item.value })),
 		timelineTasks: recentTasks.map((task) => ({

@@ -89,7 +89,7 @@
 	}
 </script>
 
-<SectionCard title="VM Snapshots" icon={Camera} badgeLabel={String(snapshots.length)}>
+<SectionCard title="Snapshots" icon={Camera} badgeLabel={String(snapshots.length)}>
 	<div class="snapshot-header">
 		<Button
 			variant="primary"
@@ -124,7 +124,7 @@
 <ConfirmAction
 	bind:open={restoreOpen}
 	title="Restore Snapshot"
-	description="VM must be stopped to restore a snapshot. The restore operation will revert the VM to the selected snapshot state."
+	description="The instance must be stopped to restore a snapshot. Restoring replaces the instance's current disk state with the selected snapshot."
 	actionType="restore"
 	confirmText="Restore"
 	onConfirm={handleRestore}

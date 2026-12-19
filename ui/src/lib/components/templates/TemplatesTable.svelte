@@ -47,7 +47,7 @@
            <span class="blueprint-name">{row.name}</span>
          {:else if column.key === '_actions'}
            <div class="row-ops">
-              <button type="button" class="op-btn" onclick={() => cloneTemplate(row)} title="Orchestrate Workload" aria-label="Clone template {row.name}"><Copy size={12} /></button>
+              <button type="button" class="op-btn" onclick={() => cloneTemplate(row)} title="Create instance from template" aria-label="Clone template {row.name}"><Copy size={12} /></button>
            </div>
          {:else}
            <span class="cell-text">{(row as Record<string, unknown>)[column.key]}</span>

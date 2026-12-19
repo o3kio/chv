@@ -408,6 +408,52 @@ async fn node_detail_hosted_vm_list_renders_failed_over_desired_state() {
     assert_eq!(observed["power_state_source"], "observed");
 }
 
+#[tokio::test]
+async fn node_detail_uses_canonical_operator_vocabulary() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/nodes/get",
+        &token,
+        r#"{"node_id":"n-1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "node detail body: {body}");
+
+    let configuration = body["configuration"]
+        .as_array()
+        .expect("configuration array");
+    let labels: Vec<&str> = configuration
+        .iter()
+        .map(|entry| entry["label"].as_str().expect("configuration label"))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "Host ID",
+            "Version",
+            "CPU capacity",
+            "Memory capacity",
+            "Storage backend",
+            "Hypervisor Capabilities",
+        ],
+        "configuration labels must use canonical operator vocabulary"
+    );
+
+    let sections = body["sections"].as_array().expect("sections array");
+    let instances = sections
+        .iter()
+        .find(|section| section["id"] == "vms")
+        .expect("vms section");
+    assert_eq!(
+        instances["label"], "Instances",
+        "host detail section label must use Instances, not VMs"
+    );
+}
+
 /// The sibling `/v1/vms` list rendering for the same fixture: the same
 /// Failed-wins precedence (the pattern the node-detail list now mirrors).
 #[tokio::test]

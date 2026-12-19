@@ -27,7 +27,7 @@ describe('app shell definitions', () => {
 	});
 
 	it('maps legacy top-level routes to the closest shell section instead of Overview', () => {
-		expect(getPageDefinition('/storage').title).toBe('Storage Pools');
+		expect(getPageDefinition('/storage').title).toBe('Volumes');
 		expect(getPageDefinition('/operations').title).toBe('Tasks');
 		expect(getPageDefinition('/templates').title).toBe('Images');
 		expect(getPageDefinition('/maintenance').title).toBe('Maintenance');

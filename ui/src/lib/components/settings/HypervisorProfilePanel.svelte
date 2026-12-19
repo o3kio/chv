@@ -27,14 +27,14 @@ import Button from '#lib/components/primitives/Button.svelte';
 	let confirmResetOpen = $state(false);
 
 	const currentProfileName = $derived(
-		profiles.find((p) => p.id === currentProfileId)?.name ?? 'CUSTOM_VARS'
+		profiles.find((p) => p.id === currentProfileId)?.name ?? 'Custom'
 	);
 </script>
 
-<SectionCard title="Fabric Profiles" icon={Check}>
+<SectionCard title="Profiles" icon={Check}>
 	<div class="profile-ops">
 		<div class="field-control">
-			<label class="field-label" for="registry-preset">REGISTRY_PRESET</label>
+			<label class="field-label" for="registry-preset">Preset</label>
 			<select id="registry-preset" bind:value={selectedProfileId}>
 				<option value="">—</option>
 				{#each profiles as profile}
@@ -45,16 +45,16 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 		<Button variant="primary" class="w-full" disabled={saving || !selectedProfileId} onclick={() => confirmApplyOpen = true}>
 			<Check size={14} />
-			APPLY_PRESET
+			Apply preset
 		</Button>
 		<Button variant="secondary" class="w-full" disabled={saving} onclick={() => confirmResetOpen = true}>
 			<RotateCcw size={14} />
-			RESET_DEFAULTS
+			Reset to defaults
 		</Button>
 	</div>
 </SectionCard>
 
-<SectionCard title="Active Profile" icon={Check}>
+<SectionCard title="Active profile" icon={Check}>
 	<div class="safety-sign">
 		<Check size={16} />
 		<span>Current profile: {currentProfileName}</span>
@@ -63,10 +63,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 <ConfirmAction
 	bind:open={confirmApplyOpen}
-	title="Apply Fabric Profile"
-	description="This will overwrite all global fabric parameters with the preset registry. Continue?"
+	title="Apply hypervisor profile"
+	description="This overwrites all global hypervisor settings with the selected profile. Continue?"
 	actionType="generic"
-	confirmText="Commit Changes"
+	confirmText="Apply profile"
 	onConfirm={() => {
 		confirmApplyOpen = false;
 		onApply(selectedProfileId);
@@ -75,10 +75,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 <ConfirmAction
 	bind:open={confirmResetOpen}
-	title="Restore Defaults"
-	description="This will reset all fabric parameters to the initial safe state. Continue?"
+	title="Reset to defaults"
+	description="This resets all global hypervisor settings to the initial safe state. Continue?"
 	actionType="generic"
-	confirmText="Restore Registry"
+	confirmText="Reset to defaults"
 	onConfirm={() => {
 		confirmResetOpen = false;
 		onReset();

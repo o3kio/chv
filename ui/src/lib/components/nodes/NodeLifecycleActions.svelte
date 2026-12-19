@@ -22,7 +22,7 @@
 			onclick={() => onAction('exit_maintenance')}
 		>
 			<Wrench size={14} />
-			{pendingAction === 'exit_maintenance' ? 'EXECUTING...' : 'EXIT_MAINTENANCE'}
+			{pendingAction === 'exit_maintenance' ? 'Exiting maintenance…' : 'Exit maintenance'}
 		</Button>
 	{:else}
 		<Button
@@ -31,13 +31,13 @@
 			onclick={() => onLifecycle('enter_maintenance')}
 		>
 			<Wrench size={14} />
-			ENTER_MAINTENANCE
+			Enter maintenance
 		</Button>
 	{/if}
 
 	<Button variant="primary" disabled={pendingAction !== null} onclick={() => onLifecycle('drain')}>
 		<ArrowUpFromLine size={14} />
-		DRAIN_FABRIC
+		Drain host
 	</Button>
 
 	<Button
@@ -45,7 +45,7 @@
 		disabled={pendingAction !== null}
 		onclick={() => onAction('pause_scheduling')}
 	>
-		{pendingAction === 'pause_scheduling' ? 'EXECUTING...' : 'PAUSE_SCHEDULING'}
+		{pendingAction === 'pause_scheduling' ? 'Pausing scheduling…' : 'Pause scheduling'}
 	</Button>
 
 	<Button
@@ -53,12 +53,12 @@
 		disabled={pendingAction !== null}
 		onclick={() => onAction('resume_scheduling')}
 	>
-		{pendingAction === 'resume_scheduling' ? 'EXECUTING...' : 'RESUME_SCHEDULING'}
+		{pendingAction === 'resume_scheduling' ? 'Resuming scheduling…' : 'Resume scheduling'}
 	</Button>
 
 	{#if isAdmin}
 		<Button variant="danger" disabled={pendingAction !== null} onclick={() => onLifecycle('remove')}>
-			{pendingAction === 'remove' ? 'EXECUTING...' : 'REMOVE_NODE'}
+			{pendingAction === 'remove' ? 'Removing host…' : 'Remove host'}
 		</Button>
 	{/if}
 </div>

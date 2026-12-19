@@ -3,6 +3,7 @@
 	import { browser } from '$app/env';
 	import type { PageData } from './$types';
 	import './+page.css';
+	import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
 	import SeverityShield from '#lib/components/shell/SeverityShield.svelte';
@@ -19,10 +20,10 @@
 		Plus,
 		Server,
 		ShieldCheck,
-		X,
-		Zap
+		X
 	} from 'lucide-svelte';
 	import { inventory } from '#lib/stores/inventory.svelte.ts';
+	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
 	import {
 		dashboardPanels,
@@ -31,7 +32,6 @@
 		formatRecentTasks,
 		getActiveTopologyResourceIds,
 		buildFleetBriefing,
-		buildPressureCards,
 		type PanelId
 	} from '#lib/helpers/dashboard.ts';
 
@@ -45,8 +45,7 @@
 	let panelCollapsed = $state<Record<PanelId, boolean>>({
 		briefing: false,
 		attention: false,
-		pipeline: false,
-		capacity: false
+		pipeline: false
 	});
 	let panelPrefsLoaded = $state(false);
 
@@ -54,21 +53,11 @@
 	const recentTasks = $derived(formatRecentTasks(overview.recent_tasks));
 	const activeTopologyResourceIds = $derived(getActiveTopologyResourceIds(recentTasks));
 	const fleetBriefing = $derived(buildFleetBriefing(overview, inventory.nodes, inventory.vms));
-	const pressureCards = $derived(buildPressureCards(overview));
-	const cpuUsage = $derived(overview.cpu_usage_percent);
-	const memoryUsage = $derived(overview.memory_usage_percent);
+	const overviewPage = getPageDefinition('/');
 
-	const hasCapacityPanel = $derived(panelVisible.capacity && pressureCards.length > 0);
 	const hasBriefingRow = $derived(panelVisible.briefing || panelVisible.attention);
-	const hasRailPanels = $derived(panelVisible.pipeline || hasCapacityPanel);
-	const compactRail = $derived(
-		hasRailPanels &&
-			(!panelVisible.pipeline || panelCollapsed.pipeline) &&
-			(!hasCapacityPanel || panelCollapsed.capacity)
-	);
-	const availablePanels = $derived(
-		dashboardPanels.filter((panel) => panel.id !== 'capacity' || pressureCards.length > 0)
-	);
+	const hasRailPanels = $derived(panelVisible.pipeline);
+	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
 
 	onMount(() => {
 		dashboard.startPolling();
@@ -118,21 +107,23 @@
 </script>
 
 <div class="cockpit-dashboard">
+	<PageHeaderWithAction page={overviewPage} />
+
 	{#if overview.state === 'error'}
-		<ErrorState title="Telemetry Failure" description="Fleet-wide health signals are currently unreachable." />
+		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
-		<LoadingState title="Indexing topology..." />
+		<LoadingState title="Loading overview..." />
 	{:else if overview.state === 'empty' && inventory.nodes.length === 0}
 		<EmptyInfrastructureState
-			title="Empty Fleet"
-			description="No clusters or nodes are currently indexed."
-			hint="Enroll infrastructure to see real-time topology."
+			title="No resources yet"
+			description="No clouds or hosts have been reported yet."
+			hint="Enroll a cloud and hosts to see topology."
 		/>
 	{:else}
 		<div class="cockpit-layout">
 			<div class="cockpit-metrics">
 				<CompactMetricCard
-					label="Managed Nodes"
+					label="Hosts"
 					value={inventory.nodes.length}
 					color="primary"
 				/>
@@ -148,31 +139,11 @@
 					unit={`/ ${overview.vms_total}`}
 					color="primary"
 				/>
-				{#if cpuUsage !== undefined}
-					<CompactMetricCard
-						label="Fleet CPU"
-						value={Math.round(cpuUsage)}
-						unit="%"
-						color={cpuUsage > 80 ? 'danger' : 'primary'}
-					/>
-				{:else}
-					<CompactMetricCard label="Fleet CPU" value="—" color="neutral" />
-				{/if}
-				{#if memoryUsage !== undefined}
-					<CompactMetricCard
-						label="Fleet memory"
-						value={Math.round(memoryUsage)}
-						unit="%"
-						color={memoryUsage > 85 ? 'danger' : 'primary'}
-					/>
-				{:else}
-					<CompactMetricCard label="Fleet memory" value="—" color="neutral" />
-				{/if}
 			</div>
 
 			<div class="dashboard-panel-bar" role="group" aria-label="Dashboard panel visibility">
 				<span>Dashboard panels</span>
-				{#each availablePanels as panel}
+				{#each dashboardPanels as panel}
 					<button
 						type="button"
 						class:dashboard-panel-toggle--active={panelVisible[panel.id]}
@@ -187,12 +158,12 @@
 			{#if hasBriefingRow}
 				<div class="cockpit-briefing-grid" class:cockpit-briefing-grid--single={!(panelVisible.briefing && panelVisible.attention)}>
 					{#if panelVisible.briefing}
-						<SectionCard title="Fleet Briefing" icon={ShieldCheck} badgeLabel="Shift View" collapsed={panelCollapsed.briefing}>
+						<SectionCard title="Summary" icon={ShieldCheck} collapsed={panelCollapsed.briefing}>
 							{#snippet actions()}
-								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.briefing ? 'Expand Fleet Briefing' : 'Minimize Fleet Briefing'} onclick={() => togglePanelCollapsed('briefing')}>
+								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.briefing ? 'Expand summary' : 'Minimize summary'} onclick={() => togglePanelCollapsed('briefing')}>
 									{#if panelCollapsed.briefing}<Plus size={12} />{:else}<Minus size={12} />{/if}
 								</button>
-								<button class="panel-icon-button" type="button" aria-label="Remove Fleet Briefing from dashboard" onclick={() => hidePanel('briefing')}>
+								<button class="panel-icon-button" type="button" aria-label="Remove summary from dashboard" onclick={() => hidePanel('briefing')}>
 									<X size={12} />
 								</button>
 							{/snippet}
@@ -210,17 +181,17 @@
 
 					{#if panelVisible.attention}
 						<SectionCard
-							title="Immediate Attention"
+							title="Needs attention"
 							icon={AlertCircle}
 							badgeLabel={overview.unresolved_alerts > 0 ? String(overview.unresolved_alerts) : 'Clear'}
 							badgeTone={overview.unresolved_alerts > 0 ? 'warning' : 'healthy'}
 							collapsed={panelCollapsed.attention}
 						>
 							{#snippet actions()}
-								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.attention ? 'Expand Immediate Attention' : 'Minimize Immediate Attention'} onclick={() => togglePanelCollapsed('attention')}>
+								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.attention ? 'Expand alerts needing attention' : 'Minimize alerts needing attention'} onclick={() => togglePanelCollapsed('attention')}>
 									{#if panelCollapsed.attention}<Plus size={12} />{:else}<Minus size={12} />{/if}
 								</button>
-								<button class="panel-icon-button" type="button" aria-label="Remove Immediate Attention from dashboard" onclick={() => hidePanel('attention')}>
+								<button class="panel-icon-button" type="button" aria-label="Remove alerts needing attention from dashboard" onclick={() => hidePanel('attention')}>
 									<X size={12} />
 								</button>
 							{/snippet}
@@ -238,8 +209,8 @@
 									<li class="attention-item attention-item--quiet">
 										<Server size={15} />
 										<div>
-											<p>No alerts reported across the indexed fleet.</p>
-											<span>No active incidents are crowding the queue.</span>
+											<p>No alerts reported.</p>
+											<span>No alerts need attention.</span>
 										</div>
 									</li>
 								{/if}
@@ -257,42 +228,16 @@
 				{#if hasRailPanels}
 					<aside class="cockpit-rail">
 						{#if panelVisible.pipeline}
-							<SectionCard title="Operation Pipeline" icon={Activity} badgeLabel="Live" collapsed={panelCollapsed.pipeline}>
+							<SectionCard title="Active tasks" icon={Activity} badgeLabel="Live" collapsed={panelCollapsed.pipeline}>
 								{#snippet actions()}
-									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.pipeline ? 'Expand Operation Pipeline' : 'Minimize Operation Pipeline'} onclick={() => togglePanelCollapsed('pipeline')}>
+									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.pipeline ? 'Expand active tasks' : 'Minimize active tasks'} onclick={() => togglePanelCollapsed('pipeline')}>
 										{#if panelCollapsed.pipeline}<Plus size={12} />{:else}<Minus size={12} />{/if}
 									</button>
-									<button class="panel-icon-button" type="button" aria-label="Remove Operation Pipeline from dashboard" onclick={() => hidePanel('pipeline')}>
+									<button class="panel-icon-button" type="button" aria-label="Remove active tasks from dashboard" onclick={() => hidePanel('pipeline')}>
 										<X size={12} />
 									</button>
 								{/snippet}
 								<TaskTimeline tasks={recentTasks.slice(0, 4)} />
-							</SectionCard>
-						{/if}
-
-						{#if hasCapacityPanel}
-							<SectionCard title="Capacity Pressure" icon={Zap} collapsed={panelCollapsed.capacity}>
-								{#snippet actions()}
-									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.capacity ? 'Expand Capacity Pressure' : 'Minimize Capacity Pressure'} onclick={() => togglePanelCollapsed('capacity')}>
-										{#if panelCollapsed.capacity}<Plus size={12} />{:else}<Minus size={12} />{/if}
-									</button>
-									<button class="panel-icon-button" type="button" aria-label="Remove Capacity Pressure from dashboard" onclick={() => hidePanel('capacity')}>
-										<X size={12} />
-									</button>
-								{/snippet}
-								<div class="capacity-preview">
-									{#each pressureCards as item}
-										<div class="cap-item">
-											<div class="cap-header">
-												<span>{item.label}</span>
-												<span>{item.value} · {item.state}</span>
-											</div>
-											<div class="cap-bar" role="meter" aria-label="{item.label}: {item.value}, {item.state}" aria-valuemin="0" aria-valuemax="100" aria-valuenow={item.width}>
-												<div class="cap-fill" class:cap-fill--warm={item.state === 'Warm'} class:cap-fill--pressure={item.state === 'Pressure'} class:cap-fill--critical={item.state === 'Critical'} style={`width: ${item.width}%`}></div>
-											</div>
-										</div>
-									{/each}
-								</div>
 							</SectionCard>
 						{/if}
 

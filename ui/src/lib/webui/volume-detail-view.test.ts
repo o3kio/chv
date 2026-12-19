@@ -44,13 +44,13 @@ describe('volume-detail-view', () => {
 			{ label: 'Status', value: 'Attached', tone: 'healthy' },
 			{ label: 'Health', value: 'healthy', tone: 'healthy' },
 			{ label: 'Size', value: '20 GiB' },
-			{ label: 'Node', value: 'node-1' }
+			{ label: 'Host', value: 'node-1' }
 		]);
 		expect(view.attachmentProps).toEqual([
-			{ label: 'Attached VM', value: 'db-1', subtext: 'vm-1' },
-			{ label: 'Device Path', value: '/dev/vdb' },
-			{ label: 'Read Only', value: 'Yes' },
-			{ label: 'Storage Class', value: 'fast' }
+			{ label: 'Attached instance', value: 'db-1', subtext: 'vm-1' },
+			{ label: 'Device', value: '/dev/vdb' },
+			{ label: 'Read only', value: 'Yes' },
+			{ label: 'Storage class', value: 'fast' }
 		]);
 		expect(view.configProps).toEqual([{ label: 'Volume ID', value: 'vol-1' }]);
 		expect(view.timelineTasks[0]).toMatchObject({ task_id: 'task-1', tone: 'failed' });
@@ -71,10 +71,10 @@ describe('volume-detail-view', () => {
 		);
 
 		expect(view.attachmentProps).toEqual([
-			{ label: 'Attached VM', value: '-', subtext: 'None' },
-			{ label: 'Device Path', value: 'N/A' },
-			{ label: 'Read Only', value: 'No' },
-			{ label: 'Storage Class', value: '—' }
+			{ label: 'Attached instance', value: '-', subtext: 'None' },
+			{ label: 'Device', value: 'N/A' },
+			{ label: 'Read only', value: 'No' },
+			{ label: 'Storage class', value: '—' }
 		]);
 	});
 });

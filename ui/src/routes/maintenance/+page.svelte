@@ -38,24 +38,24 @@
 		<ErrorState />
 	{:else if maintenance.empty}
 		<EmptyInfrastructureState
-			title="Lifecycle registry empty"
-			description="No active maintenance windows or node evacuations detected."
-			hint="Drain compute nodes before performing hardware or kernel upgrades."
+			title="No maintenance activity"
+			description="No maintenance windows are scheduled and no hosts are draining."
+			hint="Drain hosts before hardware or kernel upgrades. Related tasks, events, and alerts stay visible in their own views."
 		/>
 	{:else}
 		<div class="inventory-metrics">
 			<CompactMetricCard
-				label="Evacuating Nodes"
+				label="Draining hosts"
 				value={evacuatingCount}
 				color="warning"
 			/>
 			<CompactMetricCard
-				label="In Maintenance"
+				label="In maintenance"
 				value={inMaintenanceCount}
 				color="neutral"
 			/>
 			<CompactMetricCard
-				label="Operator Actions"
+				label="Pending actions"
 				value={maintenance.pendingActions}
 				color={maintenance.pendingActions > 0 ? 'danger' : 'neutral'}
 			/>
@@ -63,9 +63,9 @@
 
 		<main class="inventory-main">
 			<div class="main-content-flow">
-				<SectionCard title="Active Operational Windows" icon={Clock} badgeLabel={String(maintenance.windows.length)}>
+				<SectionCard title="Maintenance windows" icon={Clock} badgeLabel={String(maintenance.windows.length)}>
 					{#if maintenance.windows.length === 0}
-						<p class="empty-hint">No scheduled lifecycle windows detected.</p>
+						<p class="empty-hint">No maintenance windows scheduled.</p>
 					{:else}
 						<div class="window-registry">
 							{#each maintenance.windows as window (window.window_id)}
@@ -84,9 +84,9 @@
 					{/if}
 				</SectionCard>
 
-				<SectionCard title="Node Maintenance State" icon={ArrowUpFromLine}>
+				<SectionCard title="Host maintenance" icon={ArrowUpFromLine}>
 					{#if maintenance.nodes.length === 0}
-						<p class="empty-hint">No node is reported in a maintenance or draining state.</p>
+						<p class="empty-hint">No host is in maintenance or draining state.</p>
 					{:else}
 						<div class="node-op-registry">
 							{#each maintenance.nodes as node (node.node_id)}
@@ -106,18 +106,18 @@
 			</div>
 
 			<aside class="support-area">
-				<SectionCard title="Reported Lifecycle State" icon={Activity}>
+				<SectionCard title="Summary" icon={Activity}>
 					<div class="audit-summary">
 						<div class="summary-row">
 							<span>Windows in view</span>
 							<span>{maintenance.windows.length}</span>
 						</div>
 						<div class="summary-row">
-							<span>Nodes in view</span>
+							<span>Hosts</span>
 							<span>{maintenance.nodes.length}</span>
 						</div>
 						<div class="summary-row">
-							<span>Pending operator actions</span>
+							<span>Pending actions</span>
 							<span>{maintenance.pendingActions}</span>
 						</div>
 					</div>

@@ -273,7 +273,7 @@ import { Terminal } from 'xterm';
 				'\x1b[33m║\x1b[0m  \x1b[1mInstance is not running\x1b[0m             \x1b[33m║\x1b[0m'
 			);
 			this.terminal.writeln(
-				'\x1b[33m║\x1b[0m  Start the VM to access the console.  \x1b[33m║\x1b[0m'
+				'\x1b[33m║\x1b[0m  Start the instance to access the console.  \x1b[33m║\x1b[0m'
 			);
 			this.terminal.writeln('\x1b[33m║                                        ║\x1b[0m');
 			this.terminal.writeln('\x1b[33m╚════════════════════════════════════════╝\x1b[0m');

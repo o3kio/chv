@@ -3,10 +3,11 @@ import http from 'node:http';
 const EMPTY_LIST = JSON.stringify({ items: [], page: { page: 1, page_size: 50, total_items: 0 }, filters: { applied: {} } });
 const EMPTY_OVERVIEW = JSON.stringify({
 	clusters_total: 0, clusters_healthy: 0, clusters_degraded: 0,
-	nodes_total: 0, nodes_degraded: 0, vms_running: 0, vms_total: 0,
+	nodes_total: 0, nodes_degraded: 0, vms_running: 0,
+	vms_desired_running: 0, vms_observed_running: 0,
+	vms_observed_known: 0, vms_observed_unknown: 0, vms_total: 0,
 	active_tasks: 0, unresolved_alerts: 0, maintenance_nodes: 0,
-	capacity_hotspots: 0, cpu_usage_percent: 0, memory_usage_percent: 0,
-	storage_usage_percent: 0, alerts: [], recent_tasks: []
+	capacity_hotspots: 0, alerts: [], recent_tasks: []
 });
 
 // Monitoring v1 read API (query/alerts contract shapes): an empty but

@@ -21,11 +21,11 @@
 	}: Props = $props();
 
 	const columns = [
-		{ key: 'username', label: 'Identity ID' },
-		{ key: 'display_name', label: 'Alias' },
-		{ key: 'role', label: 'RBAC_Role', align: 'center' as const },
-		{ key: 'email', label: 'Fabric_Email' },
-		{ key: 'last_login_at', label: 'Last_Sync' },
+		{ key: 'username', label: 'Username' },
+		{ key: 'display_name', label: 'Display name' },
+		{ key: 'role', label: 'Role', align: 'center' as const },
+		{ key: 'email', label: 'Email' },
+		{ key: 'last_login_at', label: 'Last sign-in' },
 		{ key: 'actions', label: '', align: 'right' as const }
 	];
 
@@ -38,11 +38,11 @@
 	}
 </script>
 
-<SectionCard title="Registered Operator Registry" icon={UserCheck}>
+<SectionCard title="Users" icon={UserCheck}>
 	{#if loading}
 		<div class="skeleton-table"></div>
 	{:else if users.length === 0}
-		<p class="empty-hint">Identity registry is currently empty. Initialize first operator.</p>
+		<p class="empty-hint">No users yet. Add the first user to grant access.</p>
 	{:else}
 		<InventoryTable
 			{columns}
