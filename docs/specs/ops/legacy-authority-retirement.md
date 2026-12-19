@@ -591,13 +591,25 @@ after the rc.23 cut, not in rc.22/rc.23):
   `core-managed` nodes with `ControlPlaneServiceError::Unsupported` and the
   exact agent-aligned message `<handler> is unsupported in core-managed mode`
   (`add_disk`, `remove_device`, `add_net`, `resize_disk`,
-  `send_gratuitous_arp`). No operation row, event, task, or audit-outbox row
-  is created, and no accepted ack is returned. The gRPC adapter maps this to
-  `UNIMPLEMENTED` and records one direct failed audit row (`status_code` 501,
-  no outbox row); BFF callers map the same `Unsupported` error to HTTP 501
-  `NOT_IMPLEMENTED`. Evidence:
+  `send_gratuitous_arp`). The guard checks both the request node and the
+  durable effective claim target (`vm_desired_state.target_node_id` for the
+  VM-subject operations, `networks.node_id` for `SendGratuitousArp`, matching
+  `CLAIM_ACCEPTED_OPERATIONS_SQL` with no `live_vms`/`vms` fallback), so a
+  legacy or no-inventory request node cannot bypass a core-managed durable
+  placement and a core-managed request node is not accepted against a legacy
+  durable target. Existing missing/tombstoned request-node `NODE_NOT_FOUND`
+  and explicit `desired_state_version` validation ordering are preserved ahead
+  of the authority refusal. No operation row, event, task, or audit-outbox
+  row is created, and no accepted ack is returned. The gRPC adapter maps this
+  to `UNIMPLEMENTED` and records one direct failed audit row (`status_code`
+  501, no outbox row); BFF callers map the same `Unsupported` error to HTTP
+  501 `NOT_IMPLEMENTED`. Evidence:
   `core_managed_rejects_undispatchable_lifecycle_admissions_before_journaling`,
   `non_core_managed_authority_preserves_legacy_admission_for_undispatchable_surfaces`,
+  `undispatchable_effective_node_mismatch_refuses_in_both_directions_without_rows`,
+  `undispatchable_missing_or_tombstoned_request_node_returns_not_found_without_rows`,
+  `undispatchable_invalid_desired_state_version_is_invalid_argument_before_refusal`,
+  `send_gratuitous_arp_invalid_network_id_is_invalid_argument_before_refusal`,
   `server_audit_core_managed_undispatchable_lifecycle_rpcs_refuse_before_journaling`,
   and `map_ack_unsupported_maps_to_bff_not_implemented`.
 - Authority handling follows the existing #378 fail-open contract: explicit
@@ -735,11 +747,12 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
   `apply_network_policy` remains an accepted shared carve-out.
 - **CP admission-without-dispatch gap (P3-L1).** `add_disk`, `remove_device`,
   `add_net`, `resize_disk`, and `send_gratuitous_arp` now fail closed in CP
-  admission before journaling on exact `core-managed` nodes; no BFF/UI/CLI
-  caller was found, and the typed `Unsupported` maps to gRPC
-  `UNIMPLEMENTED`/BFF 501. Legacy and absent/NULL/other authority modes keep
-  the historical accept/journal behavior and the orchestrator still has no
-  dispatch arm for these five (generic `unsupported operation_type` error).
+  admission before journaling on exact `core-managed` request or durable
+  effective claim-target nodes; no BFF/UI/CLI caller was found, and the typed
+  `Unsupported` maps to gRPC `UNIMPLEMENTED`/BFF 501. Legacy and
+  absent/NULL/other authority modes keep the historical accept/journal behavior
+  and the orchestrator still has no dispatch arm for these five (generic
+  `unsupported operation_type` error).
   Separately, the CP node scheduling/maintenance controls
   (`PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`,
   `EnterMaintenance`, `ExitMaintenance`) journal accepted `node` operations

@@ -24965,11 +24965,22 @@ async fn call_undispatchable_lifecycle_rpc(
     node_id: &str,
     operation_id: &str,
 ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    call_undispatchable_lifecycle_rpc_with(service, rpc, node_id, operation_id, "1", "net-1").await
+}
+
+async fn call_undispatchable_lifecycle_rpc_with(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    rpc: UndispatchableLifecycleRpc,
+    node_id: &str,
+    operation_id: &str,
+    desired_state_version: &str,
+    network_id: &str,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
     let meta = Some(proto::RequestMeta {
         operation_id: operation_id.into(),
         requested_by: "test-user".into(),
         target_node_id: node_id.into(),
-        desired_state_version: "1".into(),
+        desired_state_version: desired_state_version.into(),
         request_unix_ms: 1_000,
     });
     match rpc {
@@ -25037,13 +25048,85 @@ async fn call_undispatchable_lifecycle_rpc(
                     proto::SendGratuitousArpRequest {
                         meta,
                         node_id: node_id.into(),
-                        network_id: "net-1".into(),
+                        network_id: network_id.into(),
                         vm_ip: "10.0.0.5".into(),
                         bridge_name: "br0".into(),
                     },
                     None,
                 )
                 .await
+        }
+    }
+}
+
+async fn seed_undispatchable_effective_node(
+    pool: &StorePool,
+    rpc: UndispatchableLifecycleRpc,
+    node_id: &str,
+) {
+    match rpc {
+        UndispatchableLifecycleRpc::SendGratuitousArp => {
+            sqlx::query(
+                "INSERT INTO networks (network_id, node_id, display_name) \
+                 VALUES ('net-1', ?, 'net-1')",
+            )
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        _ => {
+            seed_vm_authoritative_node(pool, "vm-1", Some(node_id), Some(node_id)).await;
+        }
+    }
+}
+
+async fn assert_no_lifecycle_journal_rows(pool: &StorePool) {
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(operations, 0, "refusal must not journal an operation");
+    let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(events, 0, "refusal must not emit an operation event");
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 0, "refusal must not enqueue audit evidence");
+}
+
+fn assert_undispatchable_unsupported(
+    error: ControlPlaneServiceError,
+    rpc: UndispatchableLifecycleRpc,
+    context: &str,
+) {
+    match error {
+        ControlPlaneServiceError::Unsupported(message) => {
+            assert_eq!(
+                message,
+                rpc.unsupported_message(),
+                "{context} / {rpc:?}: refusal must match the agent's core-managed message"
+            );
+        }
+        other => panic!("{context} / {rpc:?}: expected Unsupported, got {other:?}"),
+    }
+}
+
+fn assert_node_not_found(
+    error: ControlPlaneServiceError,
+    rpc: UndispatchableLifecycleRpc,
+    context: &str,
+) {
+    match error {
+        ControlPlaneServiceError::ClusterApi {
+            status: 404, code, ..
+        } if code == "NODE_NOT_FOUND" => {}
+        other => {
+            panic!("{context} / {rpc:?}: expected ClusterApi 404 NODE_NOT_FOUND, got {other:?}")
         }
     }
 }
@@ -25057,32 +25140,185 @@ async fn core_managed_rejects_undispatchable_lifecycle_admissions_before_journal
         let error = call_undispatchable_lifecycle_rpc(&service, rpc, "node-cm", "op-cm-refused")
             .await
             .expect_err("core-managed request must be refused");
+        assert_undispatchable_unsupported(error, rpc, "explicit generation");
+        assert_no_lifecycle_journal_rows(&pool).await;
+
+        let auto_error = call_undispatchable_lifecycle_rpc_with(
+            &service,
+            rpc,
+            "node-cm",
+            "op-cm-auto-refused",
+            "auto",
+            "net-1",
+        )
+        .await
+        .expect_err("core-managed auto-generation request must be refused");
+        assert_undispatchable_unsupported(auto_error, rpc, "auto generation");
+        assert_no_lifecycle_journal_rows(&pool).await;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UndispatchableMismatchCase {
+    label: &'static str,
+    request_mode: Option<&'static str>,
+    seed_request_inventory: bool,
+    effective_mode: Option<&'static str>,
+    seed_effective_inventory: bool,
+}
+
+#[tokio::test]
+async fn undispatchable_effective_node_mismatch_refuses_in_both_directions_without_rows() {
+    let cases = [
+        UndispatchableMismatchCase {
+            label: "legacy request / core-managed durable target",
+            request_mode: Some("legacy"),
+            seed_request_inventory: true,
+            effective_mode: Some("core-managed"),
+            seed_effective_inventory: true,
+        },
+        UndispatchableMismatchCase {
+            label: "no-inventory request / core-managed durable target",
+            request_mode: None,
+            seed_request_inventory: false,
+            effective_mode: Some("core-managed"),
+            seed_effective_inventory: true,
+        },
+        UndispatchableMismatchCase {
+            label: "core-managed request / legacy durable target",
+            request_mode: Some("core-managed"),
+            seed_request_inventory: true,
+            effective_mode: Some("legacy"),
+            seed_effective_inventory: true,
+        },
+        UndispatchableMismatchCase {
+            label: "core-managed request / no-inventory durable target",
+            request_mode: Some("core-managed"),
+            seed_request_inventory: true,
+            effective_mode: None,
+            seed_effective_inventory: false,
+        },
+    ];
+    for case in cases {
+        for rpc in UndispatchableLifecycleRpc::ALL {
+            let (service, pool) = snapshot_family_test_service().await;
+            if case.seed_request_inventory {
+                seed_node_with_authority_mode(&pool, "node-request", case.request_mode).await;
+            } else {
+                seed_node_without_inventory(&pool, "node-request").await;
+            }
+            if case.seed_effective_inventory {
+                seed_node_with_authority_mode(&pool, "node-effective", case.effective_mode).await;
+            } else {
+                seed_node_without_inventory(&pool, "node-effective").await;
+            }
+            seed_undispatchable_effective_node(&pool, rpc, "node-effective").await;
+
+            let error =
+                call_undispatchable_lifecycle_rpc(&service, rpc, "node-request", "op-mismatch")
+                    .await
+                    .expect_err("authority mismatch must fail closed");
+            assert_undispatchable_unsupported(error, rpc, case.label);
+            assert_no_lifecycle_journal_rows(&pool).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn undispatchable_missing_or_tombstoned_request_node_returns_not_found_without_rows() {
+    for rpc in UndispatchableLifecycleRpc::ALL {
+        let (service, pool) = snapshot_family_test_service().await;
+        let error = call_undispatchable_lifecycle_rpc(&service, rpc, "node-missing", "op-missing")
+            .await
+            .expect_err("missing request node must fail closed");
+        assert_node_not_found(error, rpc, "missing");
+        assert_no_lifecycle_journal_rows(&pool).await;
+
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-removed", Some("core-managed")).await;
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'node-removed'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = call_undispatchable_lifecycle_rpc(&service, rpc, "node-removed", "op-removed")
+            .await
+            .expect_err("tombstoned request node must fail closed");
+        assert_node_not_found(error, rpc, "tombstoned");
+        assert_no_lifecycle_journal_rows(&pool).await;
+    }
+}
+
+#[tokio::test]
+async fn undispatchable_invalid_desired_state_version_is_invalid_argument_before_refusal() {
+    let invalid = [
+        ("", "desired_state_version is required"),
+        ("not-a-generation", "generation must be numeric"),
+    ];
+    for rpc in UndispatchableLifecycleRpc::ALL {
+        for (label, mode) in [
+            ("core-managed", Some("core-managed")),
+            ("legacy", Some("legacy")),
+        ] {
+            for (version, expected_message) in invalid {
+                let (service, pool) = snapshot_family_test_service().await;
+                seed_node_with_authority_mode(&pool, "node-gen", mode).await;
+
+                let error = call_undispatchable_lifecycle_rpc_with(
+                    &service,
+                    rpc,
+                    "node-gen",
+                    "op-bad-generation",
+                    version,
+                    "net-1",
+                )
+                .await
+                .expect_err("invalid desired_state_version must fail with InvalidArgument");
+                match error {
+                    ControlPlaneServiceError::InvalidArgument(message) => {
+                        assert_eq!(
+                            message, expected_message,
+                            "{label} / {rpc:?}: validation message"
+                        );
+                    }
+                    other => panic!("{label} / {rpc:?}: expected InvalidArgument, got {other:?}"),
+                }
+                assert_no_lifecycle_journal_rows(&pool).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn send_gratuitous_arp_invalid_network_id_is_invalid_argument_before_refusal() {
+    for (label, mode) in [
+        ("core-managed", Some("core-managed")),
+        ("legacy", Some("legacy")),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-net", mode).await;
+        let invalid_network_id = "net-123456789012345678901234567890";
+        let error = call_undispatchable_lifecycle_rpc_with(
+            &service,
+            UndispatchableLifecycleRpc::SendGratuitousArp,
+            "node-net",
+            "op-bad-network-id",
+            "1",
+            invalid_network_id,
+        )
+        .await
+        .expect_err("invalid network_id must fail with InvalidArgument");
         match error {
-            ControlPlaneServiceError::Unsupported(message) => {
-                assert_eq!(
-                    message,
-                    rpc.unsupported_message(),
-                    "{rpc:?}: refusal must match the agent's core-managed message"
+            ControlPlaneServiceError::InvalidArgument(message) => {
+                assert!(
+                    message.contains("invalid network_id"),
+                    "{label}: unexpected message: {message}"
                 );
             }
-            other => panic!("{rpc:?}: expected Unsupported, got {other:?}"),
+            other => panic!("{label}: expected InvalidArgument, got {other:?}"),
         }
-
-        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(operations, 0, "{rpc:?}: must not journal an operation");
-        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(events, 0, "{rpc:?}: must not emit an operation event");
-        let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(outbox, 0, "{rpc:?}: must not enqueue audit evidence");
+        assert_no_lifecycle_journal_rows(&pool).await;
     }
 }
 
