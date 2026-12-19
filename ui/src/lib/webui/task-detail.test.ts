@@ -1380,6 +1380,166 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('applies whole-value header redaction to quoted credential-header keys', () => {
+		const cases: Array<[string, string]> = [
+			['"Authorization": Token abc123 status=ok', '"Authorization": [redacted] status=ok'],
+			["'Authorization': Token abc123 status=ok", "'Authorization': [redacted] status=ok"],
+			[
+				'"Authorization": "Digest username=\\"u\\", response=\\"secret\\""',
+				'"Authorization": "[redacted]"'
+			],
+			['"Cookie": sessionid=abc; csrftoken=xyz status=ok', '"Cookie": [redacted] status=ok'],
+			[
+				"'Set-Cookie': session=abc; Path=/; HttpOnly status=ok",
+				"'Set-Cookie': [redacted] status=ok"
+			],
+			[
+				'"X-Auth-Token": Token abc123 status=ok',
+				'"X-Auth-Token": [redacted] status=ok'
+			],
+			[
+				'{"Authorization": "Bearer token-secret", "status": "ok"}',
+				'{"Authorization": "[redacted]", "status": "ok"}'
+			]
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('redacts plain and plural credential headers and bare keys as whole values', () => {
+		const cases: Array<[string, string]> = [
+			['Credential: user:pass extra status=ok', 'Credential: [redacted] status=ok'],
+			['Password: abc def status=ok', 'Password: [redacted] status=ok'],
+			['password: abc def status=ok', 'password: [redacted] status=ok'],
+			['X-Credentials: a, b status=ok', 'X-Credentials: [redacted] status=ok'],
+			['Api-Keys: key1, key2 status=ok', 'Api-Keys: [redacted] status=ok'],
+			['X-Keys: key1, key2 status=ok', 'X-Keys: [redacted] status=ok'],
+			['credentials: a, b status=ok', 'credentials: [redacted] status=ok'],
+			['passwords: a, b status=ok', 'passwords: [redacted] status=ok'],
+			['api-key: a, b status=ok', 'api-key: [redacted] status=ok'],
+			['api-keys: a, b status=ok', 'api-keys: [redacted] status=ok'],
+			['x-keys: a, b status=ok', 'x-keys: [redacted] status=ok'],
+			['credential=abc def status=ok', 'credential=[redacted] status=ok'],
+			['password=abc def status=ok', 'password=[redacted] status=ok'],
+			['secret=abc def status=ok', 'secret=[redacted] status=ok'],
+			['token=abc def status=ok', 'token=[redacted] status=ok'],
+			['credentials=a,b status=ok', 'credentials=[redacted] status=ok'],
+			['X-Credentials=a,b status=ok', 'X-Credentials=[redacted] status=ok'],
+			['Api-Keys=a,b status=ok', 'Api-Keys=[redacted] status=ok'],
+			['X-Keys=a,b status=ok', 'X-Keys=[redacted] status=ok'],
+			['X-Keys=a,b&status=ok', 'X-Keys=[redacted]&status=ok'],
+			['max_x_keys=3', 'max_x_keys=3']
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('keeps cross-line quoted credentials open across interior quotes followed by punctuation', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'password="abc\nsecret "part", inside" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				"password='abc\nsecret 'part', inside' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				'password=`abc\nsecret `part`, inside` status=ok',
+				'password=`[redacted]` status=ok'
+			],
+			[
+				'password="abc\nsecret "part". inside" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				'password="abc\nDigest username="u", response="secret", more" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				'password="abc\nfailed to parse "vm" status=ok',
+				'password="[redacted]\nfailed to parse "vm" status=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('part');
+			expect(cleaned).not.toContain('inside');
+		}
+	});
+
+	it('redacts colon-separated CLI credential flags including indexed and dotted names', () => {
+		const cases: Array<[string, string]> = [
+			['tool --password:secret --host x', 'tool --password:[redacted] --host x'],
+			['tool --token:abc --host x', 'tool --token:[redacted] --host x'],
+			['tool --api-key:abc --host x', 'tool --api-key:[redacted] --host x'],
+			[
+				'tool --password["a]b"]:secret --host x',
+				'tool --password["a]b"]:[redacted] --host x'
+			],
+			['tool --password.0:secret --host x', 'tool --password.0:[redacted] --host x'],
+			['tool --password: secret --host x', 'tool --password: [redacted] --host x'],
+			['tool --password: status=ok --host x', 'tool --password: status=ok --host x']
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('preserves versioned/query routes while redacting unlisted-root filesystem paths', () => {
+		for (const preserved of [
+			'path=/api/v1/app/users status=200',
+			'path=/api/v1/home status=200',
+			'path=/api/v1/bin status=200',
+			'path=/oauth/authorize?next=/app/home status=302',
+			'path=/api/v1/config status=404',
+			'path=/api/v1/files status=200',
+			'path=/api/v1/data status=404'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'path=/Users/alice/customer-list status=404',
+			'path=/snap/pkg/current status=200',
+			'path=/nix/store/abc-secret status=200',
+			'path: /snap/pkg/current\nstatus: 200'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toContain('[redacted environment');
+			expect(cleaned).not.toContain('/Users');
+			expect(cleaned).not.toContain('/snap');
+			expect(cleaned).not.toContain('/nix');
+		}
+	});
+
+	it('recognizes standard uppercase environment variables without redacting uppercase diagnostics', () => {
+		for (const input of [
+			'GOROOT=/usr/local/go',
+			'DOTNET_ROOT=/usr/share/dotnet',
+			'RBENV_ROOT=/home/u/.rbenv',
+			'YARN_CACHE_FOLDER=/home/u/.cache/yarn',
+			'DISPLAY=:0',
+			'WAYLAND_DISPLAY=wayland-0',
+			'XAUTHORITY=/home/u/.Xauthority',
+			'USERPROFILE=C:\\Users\\u',
+			'APPDATA=C:\\Users\\u\\AppData\\Roaming',
+			'GOROOT: /usr/local/go',
+			'GOROOT=/usr/local/go DOTNET_ROOT=/usr/share/dotnet'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment entry]');
+		}
+		for (const preserved of [
+			'CODE: ECONNREFUSED\nSTATUS: 503\nRETRY: yes',
+			'DURATION_MS=123 ERROR_TYPE=timeout HTTP_STATUS=500 LEVEL=error HOST=example.test',
+			'STATUS=Failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

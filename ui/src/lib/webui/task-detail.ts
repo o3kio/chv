@@ -247,7 +247,9 @@ const diagnosticFieldWords = new Set([
 	'http',
 	'ms',
 	'us',
-	'ns'
+	'ns',
+	'count',
+	'counts'
 ]);
 const diagnosticSuffixWords = new Set([
 	'id',
@@ -276,7 +278,9 @@ const diagnosticSuffixWords = new Set([
 	'retry',
 	'severity',
 	'state',
-	'result'
+	'result',
+	'count',
+	'counts'
 ]);
 
 function hasDiagnosticKeyShape(key: string): boolean {
@@ -354,7 +358,13 @@ function isKnownEnvName(key: string): boolean {
 		) {
 			return true;
 		}
-		return knownEnvPrefixes.some((prefix) => upper.startsWith(prefix));
+		if (knownEnvPrefixes.some((prefix) => upper.startsWith(prefix))) return true;
+		// Broader uppercase environment evidence: common tool/runtime roots and
+		// process variables (`GOROOT`, `DOTNET_ROOT`, `RBENV_ROOT`,
+		// `YARN_CACHE_FOLDER`, `DISPLAY`, `XAUTHORITY`, `APPDATA`, ...) use
+		// ordinary uppercase identifiers without a fixed prefix. Diagnostic and
+		// logfmt field names were already excluded by `hasDiagnosticKeyShape`.
+		return true;
 	}
 	return (
 		lower === 'proxy' ||
@@ -469,11 +479,23 @@ function unwrapPathValue(value: string): string {
 	return trimmed;
 }
 
+function pathnameOnly(pathValue: string): string {
+	const queryIndex = pathValue.search(/[?#]/);
+	return queryIndex === -1 ? pathValue : pathValue.slice(0, queryIndex);
+}
+
 function pathSegments(pathValue: string): string[] {
-	return pathValue
-		.split(/[/?#]/)
+	return pathnameOnly(pathValue)
+		.split('/')
 		.slice(1)
 		.map((segment) => segment.toLowerCase())
+		.filter(Boolean);
+}
+
+function pathSegmentsWithCase(pathValue: string): string[] {
+	return pathnameOnly(pathValue)
+		.split('/')
+		.slice(1)
 		.filter(Boolean);
 }
 
@@ -481,6 +503,40 @@ function pathHasNonWebExtension(segments: string[]): boolean {
 	const last = segments[segments.length - 1] ?? '';
 	const extension = /\.([a-z0-9]{1,8})$/.exec(last)?.[1];
 	return extension !== undefined && !webAssetExtensions.has(extension);
+}
+
+function pathHasWebAssetExtension(segments: string[]): boolean {
+	const last = segments[segments.length - 1] ?? '';
+	const extension = /\.([a-z0-9]{1,8})$/.exec(last)?.[1];
+	return extension !== undefined && webAssetExtensions.has(extension);
+}
+
+const sensitivePathWords = new Set([
+	'credential',
+	'credentials',
+	'key',
+	'keys',
+	'password',
+	'passwords',
+	'pki',
+	'private',
+	'secret',
+	'secrets',
+	'ssh',
+	'ssl'
+]);
+
+function pathHasSensitiveFilesystemWords(segments: string[]): boolean {
+	return segments.some((segment) =>
+		splitIdentifierWords(segment).some((word) => sensitivePathWords.has(word))
+	);
+}
+
+function pathHasCapitalizedSegment(pathValue: string): boolean {
+	// URL routes are conventionally lowercase; capitalized first/root segments
+	// (`/Users/...`, `/Library/...`, `/System/...`) are strong filesystem
+	// evidence without maintaining a root-name blocklist.
+	return pathSegmentsWithCase(pathValue).some((segment) => /^[A-Z]/.test(segment));
 }
 
 function pathHasStrongFilesystemIndicators(pathValue: string): boolean {
@@ -531,11 +587,26 @@ function looksLikeRequestRoutePath(value: string, contextText = ''): boolean {
 	const trimmed = unwrapPathValue(value);
 	if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
 	if (trimmed === '/') return lineHasHttpRequestContext(contextText);
-	if (pathHasStrongFilesystemIndicators(trimmed)) return false;
-	if (/^\/(?:api\/)?v\d+(?:\.\d+)?(?:\/|$)/i.test(trimmed)) return true;
-	if (pathHasFilesystemIndicators(trimmed)) return false;
-	// Remaining absolute paths without filesystem indicators are route-like
-	// (`/login`, `/tasks/123`, `/oauth/token`, `/ws/events`, ...).
+	const pathname = pathnameOnly(trimmed);
+	const segments = pathSegments(pathname);
+	const hasQueryOrFragment = trimmed.length > pathname.length;
+	// Explicit secret/credential-shaped path segments override route evidence,
+	// including versioned routes (`/api/v1/secrets/file`).
+	if (pathHasSensitiveFilesystemWords(segments)) return false;
+	if (/^\/(?:api\/)?v\d+(?:\.\d+)?(?:\/|$)/i.test(pathname)) return true;
+	if (segments.some((segment) => /^v\d+(?:\.\d+)?$/.test(segment))) return true;
+	// Filesystem roots/segments and non-web extensions remain filesystem
+	// evidence unless a versioned route above explicitly claimed the path.
+	if (pathHasStrongFilesystemIndicators(pathname)) return false;
+	if (pathHasCapitalizedSegment(pathname)) return false;
+	if (hasQueryOrFragment) return true;
+	if (pathHasFilesystemIndicators(pathname)) return false;
+	// Unlisted absolute roots often surface as deeper lowercase paths
+	// (`/snap/pkg/current`, `/nix/store/...`). Route-like values either carry
+	// route evidence above (version/query/web extension) or stay shallow.
+	if (segments.length >= 3 && !pathHasWebAssetExtension(segments)) return false;
+	// Remaining shallow absolute paths without filesystem indicators are
+	// route-like (`/login`, `/tasks/123`, `/oauth/token`, `/ws/events`, ...).
 	return true;
 }
 
@@ -714,7 +785,9 @@ const sensitiveKeyPairs: Array<[string, string]> = [
 	['secret', 'key'],
 	['secret', 'keys'],
 	['auth', 'key'],
-	['auth', 'keys']
+	['auth', 'keys'],
+	['x', 'key'],
+	['x', 'keys']
 ];
 
 const counterMetricWords = new Set([
@@ -1065,7 +1138,7 @@ function matchCliFlagAt(text: string, index: number): CliFlagMatch | null {
 	const flagName = text.slice(nameStart, pos);
 	if (!isSensitiveCliFlag(flagName)) return null;
 	let spaced = false;
-	if (text[pos] === '=') {
+	if (text[pos] === '=' || text[pos] === ':') {
 		pos += 1;
 	} else if (text[pos] === ' ' || text[pos] === '\t') {
 		spaced = true;
@@ -1164,29 +1237,51 @@ function findQuotePositionsOnLine(
 	return positions;
 }
 
+function restStartsDiagnosticSibling(rest: string): boolean {
+	if (rest.startsWith('#')) return true;
+	if (looksLikeCliFlagAt(rest, 0)) return true;
+	const keyToken = readKeyTokenAt(rest, 0);
+	if (!keyToken) return false;
+	if (!readAssignmentSeparatorAfter(rest, keyToken.end)) return false;
+	return isDiagnosticFieldKey(keyToken.key) || isSensitiveDiagnosticKey(keyToken.key);
+}
+
 function isPlausibleClosingQuoteAfter(
 	text: string,
 	closeIndex: number,
 	lineEnd: number
 ): boolean {
+	const skipSpace = (start: number): number => {
+		let pos = start;
+		while (pos < lineEnd && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
+			pos += 1;
+		}
+		return pos;
+	};
 	let pos = closeIndex + 1;
 	if (pos >= lineEnd) return true;
 	const ch = text[pos];
 	if (ch === ' ' || ch === '\t' || ch === '\r') {
-		while (pos < lineEnd && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
-			pos += 1;
-		}
+		pos = skipSpace(pos);
 		if (pos >= lineEnd) return true;
 		const rest = text.slice(pos, lineEnd);
-		if (rest.startsWith('#')) return true;
-		if (looksLikeCliFlagAt(rest, 0)) return true;
+		if (restStartsDiagnosticSibling(rest)) return true;
 		// A sibling assignment after the closing delimiter is strong evidence
 		// that the quote terminated the credential token.
 		const keyToken = readKeyTokenAt(rest, 0);
 		if (keyToken && readAssignmentSeparatorAfter(rest, keyToken.end)) return true;
 		return false;
 	}
-	return '&,;)}].:!?'.includes(ch);
+	if ('&,;)}].:!?'.includes(ch)) {
+		// Interior quoted terms often end with punctuation (`"part", more...`).
+		// Only treat trailing punctuation as a real delimiter when it is
+		// followed by a clear diagnostic/flag boundary or the end of the line.
+		while (pos < lineEnd && '&,;)}].:!?'.includes(text[pos])) pos += 1;
+		pos = skipSpace(pos);
+		if (pos >= lineEnd) return true;
+		return restStartsDiagnosticSibling(text.slice(pos, lineEnd));
+	}
+	return false;
 }
 
 function isInlineQuotedProseTerm(
@@ -1247,10 +1342,22 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 			// continuations. A balanced inline quoted term after prose
 			// (`failed to parse "vm" status=ok`) is not a closing delimiter.
 			const inlineProseTerm = isInlineQuotedProseTerm(text, lineStart, positions);
+			// Ignore quotes that belong to a diagnostic sibling's own quoted
+			// value (`secret" status="ok"`).
+			let siblingStart = lineEnd;
+			for (let scan = lineStart + 1; scan < lineEnd; scan += 1) {
+				const prev = text[scan - 1];
+				if (prev !== ' ' && prev !== '\t' && prev !== '\r') continue;
+				if (restStartsDiagnosticSibling(text.slice(scan, lineEnd))) {
+					siblingStart = scan;
+					break;
+				}
+			}
 			for (let p = 0; p < positions.length; p += 1) {
 				const closeIndex = positions[p];
-				if (!isPlausibleClosingQuoteAfter(text, closeIndex, lineEnd)) continue;
+				if (closeIndex >= siblingStart) break;
 				if (inlineProseTerm && p === 1) continue;
+				if (!isPlausibleClosingQuoteAfter(text, closeIndex, lineEnd)) continue;
 				return closeIndex;
 			}
 			// Interior quote pairs may precede the real closing quote on a
@@ -1443,7 +1550,14 @@ function redactSensitiveValue(
 }
 
 function isCredentialHeaderKey(key: string): boolean {
-	if (!isSensitiveDiagnosticKey(key)) return false;
+	// Whole-value header semantics apply to every credential-shaped key,
+	// including plain/plural forms (`Credential`, `Password`,
+	// `X-Credentials`, `Api-Keys`, `X-Keys`, `credentials`, `passwords`,
+	// `api_keys`, ...), not just compound hyphenated header names.
+	return isSensitiveDiagnosticKey(key);
+}
+
+function isHeaderStyleCredentialKey(key: string): boolean {
 	const words = splitIdentifierWords(key);
 	if (
 		words.includes('authorization') ||
@@ -1453,34 +1567,15 @@ function isCredentialHeaderKey(key: string): boolean {
 	) {
 		return true;
 	}
-	if (
-		words.some((word) =>
-			['tokens', 'keys', 'secrets', 'passwords', 'credentials', 'sessions'].includes(word)
-		)
-	) {
-		return false;
-	}
-	if (/^x[-_]/i.test(key)) return true;
-	// HTTP header-style compound credential names (`Api-Key`, `Auth-Token`,
-	// `Access-Token`, `Client-Secret`, ...) carry whole values including
-	// comma/semicolon-separated parts.
-	if (key.includes('-')) return true;
-	for (let i = 0; i < words.length - 1; i += 1) {
-		if (
-			sensitiveKeyPairs.some(
-				([first, second]) => words[i] === first && words[i + 1] === second
-			)
-		) {
-			return true;
-		}
-	}
-	if (
-		words.some((word) => ['auth', 'access', 'api', 'client', 'private'].includes(word)) &&
-		words.some((word) => ['token', 'tokens', 'secret', 'secrets', 'key', 'keys'].includes(word))
-	) {
-		return true;
-	}
+	if (/^x[-_]/i.test(key) || key.includes('-')) return true;
 	return false;
+}
+
+function isQuotedAssignmentSiblingAt(text: string, index: number): boolean {
+	if (text[index] !== '"' && text[index] !== "'") return false;
+	const keyToken = readKeyTokenAt(text, index);
+	if (!keyToken) return false;
+	return readAssignmentSeparatorAfter(text, keyToken.end) !== null;
 }
 
 function splitHeaderParamSegments(text: string): string[] {
@@ -1608,6 +1703,20 @@ function collectIndentedContinuationEnd(text: string, start: number): number {
 	return lastEnd;
 }
 
+function isSensitiveSiblingAssignmentAt(text: string, index: number): boolean {
+	const keyToken = readKeyTokenAt(text, index);
+	if (!keyToken) return false;
+	if (!readAssignmentSeparatorAfter(text, keyToken.end)) return false;
+	return isSensitiveDiagnosticKey(keyToken.key);
+}
+
+function isGenericSeparatorSiblingAt(text: string, index: number): boolean {
+	if (index <= 0 || text[index - 1] !== '&') return false;
+	const keyToken = readKeyTokenAt(text, index);
+	if (!keyToken) return false;
+	return readAssignmentSeparatorAfter(text, keyToken.end) !== null;
+}
+
 function redactCredentialHeaderValue(
 	text: string,
 	valueStart: number,
@@ -1625,62 +1734,163 @@ function redactCredentialHeaderValue(
 	}
 	const words = splitIdentifierWords(key);
 	const isAuthorization = words.includes('authorization') || words.includes('authorizations');
+	const headerStyle = isHeaderStyleCredentialKey(key);
 	const parameterized = isAuthorization && isParameterizedAuthorizationLine(lineValue);
 	let end = valueStart;
-	let quote: string | null = null;
-	let escaped = false;
 	let stoppedEarly = false;
-	while (end < lineEnd) {
+	let initialQuoteClose = -1;
+	let initialQuote = '';
+	const closers: string[] = [];
+	while (end < text.length) {
 		const ch = text[end];
-		if (quote) {
-			if (escaped) {
-				escaped = false;
+		if (ch === '\n' || ch === '\r') break;
+		const atTokenStart =
+			end > valueStart &&
+			(text[end - 1] === ' ' ||
+				text[end - 1] === '\t' ||
+				',;&'.includes(text[end - 1]));
+		if (!parameterized && atTokenStart) {
+			const cliFlag = looksLikeCliFlagAt(text, end);
+			const diagnosticSibling = looksLikeSiblingAssignmentAt(text, end);
+			const quotedSibling = isQuotedAssignmentSiblingAt(text, end);
+			let peerSibling = false;
+			if (isSensitiveSiblingAssignmentAt(text, end)) {
+				// Adjacent sensitive assignments separated only by whitespace
+				// remain independent siblings; separators like `;`/`,` keep
+				// header-style multi-part values intact.
+				let back = end;
+				while (
+					back > valueStart &&
+					(text[back - 1] === ' ' || text[back - 1] === '\t')
+				) {
+					back -= 1;
+				}
+				if (
+					back < end &&
+					back > valueStart &&
+					!',;&'.includes(text[back - 1])
+				) {
+					peerSibling = true;
+				}
+			}
+			const genericSeparatorSibling = isGenericSeparatorSiblingAt(text, end);
+			if (
+				cliFlag ||
+				quotedSibling ||
+				peerSibling ||
+				genericSeparatorSibling ||
+				(diagnosticSibling &&
+					(!headerStyle || !hasLaterHeaderParameter(text, end, lineEnd)))
+			) {
+				end = headerSiblingBoundary(text, valueStart, end);
+				stoppedEarly = true;
+				break;
+			}
+		}
+		if (ch === '(' || ch === '[' || ch === '{') {
+			closers.push(ch === '(' ? ')' : ch === '[' ? ']' : '}');
+			end += 1;
+			continue;
+		}
+		if (ch === ')' || ch === ']' || ch === '}') {
+			if (closers.length > 0 && closers[closers.length - 1] === ch) {
+				closers.pop();
 				end += 1;
 				continue;
 			}
-			if (ch === '\\' && quote !== "'") {
-				escaped = true;
-				end += 1;
-				continue;
+			const next = text[end + 1];
+			let stopAtCloser = false;
+			if (
+				next === undefined ||
+				next === '\n' ||
+				next === '\r' ||
+				'&,;)}]'.includes(next)
+			) {
+				stopAtCloser = true;
+			} else if (/\s/.test(next)) {
+				let pos = end + 1;
+				while (pos < lineEnd && /\s/.test(text[pos])) pos += 1;
+				if (pos >= lineEnd || restStartsDiagnosticSibling(text.slice(pos, lineEnd))) {
+					stopAtCloser = true;
+				}
+			} else if (
+				looksLikeCliFlagAt(text, end + 1) ||
+				looksLikeSiblingAssignmentAt(text, end + 1)
+			) {
+				stopAtCloser = true;
 			}
-			if (ch === quote) {
-				if (quote === "'" && text[end + 1] === "'") {
-					end += 2;
+			if (stopAtCloser) {
+				let headerContinuation = false;
+				if (headerStyle && next !== undefined && /\s/.test(next)) {
+					let pos = end + 1;
+					while (pos < lineEnd && /\s/.test(text[pos])) pos += 1;
+					headerContinuation =
+						pos < lineEnd && !restStartsDiagnosticSibling(text.slice(pos, lineEnd));
+				}
+				if (headerContinuation) {
+					// Header values may include punctuation seams
+					// (`Authorization: "Token") response=...`) before a sibling.
+					end += 1;
 					continue;
 				}
-				quote = null;
+				break;
 			}
 			end += 1;
 			continue;
 		}
 		if (ch === '"' || ch === "'" || ch === '`') {
-			quote = ch;
-			end += 1;
-			continue;
-		}
-		if (!parameterized) {
-			const atTokenStart =
-				end === valueStart ||
-				text[end - 1] === ' ' ||
-				text[end - 1] === '\t' ||
-				',;&'.includes(text[end - 1]);
-			if (end > valueStart && atTokenStart) {
-				const cliFlag = looksLikeCliFlagAt(text, end);
-				const siblingAssignment = looksLikeSiblingAssignmentAt(text, end);
-				if (cliFlag || (siblingAssignment && !hasLaterHeaderParameter(text, end, lineEnd))) {
-					end = headerSiblingBoundary(text, valueStart, end);
-					stoppedEarly = true;
+			const atValueStart = end === valueStart;
+			if (!atValueStart) {
+				const next = text[end + 1];
+				// A final quote directly before a structural delimiter/end closes
+				// an enclosing string/object (`message="token: abc"`), so it is
+				// preserved rather than consumed into the credential value.
+				if (
+					next === undefined ||
+					next === '\n' ||
+					next === '\r' ||
+					'&,;)}].:!?'.includes(next)
+				) {
 					break;
 				}
 			}
+			const closeIndex = findSafeClosingQuoteIndex(text, end, ch);
+			if (closeIndex === -1) {
+				if (atValueStart) return null;
+				// Unmatched embedded quote/backtick stays inside the credential
+				// token and is consumed up to the next sibling boundary.
+				end += 1;
+				continue;
+			}
+			if (atValueStart) {
+				initialQuoteClose = closeIndex;
+				initialQuote = ch;
+			}
+			end = closeIndex + 1;
+			continue;
 		}
 		end += 1;
 	}
+	if (end === valueStart) return null;
 	if (!stoppedEarly && lineBreak !== -1) {
 		const continuationEnd = collectIndentedContinuationEnd(text, lineBreak + 1);
 		if (continuationEnd !== -1) end = continuationEnd;
 	}
-	return { end, replacement: '[redacted]' };
+	let replacement = '[redacted]';
+	const first = text[valueStart];
+	if (initialQuoteClose !== -1) {
+		const suffix = text.slice(initialQuoteClose + 1, end);
+		if (suffix.length === 0 || !/\s/.test(suffix)) {
+			replacement = `${initialQuote}[redacted]${initialQuote}`;
+		}
+	} else if (first === '(') {
+		const closeIndex = findMatchingWrapperClose(text, valueStart, '(', ')');
+		if (closeIndex !== -1 && closeIndex < end) {
+			const suffix = text.slice(closeIndex + 1, end);
+			if (!/\s/.test(suffix)) replacement = '([redacted])';
+		}
+	}
+	return { end, replacement };
 }
 
 /**
@@ -1712,9 +1922,15 @@ function redactAssignments(text: string): string {
 		const assignment = matchKeyAssignmentAt(text, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
 			const firstValueChar = text[assignment.valueStart];
+			const headerAbsentStart =
+				(firstValueChar === '#' && assignment.spaced) ||
+				(assignment.spaced && looksLikeCliFlagAt(text, assignment.valueStart)) ||
+				(assignment.separator === '=' &&
+					assignment.spaced &&
+					looksLikeSiblingAssignmentAt(text, assignment.valueStart));
 			if (
 				isCredentialHeaderKey(assignment.key) &&
-				!assignment.quotedKey &&
+				!headerAbsentStart &&
 				firstValueChar !== undefined &&
 				firstValueChar !== '{' &&
 				firstValueChar !== '['
