@@ -1,4 +1,4 @@
-import { render, screen, cleanup } from '@testing-library/svelte';
+import { render, screen, cleanup, fireEvent } from '@testing-library/svelte';
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import FilterBar from './FilterBar.svelte';
 
@@ -52,5 +52,24 @@ describe('FilterBar.svelte', () => {
 
 		const allIds = Array.from(document.querySelectorAll('[id]')).map((el) => el.id);
 		expect(new Set(allIds).size).toBe(allIds.length);
+	});
+
+	it('renders applied filter chips with filter context and accessible removal', async () => {
+		const onFilterChange = vi.fn();
+		render(FilterBar, {
+			props: {
+				filters,
+				activeFilters: { name: 'web', state: 'running', window: 'all' },
+				onFilterChange,
+				onClearAll: vi.fn()
+			}
+		});
+
+		expect(screen.getByText('Name: web')).toBeTruthy();
+		expect(screen.getByText('State: Running')).toBeTruthy();
+		expect(screen.queryByText(/Window/)).toBeNull();
+		const remove = screen.getByRole('button', { name: 'Remove State filter' });
+		await fireEvent.click(remove);
+		expect(onFilterChange).toHaveBeenCalledWith('state', '');
 	});
 });

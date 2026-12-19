@@ -1,8 +1,32 @@
 import { listVms } from '#lib/bff/vms.ts';
 import { cachedFetch, LIST_TTL } from '#lib/stores/api-cache.svelte.ts';
-import { vmsListCacheKey, vmsListRequest } from './route-cache-key.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
-import type { ListVmsRequest, VmListItem } from '#lib/bff/types.ts';
+import type { ListSort, ListVmsRequest, ListVmsResponse, VmListItem } from '#lib/bff/types.ts';
+import {
+	emptyPageMeta,
+	normalizePageMeta,
+	normalizeResponseSort,
+	type ListPageMeta
+} from '#lib/webui/list-query.ts';
+import {
+	VM_DEFAULT_SORT,
+	VM_FILTER_ALIASES,
+	VM_FILTER_KEYS,
+	VM_HEALTH_FILTERS,
+	VM_POWER_STATES,
+	VM_SORT_ALLOWLIST,
+	vmsListCacheKeyForRequest,
+	vmsListRequest
+} from './route-cache-key.ts';
+
+export {
+	VM_DEFAULT_SORT,
+	VM_FILTER_ALIASES,
+	VM_FILTER_KEYS,
+	VM_HEALTH_FILTERS,
+	VM_POWER_STATES,
+	VM_SORT_ALLOWLIST
+};
 
 export type VmsListModel = {
 	items: VmListItem[];
@@ -13,11 +37,8 @@ export type VmsListModel = {
 		current: Record<string, string>;
 		applied: Record<string, string>;
 	};
-	page: {
-		page: number;
-		pageSize: number;
-		totalItems: number;
-	};
+	page: ListPageMeta;
+	sort: ListSort;
 };
 
 export interface VmsLoadDeps {
@@ -26,33 +47,39 @@ export interface VmsLoadDeps {
 }
 
 export async function buildVmsLoad({ searchParams, token }: VmsLoadDeps): Promise<VmsListModel> {
-	const req: ListVmsRequest = vmsListRequest(searchParams);
-	const page = req.page;
-	const page_size = req.page_size;
-	const currentFilters = req.filters;
-	const cacheKey = vmsListCacheKey(searchParams);
+	const request = vmsListRequest(searchParams);
+	const requestedPage = request.page;
+	const pageSize = request.page_size;
+	const currentFilters = request.filters;
+
+	async function fetchPage(page: number): Promise<{ key: string; res: ListVmsResponse }> {
+		const pageRequest: ListVmsRequest =
+			page === request.page ? request : { ...request, page };
+		const key = vmsListCacheKeyForRequest(pageRequest);
+		const res = await cachedFetch(key, () => listVms(pageRequest, token), LIST_TTL);
+		return { key, res };
+	}
+
 	try {
-		const res = await cachedFetch(
-			cacheKey,
-			() => listVms(req, token),
-			LIST_TTL
-		);
-		const fetchedItems = res.items;
-		const cacheState = liveState.cacheStates[cacheKey];
+		let { key: activeKey, res } = await fetchPage(requestedPage);
+		let meta = normalizePageMeta(res.page, requestedPage, pageSize);
+		if (res.items.length === 0 && meta.totalItems > 0 && requestedPage > meta.totalPages) {
+			const lastPage = meta.totalPages;
+			({ key: activeKey, res } = await fetchPage(lastPage));
+			meta = normalizePageMeta(res.page, lastPage, pageSize);
+		}
+		const cacheState = liveState.cacheStates[activeKey];
 
 		return {
-			items: fetchedItems,
-			state: fetchedItems.length === 0 ? 'empty' : 'ready',
+			items: res.items,
+			state: res.items.length === 0 ? 'empty' : 'ready',
 			stale: Boolean(cacheState?.stale || cacheState?.fallback),
 			filters: {
 				current: currentFilters,
-				applied: res.filters.applied
+				applied: res.filters?.applied ?? {}
 			},
-			page: {
-				page: res.page.page,
-				pageSize: res.page.page_size,
-				totalItems: res.page.total_items
-			}
+			page: meta,
+			sort: normalizeResponseSort(res.sort, VM_SORT_ALLOWLIST, request.sort ?? VM_DEFAULT_SORT)
 		};
 	} catch (err) {
 		// eslint-disable-next-line no-console
@@ -64,11 +91,8 @@ export async function buildVmsLoad({ searchParams, token }: VmsLoadDeps): Promis
 				current: currentFilters,
 				applied: {}
 			},
-			page: {
-				page,
-				pageSize: page_size,
-				totalItems: 0
-			}
+			page: emptyPageMeta(requestedPage, pageSize),
+			sort: request.sort ?? VM_DEFAULT_SORT
 		};
 	}
 }

@@ -1,6 +1,6 @@
 <script lang="ts">
-import type { PageData } from './$types';
-import { onMount } from 'svelte';
+	import type { PageData } from './$types';
+	import { onMount } from 'svelte';
 	import InventoryListPage from '#lib/components/shell/InventoryListPage.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
@@ -10,6 +10,14 @@ import { onMount } from 'svelte';
 		nodeStateLabel,
 		nodeStateTone
 	} from '#lib/webui/node-state.ts';
+	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
+	import {
+		clearFiltersHref,
+		filterChangeHref,
+		pageChangeHref,
+		sortChangeHref
+	} from '#lib/webui/list-query.ts';
+	import { NODE_FILTER_KEYS } from '#lib/webui/nodes-load.ts';
 	import { AlertCircle } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -48,36 +56,49 @@ import { onMount } from 'svelte';
 				{ value: 'Unreachable', label: 'Unreachable' },
 				{ value: 'Discovered', label: 'Discovered' },
 				{ value: 'Bootstrapping', label: 'Bootstrapping' },
-				{ value: 'Unknown', label: 'Unknown' }
+				{ value: 'Unknown', label: 'Unknown' },
+				{ value: 'online', label: 'Online (any ready)' },
+				{ value: 'offline', label: 'Offline' },
+				{ value: 'error', label: 'Error' }
 			]
 		},
-		{ key: 'maintenance', label: 'Maintenance', type: 'boolean' as const }
+		{
+			key: 'maintenance',
+			label: 'Maintenance',
+			type: 'select' as const,
+			options: [
+				{ value: 'true', label: 'In maintenance' },
+				{ value: 'false', label: 'Not in maintenance' }
+			]
+		}
 	];
 
 	function handleFilterChange(key: string, value: unknown) {
-		const newParams = new URLSearchParams(page.url.searchParams.toString());
-		if (value === '' || value === 'all' || value === false) {
-			newParams.delete(key);
-		} else {
-			newParams.set(key, String(value));
-		}
-		goto(`?${newParams.toString()}`, { reset: false });
+		goto(filterChangeHref(page.url, key, value), { reset: false });
 	}
 
 	function handleClearFilters() {
-		goto(page.url.pathname);
+		goto(clearFiltersHref(page.url, NODE_FILTER_KEYS));
+	}
+
+	function handleSortChange(sort: TableSortState) {
+		goto(sortChangeHref(page.url, sort), { reset: false });
+	}
+
+	function handlePageChange(nextPage: number) {
+		goto(pageChangeHref(page.url, nextPage), { reset: false });
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Host' },
-		{ key: 'cluster', label: 'Cloud' },
-		{ key: 'state', label: 'Status' },
+		{ key: 'name', label: 'Host', sortable: true },
+		{ key: 'cluster', label: 'Cloud', sortable: true },
+		{ key: 'state', label: 'Status', sortable: true },
 		{ key: 'observation', label: 'Last observed' },
-		{ key: 'cpu', label: 'CPU capacity', align: 'right' as const },
-		{ key: 'memory', label: 'Memory capacity', align: 'right' as const },
-		{ key: 'storage', label: 'Storage capacity', align: 'right' as const },
-		{ key: 'hypervisor_capabilities', label: 'Hypervisor' },
-		{ key: 'version', label: 'Version' }
+		{ key: 'cpu', label: 'CPU capacity', align: 'right' as const, sortable: true },
+		{ key: 'memory', label: 'Memory capacity', align: 'right' as const, sortable: true },
+		{ key: 'storage', label: 'Storage capacity', align: 'right' as const, sortable: true },
+		{ key: 'hypervisor_capabilities', label: 'Hypervisor', sortable: true },
+		{ key: 'version', label: 'Version', sortable: true }
 	];
 
 	const tableRows = $derived(items.map(item => ({
@@ -109,15 +130,16 @@ import { onMount } from 'svelte';
 	);
 
 	const metrics = $derived([
-		{ label: 'Hosts', value: items.length, color: 'neutral' as const },
+		{ label: 'Matching hosts', value: model.page.totalItems, color: 'neutral' as const },
+		{ label: 'On this page', value: items.length, color: 'neutral' as const },
 		{
-			label: 'Ready',
+			label: 'Ready (page)',
 			value: items.filter(
 				(n) => nodeStateTone(n.state, n.health, n.placement, nowMs, receivedAtMs, n.maintenance) === 'healthy'
 			).length,
 			color: 'primary' as const
 		},
-		{ label: 'Needs attention', value: unhealthyNodes.length, color: unhealthyNodes.length > 0 ? 'warning' as const : 'neutral' as const }
+		{ label: 'Needs attention (page)', value: unhealthyNodes.length, color: unhealthyNodes.length > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
 
@@ -136,11 +158,15 @@ import { onMount } from 'svelte';
 	{columns}
 	rows={tableRows}
 	rowHref={(row) => `/nodes/${row.node_id}`}
+	sort={model.sort}
+	onSortChange={handleSortChange}
+	pagination={model.page}
+	onPageChange={handlePageChange}
 >
 	{#snippet sidebar()}
 		<SectionCard title="Host health" icon={AlertCircle} badgeLabel={String(attentionNodes.length)}>
 			{#if attentionNodes.length === 0}
-				<p class="empty-hint">No host reports degradation or active alerts.</p>
+				<p class="empty-hint">No host on this page reports degradation or active alerts.</p>
 			{:else}
 				<ul class="attention-list">
 					{#each attentionNodes as node}

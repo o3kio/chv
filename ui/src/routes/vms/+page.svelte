@@ -1,14 +1,22 @@
 <script lang="ts">
-import Button from '#lib/components/primitives/Button.svelte';
+	import Button from '#lib/components/primitives/Button.svelte';
 	import type { PageData } from './$types';
 	import InventoryListPage from '#lib/components/shell/InventoryListPage.svelte';
-	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import CreateVMModal from '#lib/components/vms/CreateVMModal.svelte';
+	import VmListSidebar from '#lib/components/vms/VmListSidebar.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
 	import { mapPowerTone } from '#lib/shell/power-tone.ts';
 	import type { VmListItem } from '#lib/bff/types.ts';
-	import { Plus, Activity, AlertCircle } from 'lucide-svelte';
+	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
+	import {
+		clearFiltersHref,
+		filterChangeHref,
+		pageChangeHref,
+		sortChangeHref
+	} from '#lib/webui/list-query.ts';
+	import { VM_FILTER_KEYS } from '#lib/webui/vms-load.ts';
+	import { Plus } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 
@@ -30,7 +38,11 @@ import Button from '#lib/components/primitives/Button.svelte';
 				{ value: 'running', label: 'Running' },
 				{ value: 'stopped', label: 'Stopped' },
 				{ value: 'paused', label: 'Paused' },
-				{ value: 'crashed', label: 'Crashed' }
+				{ value: 'crashed', label: 'Crashed' },
+				{ value: 'failed', label: 'Failed' },
+				{ value: 'created', label: 'Created' },
+				{ value: 'deleted', label: 'Deleted' },
+				{ value: 'unknown', label: 'Unknown' }
 			]
 		},
 		{
@@ -40,33 +52,39 @@ import Button from '#lib/components/primitives/Button.svelte';
 			options: [
 				{ value: 'healthy', label: 'Healthy' },
 				{ value: 'warning', label: 'Warning' },
-				{ value: 'critical', label: 'Critical' }
+				{ value: 'critical', label: 'Critical' },
+				{ value: 'degraded', label: 'Degraded' },
+				{ value: 'failed', label: 'Failed' },
+				{ value: 'unknown', label: 'Unknown' }
 			]
-		}
+		},
+		{ key: 'nodeId', label: 'Host', type: 'text' as const, placeholder: 'Host ID...' }
 	];
 
 	function handleFilterChange(key: string, value: unknown) {
-		const newParams = new URLSearchParams(appPage.url.searchParams.toString());
-		if (value === '' || value === 'all') {
-			newParams.delete(key);
-		} else {
-			newParams.set(key, String(value));
-		}
-		goto(`?${newParams.toString()}`, { reset: false });
+		goto(filterChangeHref(appPage.url, key, value), { reset: false });
 	}
 
 	function handleClearFilters() {
-		goto(appPage.url.pathname);
+		goto(clearFiltersHref(appPage.url, VM_FILTER_KEYS));
+	}
+
+	function handleSortChange(sort: TableSortState) {
+		goto(sortChangeHref(appPage.url, sort), { reset: false });
+	}
+
+	function handlePageChange(page: number) {
+		goto(pageChangeHref(appPage.url, page), { reset: false });
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Instance' },
-		{ key: 'node_id', label: 'Host' },
-		{ key: 'power_state', label: 'Power state', align: 'center' as const },
-		{ key: 'health', label: 'Health' },
-		{ key: 'cpu', label: 'vCPUs', align: 'right' as const },
-		{ key: 'memory', label: 'Allocated memory', align: 'right' as const },
-		{ key: 'last_task', label: 'Last task' }
+		{ key: 'name', label: 'Instance', sortable: true },
+		{ key: 'node_id', label: 'Host', sortable: true },
+		{ key: 'power_state', label: 'Power state', align: 'center' as const, sortable: true },
+		{ key: 'health', label: 'Health', sortable: true },
+		{ key: 'cpu', label: 'vCPUs', align: 'right' as const, sortable: true },
+		{ key: 'memory', label: 'Allocated memory', align: 'right' as const, sortable: true },
+		{ key: 'last_task', label: 'Last task', sortable: true }
 	];
 
 	function mapHealthTone(health: string): string {
@@ -137,10 +155,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).length);
 
 	const metrics = $derived([
-		{ label: 'Instances', value: items.length, color: 'neutral' as const },
-		{ label: 'Observed Running', value: observedRunning, color: 'primary' as const },
-		{ label: 'Desired Running', value: desiredRunning, color: 'accent' as const },
-		{ label: 'Attention', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
+		{ label: 'Matching instances', value: model.page.totalItems, color: 'neutral' as const },
+		{ label: 'Observed running (page)', value: observedRunning, color: 'primary' as const },
+		{ label: 'Desired running (page)', value: desiredRunning, color: 'accent' as const },
+		{ label: 'Attention (page)', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
 
@@ -159,6 +177,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 	{columns}
 	rows={tableRows}
 	rowHref={(row) => `/vms/${row.vm_id}`}
+	sort={model.sort}
+	onSortChange={handleSortChange}
+	pagination={model.page}
+	onPageChange={handlePageChange}
 >
 	{#snippet headerActions()}
 		<Button variant="primary" onclick={() => (modalOpen = true)}>
@@ -168,37 +190,14 @@ import Button from '#lib/components/primitives/Button.svelte';
 	{/snippet}
 
 	{#snippet sidebar()}
-		<SectionCard title="Instance summary" icon={Activity} badgeLabel={items.length > 0 ? 'Live' : 'Idle'}>
-			<div class="dispatch-cue">
-				<p>Observed and desired power states are reported separately.</p>
-				<span>
-					{#if items.length > 0}
-						{observedRunning} observed running and {desiredRunning} desired running across {items.length} instances{#if observedUnknown > 0} ({observedUnknown} without an observation){/if}.
-					{:else}
-						No instances have been reported yet.
-					{/if}
-				</span>
-			</div>
-		</SectionCard>
-
-		<SectionCard title="Needs attention" icon={AlertCircle} badgeLabel={String(attentionVms.length)}>
-			{#if attentionVms.length === 0}
-				<p class="empty-hint">No instance reports degradation or active alerts.</p>
-			{:else}
-				<ul class="attention-list">
-					{#each attentionVms as vm}
-						<li>
-							<a href={`/vms/${vm.vm_id}`} class="attention-card">
-								<div class="attention-card__main">
-									<span class="res-name">{vm.name}</span>
-									<span class="res-issue">{vm.alerts || 0} alerts / {vm.health}</span>
-								</div>
-							</a>
-						</li>
-					{/each}
-				</ul>
-			{/if}
-		</SectionCard>
+		<VmListSidebar
+			{items}
+			totalItems={model.page.totalItems}
+			{observedRunning}
+			{desiredRunning}
+			{observedUnknown}
+			{attentionVms}
+		/>
 	{/snippet}
 </InventoryListPage>
 
@@ -206,26 +205,6 @@ import Button from '#lib/components/primitives/Button.svelte';
 <CreateVMModal bind:open={modalOpen} onSuccess={() => {}} />
 
 <style>
-	.dispatch-cue {
-		display: flex;
-		flex-direction: column;
-		gap: 0.45rem;
-		padding: 0.1rem 0;
-	}
-
-	.dispatch-cue p {
-		margin: 0;
-		font-size: var(--chv-text-sm);
-		line-height: 1.45;
-		color: var(--shell-text);
-	}
-
-	.dispatch-cue span {
-		font-size: var(--chv-text-xs);
-		line-height: 1.5;
-		color: var(--shell-text-muted);
-	}
-
 	:global(.inventory-page) {
 		gap: 0.625rem;
 	}

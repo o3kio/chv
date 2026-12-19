@@ -1,41 +1,66 @@
+export type SortDirection = 'asc' | 'desc';
+
+export interface TableSortState {
+	field: string;
+	direction: SortDirection;
+}
+
 export interface UseTableSortingOptions {
-	sortColumn: string | null;
-	sortDirection: 'asc' | 'desc' | null;
-	onSort?: (column: string, direction: 'asc' | 'desc' | null) => void;
+	sort?: TableSortState | null;
+	defaultDirection?: SortDirection;
+	onSort?: (sort: TableSortState) => void;
 }
 
 export interface UseTableSortingResult {
 	handleSort: (columnKey: string) => void;
-	getSortDirection: (columnKey: string) => 'asc' | 'desc' | null;
+	getSortDirection: (columnKey: string) => SortDirection | null;
+	getAriaSort: (columnKey: string) => 'ascending' | 'descending' | 'none';
+}
+
+/**
+ * Toggle a column's sort direction. Selecting the already-sorted column
+ * flips asc/desc; selecting a new column starts in its default direction.
+ */
+export function nextTableSort(
+	current: TableSortState | null | undefined,
+	columnKey: string,
+	defaultDirection: SortDirection = 'asc'
+): TableSortState {
+	if (current?.field === columnKey) {
+		return {
+			field: columnKey,
+			direction: current.direction === 'asc' ? 'desc' : 'asc'
+		};
+	}
+	return { field: columnKey, direction: defaultDirection };
+}
+
+export function ariaSortFor(
+	sort: TableSortState | null | undefined,
+	columnKey: string
+): 'ascending' | 'descending' | 'none' {
+	if (!sort || sort.field !== columnKey) return 'none';
+	return sort.direction === 'asc' ? 'ascending' : 'descending';
 }
 
 export function useTableSorting(options: UseTableSortingOptions): UseTableSortingResult {
 	function handleSort(columnKey: string) {
 		if (!options.onSort) return;
-
-		let newDirection: 'asc' | 'desc' | null;
-		if (options.sortColumn === columnKey) {
-			if (options.sortDirection === 'asc') {
-				newDirection = 'desc';
-			} else if (options.sortDirection === 'desc') {
-				newDirection = null;
-			} else {
-				newDirection = 'asc';
-			}
-		} else {
-			newDirection = 'asc';
-		}
-
-		options.onSort(columnKey, newDirection);
+		options.onSort(nextTableSort(options.sort, columnKey, options.defaultDirection));
 	}
 
-	function getSortDirection(columnKey: string): 'asc' | 'desc' | null {
-		if (options.sortColumn !== columnKey) return null;
-		return options.sortDirection;
+	function getSortDirection(columnKey: string): SortDirection | null {
+		if (options.sort?.field !== columnKey) return null;
+		return options.sort.direction;
+	}
+
+	function getAriaSort(columnKey: string): 'ascending' | 'descending' | 'none' {
+		return ariaSortFor(options.sort, columnKey);
 	}
 
 	return {
 		handleSort,
 		getSortDirection,
+		getAriaSort
 	};
 }

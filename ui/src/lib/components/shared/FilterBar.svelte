@@ -28,7 +28,7 @@
 
 	// Get active filter count
 	const activeCount = $derived(
-		Object.values(activeFilters).filter(v => v !== undefined && v !== null && v !== '').length
+		Object.values(activeFilters).filter(v => v !== undefined && v !== null && v !== '' && v !== 'all').length
 	);
 
 	// Get display value for a filter
@@ -50,7 +50,7 @@
 
 	// Get active filter entries
 	const activeFilterEntries = $derived(
-		Object.entries(activeFilters).filter(([_, v]) => v !== undefined && v !== null && v !== '')
+		Object.entries(activeFilters).filter(([_, v]) => v !== undefined && v !== null && v !== '' && v !== 'all')
 	);
 
 	function handleFilterChange(key: string, e: Event) {
@@ -96,12 +96,12 @@
 			<div class="filter-chips" transition:slide={{ duration: 150 }}>
 				{#each activeFilterEntries as [key, value]}
 					<span class="filter-chip">
-						<span class="chip-label">{getFilterDisplayValue(key, value)}</span>
+						<span class="chip-label">{filters.find(f => f.key === key)?.label ?? key}: {getFilterDisplayValue(key, value)}</span>
 						<button
 							type="button"
 							class="chip-remove"
 							onclick={() => clearFilter(key)}
-							aria-label={`Remove ${key} filter`}
+							aria-label={`Remove ${filters.find(f => f.key === key)?.label ?? key} filter`}
 						>
 							<X size={12} />
 						</button>
@@ -158,7 +158,7 @@
 						<label class="filter-checkbox">
 							<input
 								type="checkbox"
-								checked={!!activeFilters[filter.key]}
+								checked={activeFilters[filter.key] === true || activeFilters[filter.key] === 'true'}
 								onchange={(e) => handleFilterChange(filter.key, e)}
 							/>
 							<span>{filter.label}</span>
