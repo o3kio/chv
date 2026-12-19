@@ -183,6 +183,121 @@ describe('createPageCanonicalizer', () => {
 		expect(currentPath()).toBe('/nodes');
 	});
 
+	it('cancels queued rewrites when a newer sync settles in error', async () => {
+		let rejectFirst!: (error: Error) => void;
+		const firstNavigation = new Promise<void>((_resolve, reject) => {
+			rejectFirst = reject;
+		});
+		vi.mocked(goto).mockImplementationOnce(async () => {
+			await firstNavigation;
+		});
+
+		const canonicalizer = createPageCanonicalizer();
+		const url = new URL('http://localhost/tasks?page=999');
+		setCurrentPage('/tasks?page=999');
+		const pagination = { page: 3, pageSize: 50, totalItems: 120, totalPages: 3 };
+		canonicalizer.sync(url, 'ready', pagination);
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledTimes(1));
+
+		canonicalizer.sync(url, 'ready', pagination);
+		canonicalizer.sync(url, 'error', pagination);
+		rejectFirst(new Error('navigation aborted'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(goto).toHaveBeenCalledTimes(1);
+		expect(currentPath()).toBe('/tasks?page=999');
+	});
+
+	it('drops queued rewrites when a same-route query navigation settles in error', async () => {
+		let rejectFirst!: (error: Error) => void;
+		const firstNavigation = new Promise<void>((_resolve, reject) => {
+			rejectFirst = reject;
+		});
+		vi.mocked(goto).mockImplementationOnce(async () => {
+			await firstNavigation;
+		});
+
+		const canonicalizer = createPageCanonicalizer();
+		const url = new URL('http://localhost/tasks?query=task&window=all&page=999');
+		setCurrentPage('/tasks?query=task&window=all&page=999');
+		const pagination = { page: 3, pageSize: 50, totalItems: 120, totalPages: 3 };
+		canonicalizer.sync(url, 'ready', pagination);
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledTimes(1));
+
+		// A duplicate transform waits behind the canonical replacement.
+		canonicalizer.sync(url, 'ready', pagination);
+		const errorUrl = new URL('http://localhost/tasks?query=missing&window=all');
+		setCurrentPage('/tasks?query=missing&window=all');
+		canonicalizer.sync(errorUrl, 'error', {
+			page: 1,
+			pageSize: 50,
+			totalItems: 0,
+			totalPages: 0
+		});
+		rejectFirst(new Error('navigation aborted'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(goto).toHaveBeenCalledTimes(1);
+		expect(currentPath()).toBe('/tasks?query=missing&window=all');
+	});
+
+	it('drops queued rewrites when a same-route page navigation settles in error', async () => {
+		let rejectFirst!: (error: Error) => void;
+		const firstNavigation = new Promise<void>((_resolve, reject) => {
+			rejectFirst = reject;
+		});
+		vi.mocked(goto).mockImplementationOnce(async () => {
+			await firstNavigation;
+		});
+
+		const canonicalizer = createPageCanonicalizer();
+		const url = new URL('http://localhost/tasks?query=task&window=all&page=999');
+		setCurrentPage('/tasks?query=task&window=all&page=999');
+		const pagination = { page: 3, pageSize: 50, totalItems: 120, totalPages: 3 };
+		canonicalizer.sync(url, 'ready', pagination);
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledTimes(1));
+
+		canonicalizer.sync(url, 'ready', pagination);
+		const errorUrl = new URL('http://localhost/tasks?query=task&window=all&page=2');
+		setCurrentPage('/tasks?query=task&window=all&page=2');
+		canonicalizer.sync(errorUrl, 'error', {
+			page: 2,
+			pageSize: 50,
+			totalItems: 0,
+			totalPages: 0
+		});
+		rejectFirst(new Error('navigation aborted'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(goto).toHaveBeenCalledTimes(1);
+		expect(currentPath()).toBe('/tasks?query=task&window=all&page=2');
+	});
+
+	it('ignores a different same-route page even without a settling error sync', async () => {
+		let rejectFirst!: (error: Error) => void;
+		const firstNavigation = new Promise<void>((_resolve, reject) => {
+			rejectFirst = reject;
+		});
+		vi.mocked(goto).mockImplementationOnce(async () => {
+			await firstNavigation;
+		});
+
+		const canonicalizer = createPageCanonicalizer();
+		const url = new URL('http://localhost/tasks?query=task&window=all&page=999');
+		setCurrentPage('/tasks?query=task&window=all&page=999');
+		const pagination = { page: 3, pageSize: 50, totalItems: 120, totalPages: 3 };
+		canonicalizer.sync(url, 'ready', pagination);
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledTimes(1));
+
+		canonicalizer.sync(url, 'ready', pagination);
+		setCurrentPage('/tasks?query=task&window=all&page=2');
+		rejectFirst(new Error('navigation aborted'));
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		expect(goto).toHaveBeenCalledTimes(1);
+		expect(currentPath()).toBe('/tasks?query=task&window=all&page=2');
+	});
+
 	it('drops queued rewrites when a route navigation starts', async () => {
 		let rejectFirst!: (error: Error) => void;
 		const firstNavigation = new Promise<void>((_resolve, reject) => {

@@ -1438,6 +1438,83 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		).toHaveLength(tasksBeforeRelease);
 	});
 
+	for (const scenario of [
+		{
+			name: 'query change',
+			destination: '/tasks?query=missing&window=all',
+			expected: { query: 'missing', window: 'all', page: null }
+		},
+		{
+			name: 'page change',
+			destination: '/tasks?query=task&window=all&page=2',
+			expected: { query: 'task', window: 'all', page: '2' }
+		}
+	] as const) {
+		test(`stale canonical rewrite does not rewrite a same-route error URL after a ${scenario.name}`, async ({
+			page
+		}) => {
+			const fixture = createFixture();
+			let taskPage3Requests = 0;
+			let releaseCanonicalTask!: () => void;
+			const canonicalTaskGate = new Promise<void>((resolve) => {
+				releaseCanonicalTask = resolve;
+			});
+			let refreshApplied = false;
+			let resolveRefreshApplied!: () => void;
+			const refreshTaskGate = new Promise<void>((resolve) => {
+				resolveRefreshApplied = resolve;
+			});
+			fixture.state.beforeListResponse = async (kind, request) => {
+				if (kind !== 'tasks' || request.page !== 3 || (request.page_size ?? 50) !== 50) return;
+				taskPage3Requests += 1;
+				if (taskPage3Requests === 2) await canonicalTaskGate;
+			};
+			fixture.state.onListResponse = (kind, request) => {
+				if (
+					kind === 'tasks' &&
+					request.page === 3 &&
+					(request.page_size ?? 50) === 50 &&
+					taskPage3Requests >= 3 &&
+					!refreshApplied
+				) {
+					refreshApplied = true;
+					resolveRefreshApplied();
+				}
+			};
+			await installInventoryFixture(page, fixture);
+
+			await page.goto('/tasks?query=task&window=all&page=999');
+			await waitForHydration(page);
+			await expect.poll(() => taskPage3Requests).toBe(2);
+
+			// Queue a live refresh while the canonical replacement is in flight so a
+			// duplicate transform is waiting behind the pending navigation.
+			await page.getByTestId('refresh-data').click();
+			await refreshTaskGate;
+			await page.evaluate(
+				() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+			);
+
+			// Navigate within /tasks to a URL that settles in the error state while
+			// the old canonical replacement is still pending.
+			fixture.state.failTasks = true;
+			await navigateClientSide(page, scenario.destination);
+			await expect(page.getByText('Infrastructure communication failure')).toBeVisible();
+			await expectUrlParams(page, scenario.expected, SETTLE_TIMEOUT);
+			const tasksAfterDestinationError = listRequests(fixture.requests.tasks).length;
+
+			// Release the stale canonical navigation. Its queued transform must not
+			// rewrite the error URL or issue another task request.
+			fixture.state.failTasks = false;
+			releaseCanonicalTask();
+			await page.waitForTimeout(300);
+
+			await expectUrlParams(page, scenario.expected);
+			await expect(page.getByText('Infrastructure communication failure')).toBeVisible();
+			expect(listRequests(fixture.requests.tasks)).toHaveLength(tasksAfterDestinationError);
+		});
+	}
+
 	test('route intent and page recovery compose and consume the intent', async ({ page }) => {
 		const fixture = createFixture();
 		await installInventoryFixture(page, fixture);
