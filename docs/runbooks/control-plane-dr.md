@@ -264,20 +264,47 @@ secret can be rotated freely. Alternatively, mint a fresh key as described in
 ### 2d. Restore certificates (PKI)
 
 Restore the PKI material from the same recovery point as the database.
+`chv-controlplane` runs as `User=chv Group=chv`, so the directory and private
+keys used by the service are `root:chv` (`0750`/`0640`) and must not be
+recursively `chown`ed to `root:root`. Run only the block for the layout present
+on this host, and omit commands for files that do not exist (for example
+`edge.*` when TLS is disabled, or `/etc/chv/certs` on a multi-host-only host).
 
 ```bash
-# Single-host layout:
-#   /etc/chv/certs/ca.crt, ca.key, controlplane.crt/key (edge/server),
-#   plus any agent enrollment CA material.
-# Multi-host layout (scripts/gen-multi-host-pki.sh, see multi-host-pki.md):
-#   /etc/chv/pki/node-ca.crt/key, cp-server-ca.crt/key, cp-client-ca.crt/key,
+# Single-host layout (/etc/chv/certs, from scripts/install.sh or
+# scripts/quick-install.sh):
+#   ca.crt/ca.key, server.crt/server.key,
+#   agent-client.crt/agent-client.key, edge.crt/edge.key.
+# Multi-host layout (/etc/chv/pki, scripts/gen-multi-host-pki.sh, see
+# multi-host-pki.md):
+#   node-ca.crt/key, cp-server-ca.crt/key, cp-client-ca.crt/key,
 #   cp-server.crt/key, cp-client.crt/key, etc.
 # Restore the directory that matches the effective controlplane.toml paths.
-sudo install -d -m 0750 /etc/chv/certs   # and/or /etc/chv/pki
-# Copy restored files, then enforce ownership/modes:
-sudo chown -R root:root /etc/chv/certs/
-sudo chmod 600 /etc/chv/certs/*.key
+sudo install -d -m 0750 -o root -g chv /etc/chv/certs
+# Copy restored files into /etc/chv/certs, then enforce the installer's
+# per-file ownership/modes (chv must read the CA, server, and agent-client
+# material):
+sudo chown root:chv /etc/chv/certs
+sudo chmod 0750 /etc/chv/certs
+sudo chown root:chv /etc/chv/certs/ca.crt /etc/chv/certs/ca.key \
+  /etc/chv/certs/server.crt /etc/chv/certs/server.key \
+  /etc/chv/certs/agent-client.crt /etc/chv/certs/agent-client.key
+sudo chmod 0644 /etc/chv/certs/ca.crt \
+  /etc/chv/certs/server.crt /etc/chv/certs/agent-client.crt
+sudo chmod 0640 /etc/chv/certs/ca.key \
+  /etc/chv/certs/server.key /etc/chv/certs/agent-client.key
+# Edge pair: edge.crt is 0644 root:root. edge.key is 0600 root:root when
+# nginx terminates TLS, or 0640 root:chv when the chv-controlplane binary
+# [http_tls] listener reads it (quick-install/binary layout).
+sudo chown root:root /etc/chv/certs/edge.crt
+sudo chmod 0644 /etc/chv/certs/edge.crt
+sudo chown root:root /etc/chv/certs/edge.key
+sudo chmod 0600 /etc/chv/certs/edge.key
+# For a binary [http_tls] listener instead of nginx, use these for edge.key:
+#   sudo chown root:chv /etc/chv/certs/edge.key
+#   sudo chmod 0640 /etc/chv/certs/edge.key
 # For /etc/chv/pki (multi-host):
+sudo install -d -m 0750 -o root -g chv /etc/chv/pki
 sudo chown root:chv /etc/chv/pki
 sudo chmod 0750 /etc/chv/pki
 sudo chown root:chv /etc/chv/pki/*.key /etc/chv/pki/*.crt
@@ -477,9 +504,15 @@ chvctl node list | jq '.nodes[] | {node_id, status, last_seen_at}'
 # 3. All VMs visible and not recreated
 chvctl vm list | jq '.vms[] | {vm_id, name, status, node_id}'
 
-# 4. Credential key and certificates present with correct modes
+# 4. Credential key and certificates present with correct modes/ownership
 sudo stat -c '%a %U:%G' /etc/chv/encryption.key
-sudo find /etc/chv/certs /etc/chv/pki -maxdepth 1 -name '*.key' -printf '%m %u:%g %p\n' 2>/dev/null
+sudo stat -c '%a %U:%G %n' /etc/chv/certs /etc/chv/certs/* 2>/dev/null
+sudo find /etc/chv/pki -maxdepth 1 \( -name '*.key' -o -name '*.crt' \) \
+  -printf '%m %u:%g %p\n' 2>/dev/null
+# chv must be able to read the single-host CA, server, and agent-client
+# material (edge.key stays root-only for nginx).
+sudo -u chv sh -c 'for f in ca.crt ca.key server.crt server.key agent-client.crt agent-client.key; do test -r "/etc/chv/certs/$f" || exit 1; done' \
+  && echo "chv can read /etc/chv/certs TLS/CA material"
 
 # 5. Test a non-destructive operation and confirm failure counts are flat
 chvctl vm get <TEST_VM_ID>
