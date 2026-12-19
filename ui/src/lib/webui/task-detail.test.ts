@@ -3059,6 +3059,9 @@ describe('task-get response normalization', () => {
 			'MY_VAR=foo || echo top-secret-value',
 			'MY_VAR=foo & echo top-secret-value',
 			'MY_VAR=foo | cat',
+			'MY_VAR=| echo top-secret-value',
+			'MY_VAR=|echo top-secret-value',
+			'MY_VAR=foo;2>/dev/null echo top-secret-value',
 			'MY_VAR=${HOME:-top-secret-value}\nstatus=ok',
 			'MY_VAR=<(echo top-secret-value)\nstatus=ok',
 			'MY_VAR=$((1 + 2))\nstatus=ok',
@@ -3070,7 +3073,47 @@ describe('task-get response normalization', () => {
 			'function foo/bar() {\n echo top-secret-value\n}\nstatus=ok',
 			'then foo.bar-baz() {\n echo top-secret-value\n}\nstatus=ok',
 			'time -p foo() {\n echo top-secret-value\n}',
-			'time -p function foo {\n echo top-secret-value\n}'
+			'time -p function foo {\n echo top-secret-value\n}',
+			'foo() # comment\n{ echo top-secret-value; }; foo',
+			'foo() \\\n{ echo top-secret-value; }; foo',
+			'function foo # comment\n{ echo top-secret-value; }; foo',
+			'function foo \\\n{ echo top-secret-value; }; foo',
+			'foo()# comment\n{ echo top-secret-value; }; foo',
+			'foo()\t# comment\n{ echo top-secret-value; }; foo',
+			'foo() # comment\n( echo top-secret-value )',
+			'time MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"',
+			'time -p MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"',
+			'! MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"',
+			'if true; then MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"; fi',
+			'while true; do MY_VAR="line1\ntop-secret-value"; done',
+			'for x in a b; do MY_VAR="line1\ntop-secret-value"; done',
+			'local MY_VAR="line1\ntop-secret-value"',
+			'local MY_VAR=$(echo top-secret-value)'
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secret');
+		}
+	});
+
+	it('fails closed on unsafe or unterminated multiline credential continuations', () => {
+		const cases = [
+			'password="line1\nsecret"; echo top-secret-value',
+			'password="line1\nsecret\nstatus=ok',
+			'password="line1\nsecret\nstatus=ok"',
+			'password="line1\nsecret" echo top-secret-value',
+			'token="line1\nsecret"; echo top-secret-value',
+			'token="line1\nsecret\nstatus=ok',
+			'password[0]="line1\nsecret"; echo top-secret-value',
+			'password[0]="line1\nsecret\nstatus=ok',
+			'password=`line1\nsecret`; echo top-secret-value',
+			'password=`line1\nsecret\nstatus=ok',
+			'password=(line1\nsecret); echo top-secret-value',
+			'password=(line1\nsecret)',
+			'password=(line1\nsecret',
+			'password=(line1\nsecret) status=ok'
 		];
 		for (const input of cases) {
 			const cleaned = sanitizeDiagnosticText(input);
