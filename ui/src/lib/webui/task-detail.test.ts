@@ -1897,7 +1897,7 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('redacts standard shell environment values with whitespace or function syntax', () => {
+	it('redacts simple shell environment entries and fails closed on function syntax', () => {
 		for (const input of [
 			'PROMPT_COMMAND=history -a',
 			'BASH_COMMAND=echo hello',
@@ -1908,12 +1908,6 @@ describe('task-get response normalization', () => {
 			'HISTTIMEFORMAT=%F %T',
 			'PROMPT_COMMAND="history -a"',
 			'PROMPT_COMMAND=history -a # comment',
-			'BASH_FUNC_foo%%=() { echo hi; }',
-			'BASH_FUNC_my-func.v2%%=() { printf "%s" "$1"; }',
-			'export BASH_FUNC_foo%%=() { echo hi; }',
-			'env BASH_FUNC_foo%%=() { echo hi; }',
-			'environment=BASH_FUNC_foo%%=() { echo hi; }',
-			'- BASH_FUNC_foo%%=() { echo hi; }',
 			'PS0=\\[\\]',
 			'SRANDOM=12345',
 			'EPOCHSECONDS=1700000000',
@@ -1925,6 +1919,16 @@ describe('task-get response normalization', () => {
 			'GOPROXY=https://proxy.golang.org,direct'
 		]) {
 			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment entry]');
+		}
+		for (const input of [
+			'BASH_FUNC_foo%%=() { echo hi; }',
+			'BASH_FUNC_my-func.v2%%=() { printf "%s" "$1"; }',
+			'export BASH_FUNC_foo%%=() { echo hi; }',
+			'env BASH_FUNC_foo%%=() { echo hi; }',
+			'environment=BASH_FUNC_foo%%=() { echo hi; }',
+			'- BASH_FUNC_foo%%=() { echo hi; }'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
 		}
 		for (const preserved of [
 			'password= status=ok',
@@ -1956,42 +1960,42 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\n echo top-secret-value\n}',
-				'[redacted environment entry]'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() { echo "one\nsecret"\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\n echo top-secret-value\n} status=ok',
-				'[redacted environment entry] status=ok'
+				'[redacted environment dump]'
 			],
-			["PS1='line1\nline2'", '[redacted environment entry]'],
-			["PS1='line1\nline2'\nstatus=ok", '[redacted environment entry]\nstatus=ok'],
-			["PS1='line1\nline2' status=ok", '[redacted environment entry] status=ok'],
+			["PS1='line1\nline2'", '[redacted environment dump]'],
+			["PS1='line1\nline2'\nstatus=ok", '[redacted environment dump]'],
+			["PS1='line1\nline2' status=ok", '[redacted environment dump]'],
 			[
 				'PROMPT_COMMAND="echo one\necho two"',
-				'[redacted environment entry]'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND="echo one\necho two"\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND="echo one\necho two" status=ok',
-				'[redacted environment entry] status=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=echo one \\\n echo two\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(echo one\n echo two)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2011,15 +2015,15 @@ describe('task-get response normalization', () => {
 			['declare --export HOME=/root', '[redacted environment entry]'],
 			[
 				'declare -x BASH_FUNC_foo%%="() { echo ok;\n echo top-secret-value\n}"',
-				'[redacted environment entry]'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x BASH_FUNC_foo%%="() { echo ok;\n echo top-secret-value\n}"\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"typeset -x BASH_FUNC_foo%%='() { echo ok;\n echo top-secret-value\n}'",
-				'[redacted environment entry]'
+				'[redacted environment dump]'
 			],
 			['env -i HOME=/root', '[redacted environment entry]'],
 			['env -u FOO HOME=/root', '[redacted environment entry]'],
@@ -2032,7 +2036,7 @@ describe('task-get response normalization', () => {
 			['env -u FOO HOME="/root with space"', '[redacted environment entry]'],
 			[
 				"env -i PS1='line1\nline2'\nstatus=ok",
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of redactions) {
@@ -2058,27 +2062,27 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\n echo foo}\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"BASH_FUNC_foo%%=() {  echo ok;\ncat <<'EOF'\n}\necho top-secret-value\nEOF\n echo tail\n}\nstatus=ok",
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\n echo {;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() { echo literal {\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=echo ok \\\n $(echo first\n echo top-secret-value)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=echo ok \\\n echo mid \\\n $(echo first\n echo top-secret-value)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2090,23 +2094,23 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('stops unterminated shell env continuations before following diagnostics', () => {
+	it('fails closed on unterminated shell env continuations', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND="echo one\npassword reset failed\nstatus=ok',
-				'[redacted environment entry]\npassword reset failed\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"PS1='line1\nrequest failed\nstatus=ok",
-				'[redacted environment entry]\nrequest failed\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\nrequest failed\nstatus=ok',
-				'[redacted environment entry]\nrequest failed\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND="echo one\necho two\npassword reset failed\nstatus=ok',
-				'[redacted environment entry]\npassword reset failed\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2118,11 +2122,11 @@ describe('task-get response normalization', () => {
 		for (const [input, expected] of [
 			[
 				'PROMPT_COMMAND="echo one\nfailed to connect\necho two" status=ok',
-				'[redacted environment entry] status=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ok;\nrequest failed\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		] as Array<[string, string]>) {
 			expect(sanitizeDiagnosticText(input)).toBe(expected);
@@ -2165,19 +2169,19 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND="$(echo "one\nsecret")"\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo "$(printf \'%s\\n\' "one\n}\nsecret")";\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND="$(echo "$(echo "one\nsecret")")"\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=\'$(echo "one\nsecret")\'\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2193,19 +2197,19 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  echo $((1 << 3));\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo $((1 << 3));\n status=0;\n echo top-secret-value\n}\nnext diagnostic line',
-				'[redacted environment entry]\nnext diagnostic line'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() { echo $(( (1 << 3) + (1 << 2) ));\n echo secret;\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"BASH_FUNC_foo%%=() { echo $((1 << 3)); cat <<'EOF'\n}\n$(echo \"x\nsecret\")\nEOF\n echo tail\n}\nstatus=ok",
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2221,23 +2225,23 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac)\n echo top-secret-value\nstatus=ok',
-				'[redacted environment entry]\n echo top-secret-value\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac)\n echo top-secret-value\nstatus=ok',
-				'[redacted environment entry]\n echo top-secret-value\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(case $x in\n foo) echo $(bar) ;;\n *) echo hi ;;\nesac)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac) status=ok',
-				'[redacted environment entry] status=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(\ncase $x in\n foo) echo hi ;;\nesac\n)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2253,7 +2257,7 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				"PS1=$'it\\'s\nsecret'\nstatus=ok",
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"PS1=$'foo\\\\'\nstatus=ok",
@@ -2261,7 +2265,7 @@ describe('task-get response normalization', () => {
 			],
 			[
 				"PROMPT_COMMAND=$'echo one\npassword reset failed\nstatus=ok",
-				'[redacted environment entry]\npassword reset failed\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2296,27 +2300,27 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  if (( 1 << 3 )); then\n echo ok;\n fi;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  while (( 1 << 3 )); do\n echo ok;\n done;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  until (( 1 << 3 )); do\n echo ok;\n done;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  for ((i=0; i<1; i++)); do\n echo ok;\n done;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  ! (( 1 << 3 ));\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo $[1 << 3];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2328,23 +2332,23 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('preserves diagnostic command lines after closed shell structures or quotes', () => {
+	it('fails closed as a whole field for closed shell structures and quotes', () => {
 		const cases: Array<[string, string]> = [
 			[
 				"PS1='line1\nline2'\necho success\nstatus=ok",
-				'[redacted environment entry]\necho success\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() { echo ok;\n}\ncat output\nstatus=ok',
-				'[redacted environment entry]\ncat output\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() { echo ok;\n}\nif failed\nstatus=ok',
-				'[redacted environment entry]\nif failed\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(echo hi)\necho success\nstatus=ok',
-				'[redacted environment entry]\necho success\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2357,11 +2361,11 @@ describe('task-get response normalization', () => {
 
 	it('redacts multiline ANSI-C assignments and decoded quoted concatenations', () => {
 		const redactions: Array<[string, string]> = [
-			["env $'HOME=/root\nmore'", '[redacted environment entry]'],
-			["export $'HOME=/root\nmore'", '[redacted environment entry]'],
-			["declare -x $'HOME=/root\nmore'", '[redacted environment entry]'],
-			["declare $'HOME=/root\nmore'", '[redacted environment entry]'],
-			["env -S $'HOME=/root\nmore'", '[redacted environment entry]'],
+			["env $'HOME=/root\nmore'", '[redacted environment dump]'],
+			["export $'HOME=/root\nmore'", '[redacted environment dump]'],
+			["declare -x $'HOME=/root\nmore'", '[redacted environment dump]'],
+			["declare $'HOME=/root\nmore'", '[redacted environment dump]'],
+			["env -S $'HOME=/root\nmore'", '[redacted environment dump]'],
 			["env $'HOME'=/root", '[redacted environment entry]'],
 			["env $'\\110OME=/root'", '[redacted environment entry]'],
 			["export $'\\110OME=/root'", '[redacted environment entry]'],
@@ -2389,19 +2393,19 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(if true; then case x in\n foo)\nmycommand top-secret-value\n;;\nesac; fi)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$(if true; then case x in\n foo)\nmycommand top-secret-value\n;;\nesac; fi)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(while true; do case x in\n foo)\nmycommand top-secret-value\n;;\nesac; done)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(if true; then case x in\n foo) echo hi ;;\n *) echo fallback ;;\nesac; else echo no; fi)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2417,15 +2421,15 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  cat <<< "hello";\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  cat <<< hello;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  time -p cat <<< hi;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2441,27 +2445,27 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  time -p { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  a[1<<2]=x;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  time -p (( 1 << 3 ));\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  coproc mycop { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  coproc mycop (( 1 << 3 ));\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ${a[1<<2]};\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2477,12 +2481,12 @@ describe('task-get response normalization', () => {
 		const redactions: Array<[string, string]> = [
 			["env 'HOME''=/root'", '[redacted environment entry]'],
 			["env 'HO''ME'=/root", '[redacted environment entry]'],
-			["env 'H'\\\n'OME'=/root", '[redacted environment entry]'],
-			["env $'H\\\nOME=/root'", '[redacted environment entry]'],
+			["env 'H'\\\n'OME'=/root", '[redacted environment dump]'],
+			["env $'H\\\nOME=/root'", '[redacted environment dump]'],
 			["env \"HOME\"\"=/root\"", '[redacted environment entry]'],
 			["env 'H'$'OME'=/root", '[redacted environment entry]'],
 			["env $'H'\"OME\"=/root", '[redacted environment entry]'],
-			["env $'H'\\\n'OME'=/root", '[redacted environment entry]'],
+			["env $'H'\\\n'OME'=/root", '[redacted environment dump]'],
 			["export 'HOME''=/root'", '[redacted environment entry]'],
 			["declare -x 'HOME''=/root'", '[redacted environment entry]'],
 			["declare -x $'HO''ME'=/root", '[redacted environment entry]']
@@ -2506,15 +2510,15 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$( { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$( { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$( { if true; then case x in\n foo) echo hi ;;\nesac; fi; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2526,23 +2530,23 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('preserves indented diagnostic command lines after closed command substitutions', () => {
+	it('fails closed as a whole field after closed command substitutions', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(echo one\n echo two)\n echo success\nstatus=ok',
-				'[redacted environment entry]\n echo success\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(echo one\n echo two)\n cat output\nstatus=ok',
-				'[redacted environment entry]\n cat output\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(echo one\n echo two)\n if failed\nstatus=ok',
-				'[redacted environment entry]\n if failed\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(echo hi)\n echo success\nstatus=ok',
-				'[redacted environment entry]\n echo success\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2556,27 +2560,27 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  echo [;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  if [[ $x == "]" ]]; then\n status=0;\n echo top-secret-value\n fi\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  a["x]"]=y;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"BASH_FUNC_foo%%=() {  a['x]']=y;\n status=0;\n echo top-secret-value\n}\nstatus=ok",
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  a[x\\]=1];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() { echo a[;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2589,34 +2593,34 @@ describe('task-get response normalization', () => {
 		const unmatched = sanitizeDiagnosticText(
 			'PROMPT_COMMAND=echo [\n  echo success\nstatus=ok'
 		);
-		expect(unmatched).toBe('[redacted environment entry]\n  echo success\nstatus=ok');
+		expect(unmatched).toBe('[redacted environment dump]');
 	});
 
 	it('tracks function keyword definitions and nested braces as shell structure', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(function f { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; })\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(function f() { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; })\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$(function f { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; })\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  function inner { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  function inner() { case x in\n foo) echo ok ;;\nesac; };\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(function f { case x in\n foo) echo hi ;;\nesac; }; echo done)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2661,23 +2665,23 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  arr=(});\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo $(arr=(}));\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  arr=([0]=x "{ }");\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ${x:-\n};\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  case x in\n { ) echo ok ;;\nesac\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2690,13 +2694,13 @@ describe('task-get response normalization', () => {
 		const parameterContinuation = sanitizeDiagnosticText(
 			'HOME=${x:-\nsecret-value\n}\nstatus=ok'
 		);
-		expect(parameterContinuation).toBe('[redacted environment entry]\nstatus=ok');
+		expect(parameterContinuation).toBe('[redacted environment dump]');
 		expect(parameterContinuation).not.toContain('secret-value');
 		const nestedParameterContinuation = sanitizeDiagnosticText(
 			'HOME=${x:-$(echo secret\n)}\n  echo success\nstatus=ok'
 		);
 		expect(nestedParameterContinuation).toBe(
-			'[redacted environment entry]\n  echo success\nstatus=ok'
+			'[redacted environment dump]'
 		);
 		expect(nestedParameterContinuation).not.toContain('secret');
 	});
@@ -2705,27 +2709,27 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  echo a[$(echo ]);\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  x=a[$(echo ]);\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo a[$(echo ]) ];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo a[$((1 << 2))];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo a[$[1 << 2]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo a[${x:-]}];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2738,38 +2742,38 @@ describe('task-get response normalization', () => {
 		const nonFunction = sanitizeDiagnosticText(
 			'HOME=a[$(echo ])\n  echo success\nstatus=ok'
 		);
-		expect(nonFunction).toBe('[redacted environment entry]\n  echo success\nstatus=ok');
+		expect(nonFunction).toBe('[redacted environment dump]');
 	});
 
 	it('accepts punctuation-ending function names after the function keyword', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(function f- { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(function f. { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(function f+ { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$(function f- { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$(function f-() { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  function f+ { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  function f-() { case x in\n foo) echo ok ;;\nesac; };\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2781,35 +2785,35 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('tracks process substitutions as shell frames in functions and parameter expansions', () => {
+	it('fails closed on process substitutions in functions and parameter expansions', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  echo <(true) };\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo <(true) {\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ${x:-<(echo })};\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo >(true) };\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ${x:->(echo })};\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo <(echo >(echo })) };\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  arr=(<(echo }));\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2821,31 +2825,31 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('tracks multiline array subscripts using shell-aware closure across lines', () => {
+	it('fails closed on multiline array subscripts across lines', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  a[\n} ];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  x=a[\n} ]=y;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  a[\n$(echo ])\n];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  a[\n${x:-]}\n];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  a[$([[\n} == z\n]])];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ${a[\n} ]};\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2857,35 +2861,35 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('tracks conditional command contexts without treating braces or operators as groups', () => {
+	it('fails closed on conditional command contexts without leaking braces or operators', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  [[ x == y && } == z ]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  [[ x == y || { == z ]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  [[ x == y && ( } == z ) ]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  [[ ! ( { == z || } == y ) ]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  [[ x == y &&\n } == z ]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  if [[ x == y && } == z ]]; then\n status=0;\n echo top-secret-value\n fi\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$( [[ x == } && ( { == z ) ]]\n echo top-secret-value )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2897,19 +2901,19 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('tracks optional leading parentheses in case patterns inside command substitutions', () => {
+	it('fails closed on optional leading parentheses in case patterns inside command substitutions', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(case x in (foo)\n status=0\n echo top-secret-value\n;;\nesac)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'PROMPT_COMMAND=$( (case x in (foo)\n status=0\n echo top-secret-value\n;;\nesac) )\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$(case x in (foo)\n echo top-secret-value\n;;\nesac)\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2921,43 +2925,43 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('tracks extglob pattern atoms without treating internal syntax as shell groups', () => {
+	it('fails closed on extglob patterns without leaking internal shell syntax', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'BASH_FUNC_foo%%=() {  case x in \n @(a) | {)\n echo ok\n ;;\n esac;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo @(foo|});\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  case x in\n !(a|})\n echo ok\n ;;\n esac;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  case x in\n +(a|})\n echo ok\n ;;\n esac;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  case x in\n ?(a|})\n echo ok\n ;;\n esac;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  case x in\n *(a|})\n echo ok\n ;;\n esac;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo @(a|@(b|})) ;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo @(")"|});\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				'BASH_FUNC_foo%%=() {  echo ${x:-@(a|})};\n status=0;\n echo top-secret-value\n}\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			]
 		];
 		for (const [input, expected] of cases) {
@@ -2980,7 +2984,7 @@ describe('task-get response normalization', () => {
 		];
 		for (const input of ambiguous) {
 			const cleaned = sanitizeDiagnosticText(input);
-			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).toBe('[redacted environment dump]');
 			expect(cleaned).not.toContain('top-secret-value');
 			expect(cleaned).not.toContain('status=0');
 		}
@@ -2993,10 +2997,73 @@ describe('task-get response normalization', () => {
 			const expected =
 				diagnostic === 'PROMPT_COMMAND=$(echo hi)\nstatus=ok' ||
 				diagnostic === 'BASH_FUNC_foo%%=() {  echo ok\n}\nstatus=ok'
-					? '[redacted environment entry]\nstatus=ok'
+					? '[redacted environment dump]'
 					: diagnostic;
 			expect(sanitizeDiagnosticText(diagnostic)).toBe(expected);
 		}
+	});
+
+	it('fails closed as a whole field on shell grammar edge cases', () => {
+		const cases: string[] = [
+			'BASH_FUNC_foo%%=() {  !(echo top-secret-value)\n status=0\n}\nstatus=ok',
+			'BASH_FUNC_foo%%=() {  ! (echo top-secret-value)\n status=0\n}\nstatus=ok',
+			'BASH_FUNC_foo%%=() {  echo $(! (echo top-secret-value))\n}\nstatus=ok',
+			'PROMPT_COMMAND=!(echo top-secret-value)\nstatus=ok',
+			'PROMPT_COMMAND=! (echo top-secret-value)\nstatus=ok',
+			'foo+() {  echo top-secret-value;\n}\nstatus=ok',
+			'foo!() {  echo top-secret-value;\n}\nstatus=ok',
+			'foo+ () { echo top-secret-value; }\nstatus=ok',
+			'function foo+ { echo top-secret-value; }\nstatus=ok',
+			'function foo!() { echo top-secret-value; }\nstatus=ok',
+			'BASH_FUNC_foo%%=() { echo one; }\nBASH_FUNC_bar%%=() { echo two; }\nstatus=ok',
+			'BASH_FUNC_foo%%=() { echo one; }\nstatus=ok\nretry=no',
+			'PROMPT_COMMAND=arr[\n} ];\n echo top-secret-value\nstatus=ok',
+			'PROMPT_COMMAND=a[\nstatus=ok\n]',
+			"BASH_FUNC_foo%%=() {  cat <<''\n}\necho top-secret-value\n''\n}\nstatus=ok",
+			"PROMPT_COMMAND=$(cat <<''\n}\necho top-secret-value\n''\n)\nstatus=ok",
+			"PROMPT_COMMAND=cat <<''\necho top-secret-value\n''\nstatus=ok"
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			for (const leaked of [
+				'top-secret-value',
+				'status=ok',
+				'status=0',
+				'echo one',
+				'echo two',
+				'echo top-secret-value'
+			]) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('preserves ordinary diagnostics, simple env entries, and credential header redaction', () => {
+		for (const preserved of [
+			'request failed status=404',
+			'path=/v1/tasks status=404',
+			'path=/api/v1/tasks status=200',
+			'password= status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('password=abc status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('HOME=/root')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('PROMPT_COMMAND=history -a')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('Authorization: Bearer top-secret')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(sanitizeDiagnosticText('Authorization: Basic dXNlcjpwYXNz')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(sanitizeDiagnosticText('X-Api-Key: abc123 status=ok')).toBe(
+			'X-Api-Key: [redacted] status=ok'
+		);
 	});
 
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
