@@ -1345,6 +1345,52 @@ function stripShellEscapes(line: string): string {
 	return result;
 }
 
+const shellAssignmentLinePattern =
+	/^[ \t]*(?:[-*][ \t]+)?([A-Za-z_][A-Za-z0-9_]*)([ \t]*\[[^\]\n]*\])?[ \t]*\+?=/;
+
+function hasDangerousAssignmentValueSyntax(value: string): boolean {
+	if (/\\[ \t]*$/.test(value)) return true;
+	const trimmed = value.trimStart();
+	if (/^(?:['"`]|\$['"])/.test(trimmed) && hasUnclosedShellQuote(trimmed)) return true;
+	const unescaped = stripShellEscapes(value);
+	if (/\$['"]/.test(unescaped)) return true;
+	if (/\$[\(\{\[]/.test(unescaped)) return true;
+	if (/`/.test(unescaped)) return true;
+	if (/<\(|>\(/.test(unescaped)) return true;
+	if (/\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped)) return true;
+	if (/^\s*\(/.test(value)) return true;
+	return false;
+}
+
+function hasDangerousSensitiveAssignmentValueSyntax(value: string): boolean {
+	if (/\\[ \t]*$/.test(value)) return true;
+	const unescaped = stripShellEscapes(value);
+	if (/\$['"]/.test(unescaped)) return true;
+	if (/\$[\(\{\[]/.test(unescaped)) return true;
+	if (/<\(|>\(/.test(unescaped)) return true;
+	return /\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped);
+}
+
+/**
+ * Detect shell assignment syntax regardless of whether the key is in the
+ * environment allowlist. Credential-bearing diagnostic keys retain their
+ * dedicated quote/array value redaction policy while still failing closed on
+ * shell substitutions and continuations; all other assignments fail closed
+ * when they contain raw shell grammar.
+ */
+function hasDangerousPlainAssignmentSyntax(line: string): boolean {
+	const match = line.match(shellAssignmentLinePattern);
+	if (!match) return false;
+	const key = match[1];
+	if (!key) return false;
+	const value = line.slice(match[0].length);
+	if (isSensitiveDiagnosticKey(key)) {
+		return hasDangerousSensitiveAssignmentValueSyntax(value);
+	}
+	if (match[2]) return true;
+	return hasDangerousAssignmentValueSyntax(value);
+}
+
 function hasRawShellSyntax(line: string): boolean {
 	if (/\\\s*$/.test(line)) return true;
 	if (hasUnclosedShellQuote(line)) return true;
@@ -1368,20 +1414,28 @@ function hasRawShellSyntax(line: string): boolean {
 	return false;
 }
 
+const shellFunctionNamePattern = '[^\\s;|&()<>{}]+';
+const shellFunctionContextPattern =
+	'(?:^|[\\n;|&({)}])\\s*(?:(?:if|then|elif|else|while|until|for|select|case|in|do|done|esac|fi|time|coproc|!)\\s+)*';
+const shellFunctionKeywordDefinitionPattern = new RegExp(
+	`${shellFunctionContextPattern}function\\s+${shellFunctionNamePattern}[ \\t]*(?:\\([ \\t]*\\))?[ \\t]*(?:\\{|\\n|\\(|$)`
+);
+const shellFunctionParenDefinitionPattern = new RegExp(
+	`${shellFunctionContextPattern}${shellFunctionNamePattern}[ \\t]*\\([ \\t]*\\)[ \\t]*(?:\\{|\\n|\\(|$)`
+);
+
 function hasShellFunctionDefinition(text: string): boolean {
-	if (/(?:^|[\n;|&({])\s*function\s+[^\s/;|&()<>{}]+(?:\s*\(\s*\))?\s*(?:\{|\(|\n)/.test(text)) {
-		return true;
-	}
-	if (/(?:^|[\n;|&({])\s*[^\s/;|&()<>{}]+\s*\(\s*\)\s*(?:\{|\(|\n)/.test(text)) {
-		return true;
-	}
-	return /^[ \t]*(?:function[ \t]+)?[^\s;|&()<>{}]+[ \t]*\([ \t]*\)[ \t]*$/m.test(text);
+	return (
+		shellFunctionKeywordDefinitionPattern.test(text) ||
+		shellFunctionParenDefinitionPattern.test(text)
+	);
 }
 
 function hasShellHeredocSyntax(text: string): boolean {
-	return /<<-?[ \t]*(?:''|""|'[^'\n]*'|"[^"\n]*"|\\?[A-Za-z_][A-Za-z0-9_]*)/.test(
-		text
-	);
+	// Any heredoc redirection (`<<` / `<<-`) is shell grammar, regardless of
+	// delimiter spelling, including ANSI-C and locale-quoted delimiters. Do not
+	// confuse here-strings (`<<<`) with heredoc operators.
+	return /(?<!<)<<(?!<)-?[ \t]*[^\s]/.test(text);
 }
 
 function hasExplicitShellEnvPrefix(line: string): boolean {
@@ -1398,6 +1452,7 @@ function isRawShellEnvironmentDump(text: string): boolean {
 	for (let index = 0; index < lines.length; index += 1) {
 		const line = lines[index];
 		if (!line.trim()) continue;
+		if (hasDangerousPlainAssignmentSyntax(line)) return true;
 		if (hasExplicitShellEnvPrefix(line)) {
 			if (hasRawShellSyntax(line)) return true;
 			continue;

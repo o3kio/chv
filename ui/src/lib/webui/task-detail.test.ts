@@ -2261,7 +2261,7 @@ describe('task-get response normalization', () => {
 			],
 			[
 				"PS1=$'foo\\\\'\nstatus=ok",
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment dump]'
 			],
 			[
 				"PROMPT_COMMAND=$'echo one\npassword reset failed\nstatus=ok",
@@ -3037,6 +3037,60 @@ describe('task-get response normalization', () => {
 				expect(cleaned).not.toContain(leaked);
 			}
 		}
+	});
+
+	it('fails closed for unknown assignments, quoted heredocs, and arbitrary function definitions', () => {
+		const cases = [
+			'MY_VAR="line1\ntop-secret-value"\nstatus=ok',
+			'MY_VAR=foo \\\ntop-secret-value\nstatus=ok',
+			'MY_VAR=$(echo top-secret-value)\nstatus=ok',
+			'MY_VAR=$(echo hi\ntop-secret-value)\nstatus=ok',
+			"MY_VAR=$'line1\ntop-secret-value'\nstatus=ok",
+			'MY_VAR=$"line1\ntop-secret-value"\nstatus=ok',
+			'my_var="line1\ntop-secret-value"\nstatus=ok',
+			'MY_VAR=(a b)\ntop-secret-value',
+			'MY_VAR=${HOME:-top-secret-value}\nstatus=ok',
+			'MY_VAR=<(echo top-secret-value)\nstatus=ok',
+			'MY_VAR=$((1 + 2))\nstatus=ok',
+			"cat <<$'EOF'\ntop-secret-value\nEOF",
+			'cat <<$"EOF"\ntop-secret-value\nEOF',
+			"env FOO=bar cat <<$'EOF'\ntop-secret-value\nEOF",
+			'foo/bar() {\n echo top-secret-value\n}\nstatus=ok',
+			'if true; then foo() {\n echo top-secret-value\n}; fi\nstatus=ok',
+			'function foo/bar() {\n echo top-secret-value\n}\nstatus=ok',
+			'then foo.bar-baz() {\n echo top-secret-value\n}\nstatus=ok'
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secret');
+		}
+	});
+
+	it('preserves ordinary diagnostics after broadening raw shell detection', () => {
+		for (const preserved of [
+			'request failed status=404',
+			'path=/v1/tasks status=404',
+			'path=/api/v1/tasks status=200',
+			'password= status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('password=abc status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('HOME=/root')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('PATH=/usr/bin')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('Authorization: Bearer top-secret')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(sanitizeDiagnosticText('Authorization: Basic dXNlcjpwYXNz')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(sanitizeDiagnosticText('X-Api-Key: abc123 status=ok')).toBe(
+			'X-Api-Key: [redacted] status=ok'
+		);
 	});
 
 	it('preserves ordinary diagnostics, simple env entries, and credential header redaction', () => {
