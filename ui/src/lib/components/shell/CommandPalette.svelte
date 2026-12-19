@@ -5,6 +5,7 @@
 	import CommandPaletteCoverage from './CommandPaletteCoverage.svelte';
 	import CommandPaletteResults from './CommandPaletteResults.svelte';
 	import { closeCommandPalette, getIsOpen } from '#lib/stores/commandPalette.svelte.ts';
+	import { applyRouteIntentToHref, currentLocationUrl } from '#lib/shell/route-intent.ts';
 	import {
 		addToRecentSearches,
 		clearRecentSearches,
@@ -36,7 +37,10 @@
 	const displayGroups = $derived.by(() => {
 		if (!query.trim()) {
 			const groups: { label: string; results: SearchResult[] }[] = [];
-			const recentResults = recent.map((item) => ({ item, score: 0 }));
+			const recentResults = recent.map((item) => ({
+				item: findIndexedItem(item.type, item.id) ?? item,
+				score: 0
+			}));
 			if (recentResults.length > 0) {
 				groups.push({ label: 'Recent', results: recentResults });
 			}
@@ -86,14 +90,16 @@
 			!findIndexedItem(item.type, item.id)
 		) {
 			removeFromRecentSearches(item);
-			notice = `${typeLabels[item.type]} "${item.name}" is no longer in the loaded inventory. It may have been deleted.`;
+			notice = `${typeLabels[item.type]} "${item.name}" is no longer in the loaded inventory. Open ${typeLabels[item.type]} to confirm the current list.`;
 			return;
 		}
 		addToRecentSearches(item);
 		const route = item.route;
 		close();
 		await tick();
-		if (route) await goto(route, { reset: false });
+		if (route) {
+			await goto(applyRouteIntentToHref(route, currentLocationUrl()), { reset: false });
+		}
 	}
 
 	function handleKeyDown(event: KeyboardEvent) {

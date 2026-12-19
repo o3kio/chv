@@ -102,9 +102,12 @@ Search coverage is truthful:
 - The palette always links to the full `/nodes` (Hosts) and `/vms` (Instances)
   inventory pages for resources outside the loaded set.
 
-Recent palette results are capped at 10, store only search item metadata (no
-credentials), and are cleared on logout, session expiry, account sign-in, and
-password-change sign-out.
+Recent palette results are capped at 10, persist only the minimal identity
+fields needed to re-hydrate a result (`id`, `type`, `name`; no credentials,
+routes, IP/host metadata, keywords, or customer inventory details), and are
+cleared on logout, session expiry, account sign-in, and password-change
+sign-out. Stored routes are re-derived from canonical pages/actions or loaded
+inventory instead of trusting persisted links.
 
 ### Route/query form intents
 
@@ -118,10 +121,12 @@ contract in `ui/src/lib/shell/route-intent.ts`:
 | Create volume | `/volumes?create=1` | `CreateVolumeModal` on the Volumes page (existing operator/admin gate preserved) |
 | Import image | `/images?import=1` | `ImportImageModal` on the Images page |
 
-Each destination page consumes the intent on navigation, opens its existing
-form, and removes only that query parameter with a shallow replace so filters
-and normal list visits (`/vms`, `/networks`, `/volumes`, `/images`) behave
-unchanged. Opening a form never submits it or changes server state.
+When the operator is already on the destination list page, choosing a command
+preserves its existing query/filter parameters while adding the intent
+parameter. Each destination page consumes the intent on navigation, opens its
+existing form, and removes only that query parameter with a shallow replace so
+filters and normal list visits (`/vms`, `/networks`, `/volumes`, `/images`)
+behave unchanged. Opening a form never submits it or changes server state.
 
 ### Tasks vs Events
 

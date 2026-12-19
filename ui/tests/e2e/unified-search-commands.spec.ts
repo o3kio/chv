@@ -74,6 +74,24 @@ async function installBaseMocks(page: Page, role: 'admin' | 'viewer' = 'admin') 
 	await page.route(/\/v1\/tasks\/stream/, async (route) => {
 		await route.fulfill({ status: 204, body: '' });
 	});
+	await page.route('**/v1/auth/logout', async (route) => {
+		await route.fulfill({ status: 204, body: '' });
+	});
+	await mockApiResponse(page, '**/v1/monitoring/health', {
+		schema_version: 1,
+		available: true,
+		degraded_reason: null,
+		last_ingest_at_ms: null,
+		last_maintenance_at_ms: null,
+		accepted_batches: 0,
+		duplicate_batches: 0,
+		rejected_batches: 0,
+		unavailable_batches: 0,
+		headroom_bytes: null,
+		headroom_probe_failed: false,
+		raw_samples: 0,
+		generated_at_ms: 0
+	});
 }
 
 async function gotoReady(page: Page, path: string) {
@@ -194,18 +212,83 @@ test.describe('Unified search and commands', () => {
 		await expect(trigger).toBeFocused();
 	});
 
+	test('accepts operator synonyms for UUID-keyed hosts and instances and ignores punctuation-only queries', async ({
+		page
+	}) => {
+		const nodeId = '3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f';
+		const vmId = '9b8a7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d';
+		await loginWithRole(page, 'admin');
+		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/nodes', {
+			...mockNodes,
+			items: [{ ...mockNodes.items[0], node_id: nodeId, name: 'rack-a' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		await mockApiResponse(page, '**/v1/vms', {
+			...mockVms,
+			items: [
+				{
+					...mockVms.items[0],
+					vm_id: vmId,
+					name: 'web-server',
+					node_id: nodeId
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		await page.route(/\/v1\/tasks\/stream/, async (route) => {
+			await route.fulfill({ status: 204, body: '' });
+		});
+		await gotoReady(page, '/');
+
+		await openPaletteFromTrigger(page);
+		const palette = paletteDialog(page);
+		const input = palette.getByRole('textbox', { name: 'Command search' });
+
+		const vmOption = palette.getByRole('option', {
+			name: /^web-server Instance ID: 9b8a7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d/
+		});
+		const hostOption = palette.getByRole('option', {
+			name: /^rack-a Host ID: 3f1c2d4e-5a6b-4c7d-8e9f-0a1b2c3d4e5f/
+		});
+		for (const query of ['vm', 'vms', 'instance', 'instances', 'virtual machine']) {
+			await input.fill(query);
+			await expect(vmOption).toBeVisible();
+		}
+		for (const query of ['node', 'nodes', 'host', 'hosts', 'server', 'machine', 'hypervisor']) {
+			await input.fill(query);
+			await expect(hostOption).toBeVisible();
+		}
+
+		for (const punctuation of ['---', '!!!', '@']) {
+			await input.fill(punctuation);
+			await expect(palette.getByRole('option')).toHaveCount(0);
+			await expect(palette.getByText(`No results found for "${punctuation}"`)).toBeVisible();
+		}
+	});
+
 	test('create and import commands open real forms without submitting mutations', async ({
 		page
 	}) => {
+		// BFF list/get reads are POST requests; allow only those known read-only
+		// paths and fail on any other mutating request (create/import/mutate/etc.).
+		const readOnlyPostPaths = new Set([
+			'/v1/overview',
+			'/v1/nodes',
+			'/v1/nodes/get',
+			'/v1/vms',
+			'/v1/vms/get',
+			'/v1/images',
+			'/v1/networks',
+			'/v1/volumes'
+		]);
 		const mutationRequests: string[] = [];
 		page.on('request', (request) => {
-			if (
-				request.method() === 'POST' &&
-				/\/(vms\/create|networks\/create|volumes\/create|images\/import)(\?.*)?$/.test(
-					request.url()
-				)
-			) {
-				mutationRequests.push(request.url());
+			const method = request.method().toUpperCase();
+			if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
+			const path = new URL(request.url()).pathname;
+			if (!readOnlyPostPaths.has(path)) {
+				mutationRequests.push(`${method} ${path}`);
 			}
 		});
 
@@ -243,6 +326,21 @@ test.describe('Unified search and commands', () => {
 		await expect(page.getByRole('dialog')).toHaveCount(0);
 
 		expect(mutationRequests).toEqual([]);
+	});
+
+	test('opening a create form from a filtered list preserves the list filters', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await gotoReady(page, '/vms?query=web&powerState=running');
+		await expect(page).toHaveURL('/vms?query=web&powerState=running');
+		await expect(page.getByRole('dialog')).toHaveCount(0);
+
+		await runPaletteCommand(page, 'Create instance');
+		await expect(page).toHaveURL('/vms?query=web&powerState=running');
+		await expect(page.getByRole('dialog', { name: /Create instance — Step 1 of 3/ })).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(page.getByRole('dialog')).toHaveCount(0);
 	});
 
 	test('labels loaded-inventory coverage, exposes full inventory, and never fetches unauthorized resources', async ({
@@ -320,8 +418,10 @@ test.describe('Unified search and commands', () => {
 			const raw = localStorage.getItem('chv-recent-searches');
 			return raw ? JSON.parse(raw) : [];
 		});
-		expect(storedBeforeLogout.length).toBe(1);
-		expect(storedBeforeLogout[0].name).toBe('Go to Hosts');
+		expect(storedBeforeLogout).toEqual([
+			{ id: 'go-hosts', type: 'action', name: 'Go to Hosts' }
+		]);
+		expect(Object.keys(storedBeforeLogout[0]).sort()).toEqual(['id', 'name', 'type']);
 		expect(JSON.stringify(storedBeforeLogout)).not.toContain('token');
 		expect(JSON.stringify(storedBeforeLogout)).not.toContain('password');
 
@@ -360,5 +460,155 @@ test.describe('Unified search and commands', () => {
 		await page.reload();
 		await waitForHydration(page);
 		expect(await page.evaluate(() => localStorage.getItem('chv-recent-searches'))).toBeNull();
+	});
+
+	test('401 session expiry clears recents and session hints before returning to login', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await gotoReady(page, '/');
+		await runPaletteCommand(page, 'Go to Hosts');
+		await expect(page).toHaveURL('/nodes');
+
+		await page.unroute('**/v1/vms');
+		await page.route('**/v1/vms', async (route) => {
+			await route.fulfill({
+				status: 401,
+				contentType: 'application/json',
+				body: JSON.stringify({ message: 'Session expired', code: 'UNAUTHORIZED' })
+			});
+		});
+
+		await runPaletteCommand(page, 'Go to Instances');
+		await expect(page).toHaveURL('/login');
+		expect(await page.evaluate(() => localStorage.getItem('chv-recent-searches'))).toBeNull();
+		expect(await page.evaluate(() => localStorage.getItem('chv-api-token'))).toBeNull();
+		const cookies = await page.context().cookies();
+		expect(cookies.find((cookie) => cookie.name === 'chv_logged_in')).toBeUndefined();
+		expect(cookies.find((cookie) => cookie.name === 'chv_role')).toBeUndefined();
+		await expect(paletteDialog(page)).toHaveCount(0);
+	});
+
+	test('password-change sign-out clears recents and session hints', async ({ page }) => {
+		await loginAsAdmin(page);
+		await mockApiResponse(page, '**/v1/auth/change-password', { changed: true });
+		await gotoReady(page, '/change-password');
+		await expect(page).toHaveURL('/change-password');
+
+		// Seed account-scoped recents after the public route's initial cleanup so
+		// the password-change handler itself must remove them on sign-out.
+		await page.evaluate(() => {
+			localStorage.setItem(
+				'chv-recent-searches',
+				JSON.stringify([{ id: 'vms', type: 'page', name: 'Instances' }])
+			);
+		});
+
+		await page.getByLabel('Current Password').fill('old-password-123');
+		await page.getByLabel('New Password', { exact: true }).fill('new-password-456');
+		await page.getByLabel('Confirm New Password').fill('new-password-456');
+		await page.getByRole('button', { name: /update password/i }).click();
+
+		await expect(page).toHaveURL('/login');
+		expect(await page.evaluate(() => localStorage.getItem('chv-recent-searches'))).toBeNull();
+		expect(await page.evaluate(() => localStorage.getItem('chv-api-token'))).toBeNull();
+		const cookies = await page.context().cookies();
+		expect(cookies.find((cookie) => cookie.name === 'chv_logged_in')).toBeUndefined();
+		expect(cookies.find((cookie) => cookie.name === 'chv_role')).toBeUndefined();
+		await expect(paletteDialog(page)).toHaveCount(0);
+	});
+
+	test('account switch clears selection, recents, and cached inventory', async ({ page }) => {
+		await installBaseMocks(page);
+		await gotoReady(page, '/');
+
+		// Populate a cached /nodes list response and a selected instance.
+		await runPaletteCommand(page, 'Go to Hosts');
+		await expect(page).toHaveURL('/nodes');
+		const oldVmLink = page
+			.getByRole('navigation', { name: 'Primary' })
+			.getByRole('link', { name: /web-server/ });
+		await expect(oldVmLink).toBeVisible();
+		await oldVmLink.click();
+		await expect(page).toHaveURL('/vms/vm-1');
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toBeVisible();
+
+		await page.getByRole('button', { name: /sign out/i }).click();
+		await expect(page).toHaveURL('/login');
+		expect(await page.evaluate(() => localStorage.getItem('chv-recent-searches'))).toBeNull();
+
+		// Seed a stale recent after logout; the sign-in boundary must remove it.
+		await page.evaluate(() => {
+			localStorage.setItem(
+				'chv-recent-searches',
+				JSON.stringify([{ id: 'vm-1', type: 'vm', name: 'previous-tenant-vm' }])
+			);
+		});
+
+		const newNodeId = 'node-2';
+		await page.unroute('**/v1/nodes');
+		await page.unroute('**/v1/vms');
+		await mockApiResponse(page, '**/v1/nodes', {
+			...mockNodes,
+			items: [{ ...mockNodes.items[0], node_id: newNodeId, name: 'hv-02' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		await mockApiResponse(page, '**/v1/vms', {
+			...mockVms,
+			items: [
+				{
+					...mockVms.items[0],
+					vm_id: 'vm-9',
+					name: 'new-server',
+					node_id: newNodeId
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		await mockApiResponse(
+			page,
+			'**/v1/auth/login',
+			{
+				user: { username: 'operator-b', role: 'operator' },
+				must_change_password: false
+			},
+			200,
+			{
+				'set-cookie':
+					'chv_logged_in=1; Path=/; SameSite=Strict\nchv_role=operator; Path=/; SameSite=Strict'
+			}
+		);
+
+		await page.getByLabel(/operator identity/i).fill('operator-b');
+		await page.getByLabel(/access credential/i).fill('new-account-password');
+		await page.getByRole('button', { name: /authenticate session/i }).click();
+		await expect(page).toHaveURL('/');
+		await waitForHydration(page);
+
+		// The previous account's inspector selection and stored recents are gone.
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(0);
+		expect(await page.evaluate(() => localStorage.getItem('chv-recent-searches'))).toBeNull();
+
+		// Palette search reflects only the new account's loaded inventory.
+		await openPaletteFromTrigger(page);
+		const palette = paletteDialog(page);
+		await expect(palette.getByTestId('search-coverage')).toContainText(/1 host, 1 instance/);
+		const input = palette.getByRole('textbox', { name: 'Command search' });
+		await input.fill('new-server');
+		await expect(palette.getByRole('option', { name: /new-server/ })).toBeVisible();
+		await input.fill('web-server');
+		await expect(palette.getByText(/No results found for "web-server"/)).toBeVisible();
+		await page.keyboard.press('Escape');
+
+		// Revisit the cached list route; clearing the account cache forces a
+		// fresh list fetch and shows only the new account's host.
+		await runPaletteCommand(page, 'Go to Hosts');
+		await expect(page).toHaveURL('/nodes');
+		await expect(
+			page.getByRole('table').getByRole('link', { name: 'hv-02' })
+		).toBeVisible();
+		await expect(
+			page.getByRole('table').getByRole('link', { name: 'hv-01' })
+		).toHaveCount(0);
 	});
 });

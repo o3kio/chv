@@ -1,5 +1,5 @@
 import { goto } from '$app/navigation';
-import { ROUTE_INTENTS, routeIntentHref } from '#lib/shell/route-intent.ts';
+import { ROUTE_INTENTS, currentRouteIntentHref } from '#lib/shell/route-intent.ts';
 import { toggleHelp } from '#lib/stores/keyboard.svelte.ts';
 import {
   Terminal,
@@ -43,7 +43,7 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
       shortcut: ['c'],
       keywords: ['vm', 'instance', 'create', 'new', 'launch'],
       section: 'Instances',
-      action: () => goto(routeIntentHref(ROUTE_INTENTS.createInstance))
+      action: () => goto(currentRouteIntentHref(ROUTE_INTENTS.createInstance))
     },
     {
       id: 'go-dashboard',
@@ -102,7 +102,7 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
       icon: Download,
       keywords: ['import', 'download', 'image', 'os'],
       section: 'Images',
-      action: () => goto(routeIntentHref(ROUTE_INTENTS.importImage))
+      action: () => goto(currentRouteIntentHref(ROUTE_INTENTS.importImage))
     },
     {
       id: 'create-network',
@@ -111,7 +111,7 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
       icon: Network,
       keywords: ['network', 'create', 'bridge', 'vlan'],
       section: 'Networks',
-      action: () => goto(routeIntentHref(ROUTE_INTENTS.createNetwork))
+      action: () => goto(currentRouteIntentHref(ROUTE_INTENTS.createNetwork))
     },
     {
       id: 'refresh-data',

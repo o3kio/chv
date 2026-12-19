@@ -98,15 +98,23 @@ let coverage = $state<SearchCoverage>({
 
 const RECENT_SEARCHES_KEY = 'chv-recent-searches';
 const MAX_RECENT_SEARCHES = 10;
+const MAX_RECENT_TEXT_LENGTH = 200;
 const DEBOUNCE_MS = 300;
-const VALID_ITEM_TYPES = new Set<SearchItemType>([
-  'vm',
-  'node',
-  'image',
-  'network',
-  'page',
-  'action'
-]);
+
+type RecentItemType = 'page' | 'action' | 'vm' | 'node';
+
+/**
+ * Minimal metadata persisted for recents. Never store descriptions, host
+ * placement, IP/state metadata, keywords, or routes: routes are re-derived
+ * from canonical pages/actions or the loaded resource inventory.
+ */
+interface PersistedRecentSearch {
+  id: string;
+  type: RecentItemType;
+  name: string;
+}
+
+const RECENT_ITEM_TYPES = new Set<RecentItemType>(['page', 'action', 'vm', 'node']);
 
 // Initialize fuse
 function initFuse() {
@@ -125,15 +133,76 @@ function initFuse() {
   });
 }
 
-function isSearchItem(value: unknown): value is SearchItem {
-  if (!value || typeof value !== 'object') return false;
-  const item = value as Partial<SearchItem>;
+function sanitizeRecentText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_RECENT_TEXT_LENGTH) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parsePersistedRecent(value: unknown): PersistedRecentSearch | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const id = sanitizeRecentText(raw.id);
+  const name = sanitizeRecentText(raw.name);
+  if (!id || !name || typeof raw.type !== 'string') return null;
+  if (!RECENT_ITEM_TYPES.has(raw.type as RecentItemType)) return null;
+  return { id, type: raw.type as RecentItemType, name };
+}
+
+function toPersistedRecent(item: SearchItem): PersistedRecentSearch | null {
+  return parsePersistedRecent({ id: item.id, type: item.type, name: item.name });
+}
+
+function findCanonicalItem(type: SearchItemType, id: string): SearchItem | undefined {
   return (
-    typeof item.id === 'string' &&
-    typeof item.name === 'string' &&
-    typeof item.type === 'string' &&
-    VALID_ITEM_TYPES.has(item.type as SearchItemType)
+    searchIndex.find((item) => item.type === type && item.id === id) ??
+    (type === 'page'
+      ? pages.find((item) => item.id === id)
+      : type === 'action'
+        ? commandActions.find((item) => item.id === id)
+        : undefined)
   );
+}
+
+function defaultResourceRoute(type: 'vm' | 'node', id: string): string {
+  return `/${type === 'vm' ? 'vms' : 'nodes'}/${encodeURIComponent(id)}`;
+}
+
+function sanitizeRecentItem(item: SearchItem): SearchItem | null {
+  const id = sanitizeRecentText(item.id);
+  const name = sanitizeRecentText(item.name);
+  if (!id || !name || !RECENT_ITEM_TYPES.has(item.type as RecentItemType)) return null;
+
+  const canonical = findCanonicalItem(item.type, id);
+  if (item.type === 'page' || item.type === 'action') {
+    if (!canonical?.route) return null;
+    return { ...item, id, name, route: canonical.route, resourceId: undefined };
+  }
+
+  return {
+    ...item,
+    id,
+    name,
+    route: canonical?.route ?? defaultResourceRoute(item.type as 'vm' | 'node', id),
+    resourceId: item.resourceId ?? id
+  };
+}
+
+function recentItemFromPersisted(record: PersistedRecentSearch): SearchItem | null {
+  const canonical = findCanonicalItem(record.type, record.id);
+  if (canonical) return canonical;
+  if (record.type === 'vm' || record.type === 'node') {
+    return {
+      id: record.id,
+      type: record.type,
+      name: record.name,
+      route: defaultResourceRoute(record.type, record.id),
+      resourceId: record.id
+    };
+  }
+  return null;
 }
 
 // Load recent searches from localStorage
@@ -142,12 +211,37 @@ export function loadRecentSearches() {
 
   try {
     const stored = localStorage.getItem(RECENT_SEARCHES_KEY);
-    const parsed = stored ? JSON.parse(stored) : [];
-    recentSearches = Array.isArray(parsed)
-      ? parsed.filter(isSearchItem).slice(0, MAX_RECENT_SEARCHES)
+    if (!stored) {
+      recentSearches = [];
+      return;
+    }
+    const parsed = JSON.parse(stored);
+    const records = Array.isArray(parsed)
+      ? parsed
+          .map(parsePersistedRecent)
+          .filter((record): record is PersistedRecentSearch => record !== null)
       : [];
+    const seen = new Set<string>();
+    const next: SearchItem[] = [];
+    for (const record of records) {
+      const key = `${record.type}:${record.id}`;
+      if (seen.has(key)) continue;
+      const item = recentItemFromPersisted(record);
+      if (!item) continue;
+      seen.add(key);
+      next.push(item);
+      if (next.length >= MAX_RECENT_SEARCHES) break;
+    }
+    recentSearches = next;
+    // Rewrite any legacy/invalid payload as minimal validated metadata.
+    saveRecentSearches();
   } catch {
     recentSearches = [];
+    try {
+      localStorage.removeItem(RECENT_SEARCHES_KEY);
+    } catch {
+      // Ignore storage errors
+    }
   }
 }
 
@@ -156,13 +250,14 @@ function saveRecentSearches() {
   if (!browser) return;
 
   try {
-    if (recentSearches.length === 0) {
+    const records = recentSearches
+      .slice(0, MAX_RECENT_SEARCHES)
+      .map(toPersistedRecent)
+      .filter((record): record is PersistedRecentSearch => record !== null);
+    if (records.length === 0) {
       localStorage.removeItem(RECENT_SEARCHES_KEY);
     } else {
-      localStorage.setItem(
-        RECENT_SEARCHES_KEY,
-        JSON.stringify(recentSearches.slice(0, MAX_RECENT_SEARCHES))
-      );
+      localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(records));
     }
   } catch {
     // Ignore storage errors
@@ -176,8 +271,12 @@ function persistRecentSearches() {
 
 // Add to recent searches
 export function addToRecentSearches(item: SearchItem) {
-  recentSearches = recentSearches.filter(r => r.id !== item.id || r.type !== item.type);
-  recentSearches = [item, ...recentSearches].slice(0, MAX_RECENT_SEARCHES);
+  const sanitized = sanitizeRecentItem(item);
+  if (!sanitized) return;
+  recentSearches = recentSearches.filter(
+    (r) => r.id !== sanitized.id || r.type !== sanitized.type
+  );
+  recentSearches = [sanitized, ...recentSearches].slice(0, MAX_RECENT_SEARCHES);
   persistRecentSearches();
 }
 
@@ -223,14 +322,20 @@ function isResourceType(type: SearchItemType): boolean {
   return type === 'vm' || type === 'node' || type === 'image' || type === 'network';
 }
 
+function isIndexedResourceType(type: SearchItemType): boolean {
+  return type === 'vm' || type === 'node';
+}
+
 function pruneStaleRecentResources() {
-  // Only prune resource kinds that search currently indexes from loaded
-  // inventory. Stale recent resources are removed instead of being offered as
-  // dead targets after a deletion.
+  // Once the authorized loaded inventory is available, recents may only point
+  // at resource kinds the palette actually indexed from that inventory.
+  // Unsupported/unindexed resource kinds and removed resources are dropped
+  // instead of being offered as dead or falsely "deleted" targets.
   if (!coverage.inventoryLoaded) return;
   const available = new Set(searchIndex.map(searchKey));
   const next = recentSearches.filter((item) => {
-    if (item.type !== 'vm' && item.type !== 'node') return true;
+    if (!isResourceType(item.type)) return true;
+    if (!isIndexedResourceType(item.type)) return false;
     return available.has(searchKey(item));
   });
   if (next.length !== recentSearches.length) {
@@ -266,7 +371,7 @@ export function buildSearchIndex(data: {
         name: displayName,
         description: `Status: ${node.status}`,
         route: `/nodes/${node.id}`,
-        keywords: `${OPERATOR_VOCABULARY.host.singular} ${OPERATOR_VOCABULARY.host.plural} node nodes ${displayName} ${node.id} ${node.status}`,
+        keywords: `${synonymsFor('host')} ${displayName} ${node.id} ${node.status}`,
         resourceId: node.id,
         meta: {
           status: node.status
@@ -291,7 +396,7 @@ export function buildSearchIndex(data: {
         name: vm.name,
         description: `State: ${vm.actual_state}${vm.ip_address ? ` · IP: ${vm.ip_address}` : ''}`,
         route: `/vms/${vm.id}`,
-        keywords: `${OPERATOR_VOCABULARY.instance.singular} ${OPERATOR_VOCABULARY.instance.plural} vm vms ${vm.name} ${vm.id} ${vm.actual_state} ${hostId} ${host?.name ?? ''} ${vm.ip_address ?? ''}`,
+        keywords: `${synonymsFor('instance')} ${vm.name} ${vm.id} ${vm.actual_state} ${hostId} ${host?.name ?? ''} ${vm.ip_address ?? ''}`,
         resourceId: vm.id,
         hostContext,
         meta: {
@@ -313,7 +418,7 @@ export function buildSearchIndex(data: {
         name: img.name,
         description: `${img.os_family} | ${img.architecture}`,
         route: '/images',
-        keywords: `${OPERATOR_VOCABULARY.image.singular} ${OPERATOR_VOCABULARY.image.plural} ${img.os_family} ${img.architecture} ${img.format}`,
+        keywords: `${synonymsFor('image')} ${img.name} ${img.id} ${img.os_family} ${img.architecture} ${img.format}`,
         resourceId: img.id,
         meta: {
           osFamily: img.os_family,
@@ -333,7 +438,7 @@ export function buildSearchIndex(data: {
         name: net.name,
         description: `${net.mode}${net.bridge_name ? ` | ${net.bridge_name}` : ''}${net.cidr ? ` | ${net.cidr}` : ''}`,
         route: '/networks',
-        keywords: `${OPERATOR_VOCABULARY.network.singular} ${OPERATOR_VOCABULARY.network.plural} ${net.mode} ${net.bridge_name ?? ''} ${net.cidr ?? ''}`,
+        keywords: `${synonymsFor('network')} ${net.name} ${net.id} ${net.mode} ${net.bridge_name ?? ''} ${net.cidr ?? ''}`,
         resourceId: net.id,
         meta: {
           mode: net.mode,
@@ -388,17 +493,25 @@ function normalizePhrase(value: string): string {
 
 function itemSearchText(item: SearchItem): string {
   if (isResourceType(item.type)) {
-    return [item.name, item.id, item.resourceId ?? '', item.hostContext ?? ''].join(' ');
+    return [
+      item.name,
+      item.id,
+      item.resourceId ?? '',
+      item.keywords ?? '',
+      item.hostContext ?? ''
+    ].join(' ');
   }
   return [item.name, item.id, item.keywords ?? ''].join(' ');
 }
 
 function itemMatchesQuery(item: SearchItem, normalizedQuery: string): boolean {
+  if (!normalizedQuery) return false;
   const searchable = normalizePhrase(itemSearchText(item));
   if (isResourceType(item.type)) {
-    // Resources must match their identity (name, stable ID, or placement
-    // context) as a normalized phrase. This keeps fuzzy matches from
-    // surfacing sibling resources (for example, web-server vs db-server).
+    // Resources match identity, placement, and their own type vocabulary
+    // (Instances/VMs, Hosts/Nodes) as a normalized phrase. This keeps fuzzy
+    // matches from surfacing sibling resources (for example, web-server vs
+    // db-server) while making synonyms behave consistently at every length.
     return searchable.includes(normalizedQuery);
   }
   const tokens = normalizedQuery.split(' ').filter(Boolean);
@@ -430,6 +543,9 @@ export function search(query: string): SearchResult[] {
 
   const normalized = query.trim().toLowerCase();
   const normalizedPhrase = normalizePhrase(query);
+  if (!normalizedPhrase) {
+    return [];
+  }
   const merged = new Map<string, SearchResult>();
   const merge = (
     item: SearchItem,
@@ -545,7 +661,9 @@ export const typeIcons: Record<SearchItemType, string> = {
 };
 
 export function isResourceSearchItem(item: SearchItem): boolean {
-  return isResourceType(item.type);
+  // Only vm/node are indexed from the shell's loaded authorized inventory;
+  // image/network items are never presented as live indexed resources.
+  return isIndexedResourceType(item.type);
 }
 
 // Modal state

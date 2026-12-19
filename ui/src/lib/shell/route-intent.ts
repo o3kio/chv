@@ -21,17 +21,53 @@ export const ROUTE_INTENTS = {
 
 export type RouteIntentName = keyof typeof ROUTE_INTENTS;
 
-export function routeIntentHref(intent: RouteIntentDefinition): string {
-	const params = new URLSearchParams({ [intent.param]: intent.value });
-	return `${intent.pathname}?${params.toString()}`;
-}
-
 interface RouteIntentUrl {
 	pathname: string;
 	searchParams: {
 		get(name: string): string | null;
 		toString(): string;
 	};
+}
+
+/**
+ * Build an intent URL. When the operator is already on the destination list
+ * page, preserve its query/filter parameters so opening the form does not
+ * discard their current view.
+ */
+export function routeIntentHref(
+	intent: RouteIntentDefinition,
+	currentUrl?: RouteIntentUrl
+): string {
+	const params = new URLSearchParams();
+	if (currentUrl && currentUrl.pathname === intent.pathname) {
+		const existing = new URLSearchParams(currentUrl.searchParams.toString());
+		for (const [key, value] of existing) {
+			if (key !== intent.param) params.append(key, value);
+		}
+	}
+	params.set(intent.param, intent.value);
+	return `${intent.pathname}?${params.toString()}`;
+}
+
+/** Resolve an action href, preserving list filters for matching intents. */
+export function applyRouteIntentToHref(href: string, currentUrl?: RouteIntentUrl): string {
+	const target = new URL(href, 'http://localhost');
+	for (const intent of Object.values(ROUTE_INTENTS)) {
+		if (hasRouteIntent(target, intent)) {
+			return routeIntentHref(intent, currentUrl);
+		}
+	}
+	return href;
+}
+
+export function currentLocationUrl(): RouteIntentUrl | undefined {
+	if (typeof window === 'undefined') return undefined;
+	return new URL(window.location.href);
+}
+
+/** Build a route-intent href while preserving filters on the current page. */
+export function currentRouteIntentHref(intent: RouteIntentDefinition): string {
+	return routeIntentHref(intent, currentLocationUrl());
 }
 
 export function hasRouteIntent(url: RouteIntentUrl, intent: RouteIntentDefinition): boolean {

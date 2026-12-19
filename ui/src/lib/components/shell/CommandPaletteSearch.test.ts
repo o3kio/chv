@@ -53,6 +53,7 @@ describe('CommandPalette search and command behavior', () => {
 		cleanup();
 		closeCommandPalette();
 		resetSearchSession();
+		window.history.replaceState({}, '', '/');
 		document.body.style.overflow = '';
 	});
 
@@ -101,6 +102,22 @@ describe('CommandPalette search and command behavior', () => {
 		await waitFor(() => expect(goto).toHaveBeenCalledWith('/networks?create=1', { reset: false }));
 	});
 
+	it('preserves compatible list filters when opening a create form from a filtered list', async () => {
+		window.history.replaceState({}, '', '/vms?query=web&powerState=running');
+		render(CommandPalette);
+		const input = screen.getByRole('textbox', { name: 'Command search' });
+		await fireEvent.input(input, { target: { value: 'Create instance' } });
+		const options = await screen.findAllByRole('option');
+		expect(options).toHaveLength(1);
+
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		await waitFor(() =>
+			expect(goto).toHaveBeenCalledWith('/vms?query=web&powerState=running&create=1', {
+				reset: false
+			})
+		);
+	});
+
 	it('recovers gracefully when a recent resource is no longer in loaded inventory', async () => {
 		buildSearchIndex({ nodes, vms: [], includeActions: true });
 		loadedCoverage();
@@ -119,6 +136,8 @@ describe('CommandPalette search and command behavior', () => {
 		await fireEvent.click(ghost!);
 
 		expect(await screen.findByText(/no longer in the loaded inventory/i)).toBeTruthy();
+		expect(screen.queryByText(/may have been deleted/i)).toBeNull();
+		expect(screen.getByText(/Open Instances to confirm the current list/i)).toBeTruthy();
 		expect(goto).not.toHaveBeenCalled();
 		expect(getRecentSearches()).toEqual([]);
 	});

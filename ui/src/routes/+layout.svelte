@@ -12,14 +12,14 @@
 		registerShortcuts,
 		setActiveContext
 	} from '#lib/stores/keyboard.svelte.ts';
-	import { closeCommandPalette, openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
+	import { openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
 	import {
 		buildSearchIndex,
 		loadRecentSearches,
-		resetSearchSession,
 		setSearchCoverage
 	} from '#lib/stores/search.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
 	import { theme } from '#lib/stores/theme.svelte.ts';
 	import { goto } from '$app/navigation';
 	import { browser } from '$app/env';
@@ -63,15 +63,11 @@
 		});
 	});
 
-	// Public routes do not expose the palette or retain account-scoped search
-	// state from a previous session.
+	// Public routes do not expose the palette or retain account-scoped shell,
+	// search, selection, inventory, or cache state from a previous session.
 	$effect(() => {
-		if (!browser) return;
-		if (isPublicRoute) {
-			closeCommandPalette();
-			resetSearchSession();
-			liveState.resetInventory();
-		}
+		if (!browser || !isPublicRoute) return;
+		void clearSessionScopedState();
 	});
 
 	onMount(() => {

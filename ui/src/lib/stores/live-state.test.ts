@@ -254,6 +254,130 @@ describe('liveState', () => {
 		toast.clear();
 	});
 
+	it('resetInventory clears the account-scoped API cache', async () => {
+		const oldFetcher = vi.fn().mockResolvedValue({ items: ['old-account'] });
+		await liveState.cachedFetch('vms:list', oldFetcher);
+		expect(oldFetcher).toHaveBeenCalledTimes(1);
+
+		liveState.resetInventory();
+
+		const newFetcher = vi.fn().mockResolvedValue({ items: ['new-account'] });
+		const next = await liveState.cachedFetch('vms:list', newFetcher);
+		expect(oldFetcher).toHaveBeenCalledTimes(1);
+		expect(newFetcher).toHaveBeenCalledTimes(1);
+		expect(next).toEqual({ items: ['new-account'] });
+	});
+
+	it('ignores an in-flight fetchInventory that resolves after resetInventory', async () => {
+		let resolveNodes!: (value: any) => void;
+		let resolveVms!: (value: any) => void;
+		vi.mocked(listNodes).mockReturnValue(
+			new Promise((resolve) => {
+				resolveNodes = resolve;
+			})
+		);
+		vi.mocked(listVms).mockReturnValue(
+			new Promise((resolve) => {
+				resolveVms = resolve;
+			})
+		);
+
+		const pending = liveState.fetchInventory();
+		liveState.resetInventory();
+
+		resolveNodes({
+			items: [{ node_id: 'old-node', name: 'old-host', state: 'ready' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		resolveVms({
+			items: [
+				{
+					vm_id: 'old-vm',
+					name: 'old-instance',
+					node_id: 'old-node',
+					power_state: 'Running',
+					observed_power_state: 'Running'
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		await pending;
+
+		expect(liveState.nodes).toEqual([]);
+		expect(liveState.vms).toEqual([]);
+		expect(liveState.inventoryLoaded).toBe(false);
+		expect(liveState.inventoryError).toBeNull();
+		expect(liveState.inventoryLoading).toBe(false);
+	});
+
+	it('ignores an in-flight fetchInventory failure after resetInventory', async () => {
+		let rejectNodes!: (reason?: unknown) => void;
+		let rejectVms!: (reason?: unknown) => void;
+		vi.mocked(listNodes).mockReturnValue(
+			new Promise((_resolve, reject) => {
+				rejectNodes = reject;
+			})
+		);
+		vi.mocked(listVms).mockReturnValue(
+			new Promise((_resolve, reject) => {
+				rejectVms = reject;
+			})
+		);
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		const pending = liveState.fetchInventory();
+		liveState.resetInventory();
+		rejectNodes(new Error('old session failed'));
+		rejectVms(new Error('old session failed'));
+		await pending;
+
+		expect(liveState.inventoryError).toBeNull();
+		expect(liveState.inventoryLoaded).toBe(false);
+		expect(liveState.inventoryLoading).toBe(false);
+		consoleError.mockRestore();
+	});
+
+	it('does not write an in-flight cachedFetch result after clearCache', async () => {
+		let resolveFetcher!: (value: any) => void;
+		const oldFetcher = vi.fn().mockReturnValue(
+			new Promise((resolve) => {
+				resolveFetcher = resolve;
+			})
+		);
+		const pending = liveState.cachedFetch('nodes:list', oldFetcher);
+		liveState.clearCache();
+		resolveFetcher({ items: ['old-account'] });
+		await pending;
+
+		const newFetcher = vi.fn().mockResolvedValue({ items: ['new-account'] });
+		expect(await liveState.cachedFetch('nodes:list', newFetcher)).toEqual({
+			items: ['new-account']
+		});
+		expect(newFetcher).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not fall back to a pre-reset cache entry when the refresh fails', async () => {
+		vi.useFakeTimers();
+		try {
+			const oldFetcher = vi.fn().mockResolvedValue({ items: ['old-account'] });
+			await liveState.cachedFetch('key', oldFetcher);
+			vi.advanceTimersByTime(31_000);
+
+			let rejectFetcher!: (reason?: unknown) => void;
+			const staleFetcher = vi.fn().mockReturnValue(
+				new Promise((_resolve, reject) => {
+					rejectFetcher = reject;
+				})
+			);
+			const pending = liveState.cachedFetch('key', staleFetcher);
+			liveState.clearCache();
+			rejectFetcher(new Error('network'));
+			await expect(pending).rejects.toThrow('network');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	describe('invalidateAndRefresh', () => {
 		beforeEach(() => {
 			// refreshAll is the imported reference to the mocked $app/navigation export.

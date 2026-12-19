@@ -192,11 +192,14 @@ class LiveState {
 		};
 	}
 
+	private inventoryGeneration = 0;
+
 	async fetchInventory() {
 		if (!isLoggedIn()) {
 			this.inventoryLoading = false;
 			return;
 		}
+		const generation = this.inventoryGeneration;
 		if (!this.inventoryLoaded) {
 			this.inventoryLoading = true;
 		}
@@ -205,11 +208,16 @@ class LiveState {
 				listNodes({ page: 1, page_size: 100, filters: {} }),
 				listVms({ page: 1, page_size: 100, filters: {} }),
 			]);
+			// A session reset (logout, 401, password change, account switch)
+			// invalidates any request that was already in flight. Never write
+			// stale account data back into state after the reset.
+			if (generation !== this.inventoryGeneration) return;
 			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item));
 			this.vms = (vmsRes.items || []).map((item) => this.mapVm(item));
 			this.inventoryLoaded = true;
 			this.inventoryError = null;
 		} catch (err) {
+			if (generation !== this.inventoryGeneration) return;
 			// Preserve the last known inventory rather than pretending it is
 			// empty, and propagate the failure so refresh callers can report
 			// refresh-unknown instead of swallowing it.
@@ -221,13 +229,17 @@ class LiveState {
 			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
 			throw err;
 		} finally {
-			this.inventoryLoading = false;
+			if (generation === this.inventoryGeneration) {
+				this.inventoryLoading = false;
+			}
 		}
 	}
 
-	/** Drop account-scoped inventory when logging out or switching accounts. */
+	/** Drop account-scoped inventory and cached API data on session changes. */
 	resetInventory() {
+		this.inventoryGeneration += 1;
 		this.stopInventoryPolling();
+		this.clearCache();
 		this.nodes = [];
 		this.vms = [];
 		this.inventoryLoaded = false;
@@ -237,6 +249,7 @@ class LiveState {
 
 	// Cache
 	private cache = new Map<string, { data: unknown; timestamp: number; ttl: number }>();
+	private cacheEpoch = 0;
 	private readonly LIST_TTL = 30_000;
 
 	private isCacheFresh(entry: { timestamp: number; ttl: number }) {
@@ -245,14 +258,20 @@ class LiveState {
 
 	async cachedFetch<T>(key: string, fetcher: () => Promise<T>, ttlMs?: number): Promise<T> {
 		if (!browser) return fetcher();
+		const epoch = this.cacheEpoch;
 		const entry = this.cache.get(key) as { data: T; timestamp: number; ttl: number } | undefined;
 		if (entry && this.isCacheFresh(entry)) return entry.data;
 
 		try {
 			const data = await fetcher();
-			this.cache.set(key, { data, timestamp: Date.now(), ttl: ttlMs ?? this.LIST_TTL });
+			// Do not re-populate an account-scoped cache with a response that
+			// belonged to a session cleared while the request was in flight.
+			if (epoch === this.cacheEpoch) {
+				this.cache.set(key, { data, timestamp: Date.now(), ttl: ttlMs ?? this.LIST_TTL });
+			}
 			return data;
 		} catch (err) {
+			if (epoch !== this.cacheEpoch) throw err;
 			if (entry) {
 				// TODO: integrate structured logger instead of console
 				// eslint-disable-next-line no-console
@@ -276,7 +295,7 @@ class LiveState {
 	}
 
 	clearCache() {
-		if (!browser) return;
+		this.cacheEpoch += 1;
 		this.cache.clear();
 	}
 
