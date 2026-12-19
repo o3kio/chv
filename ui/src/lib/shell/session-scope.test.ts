@@ -265,4 +265,147 @@ describe('clearSessionScopedState', () => {
 		});
 		expect(newFetcher).toHaveBeenCalledTimes(1);
 	});
+
+	it('keeps inventory polling and the task stream alive after an ordinary 403 reset', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.mocked(listNodes).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+
+			let streamFetches = 0;
+			vi.stubGlobal(
+				'fetch',
+				vi.fn((input: RequestInfo | URL) => {
+					if (String(input).includes('/v1/tasks/stream')) {
+						streamFetches += 1;
+						return Promise.resolve({
+							ok: true,
+							status: 200,
+							body: {
+								getReader: () => ({
+									read: () => new Promise(() => {}),
+									releaseLock: () => {}
+								})
+							}
+						} as unknown as Response);
+					}
+					return Promise.resolve({
+						ok: false,
+						status: 403,
+						headers: new Headers({ 'content-type': 'application/json' }),
+						json: async () => ({ message: 'forbidden', code: 'FORBIDDEN' })
+					} as Response);
+				})
+			);
+
+			liveState.startInventoryPolling(1000);
+			void taskStream.connect(['vm', 'node']);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(streamFetches).toBe(1);
+			expect(taskStream.status).toBe('open');
+			expect(
+				(liveState as unknown as { inventoryPollId: unknown }).inventoryPollId
+			).not.toBeNull();
+
+			seedSessionScopedState();
+			await expect(bffFetch('/v1/tasks', { method: 'POST' })).rejects.toMatchObject({
+				status: 403
+			});
+			await vi.advanceTimersByTimeAsync(0);
+
+			// Account-scoped UI state is still cleared, but the mounted shell
+			// reconnects its live stream and keeps polling inventory.
+			expect(taskTray.tasks).toEqual([]);
+			expect(operationOutcomes.entries).toEqual([]);
+			expect(streamFetches).toBe(2);
+			expect(taskStream.status).toBe('open');
+			expect(
+				(liveState as unknown as { inventoryPollId: unknown }).inventoryPollId
+			).not.toBeNull();
+
+			vi.mocked(listNodes).mockClear();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(listNodes).toHaveBeenCalledTimes(1);
+		} finally {
+			taskStream.disconnect();
+			liveState.resetInventory();
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		['password-change 403', 403, { message: 'password change required', code: 'PASSWORD_CHANGE_REQUIRED' }],
+		['401', 401, { message: 'unauthorized', code: 'UNAUTHORIZED' }]
+	])('stops inventory polling and the task stream on session-terminating %s', async (_label, status, body) => {
+		vi.useFakeTimers();
+		const originalWindow = globalThis.window;
+		try {
+			vi.mocked(listNodes).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+
+			let streamFetches = 0;
+			vi.stubGlobal(
+				'fetch',
+				vi.fn((input: RequestInfo | URL) => {
+					if (String(input).includes('/v1/tasks/stream')) {
+						streamFetches += 1;
+						return Promise.resolve({
+							ok: true,
+							status: 200,
+							body: {
+								getReader: () => ({
+									read: () => new Promise(() => {}),
+									releaseLock: () => {}
+								})
+							}
+						} as unknown as Response);
+					}
+					return Promise.resolve({
+						ok: false,
+						status,
+						headers: new Headers({ 'content-type': 'application/json' }),
+						json: async () => body
+					} as Response);
+				})
+			);
+
+			liveState.startInventoryPolling(1000);
+			void taskStream.connect(['vm', 'node']);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(streamFetches).toBe(1);
+			expect(taskStream.status).toBe('open');
+
+			vi.stubGlobal('window', undefined);
+			await expect(bffFetch('/v1/tasks', { method: 'POST' })).rejects.toMatchObject({
+				status
+			});
+			await vi.advanceTimersByTimeAsync(0);
+
+			expect(taskStream.status).toBe('idle');
+			expect(streamFetches).toBe(1);
+			expect(
+				(liveState as unknown as { inventoryPollId: unknown }).inventoryPollId
+			).toBeNull();
+			vi.mocked(listNodes).mockClear();
+			await vi.advanceTimersByTimeAsync(2000);
+			expect(listNodes).not.toHaveBeenCalled();
+		} finally {
+			vi.stubGlobal('window', originalWindow);
+			taskStream.disconnect();
+			liveState.resetInventory();
+			vi.useRealTimers();
+		}
+	});
 });

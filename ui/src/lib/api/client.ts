@@ -244,7 +244,7 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
 
       // Handle 401 Unauthorized - clear token and redirect to login
       if (response.status === 401) {
-        notifySessionReset({ reason: 'auth' });
+        notifySessionReset({ reason: 'auth', sessionTerminated: true });
         clearToken();
         try {
           const { clearSessionScopedState } = await import('#lib/shell/session-scope.ts');
@@ -274,16 +274,20 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
         );
       }
 
-      if (response.status === 403) {
-        // Any authorization failure ends the current account's visible task
-        // and outcome context, even when recovery is a password change.
-        notifySessionReset({ reason: 'auth' });
-      }
-
       // Handle 403 Password Change Required - redirect to change-password
       // The BFF returns a flat object: { code: 'PASSWORD_CHANGE_REQUIRED', ... }
       // Some legacy endpoints may return nested: { error: { code: '...' } }
       const code = payload?.error?.code || (payload as { code?: string } | undefined)?.code;
+      if (response.status === 403) {
+        // Any authorization failure ends the current account's visible task
+        // and outcome context. Only PASSWORD_CHANGE_REQUIRED terminates the
+        // session; an ordinary per-action 403 keeps mounted live streams and
+        // inventory polling running.
+        notifySessionReset({
+          reason: 'auth',
+          sessionTerminated: code === 'PASSWORD_CHANGE_REQUIRED'
+        });
+      }
       if (response.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
         if (typeof window !== 'undefined') {
           window.location.href = '/change-password';

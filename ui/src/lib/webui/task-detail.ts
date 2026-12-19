@@ -128,10 +128,12 @@ function findMatchingStructuredClose(text: string, openIndex: number): number {
 /**
  * Replace labeled structured environment values (`env: {...}`, `env: [...]`,
  * JSON `"env": [...]`, Kubernetes `- env: [...]`) with a single marker while
- * preserving the surrounding diagnostic text.
+ * preserving the surrounding diagnostic text. Key boundaries reject
+ * hyphenated labels such as `my-env: {...}`.
  */
 function redactStructuredEnvAssignments(text: string): string {
-	const labelPattern = /(["']?)\b(?:environment|env|env_vars|environment_variables)\b\1\s*[:=]\s*/gi;
+	const labelPattern =
+		/(^|[^A-Za-z0-9_.-])(["']?)(?:environment_variables|environment|env_vars|env)\2(?![A-Za-z0-9_.-])\s*[:=]\s*/gi;
 	let result = '';
 	let lastIndex = 0;
 	let match: RegExpExecArray | null;
@@ -141,7 +143,8 @@ function redactStructuredEnvAssignments(text: string): string {
 		if (open !== '{' && open !== '[') continue;
 		const closeIndex = findMatchingStructuredClose(text, valueStart);
 		if (closeIndex === -1) continue;
-		result += text.slice(lastIndex, match.index) + '[redacted environment]';
+		// Keep the label and separator; only the structured value is hidden.
+		result += text.slice(lastIndex, valueStart) + '[redacted environment]';
 		lastIndex = closeIndex + 1;
 		labelPattern.lastIndex = lastIndex;
 	}
@@ -156,6 +159,132 @@ const lowerEnvKey =
 
 function isEnvironmentAssignmentKey(key: string): boolean {
 	return upperEnvKey.test(key) || lowerEnvKey.test(key);
+}
+
+const sensitiveKey =
+	/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|authorization|session)/i;
+
+function isSensitiveDiagnosticKey(key: string): boolean {
+	return sensitiveKey.test(key);
+}
+
+interface SensitiveValueRedaction {
+	end: number;
+	replacement: string;
+}
+
+/**
+ * Consume a sensitive assignment's value while preserving quotes and trailing
+ * delimiters/punctuation (`password=(hunter2)` -> `password=([redacted])`).
+ */
+function redactSensitiveValue(text: string, valueStart: number): SensitiveValueRedaction | null {
+	if (valueStart >= text.length) return null;
+	const first = text[valueStart];
+
+	if (first === '"' || first === "'") {
+		const quote = first;
+		let i = valueStart + 1;
+		let escaped = false;
+		while (i < text.length) {
+			const ch = text[i];
+			if (escaped) {
+				escaped = false;
+				i += 1;
+				continue;
+			}
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				i += 1;
+				continue;
+			}
+			if (ch === quote) {
+				if (quote === "'" && text[i + 1] === "'") {
+					i += 2;
+					continue;
+				}
+				return { end: i + 1, replacement: `${quote}[redacted]${quote}` };
+			}
+			if (ch === '\n') break;
+			i += 1;
+		}
+		return { end: i, replacement: `${quote}[redacted]${quote}` };
+	}
+
+	if (first === '{' || first === '[') {
+		const closeIndex = findMatchingStructuredClose(text, valueStart);
+		if (closeIndex !== -1) {
+			return { end: closeIndex + 1, replacement: '[redacted]' };
+		}
+	}
+
+	let i = valueStart;
+	while (i < text.length) {
+		const ch = text[i];
+		if (/\s/.test(ch) || ch === ',' || ch === ';' || ch === ')' || ch === ']' || ch === '}') {
+			break;
+		}
+		i += 1;
+	}
+	if (i === valueStart) return null;
+	const token = text.slice(valueStart, i);
+	// Preserve leading opening delimiters such as `(` in `password=(hunter2)`.
+	const leading = token.match(/^[([{]+/)?.[0] ?? '';
+	return { end: i, replacement: `${leading}[redacted]` };
+}
+
+function redactCliFlagSecrets(text: string): string {
+	const pattern =
+		/(^|\s)(--?(?:password|passwd|secret|token|api[-_]?key|authorization))(?:=|\s+)/gi;
+	let result = '';
+	let cursor = 0;
+	let match: RegExpExecArray | null;
+	while ((match = pattern.exec(text)) !== null) {
+		const valueStart = match.index + match[0].length;
+		const redaction = redactSensitiveValue(text, valueStart);
+		if (!redaction) continue;
+		result += text.slice(cursor, valueStart) + redaction.replacement;
+		cursor = redaction.end;
+		pattern.lastIndex = redaction.end;
+	}
+	return result + text.slice(cursor);
+}
+
+/**
+ * Redact sensitive key/value assignments at any nesting depth in JSON/object/
+ * list payloads without consuming opening `{`/`[` as a scalar value (which
+ * would skip credentials nested under non-sensitive outer keys).
+ */
+function redactKeyValueSecrets(text: string): string {
+	const pattern =
+		/(^|[^A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]+)\2(\s*[:=]\s*)/g;
+	let result = '';
+	let cursor = 0;
+	let searchIndex = 0;
+	let match: RegExpExecArray | null;
+	while (true) {
+		pattern.lastIndex = searchIndex;
+		match = pattern.exec(text);
+		if (!match) break;
+		const key = match[3];
+		const valueStart = match.index + match[0].length;
+		// CLI flags (`--password=...`, `--token=...`) are handled by
+		// redactCliFlagSecrets so values are not redacted twice.
+		if (key.startsWith('-') || !isSensitiveDiagnosticKey(key)) {
+			// Continue scanning inside non-sensitive structured values so nested
+			// credential keys are still found.
+			searchIndex = valueStart;
+			continue;
+		}
+		const redaction = redactSensitiveValue(text, valueStart);
+		if (!redaction) {
+			searchIndex = valueStart;
+			continue;
+		}
+		result += text.slice(cursor, valueStart) + redaction.replacement;
+		cursor = redaction.end;
+		searchIndex = redaction.end;
+	}
+	return result + text.slice(cursor);
 }
 
 /**
@@ -192,18 +321,15 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		'[redacted environment]'
 	);
 
-	// Key/value assignments for credential-bearing keys, including JSON quotes.
-	const sensitiveKey =
-		/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|authorization|session)/i;
 	const envBlockHeader =
-		/^(\s*(?:[-*]\s+)?)(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*:\s*(?:#.*)?$/i;
+		/^(\s*(?:[-*]\s+)?)(?:export\s+)?(?:environment_variables|environment|env_vars|env)\s*:\s*(?:#.*)?$/i;
 	// Explicitly prefixed environment assignments, e.g. `env PATH=/...`,
 	// `environment=PATH=...`, `export PATH=...`, `- env: PATH=...`.
 	const envPrefixedAssignment =
-		/^\s*(?:[-*]\s+)?(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*(?:[:=]\s*|\s+)(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/i;
-	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*=/;
-	const bulletAssignment = /^\s*[-*]\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/;
-	const plainAssignment = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/;
+		/^\s*(?:[-*]\s+)?(?:export\s+)?(?:environment_variables|environment|env_vars|env)\s*(?:[:=]\s*|\s+)(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:=]/i;
+	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]/;
+	const bulletAssignment = /^\s*[-*]\s+(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*[:=]/;
+	const plainAssignment = /^\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*[:=]/;
 	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
@@ -242,10 +368,11 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		}
 
 		// Raw environment-dump lines only: explicit env prefixes, exports, or
-		// assignments whose key is an env-style/proxy/path variable. Ordinary
-		// diagnostic `code=... status=... retry=...` lines pass through.
-		const bulletKey = line.match(bulletAssignment)?.[1];
-		const plainKey = line.match(plainAssignment)?.[1];
+		// assignments whose key is an env-style/proxy/path variable (using `=`
+		// or YAML `:`). Ordinary diagnostic `code=... status=... retry=...` and
+		// `code: ... status: ... retry: ...` lines pass through.
+		const bulletKey = line.match(bulletAssignment)?.[2];
+		const plainKey = line.match(plainAssignment)?.[2];
 		const isEnvDumpLine =
 			envPrefixedAssignment.test(line) ||
 			exportAssignment.test(line) ||
@@ -256,22 +383,11 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 			continue;
 		}
 
-		sanitizedLines.push(
-			line
-				.replace(
-					/(^|[\s,;([{])(["']?)([A-Za-z0-9_.-]+)\2(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/g,
-					(match, prefix: string, quote: string, key: string, separator: string) => {
-						if (!sensitiveKey.test(key)) return match;
-						return `${prefix}${quote}${key}${quote}${separator}[redacted]`;
-					}
-				)
-				.replace(
-					/(^|\s)--?(?:password|passwd|secret|token|api[-_]?key|authorization)(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+)/gi,
-					'$1[redacted]'
-				)
-		);
+		sanitizedLines.push(line);
 	}
 	text = sanitizedLines.join('\n');
+	text = redactCliFlagSecrets(text);
+	text = redactKeyValueSecrets(text);
 
 	// Collapse huge runs of redacted environment lines to keep a dump bounded
 	// while leaving the surrounding diagnostic intact.

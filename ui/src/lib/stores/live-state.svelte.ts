@@ -14,7 +14,11 @@ import {
 } from '#lib/webui/freshness.ts';
 import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
 import { dashboard } from './dashboard.svelte.ts';
-import { registerSessionResetListener } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener,
+	type SessionResetOptions
+} from './session-reset.ts';
 
 export interface CacheFetchState {
 	lastSuccessAt: number | null;
@@ -338,7 +342,13 @@ class LiveState {
 	}
 
 	/** Drop account-scoped inventory and cached API data on session changes. */
-	resetInventory() {
+	resetInventory(options?: Pick<SessionResetOptions, 'sessionTerminated'>) {
+		// An ordinary per-action 403 clears account-scoped data but leaves the
+		// mounted shell's inventory polling alive; only a terminating session
+		// reset (logout/401/password change) stops it.
+		const restartPolling =
+			!isSessionTerminatingReset(options) && this.inventoryPollId !== null;
+		const pollIntervalMs = this.inventoryPollIntervalMs;
 		this.inventoryGeneration += 1;
 		this.authEpochValue += 1;
 		this.stopInventoryPolling();
@@ -354,6 +364,9 @@ class LiveState {
 		this.inventoryLastAttemptAt = null;
 		this.inventoryUpdating = false;
 		this.inventoryInFlightCount = 0;
+		if (restartPolling) {
+			this.startInventoryPolling(pollIntervalMs);
+		}
 	}
 
 	// Cache
@@ -778,10 +791,12 @@ class LiveState {
 
 	// Polling
 	private inventoryPollId: ReturnType<typeof setInterval> | null = null;
+	private inventoryPollIntervalMs = FRESHNESS_POLICY.poll.inventoryMs;
 
 	startInventoryPolling(intervalMs = FRESHNESS_POLICY.poll.inventoryMs) {
 		// Idempotent: repeated mounts/recoveries must not stack pollers.
 		if (this.inventoryPollId) return;
+		this.inventoryPollIntervalMs = intervalMs;
 		this.inventoryPollId = setInterval(() => {
 			if (this.authExpired || !isLoggedIn()) return;
 			this.fetchInventory().catch(() => {
@@ -908,4 +923,4 @@ class LiveState {
 }
 
 export const liveState = new LiveState();
-registerSessionResetListener(() => liveState.resetInventory());
+registerSessionResetListener((options) => liveState.resetInventory(options));

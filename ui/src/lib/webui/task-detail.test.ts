@@ -300,6 +300,91 @@ describe('task-get response normalization', () => {
 		expect(multilineJsonArray).not.toContain('production');
 	});
 
+	it('redacts sensitive credentials recursively in nested JSON objects, arrays, and mixed keys', () => {
+		const nested = sanitizeDiagnosticText('{"config": {"token": "abc"}}');
+		expect(nested).not.toContain('abc');
+		expect(nested).toContain('"config"');
+		expect(nested).toContain('"token"');
+		expect(nested).toContain('[redacted]');
+
+		const mixed = sanitizeDiagnosticText(
+			'{"password":"p","nested":{"token":"t"},"items":[{"secret":"s"},{"note":"keep"}],"status":"ok"}'
+		);
+		expect(mixed).not.toContain('"p"');
+		expect(mixed).not.toContain('"t"');
+		expect(mixed).not.toContain('"s"');
+		expect(mixed).toContain('"note":"keep"');
+		expect(mixed).toContain('"status":"ok"');
+		expect(mixed).not.toContain(':"p"');
+		expect(mixed).not.toContain(':"t"');
+		expect(mixed).not.toContain(':"s"');
+
+		const nestedEnv = sanitizeDiagnosticText(
+			'{"config":{"env":{"PATH":"/usr/bin","CHV_SECRET":"top-secret"}},"state":"running"}'
+		);
+		expect(nestedEnv).not.toContain('/usr/bin');
+		expect(nestedEnv).not.toContain('top-secret');
+		expect(nestedEnv).toContain('"config"');
+		expect(nestedEnv).toContain('"state":"running"');
+		expect(nestedEnv).toContain('[redacted environment]');
+
+		const multiline = sanitizeDiagnosticText(
+			['{', '  "auth": {', '    "credentials": {', '      "password": "deep-secret"', '    },', '    "mode": "oauth"', '  }', '}'].join('\n')
+		);
+		expect(multiline).not.toContain('deep-secret');
+		expect(multiline).toContain('"mode": "oauth"');
+	});
+
+	it('redacts YAML-colon lowercase/proxy/path env assignments but preserves ordinary diagnostics', () => {
+		const diagnostics = 'code: ECONNREFUSED\nstatus: 503\nretry: yes';
+		expect(sanitizeDiagnosticText(diagnostics)).toBe(diagnostics);
+
+		const yamlLines = sanitizeDiagnosticText(
+			'proxy config\nhttp_proxy: http://proxy:3128\nhttps_proxy: https://proxy:8443\npath: /usr/local/bin\n- PATH: /usr/bin\nnext line stays'
+		);
+		expect(yamlLines).toContain('proxy config');
+		expect(yamlLines).toContain('next line stays');
+		expect(yamlLines).toMatch(/\[redacted environment/);
+		expect(yamlLines).not.toContain('proxy:3128');
+		expect(yamlLines).not.toContain('proxy:8443');
+		expect(yamlLines).not.toContain('/usr/local/bin');
+		expect(yamlLines).not.toContain('/usr/bin');
+
+		const envBlock = sanitizeDiagnosticText(
+			'failure context\nenvironment:\n  http_proxy: http://proxy:3128\n  path: /usr/local/bin\nnext line stays'
+		);
+		expect(envBlock).toContain('next line stays');
+		expect(envBlock).not.toContain('proxy:3128');
+		expect(envBlock).not.toContain('/usr/local/bin');
+	});
+
+	it('keeps hyphenated labels intact and preserves closing delimiters/punctuation around secret values', () => {
+		expect(sanitizeDiagnosticText('my-env: {a: b}')).toBe('my-env: {a: b}');
+		expect(sanitizeDiagnosticText('my-environment: {a: b}')).toBe('my-environment: {a: b}');
+		expect(sanitizeDiagnosticText('{"my-env": {"token": "abc"}}')).toBe(
+			'{"my-env": {"token": "[redacted]"}}'
+		);
+
+		const paren = sanitizeDiagnosticText('password=(hunter2)');
+		expect(paren).toBe('password=([redacted])');
+		expect(paren).not.toContain('hunter2');
+
+		const withPunctuation = sanitizeDiagnosticText(
+			'password=(hunter2), status=ok; token="secret-value"; retry=yes'
+		);
+		expect(withPunctuation).toContain('password=([redacted]), status=ok');
+		expect(withPunctuation).toContain('token="[redacted]"; retry=yes');
+		expect(withPunctuation).not.toContain('hunter2');
+		expect(withPunctuation).not.toContain('secret-value');
+
+		const cli = sanitizeDiagnosticText('request failed --password=(hunter2) --token "secret"');
+		expect(cli).toContain('--password=([redacted])');
+		expect(cli).toContain('--token "[redacted]"');
+		expect(cli).not.toContain('hunter2');
+		expect(cli).not.toContain('"secret"');
+		expect(cli).toContain('request failed');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

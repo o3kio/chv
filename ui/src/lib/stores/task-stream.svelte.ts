@@ -5,7 +5,11 @@ import {
 	isTerminalOutcomeState,
 	normalizeRecordedStatus
 } from '#lib/webui/operation-outcome.ts';
-import { registerSessionResetListener } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener,
+	type SessionResetOptions
+} from './session-reset.ts';
 
 export interface TaskUpdate {
 	task_id: string;
@@ -31,6 +35,8 @@ export class TaskStreamStore {
 	// Incremented on session clear so an old SSE reader or in-flight polling
 	// response can never deliver account data into a new session.
 	private sessionGeneration = 0;
+	private desiredConnection = false;
+	private lastResourceKinds: string[] | undefined;
 	/** Preserved connection status vocabulary (#660/#799 compatibility). */
 	status = $state<'idle' | 'connecting' | 'open' | 'error'>('idle');
 	/** Transport actually delivering task updates, kept separate from status. */
@@ -91,6 +97,7 @@ export class TaskStreamStore {
 	markAuthExpired(): void {
 		const wasExpired = this.authExpired;
 		this.authExpired = true;
+		this.desiredConnection = false;
 		this.status = 'error';
 		this.transport = 'none';
 		this.stopPollingFallback();
@@ -316,7 +323,9 @@ export class TaskStreamStore {
 		if (!browser) return;
 		// Avoid stacking a second stream when already connected/connecting.
 		if (this.status === 'connecting' || this.status === 'open') return;
-		this.disconnect();
+		this.desiredConnection = true;
+		this.lastResourceKinds = resourceKinds ? [...resourceKinds] : undefined;
+		this.teardownConnection();
 		if (!isLoggedIn()) {
 			this.startPollingFallback();
 			return;
@@ -324,7 +333,7 @@ export class TaskStreamStore {
 		await this.openStream(resourceKinds);
 	}
 
-	disconnect() {
+	private teardownConnection() {
 		// Reset reconnect backoff, but retain the TTL-bounded dedupe map so
 		// SSE/poll/reconnect cannot deliver the same terminal event twice.
 		this.reconnectDelay = this.initialReconnectDelay;
@@ -340,15 +349,33 @@ export class TaskStreamStore {
 		this.transport = 'none';
 	}
 
+	disconnect() {
+		this.desiredConnection = false;
+		this.lastResourceKinds = undefined;
+		this.teardownConnection();
+	}
+
 	/**
 	 * Drop stream state when the authenticated session ends. Aborts the old
 	 * reader, cancels polling/reconnect timers, clears dedupe state, and
-	 * invalidates any in-flight poll or SSE event from that session.
+	 * invalidates any in-flight poll or SSE event from that session. An
+	 * ordinary per-action 403 reset keeps a mounted shell's stream alive by
+	 * immediately reconnecting with the same filter.
 	 */
-	resetSession() {
+	resetSession(options?: Pick<SessionResetOptions, 'sessionTerminated'>) {
+		const terminating = isSessionTerminatingReset(options);
+		const shouldRestart = !terminating && this.desiredConnection;
+		const resourceKinds = this.lastResourceKinds ? [...this.lastResourceKinds] : undefined;
+		if (terminating) {
+			this.desiredConnection = false;
+			this.lastResourceKinds = undefined;
+		}
 		this.sessionGeneration += 1;
-		this.disconnect();
+		this.teardownConnection();
 		this.seen.clear();
+		if (shouldRestart) {
+			void this.connect(resourceKinds);
+		}
 	}
 
 	/** Test/operator helper: intentionally allow a previously seen task to re-notify. */
@@ -358,4 +385,4 @@ export class TaskStreamStore {
 }
 
 export const taskStream = new TaskStreamStore();
-registerSessionResetListener(() => taskStream.resetSession());
+registerSessionResetListener((options) => taskStream.resetSession(options));
