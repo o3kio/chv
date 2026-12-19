@@ -5,6 +5,7 @@
   import { theme } from '#lib/stores/theme.svelte.ts';
   import { goto } from '$app/navigation';
   import { createAPIClient, clearToken } from '#lib/api/client.ts';
+  import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
   import { toast } from '#lib/stores/toast.svelte.ts';
   import { menuItemClasses } from './user-menu.ts';
   
@@ -70,6 +71,7 @@
       // Ignore logout errors - we'll clear the token anyway
     } finally {
       clearToken();
+      await clearSessionScopedState();
       toast.success('Logged out successfully');
       goto('/login');
     }

@@ -7,6 +7,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import ImportImageModal from '#lib/components/storage/ImportImageModal.svelte';
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
+	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
 	import type { PageData } from './$types';
 	import { Plus } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
@@ -119,6 +120,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 		{/snippet}
 	</PageHeaderWithAction>
 
+	<RouteIntentHandler intent="importImage" onOpen={() => (modalOpen = true)} />
 	<ImportImageModal bind:open={modalOpen} onSuccess={() => {}} />
 
 	{#if deleteError}

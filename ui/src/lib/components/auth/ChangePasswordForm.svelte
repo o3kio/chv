@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { clearToken } from '#lib/api/client.ts';
+	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import PasswordField from './PasswordField.svelte';
 	import {
@@ -27,6 +28,7 @@
 			// The password change increments token_version, revoking every prior
 			// session. Clear the hint cookies, revoke server-side, and re-login.
 			clearToken();
+			await clearSessionScopedState();
 
 			await goto('/login', {
 				replace: true,

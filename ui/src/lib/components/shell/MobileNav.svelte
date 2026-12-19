@@ -13,6 +13,7 @@
 		X
 	} from 'lucide-svelte';
 	import { clearToken } from '#lib/api/client.ts';
+	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
 	import FocusTrap from '#lib/components/shared/FocusTrap.svelte';
 	import MobileNavHeader from '#lib/components/shell/MobileNavHeader.svelte';
 	import MobileNavList from '#lib/components/shell/MobileNavList.svelte';
@@ -79,6 +80,7 @@
 			// Best-effort: clear the client hints regardless.
 		}
 		clearToken();
+		await clearSessionScopedState();
 		goto('/login');
 		closeMenu();
 	}

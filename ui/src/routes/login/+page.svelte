@@ -2,13 +2,13 @@
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
   import { isLoggedIn } from '#lib/api/client.ts';
+  import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
   import { toast } from '#lib/stores/toast.svelte.ts';
 
   let username = '';
   let password = '';
   let error = '';
   let loading = false;
-
   // Redirect if the server has already established a session. The HttpOnly
   // cookie is not readable here; the non-credential hint cookie is.
   onMount(async () => {
@@ -28,7 +28,6 @@
       // Network or other error — stay on login page
     }
   });
-
   async function handleLogin() {
     if (!username || !password) {
       error = 'Username and password are required';
@@ -69,6 +68,7 @@
       // carries non-credential metadata. Nothing is stored client-side.
       const data = await response.json();
 
+      await clearSessionScopedState();
       if (data.must_change_password) {
         toast.info('Password change required. Please set a new password.');
         await goto('/change-password', {

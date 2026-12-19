@@ -10,6 +10,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import CreateNetworkModal from '#lib/components/networks/CreateNetworkModal.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
+	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 	import type { PageData } from './$types';
 	import { Plus, Shield, Globe, Lock } from 'lucide-svelte';
@@ -19,7 +20,6 @@ import Button from '#lib/components/primitives/Button.svelte';
 	let { data }: { data: PageData } = $props();
 
 	let createOpen = $state(false);
-
 	const model = $derived(data.networks);
 	const items = $derived(model.items);
 
@@ -212,10 +212,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	</main>
 </div>
 
-<CreateNetworkModal
-		bind:open={createOpen}
-		onSuccess={() => {}}
-	/>
+<RouteIntentHandler intent="createNetwork" onOpen={() => (createOpen = true)} />
+<CreateNetworkModal bind:open={createOpen} onSuccess={() => {}} />
 
 <style>
 	.inventory-page {

@@ -76,6 +76,58 @@ terms (KVM, VXLAN, NBD, Landlock, qcow2, backend class, placement policy,
 inheritance, stable resource IDs) remain accessible in operational/expert
 detail when technically useful.
 
+## Global search and command palette
+
+The shell exposes one command palette owned by the root layout and
+`ui/src/lib/stores/commandPalette.svelte.ts`. The top command bar button,
+`Ctrl+K`/`Meta+K` (both modifiers are accepted on every platform), and the
+keyboard shortcut help entry all open that same palette. Escape and choosing a
+result close it and restore focus to the invoking control.
+
+Palette results are grouped into actions, pages, and authorized resources.
+Search accepts the operator synonyms in the table above (`VM`/`vms` →
+Instances, `node`/`nodes` → Hosts). Resource results show the resource type,
+name, stable ID, and host placement context when available (for an instance,
+the host name and ID). Selecting an action only navigates or opens a form; it
+never submits a mutation.
+
+Search coverage is truthful:
+
+- The root layout indexes only pages, actions, and the authorized Hosts and
+  Instances already loaded by the shell's existing inventory client. Search
+  does not issue additional fetches for other resource kinds.
+- The palette explicitly states when only loaded inventory is indexed, when
+  inventory is loading or unavailable, and when a refresh failed while last
+  loaded inventory is still shown.
+- The palette always links to the full `/nodes` (Hosts) and `/vms` (Instances)
+  inventory pages for resources outside the loaded set.
+
+Recent palette results are capped at 10, persist only the minimal identity
+fields needed to re-hydrate a result (`id`, `type`, `name`; no credentials,
+routes, IP/host metadata, keywords, or customer inventory details), and are
+cleared on logout, session expiry, account sign-in, and password-change
+sign-out. Stored routes are re-derived from canonical pages/actions or loaded
+inventory instead of trusting persisted links.
+
+### Route/query form intents
+
+Create/import commands and quick actions share a documented route/query
+contract in `ui/src/lib/shell/route-intent.ts`:
+
+| Command | URL | Destination form |
+|---------|-----|------------------|
+| Create instance | `/vms?create=1` | `CreateVMModal` on the Instances page |
+| Create network | `/networks?create=1` | `CreateNetworkModal` on the Networks page |
+| Create volume | `/volumes?create=1` | `CreateVolumeModal` on the Volumes page (existing operator/admin gate preserved) |
+| Import image | `/images?import=1` | `ImportImageModal` on the Images page |
+
+When the operator is already on the destination list page, choosing a command
+preserves its existing query/filter parameters while adding the intent
+parameter. Each destination page consumes the intent on navigation, opens its
+existing form, and removes only that query parameter with a shallow replace so
+filters and normal list visits (`/vms`, `/networks`, `/volumes`, `/images`)
+behave unchanged. Opening a form never submits it or changes server state.
+
 ### Tasks vs Events
 
 - **Tasks** are mutation operations. They change desired state and record who

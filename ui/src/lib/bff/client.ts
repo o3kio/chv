@@ -124,6 +124,8 @@ export async function bffFetch<T>(
 			try {
 				const { clearToken } = await import('#lib/api/client.ts');
 				clearToken();
+				const { clearSessionScopedState } = await import('#lib/shell/session-scope.ts');
+				await clearSessionScopedState();
 			} catch {
 				// ignore import failure
 			}

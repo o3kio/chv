@@ -6,6 +6,7 @@
 	import { taskStream } from '#lib/stores/task-stream.svelte.ts';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { clearToken, getStoredToken } from '#lib/api/client.ts';
+	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
 	import { mutateVm, deleteVm } from '#lib/bff/vms.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
@@ -87,6 +88,7 @@
 			// Best-effort
 		} finally {
 			clearToken();
+			await clearSessionScopedState();
 			goto('/login');
 		}
 	}
