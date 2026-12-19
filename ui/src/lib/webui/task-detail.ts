@@ -833,6 +833,37 @@ function decodeAnsiCShellWord(value: string): string {
 		}
 		i += 1;
 		const escaped = value[i];
+		if (/[0-7]/.test(escaped)) {
+			let digits = escaped;
+			while (
+				digits.length < 3 &&
+				i + 1 < value.length &&
+				/[0-7]/.test(value[i + 1])
+			) {
+				i += 1;
+				digits += value[i];
+			}
+			decoded += String.fromCharCode(parseInt(digits, 8));
+			continue;
+		}
+		if (escaped === 'x' || escaped === 'u' || escaped === 'U') {
+			const maxDigits = escaped === 'x' ? 2 : escaped === 'u' ? 4 : 8;
+			let digits = '';
+			while (
+				digits.length < maxDigits &&
+				i + 1 < value.length &&
+				/[0-9A-Fa-f]/.test(value[i + 1])
+			) {
+				i += 1;
+				digits += value[i];
+			}
+			if (digits) {
+				const codePoint = parseInt(digits, 16);
+				decoded +=
+					codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : escaped + digits;
+				continue;
+			}
+		}
 		switch (escaped) {
 			case "'":
 			case '"':
@@ -872,18 +903,93 @@ function decodeAnsiCShellWord(value: string): string {
 	return decoded;
 }
 
-function isShellEnvAssignmentStart(text: string): boolean {
-	const ansiWord = /^\$'(?:\\[\s\S]|[^'\\])*'/.exec(text);
-	if (ansiWord) {
-		const decoded = decodeAnsiCShellWord(ansiWord[0].slice(2, -1));
-		return (
-			/^["']?[A-Za-z_][A-Za-z0-9_]*["']?\s*=/.test(decoded) ||
-			isBashFunctionEnvAssignment(decoded)
-		);
+function readAnsiCQuotedContent(text: string, start: number): { content: string; end: number } {
+	let i = start;
+	let raw = '';
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === '\\' && i + 1 < text.length) {
+			raw += ch + text[i + 1];
+			i += 2;
+			continue;
+		}
+		if (ch === "'") return { content: raw, end: i + 1 };
+		raw += ch;
+		i += 1;
 	}
+	return { content: raw, end: i };
+}
+
+function decodeShellWordPrefix(text: string): string {
+	let decoded = '';
+	let i = 0;
+	while (i < text.length) {
+		const ch = text[i];
+		if (/\s/.test(ch)) break;
+		if (ch === '$' && text[i + 1] === "'") {
+			const ansi = readAnsiCQuotedContent(text, i + 2);
+			decoded += decodeAnsiCShellWord(ansi.content);
+			i = ansi.end;
+			continue;
+		}
+		if (ch === "'") {
+			i += 1;
+			while (i < text.length) {
+				const quoteChar = text[i];
+				if (quoteChar === "'") {
+					if (text[i + 1] === "'") {
+						decoded += "'";
+						i += 2;
+						continue;
+					}
+					i += 1;
+					break;
+				}
+				decoded += quoteChar;
+				i += 1;
+			}
+			continue;
+		}
+		if (ch === '"') {
+			i += 1;
+			while (i < text.length) {
+				const quoteChar = text[i];
+				if (quoteChar === '\\' && i + 1 < text.length) {
+					const next = text[i + 1];
+					if (next === '"' || next === '\\' || next === '$' || next === '`') {
+						decoded += next;
+						i += 2;
+						continue;
+					}
+					decoded += quoteChar;
+					i += 1;
+					continue;
+				}
+				if (quoteChar === '"') {
+					i += 1;
+					break;
+				}
+				decoded += quoteChar;
+				i += 1;
+			}
+			continue;
+		}
+		if (ch === '\\' && i + 1 < text.length) {
+			decoded += text[i + 1];
+			i += 2;
+			continue;
+		}
+		decoded += ch;
+		i += 1;
+	}
+	return decoded;
+}
+
+function isShellEnvAssignmentStart(text: string): boolean {
+	const decoded = decodeShellWordPrefix(text);
 	return (
-		/^["']?[A-Za-z_][A-Za-z0-9_]*["']?\s*=/.test(text) ||
-		isBashFunctionEnvAssignment(text)
+		/^[A-Za-z_][A-Za-z0-9_]*\s*=/.test(decoded) ||
+		isBashFunctionEnvAssignment(decoded)
 	);
 }
 
@@ -1158,6 +1264,20 @@ function isDeclareTypesetEnvAssignment(text: string): boolean {
 	return parsed.exported || isEnvAssignmentSequence(parsed.body);
 }
 
+function isExportEnvAssignment(text: string): boolean {
+	const cleaned = stripListMarker(stripInlineComment(text)).trim();
+	const match = cleaned.match(/^export(?:[ \t]+(.*))?$/s);
+	if (!match || match[1] === undefined) return false;
+	let rest = match[1].trimStart();
+	while (rest.startsWith('-')) {
+		const word = readShellWordAt(rest, 0);
+		if (!word) break;
+		rest = rest.slice(word.end).trimStart();
+		if (word.text === '--') break;
+	}
+	return rest.length > 0 && isShellEnvAssignmentStart(rest);
+}
+
 interface ShellHeredoc {
 	delimiter: string;
 	stripTabs: boolean;
@@ -1173,7 +1293,8 @@ interface ShellNormalFrame {
 
 interface ShellArithmeticFrame {
 	kind: 'arithmetic';
-	parenDepth: number;
+	closer: ')' | ']';
+	depth: number;
 }
 
 interface ShellQuoteFrame {
@@ -1320,7 +1441,11 @@ function scanShellEnvContinuationLine(
 	state: ShellEnvScanState,
 	stopWhenClosed: boolean,
 	trackBraces: boolean
-): { stopPosition: number | null; backslashContinuation: boolean } {
+): {
+	stopPosition: number | null;
+	backslashContinuation: boolean;
+	closedCommandSubstitution: boolean;
+} {
 	let escaped = false;
 	for (let i = 0; i < line.length; i += 1) {
 		const ch = line[i];
@@ -1333,7 +1458,11 @@ function scanShellEnvContinuationLine(
 				}
 				state.frames.pop();
 				if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-					return { stopPosition: i + 1, backslashContinuation: false };
+					return {
+						stopPosition: i + 1,
+						backslashContinuation: false,
+						closedCommandSubstitution: false
+					};
 				}
 			}
 			continue;
@@ -1350,7 +1479,11 @@ function scanShellEnvContinuationLine(
 			if (ch === "'") {
 				state.frames.pop();
 				if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-					return { stopPosition: i + 1, backslashContinuation: false };
+					return {
+						stopPosition: i + 1,
+						backslashContinuation: false,
+						closedCommandSubstitution: false
+					};
 				}
 			}
 			continue;
@@ -1367,7 +1500,11 @@ function scanShellEnvContinuationLine(
 			if (ch === '"') {
 				state.frames.pop();
 				if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-					return { stopPosition: i + 1, backslashContinuation: false };
+					return {
+						stopPosition: i + 1,
+						backslashContinuation: false,
+						closedCommandSubstitution: false
+					};
 				}
 				continue;
 			}
@@ -1375,9 +1512,14 @@ function scanShellEnvContinuationLine(
 				state.frames.push({ kind: 'backtick' });
 				continue;
 			}
+			if (ch === '$' && line[i + 1] === '[') {
+				state.frames.push({ kind: 'arithmetic', closer: ']', depth: 1 });
+				i += 1;
+				continue;
+			}
 			if (ch === '$' && line[i + 1] === '(') {
 				if (line[i + 2] === '(') {
-					state.frames.push({ kind: 'arithmetic', parenDepth: 2 });
+					state.frames.push({ kind: 'arithmetic', closer: ')', depth: 2 });
 					i += 2;
 				} else {
 					state.frames.push(createCommandShellFrame());
@@ -1398,20 +1540,29 @@ function scanShellEnvContinuationLine(
 			if (ch === '`') {
 				state.frames.pop();
 				if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-					return { stopPosition: i + 1, backslashContinuation: false };
+					return {
+						stopPosition: i + 1,
+						backslashContinuation: false,
+						closedCommandSubstitution: false
+					};
 				}
 			}
 			continue;
 		}
 		if (top.kind === 'arithmetic') {
-			if (ch === '(') {
-				top.parenDepth += 1;
-			} else if (ch === ')') {
-				top.parenDepth -= 1;
-				if (top.parenDepth <= 0) {
+			const opens = top.closer === ')' ? '(' : '[';
+			if (ch === opens) {
+				top.depth += 1;
+			} else if (ch === top.closer) {
+				top.depth -= 1;
+				if (top.depth <= 0) {
 					state.frames.pop();
 					if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-						return { stopPosition: i + 1, backslashContinuation: false };
+						return {
+							stopPosition: i + 1,
+							backslashContinuation: false,
+							closedCommandSubstitution: false
+						};
 					}
 				}
 			}
@@ -1438,10 +1589,16 @@ function scanShellEnvContinuationLine(
 			i += 1;
 			continue;
 		}
+		if (ch === '$' && line[i + 1] === '[') {
+			normal.atCommandStart = false;
+			state.frames.push({ kind: 'arithmetic', closer: ']', depth: 1 });
+			i += 1;
+			continue;
+		}
 		if (ch === '$' && line[i + 1] === '(') {
 			normal.atCommandStart = false;
 			if (line[i + 2] === '(') {
-				state.frames.push({ kind: 'arithmetic', parenDepth: 2 });
+				state.frames.push({ kind: 'arithmetic', closer: ')', depth: 2 });
 				i += 2;
 			} else {
 				state.frames.push(createCommandShellFrame());
@@ -1476,7 +1633,7 @@ function scanShellEnvContinuationLine(
 			continue;
 		}
 		if (ch === '(' && line[i + 1] === '(' && normal.atCommandStart) {
-			state.frames.push({ kind: 'arithmetic', parenDepth: 2 });
+			state.frames.push({ kind: 'arithmetic', closer: ')', depth: 2 });
 			normal.atCommandStart = false;
 			i += 1;
 			continue;
@@ -1495,11 +1652,18 @@ function scanShellEnvContinuationLine(
 				if (state.braceDepth > 0) state.braceDepth -= 1;
 				normal.atCommandStart = false;
 				if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-					return { stopPosition: i + 1, backslashContinuation: false };
+					return {
+						stopPosition: i + 1,
+						backslashContinuation: false,
+						closedCommandSubstitution: false
+					};
 				}
 				continue;
 			}
 			normal.atCommandStart = false;
+			continue;
+		}
+		if (ch === '!' && normal.atCommandStart) {
 			continue;
 		}
 		if (isShellIdentifierStart(ch) && (i === 0 || !isShellIdentifierChar(line[i - 1]))) {
@@ -1508,17 +1672,21 @@ function scanShellEnvContinuationLine(
 			const word = line.slice(i, wordEnd);
 			const nextCh = line[wordEnd];
 			const hasWordBoundary = nextCh === undefined || /[\s;|&()<>]/.test(nextCh);
-			if (normal.atCommandStart && hasWordBoundary && word === 'case') {
+			const isReservedStart = normal.atCommandStart && hasWordBoundary;
+			if (isReservedStart && word === 'case') {
 				normal.caseDepth += 1;
-			} else if (
-				normal.atCommandStart &&
-				hasWordBoundary &&
-				word === 'esac' &&
-				normal.caseDepth > 0
-			) {
+				normal.atCommandStart = false;
+			} else if (isReservedStart && word === 'esac' && normal.caseDepth > 0) {
 				normal.caseDepth -= 1;
+				normal.atCommandStart = false;
+			} else if (
+				isReservedStart &&
+				/^(?:if|then|elif|else|while|until|do|for|select|time|coproc)$/.test(word)
+			) {
+				normal.atCommandStart = true;
+			} else {
+				normal.atCommandStart = false;
 			}
-			normal.atCommandStart = false;
 			i = wordEnd - 1;
 			continue;
 		}
@@ -1543,13 +1711,21 @@ function scanShellEnvContinuationLine(
 			}
 			state.frames.pop();
 			if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
-				return { stopPosition: i + 1, backslashContinuation: false };
+				return {
+					stopPosition: i + 1,
+					backslashContinuation: false,
+					closedCommandSubstitution: true
+				};
 			}
 			continue;
 		}
 		normal.atCommandStart = false;
 	}
-	return { stopPosition: null, backslashContinuation: escaped };
+	return {
+		stopPosition: null,
+		backslashContinuation: escaped,
+		closedCommandSubstitution: false
+	};
 }
 
 function shellEnvContinuationSuffix(suffix: string): string {
@@ -1673,9 +1849,14 @@ function collectShellEnvContinuation(
 		previousBackslash = scan.backslashContinuation;
 		if (scan.stopPosition !== null) {
 			suffix = shellEnvContinuationSuffix(line.slice(scan.stopPosition));
-			if (!suffix) {
+			if (
+				!suffix &&
+				scan.closedCommandSubstitution &&
+				line.slice(scan.stopPosition).trim() === ''
+			) {
 				while (
 					lineIndex + 1 < lines.length &&
+					/^[ \t]/.test(lines[lineIndex + 1]) &&
 					looksLikeShellCommandContinuationLine(lines[lineIndex + 1])
 				) {
 					lineIndex += 1;
@@ -1693,6 +1874,13 @@ function collectShellEnvContinuation(
 		}
 	}
 	return { endIndex: lastIndex, suffix };
+}
+
+function parseShellAssignmentToken(token: string): { key: string; value: string } | null {
+	const decoded = decodeShellWordPrefix(token);
+	const match = decoded.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/s);
+	if (!match) return null;
+	return { key: match[1], value: match[2] };
 }
 
 function isEnvAssignmentSequence(text: string): boolean {
@@ -1715,8 +1903,8 @@ function isEnvAssignmentSequence(text: string): boolean {
 	let hasDiagnosticKey = false;
 	for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex += 1) {
 		const token = tokens[tokenIndex];
-		const match = token.match(/^(["']?)([A-Za-z_][A-Za-z0-9_]*)\1=(.*)$/);
-		if (!match) {
+		const parsed = parseShellAssignmentToken(token);
+		if (!parsed) {
 			// A strong env assignment may have an unquoted shell value with
 			// whitespace/pipes/escapes (`PS1=\u@\h \w`, `LESSOPEN=|lesspipe %s`).
 			// Once that leading key is established, trailing non-assignment
@@ -1724,8 +1912,7 @@ function isEnvAssignmentSequence(text: string): boolean {
 			// and diagnostic keys remain ordinary diagnostics.
 			return tokenIndex > 0 && hasStrongEnvKey;
 		}
-		const key = match[2];
-		const value = match[3];
+		const { key, value } = parsed;
 		if (isDiagnosticFieldKey(key)) {
 			hasDiagnosticKey = true;
 			continue;
@@ -3183,6 +3370,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		const isShellEnvDumpLine =
 			envPrefixedAssignment.test(line) ||
 			exportAssignment.test(line) ||
+			isExportEnvAssignment(line) ||
 			isDeclareTypesetEnvAssignment(line) ||
 			isEnvCommandAssignmentLine(line) ||
 			isEnvAssignmentSequence(line);
