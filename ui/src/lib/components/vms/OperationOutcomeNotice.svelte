@@ -2,10 +2,8 @@
 	import { operationOutcomes, type OperationOutcomeEntry } from '#lib/stores/operation-outcome.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
-	import { operationRetryGuidance } from '#lib/webui/operation-outcome.ts';
-	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+	import { operationRetryGuidance, sanitizeOutcomeDisplay } from '#lib/webui/operation-outcome.ts';
 	import { taskDetailHref } from '#lib/webui/tasks.ts';
-
 	interface Props {
 		entry: OperationOutcomeEntry;
 		fallbackTarget?: string;
@@ -18,13 +16,11 @@
 	const entryIdentity = $derived(`${entry.key}:${entry.operationId ?? ''}:${entry.phase}`);
 	const guidance = $derived(operationRetryGuidance(entry.phase));
 	const entryRevision = $derived(`${entryIdentity}:${entry.updatedAt}`);
-
 	// A local reconcile error belongs to the entry phase that produced it. Clear
 	// it when an external terminal update (for example SSE) advances the entry.
 	$effect(() => {
 		if (entryRevision) reconcileError = '';
 	});
-
 	const targetPatterns: Record<string, string> = {
 		vm: 'vms:',
 		snapshot: 'vms:',
@@ -68,11 +64,7 @@
 				? `/tasks?query=${encodeURIComponent(taskQuery)}`
 				: '/tasks'
 	);
-	const displayMessage = $derived(sanitizeDiagnosticText(entry.message) ?? entry.message);
-	const displayErrorCode = $derived(sanitizeDiagnosticText(entry.errorCode));
-	const displayErrorMessage = $derived(sanitizeDiagnosticText(entry.errorMessage));
-	const displayRefreshError = $derived(sanitizeDiagnosticText(entry.refreshError));
-	const displayReconcileError = $derived(sanitizeDiagnosticText(reconcileError));
+	const display = $derived(sanitizeOutcomeDisplay(entry, reconcileError));
 
 	function isCurrentEntry(startedEpoch: number, startedKey: string): boolean {
 		return (
@@ -173,16 +165,16 @@
 			<code class="outcome-id" data-testid="operation-reference">{entry.operationId}</code>
 		{/if}
 	</div>
-	<p class="outcome-message">{displayMessage}</p>
+	<p class="outcome-message">{display.message}</p>
 	{#if entry.phase === 'terminal-success'}
 		<p class="outcome-target">The operation completed successfully; no retry is needed.</p>
 	{:else if guidance}
 		<p class="outcome-target" data-testid="operation-guidance">{guidance}</p>
 	{/if}
-	{#if displayErrorCode || displayErrorMessage}
+	{#if display.errorCode || display.errorMessage}
 		<p class="outcome-cause">
-			{#if displayErrorCode}<span data-testid="operation-error-code">{displayErrorCode}</span>{/if}
-			{#if displayErrorMessage}<span data-testid="operation-error-message">{displayErrorMessage}</span>{/if}
+			{#if display.errorCode}<span data-testid="operation-error-code">{display.errorCode}</span>{/if}
+			{#if display.errorMessage}<span data-testid="operation-error-message">{display.errorMessage}</span>{/if}
 		</p>
 	{/if}
 	{#if entry.targetLabel || entry.targetId}
@@ -193,14 +185,14 @@
 			Retried after task {entry.retriedAfter}
 		</p>
 	{/if}
-	{#if displayRefreshError && entry.phase !== 'refresh-unknown'}
+	{#if display.refreshError && entry.phase !== 'refresh-unknown'}
 		<p class="outcome-target" data-testid="operation-refresh-error">
-			Last state refresh failed: {displayRefreshError}. Displayed data may be stale; retry the state refresh before relying on it.
+			Last state refresh failed: {display.refreshError}. Displayed data may be stale; retry the state refresh before relying on it.
 		</p>
 	{/if}
-	{#if displayReconcileError}
+	{#if display.reconcileError}
 		<p class="outcome-reconcile-error" role="alert" data-testid="operation-reconcile-error">
-			{displayReconcileError}
+			{display.reconcileError}
 		</p>
 	{/if}
 	<div class="outcome-actions">

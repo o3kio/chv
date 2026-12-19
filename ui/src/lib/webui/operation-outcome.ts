@@ -8,6 +8,35 @@
  * a real operation reference without ever inventing an id.
  */
 
+import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+
+export interface OutcomeDisplaySource {
+	message: string;
+	errorCode?: string | null;
+	errorMessage?: string | null;
+	refreshError?: string | null;
+}
+
+/** Sanitize every diagnostic string rendered by an operation outcome notice. */
+export function sanitizeOutcomeDisplay(
+	source: OutcomeDisplaySource,
+	reconcileError: string
+): {
+	message: string;
+	errorCode: string | null;
+	errorMessage: string | null;
+	refreshError: string | null;
+	reconcileError: string | null;
+} {
+	return {
+		message: sanitizeDiagnosticText(source.message) ?? source.message,
+		errorCode: sanitizeDiagnosticText(source.errorCode),
+		errorMessage: sanitizeDiagnosticText(source.errorMessage),
+		refreshError: sanitizeDiagnosticText(source.refreshError),
+		reconcileError: sanitizeDiagnosticText(reconcileError)
+	};
+}
+
 export type OperationOutcomePhase =
 	| 'submitting'
 	| 'accepted-running'

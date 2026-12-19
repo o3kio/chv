@@ -868,10 +868,10 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 			'Wait for a terminal result before retrying'
 		);
 		await expect(notice).toContainText(/pending/i);
-		await expect(notice).toContainText(/The guest is not running until the operation completes/);
+		await expect(notice).toContainText(/The guest is not running until the task completes/);
 		await expect(page.getByTestId('operation-link')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-guided-fail'
+			'/tasks/task-guided-fail'
 		);
 
 		releaseStream(
@@ -908,7 +908,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(notice).toContainText('fail-01');
 		await expect(page.getByTestId('operation-link')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-guided-fail'
+			'/tasks/task-guided-fail'
 		);
 		await expect(page.locator('.toast--success')).toHaveCount(0);
 
