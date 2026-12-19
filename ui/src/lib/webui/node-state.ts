@@ -1,4 +1,10 @@
 import type { ShellTone } from '#lib/shell/app-shell.ts';
+import type { NodePlacementProjection } from '#lib/bff/types.ts';
+import {
+	describeNodeObservation,
+	formatAgeSeconds,
+	type NodeObservationFreshness
+} from '#lib/webui/freshness.ts';
 
 /**
  * Ready states reported by the control plane (HostReady, StorageReady,
@@ -55,4 +61,57 @@ export function matchesNodeStateFilter(state: string, filter: string): boolean {
 	if (wanted === 'offline') return normalized === 'unreachable';
 	if (wanted === 'error') return normalized === 'failed';
 	return false;
+}
+
+
+/** Observation presentation derived strictly from supplied BFF metadata. */
+export function nodeObservationFromPlacement(
+	placement: Pick<NodePlacementProjection, 'evidence_age_seconds' | 'inventory_age_seconds'> | null | undefined
+): NodeObservationFreshness {
+	return describeNodeObservation({
+		evidence_age_seconds: placement?.evidence_age_seconds ?? null,
+		inventory_age_seconds: placement?.inventory_age_seconds ?? null,
+		source: null
+	});
+}
+
+export function nodeObservationLabel(
+	placement: Pick<NodePlacementProjection, 'evidence_age_seconds' | 'inventory_age_seconds'> | null | undefined
+): string {
+	const observation = nodeObservationFromPlacement(placement);
+	if (observation.ageSeconds === null) return 'Not observed';
+	const age = formatAgeSeconds(observation.ageSeconds);
+	return observation.stale ? `${age} (stale)` : age;
+}
+
+export function nodeObservationTone(
+	placement: Pick<NodePlacementProjection, 'evidence_age_seconds' | 'inventory_age_seconds'> | null | undefined
+): ShellTone {
+	const observation = nodeObservationFromPlacement(placement);
+	if (observation.level === 'unknown') return 'unknown';
+	if (observation.stale) return 'warning';
+	if (observation.level === 'aging') return 'warning';
+	return 'healthy';
+}
+
+/** Display label that keeps unknown/stale observations distinct from state. */
+export function nodeStateLabel(
+	state: string,
+	placement?: Pick<NodePlacementProjection, 'evidence_age_seconds' | 'inventory_age_seconds'> | null
+): string {
+	const base = state.trim() || 'Unknown';
+	const observation = nodeObservationFromPlacement(placement ?? null);
+	if (observation.stale) return `${base} · stale observation`;
+	return base;
+}
+
+
+export function nodeObservationStateLabel(
+	placement: Pick<NodePlacementProjection, 'evidence_age_seconds' | 'inventory_age_seconds'> | null | undefined
+): string {
+	const observation = nodeObservationFromPlacement(placement);
+	if (observation.level === 'unknown') return 'Not reported';
+	if (observation.stale) return 'Stale';
+	if (observation.level === 'aging') return 'Aging';
+	return 'Fresh';
 }

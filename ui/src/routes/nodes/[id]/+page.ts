@@ -2,7 +2,7 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { getNode } from '#lib/bff/nodes.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
-import type { GetNodeResponse } from '#lib/bff/types.ts';
+import type { GetNodeResponse, NodePlacementProjection } from '#lib/bff/types.ts';
 
 export type NodeDetailModel = {
 	state: 'ready' | 'empty' | 'error';
@@ -23,6 +23,8 @@ export type NodeDetailModel = {
 		uptime?: string;
 		last_checkin?: string;
 		hypervisor_capabilities?: string[];
+		/** Supplied observation metadata; kept separate from fetch time. */
+		placement?: NodePlacementProjection;
 	};
 	sections: { id: string; label: string; count?: number }[];
 	hosted_vms: {
@@ -101,7 +103,8 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 			scheduling: (summary as unknown as { scheduling?: boolean }).scheduling ?? false,
 			uptime: summary.uptime,
 			last_checkin: summary.last_checkin,
-			hypervisor_capabilities: summary.hypervisor_capabilities
+			hypervisor_capabilities: summary.hypervisor_capabilities,
+			placement: summary.placement
 		},
 		sections: res.sections ?? [
 			{ id: 'summary', label: 'Summary' },

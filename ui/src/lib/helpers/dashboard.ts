@@ -2,6 +2,7 @@ import type { NodeWithResources, VM } from '#lib/api/types.ts';
 import type { OverviewResponse } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
 import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
+import { FRESHNESS_POLICY } from '#lib/webui/freshness.ts';
 
 // ------------------------------------------------------------------
 // Overview model types
@@ -208,22 +209,40 @@ export function buildFleetBriefing(
 	nodes: NodeWithResources[],
 	vms: VM[]
 ): FleetBriefingItem[] {
+	const staleNodes = nodes.filter(
+		(node) =>
+			(node.observation_age_seconds ?? 0) >
+				FRESHNESS_POLICY.observation.staleAfterSeconds ||
+			(node.inventory_age_seconds ?? 0) >
+				FRESHNESS_POLICY.observation.inventoryStaleAfterSeconds
+	).length;
+	const unobservedNodes = nodes.filter(
+		(node) => node.observation_age_seconds === null || node.observation_age_seconds === undefined
+	).length;
+	const hostNote =
+		overview.nodes_degraded > 0
+			? `${overview.nodes_degraded} hosts need review`
+			: staleNodes > 0
+				? `${staleNodes} hosts have stale observations`
+				: unobservedNodes > 0
+					? `${unobservedNodes} hosts have no observation age`
+					: 'Host observations are fresh';
+
 	return [
 		{
 			label: 'Host reporting',
-			value: `${nodes.length} reporting hosts`,
-			note:
-				overview.nodes_degraded > 0
-					? `${overview.nodes_degraded} hosts need review`
-					: 'Host reporting is stable'
+			value: `${nodes.length} hosts`,
+			note: hostNote
 		},
 		{
 			label: 'Instance state',
-			value: `${overview.vms_running} active of ${overview.vms_total || vms.length}`,
+			value: `Observed: ${overview.vms_observed_running} running of ${overview.vms_total || vms.length}`,
 			note:
 				overview.unresolved_alerts > 0
 					? `${overview.unresolved_alerts} unresolved alerts`
-					: 'No blocking instance alerts'
+					: overview.vms_observed_unknown > 0
+						? `${overview.vms_observed_unknown} instances without an observation`
+						: 'No blocking instance alerts'
 		},
 		{
 			label: 'Active tasks',

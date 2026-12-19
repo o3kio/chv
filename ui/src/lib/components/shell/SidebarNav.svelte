@@ -1,9 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { Database, Search } from 'lucide-svelte';
-	import { liveState } from '#lib/stores/live-state.svelte.ts';
-	import { taskStream } from '#lib/stores/task-stream.svelte.ts';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { clearToken, getStoredRole } from '#lib/api/client.ts';
 	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
@@ -45,17 +42,6 @@
 		resolveContextMenuInstance(contextMenuVmId, contextMenuFallback, liveState.vms)
 	);
 	const openMenuVmId = $derived(contextMenuOpen ? contextMenuVmId : null);
-
-	onMount(() => {
-		liveState.fetchInventory().catch(() => {});
-		liveState.startInventoryPolling();
-		taskStream.connect(['vm', 'node', 'network', 'volume', 'image']);
-
-		return () => {
-			liveState.stopInventoryPolling();
-			taskStream.disconnect();
-		};
-	});
 
 	function handleSearchInput(event: Event) {
 		const nextQuery = (event.currentTarget as HTMLInputElement).value;
@@ -284,35 +270,10 @@
 	<!-- Footer controls -->
 	<NavFooterControls onLogout={handleLogout} />
 
-	<div class="stream-status" title={taskStream.status === 'open' ? 'Live updates connected' : taskStream.status === 'error' ? 'Reconnecting...' : 'Live updates off'}>
-		<span class="status-dot" class:connected={taskStream.status === 'open'} class:error={taskStream.status === 'error'} aria-hidden="true"></span>
-		<span class="status-label">{taskStream.status === 'open' ? 'Live' : taskStream.status === 'error' ? 'Reconnecting' : 'Off'}</span>
-	</div>
 </nav>
 
 <style>
 	.app-nav__scrollbox::-webkit-scrollbar {
 		width: 4px;
-	}
-
-	.stream-status {
-		display: flex;
-		align-items: center;
-		gap: 0.35rem;
-		padding: 0.25rem 0.75rem;
-		font-size: 0.7rem;
-		color: var(--sidebar-text-muted);
-	}
-	.status-dot {
-		width: 6px;
-		height: 6px;
-		border-radius: 50%;
-		background: var(--sidebar-status-offline);
-	}
-	.status-dot.connected {
-		background: var(--sidebar-status-online);
-	}
-	.status-dot.error {
-		background: var(--sidebar-status-error);
 	}
 </style>

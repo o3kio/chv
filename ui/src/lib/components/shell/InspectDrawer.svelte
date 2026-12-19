@@ -31,11 +31,12 @@
 	});
 
 	function normalizeNodeStatus(state: string): string {
-		const s = state.toLowerCase();
-		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
+		const s = state.trim().toLowerCase();
 		if (s.includes('error') || s.includes('fail')) return 'error';
 		if (s.includes('maint')) return 'maintenance';
-		return 'offline';
+		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
+		if (s.includes('offline') || s.includes('unreachable') || s.includes('degraded')) return 'offline';
+		return 'unknown';
 	}
 
 	function normalizeVmState(state: string): string {

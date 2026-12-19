@@ -63,7 +63,17 @@
 						<Server size={20} aria-hidden="true" />
 						<span>{node.name}</span>
 						<span class="status-indicator" class:online={node.status === 'online'} aria-hidden="true"></span>
-						<span class="sr-only">{node.status === 'online' ? 'Online' : 'Offline'}</span>
+						<span class="sr-only">
+							{node.status === 'online'
+								? 'Online'
+								: node.status === 'unknown' || !node.status
+									? 'Unknown'
+									: node.status === 'maintenance'
+										? 'Maintenance'
+										: node.status === 'error'
+											? 'Error'
+											: 'Offline'}
+						</span>
 					</a>
 				</li>
 			{/each}

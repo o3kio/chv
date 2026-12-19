@@ -2,6 +2,7 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { cachedFetch, LIST_TTL } from '#lib/stores/api-cache.svelte.ts';
+import { liveState } from '#lib/stores/live-state.svelte.ts';
 import type { ListNodesRequest, NodeListItem } from '#lib/bff/types.ts';
 import { matchesNodeStateFilter } from '#lib/webui/node-state.ts';
 
@@ -10,6 +11,7 @@ export type { NodeListItem };
 type NodesListModel = {
 	items: NodeListItem[];
 	state: 'ready' | 'empty' | 'error';
+	stale?: boolean;
 	filters: { current: Record<string, string>; applied: Record<string, string> };
 	page: { page: number; pageSize: number; totalItems: number };
 };
@@ -53,19 +55,22 @@ export const load: PageLoad = async ({ url }) => {
 		filters: current
 	};
 
+	const cacheKey = `nodes:list:${JSON.stringify(req)}`;
 	try {
 		const res = await cachedFetch(
-			`nodes:list:${JSON.stringify(req)}`,
+			cacheKey,
 			() => listNodes(req, token),
 			LIST_TTL
 		);
 		const fetchedItems = res.items;
+		const cacheState = liveState.cacheStates[cacheKey];
 
 		const filtered = filterNodes(fetchedItems, current);
 
 		const model: NodesListModel = {
 			items: filtered,
 			state: filtered.length === 0 ? 'empty' : 'ready',
+			stale: Boolean(cacheState?.stale || cacheState?.fallback),
 			filters: { current, applied: res.filters?.applied ?? current },
 			page: {
 				page,

@@ -9,7 +9,8 @@ vi.mock('$app/navigation', () => ({
 }));
 
 vi.mock('#lib/api/client.ts', () => ({
-	isLoggedIn: () => true
+	isLoggedIn: () => true,
+	clearToken: vi.fn()
 }));
 
 vi.mock('#lib/bff/vms.ts', () => ({
@@ -21,6 +22,7 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 }));
 
 import { refreshAll } from '$app/navigation';
+import { clearToken } from '#lib/api/client.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
 import { liveState } from './live-state.svelte';
@@ -35,6 +37,13 @@ describe('liveState', () => {
 		liveState.inventoryLoaded = false;
 		liveState.inventoryError = null;
 		liveState.inventoryLoading = true;
+		liveState.inventoryLastSuccessAt = null;
+		liveState.inventoryLastAttemptAt = null;
+		liveState.inventoryUpdating = false;
+		liveState.authExpired = false;
+		liveState.stopInventoryPolling();
+		vi.mocked(clearToken).mockClear();
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
@@ -550,4 +559,283 @@ describe('liveState', () => {
 			}
 		});
 	});
+	it('tracks acquisition time separately and retains aged inventory across repeated failures then recovers', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(2_000_000);
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [
+					{
+						node_id: 'node-1',
+						name: 'hv-01',
+						state: 'Unknown',
+						health: 'unknown',
+						placement: {
+							schedulable: false,
+							derived_health: 'unknown',
+							evidence_age_seconds: null,
+							inventory_age_seconds: null,
+							cpu_threads: 0,
+							memory_bytes: 0,
+							cpu_committed: 0,
+							memory_committed: 0,
+							cpu_free: 0,
+							memory_free: 0,
+							storage_classes: [],
+							network_capabilities: [],
+							labels: {}
+						}
+					}
+				],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.nodes[0].status).toBe('unknown');
+			expect(liveState.nodes[0].observation_age_seconds).toBeNull();
+			expect(liveState.nodes[0].metadata_received_at_ms).toBe(2_000_000);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_000_000);
+			expect(liveState.inventoryUpdating).toBe(false);
+
+			const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+			vi.setSystemTime(2_060_000);
+			vi.mocked(listNodes).mockRejectedValueOnce(new Error('still offline'));
+			vi.mocked(listVms).mockRejectedValueOnce(new Error('still offline'));
+			await expect(liveState.fetchInventory()).rejects.toThrow('still offline');
+			expect(liveState.nodes).toHaveLength(1);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_000_000);
+			expect(liveState.inventoryLastAttemptAt).toBe(2_060_000);
+			expect(liveState.hasStaleData).toBe(true);
+
+			vi.setSystemTime(2_100_000);
+			vi.mocked(listNodes).mockRejectedValueOnce(new Error('offline again'));
+			vi.mocked(listVms).mockRejectedValueOnce(new Error('offline again'));
+			await expect(liveState.fetchInventory()).rejects.toThrow('offline again');
+			expect(liveState.nodes).toHaveLength(1);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_000_000);
+
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [
+					{
+						node_id: 'node-1',
+						name: 'hv-01',
+						state: 'TenantReady',
+						health: 'healthy',
+						placement: {
+							schedulable: true,
+							derived_health: 'healthy',
+							evidence_age_seconds: 5,
+							inventory_age_seconds: 20,
+							cpu_threads: 16,
+							memory_bytes: 1,
+							cpu_committed: 0,
+							memory_committed: 0,
+							cpu_free: 16,
+							memory_free: 1,
+							storage_classes: [],
+							network_capabilities: [],
+							labels: {}
+						}
+					}
+				],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.nodes[0].status).toBe('online');
+			expect(liveState.nodes[0].observation_age_seconds).toBe(5);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_100_000);
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+			consoleError.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('records cached fallback freshness metadata and clears it on recovery', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(3_000_000);
+			const fetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ data: 'fresh' })
+				.mockRejectedValueOnce(new Error('network'));
+			await liveState.cachedFetch('overview', fetcher);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				lastSuccessAt: 3_000_000,
+				stale: false,
+				fallback: false
+			});
+			vi.setSystemTime(3_040_000);
+			const stale = await liveState.cachedFetch('overview', fetcher);
+			expect(stale).toEqual({ data: 'fresh' });
+			expect(liveState.cacheStates.overview).toMatchObject({
+				lastSuccessAt: 3_000_000,
+				stale: true,
+				fallback: true,
+				failed: true,
+				lastError: 'network'
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.lastSuccessfulFetchAt).toBe(3_000_000);
+
+			vi.setSystemTime(3_050_000);
+			fetcher.mockResolvedValueOnce({ data: 'recovered' });
+			await liveState.cachedFetch('overview', fetcher);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				lastSuccessAt: 3_050_000,
+				stale: false,
+				fallback: false,
+				failed: false,
+				lastError: null
+			});
+			expect(liveState.hasCacheFallback).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps cached fallback data during a failed manual refresh and recovers on retry', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(4_000_000);
+			const fetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ nodes_total: 2 })
+				.mockRejectedValueOnce(new Error('offline'))
+				.mockResolvedValueOnce({ nodes_total: 3 });
+			await liveState.cachedFetch('overview', fetcher);
+			const fetchSpy = vi.spyOn(liveState, 'fetchInventory').mockResolvedValue(undefined);
+			const nav = (refreshAll as ReturnType<typeof vi.fn>);
+			let observedDuringRefresh: unknown = null;
+			nav.mockImplementationOnce(async () => {
+				observedDuringRefresh = await liveState.cachedFetch('overview', fetcher);
+			});
+			await liveState.refreshNow();
+			expect(observedDuringRefresh).toEqual({ nodes_total: 2 });
+			expect(liveState.cacheStates.overview.fallback).toBe(true);
+
+			vi.setSystemTime(4_020_000);
+			nav.mockImplementationOnce(async () => {
+				observedDuringRefresh = await liveState.cachedFetch('overview', fetcher);
+			});
+			await liveState.refreshNow();
+			expect(observedDuringRefresh).toEqual({ nodes_total: 3 });
+			expect(liveState.cacheStates.overview.fallback).toBe(false);
+			fetchSpy.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('starts only one inventory polling timer on repeated starts', async () => {
+		vi.useFakeTimers();
+		try {
+			const fetchSpy = vi.spyOn(liveState, 'fetchInventory').mockResolvedValue(undefined);
+			liveState.startInventoryPolling(10_000);
+			liveState.startInventoryPolling(10_000);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			liveState.stopInventoryPolling();
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			fetchSpy.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('stops polling and unauthorized updates on 401 auth expiry', async () => {
+		vi.useFakeTimers();
+		try {
+			liveState.inventoryLoaded = true;
+			liveState.nodes = [{ id: 'node-1', name: 'hv-01', status: 'online' } as any];
+			vi.mocked(listNodes).mockClear();
+			vi.mocked(listVms).mockClear();
+			vi.mocked(listNodes).mockRejectedValueOnce(
+				Object.assign(new Error('unauthorized'), { status: 401 })
+			);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const stopSpy = vi.spyOn(liveState, 'stopInventoryPolling');
+
+			await expect(liveState.fetchInventory()).rejects.toThrow('unauthorized');
+			expect(liveState.authExpired).toBe(true);
+			expect(stopSpy).toHaveBeenCalled();
+			expect(clearToken).toHaveBeenCalled();
+			expect(liveState.nodes).toHaveLength(1);
+
+			const callsAfterFailure = vi.mocked(listNodes).mock.calls.length;
+			liveState.startInventoryPolling(10_000);
+			await vi.advanceTimersByTimeAsync(20_000);
+			await liveState.fetchInventory();
+			await liveState.refreshNow();
+			expect(vi.mocked(listNodes).mock.calls.length).toBe(callsAfterFailure);
+			consoleError.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('returns stale cache on failure but throws on 401 instead of serving protected data', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(5_000_000);
+			const fetcher = vi.fn().mockResolvedValueOnce({ secret: true });
+			await liveState.cachedFetch('overview', fetcher);
+			vi.setSystemTime(5_040_000);
+			const authError = Object.assign(new Error('unauthorized'), { status: 401 });
+			fetcher.mockRejectedValueOnce(authError);
+			await expect(liveState.cachedFetch('overview', fetcher)).rejects.toThrow('unauthorized');
+			expect(liveState.authExpired).toBe(true);
+			expect(liveState.cacheStates.overview.fallback).toBe(false);
+			expect(liveState.cacheStates.overview.failed).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('ignores in-flight success after auth expiry and keeps stale data gated', async () => {
+		vi.useFakeTimers();
+		try {
+			let resolveNodes: (value: unknown) => void = () => {};
+			const nodesPromise = new Promise((resolve) => {
+				resolveNodes = resolve;
+			});
+			vi.mocked(listNodes).mockReturnValueOnce(nodesPromise as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			const fetchPromise = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			resolveNodes({
+				items: [{ node_id: 'node-late', name: 'late', state: 'online' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			await fetchPromise;
+			expect(liveState.authExpired).toBe(true);
+			expect(liveState.inventoryLoaded).toBe(false);
+			expect(liveState.nodes).toHaveLength(0);
+
+			const fetcher = vi.fn().mockResolvedValueOnce({ secret: 'late' });
+			const cachePromise = liveState.cachedFetch('late-key', fetcher);
+			await expect(cachePromise).rejects.toThrow(/session expired/i);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 });

@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
-import { isNodeReady, matchesNodeStateFilter, nodeStateTone } from './node-state';
+import {
+	isNodeReady,
+	matchesNodeStateFilter,
+	nodeObservationLabel,
+	nodeObservationStateLabel,
+	nodeObservationTone,
+	nodeStateLabel,
+	nodeStateTone
+} from './node-state';
 
 describe('node state vocabulary', () => {
 	it('treats ready states as operational, case-insensitively', () => {
@@ -28,4 +36,22 @@ describe('node state vocabulary', () => {
 		expect(matchesNodeStateFilter('Unreachable', 'offline')).toBe(true);
 		expect(matchesNodeStateFilter('Failed', 'error')).toBe(true);
 	});
+	it('keeps unknown observations distinct and surfaces supplied observation staleness', () => {
+		expect(nodeStateTone('Unknown', 'unknown')).toBe('unknown');
+		expect(nodeStateTone('', '')).toBe('unknown');
+		expect(nodeStateLabel('Unknown', null)).toBe('Unknown');
+		expect(nodeObservationLabel(null)).toBe('Not observed');
+		expect(nodeObservationStateLabel(null)).toBe('Not reported');
+		expect(nodeObservationTone(null)).toBe('unknown');
+
+		const stalePlacement = { evidence_age_seconds: 120, inventory_age_seconds: 10 };
+		expect(nodeObservationLabel(stalePlacement)).toBe('2m ago (stale)');
+		expect(nodeObservationStateLabel(stalePlacement)).toBe('Stale');
+		expect(nodeObservationTone(stalePlacement)).toBe('warning');
+		expect(nodeStateLabel('TenantReady', stalePlacement)).toContain('stale observation');
+		expect(
+			nodeObservationLabel({ evidence_age_seconds: null, inventory_age_seconds: 10 })
+		).toBe('Not observed');
+	});
+
 });

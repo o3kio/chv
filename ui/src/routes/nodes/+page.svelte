@@ -3,7 +3,13 @@ import type { PageData } from './$types';
 	import InventoryListPage from '#lib/components/shell/InventoryListPage.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
-	import { isNodeReady, nodeStateTone } from '#lib/webui/node-state.ts';
+	import {
+		isNodeReady,
+		nodeObservationLabel,
+		nodeObservationTone,
+		nodeStateLabel,
+		nodeStateTone
+	} from '#lib/webui/node-state.ts';
 	import { AlertCircle } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -57,6 +63,7 @@ import type { PageData } from './$types';
 		{ key: 'name', label: 'Host' },
 		{ key: 'cluster', label: 'Cloud' },
 		{ key: 'state', label: 'Status' },
+		{ key: 'observation', label: 'Last observed' },
 		{ key: 'cpu', label: 'CPU capacity', align: 'right' as const },
 		{ key: 'memory', label: 'Memory capacity', align: 'right' as const },
 		{ key: 'storage', label: 'Storage capacity', align: 'right' as const },
@@ -66,7 +73,11 @@ import type { PageData } from './$types';
 
 	const tableRows = $derived(items.map(item => ({
 		...item,
-		state: { label: item.state, tone: nodeStateTone(item.state, item.health) },
+		state: { label: nodeStateLabel(item.state, item.placement), tone: nodeStateTone(item.state, item.health) },
+		observation: {
+			label: nodeObservationLabel(item.placement),
+			tone: nodeObservationTone(item.placement)
+		},
 		hypervisor_capabilities: item.hypervisor_capabilities?.includes('kvm') ? 'KVM' : '—'
 	})));
 
@@ -88,6 +99,7 @@ import type { PageData } from './$types';
 	onFilterChange={handleFilterChange}
 	onClearFilters={handleClearFilters}
 	state={model.state}
+	stale={model.stale ?? false}
 	emptyTitle="No hosts found"
 	emptyDescription="Adjust your search criteria or enroll a new host."
 	emptyHint="New hosts must be enrolled via the control-plane CLI."

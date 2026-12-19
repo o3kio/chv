@@ -1,6 +1,6 @@
 import { browser } from '$app/env';
 import { refreshAll } from '$app/navigation';
-import { isLoggedIn } from '#lib/api/client.ts';
+import { clearToken, isLoggedIn } from '#lib/api/client.ts';
 import type { NodeWithResources, VM } from '#lib/api/types.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
@@ -8,6 +8,21 @@ import type { NodeListItem, VmListItem } from '#lib/bff/types.ts';
 import { taskStream, type TaskUpdate } from './task-stream.svelte';
 import { operationOutcomes } from './operation-outcome.svelte';
 import { toast } from './toast.svelte';
+import {
+	FRESHNESS_POLICY,
+	isAuthExpiryError
+} from '#lib/webui/freshness.ts';
+
+export interface CacheFetchState {
+	lastSuccessAt: number | null;
+	lastAttemptAt: number | null;
+	lastErrorAt: number | null;
+	lastError: string | null;
+	stale: boolean;
+	fallback: boolean;
+	failed: boolean;
+	inFlightCount: number;
+}
 
 export interface InvalidateOpts {
 	patterns?: string[];
@@ -118,6 +133,7 @@ class LiveState {
 	constructor() {
 		if (browser) {
 			taskStream.onTaskCompleted = (task) => this.handleTaskCompleted(task);
+			taskStream.onAuthExpired = () => this.markAuthExpired();
 		}
 	}
 
@@ -127,6 +143,16 @@ class LiveState {
 	inventoryLoading = $state(true);
 	inventoryLoaded = $state(false);
 	inventoryError = $state<string | null>(null);
+	/** Last successful inventory acquisition timestamp (acquisition clock). */
+	inventoryLastSuccessAt = $state<number | null>(null);
+	/** Last inventory attempt timestamp, success or failure. */
+	inventoryLastAttemptAt = $state<number | null>(null);
+	/** True while an inventory request (initial or refresh) is in flight. */
+	inventoryUpdating = $state(false);
+	/** True after a 401; polling stops and the shell offers re-login. */
+	authExpired = $state(false);
+	private inventoryInFlightCount = 0;
+	private inventoryGeneration = 0;
 
 	// Derived
 	pinnedVms = $derived(
@@ -136,18 +162,22 @@ class LiveState {
 	);
 
 	private normalizeNodeStatus(state: string): NodeWithResources['status'] {
-		const s = state.toLowerCase();
-		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
+		const s = state.trim().toLowerCase();
 		if (s.includes('error') || s.includes('fail')) return 'error';
 		if (s.includes('maint')) return 'maintenance';
-		return 'offline';
+		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
+		if (s.includes('offline') || s.includes('unreachable') || s.includes('degraded')) {
+			return 'offline';
+		}
+		// Missing/unrecognized observation is Unknown, never silently Offline.
+		return 'unknown';
 	}
 
 	private normalizeVmState(state: string): string {
 		return state.toLowerCase();
 	}
 
-	private mapNode(item: NodeListItem): NodeWithResources {
+	private mapNode(item: NodeListItem, receivedAtMs: number): NodeWithResources {
 		return {
 			id: item.node_id,
 			name: item.name,
@@ -160,6 +190,11 @@ class LiveState {
 			last_seen_at: '',
 			created_at: '',
 			updated_at: '',
+			state: item.state,
+			health: item.health,
+			observation_age_seconds: item.placement?.evidence_age_seconds ?? null,
+			inventory_age_seconds: item.placement?.inventory_age_seconds ?? null,
+			metadata_received_at_ms: receivedAtMs,
 		};
 	}
 
@@ -194,14 +229,31 @@ class LiveState {
 		};
 	}
 
-	private inventoryGeneration = 0;
+	/** Clear local auth-expiry gating after a successful re-login. */
+	clearAuthExpired() {
+		this.authExpired = false;
+	}
+
+	/** Stop all authorized live acquisition after a 401 and offer re-login. */
+	markAuthExpired() {
+		if (this.authExpired) return;
+		this.authExpired = true;
+		this.stopInventoryPolling();
+		taskStream.markAuthExpired();
+		clearToken();
+	}
 
 	async fetchInventory() {
-		if (!isLoggedIn()) {
+		if (!isLoggedIn() || this.authExpired) {
 			this.inventoryLoading = false;
+			this.inventoryUpdating = false;
 			return;
 		}
 		const generation = this.inventoryGeneration;
+		const attemptAt = Date.now();
+		this.inventoryLastAttemptAt = attemptAt;
+		this.inventoryInFlightCount += 1;
+		this.inventoryUpdating = true;
 		if (!this.inventoryLoaded) {
 			this.inventoryLoading = true;
 		}
@@ -214,10 +266,15 @@ class LiveState {
 			// invalidates any request that was already in flight. Never write
 			// stale account data back into state after the reset.
 			if (generation !== this.inventoryGeneration) return;
-			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item));
+			// Do not apply an unauthorized update that settled after another
+			// request already established a 401/session expiry.
+			if (this.authExpired) return;
+			const receivedAt = Date.now();
+			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item, receivedAt));
 			this.vms = (vmsRes.items || []).map((item) => this.mapVm(item));
 			this.inventoryLoaded = true;
 			this.inventoryError = null;
+			this.inventoryLastSuccessAt = receivedAt;
 		} catch (err) {
 			if (generation !== this.inventoryGeneration) return;
 			// Preserve the last known inventory rather than pretending it is
@@ -226,11 +283,16 @@ class LiveState {
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to load inventory:', err);
+			if (isAuthExpiryError(err)) {
+				this.markAuthExpired();
+			}
 			// Keep the last successfully loaded inventory visible during a
 			// failed refresh (#1120); surface the error separately.
 			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
 			throw err;
 		} finally {
+			this.inventoryInFlightCount = Math.max(0, this.inventoryInFlightCount - 1);
+			this.inventoryUpdating = this.inventoryInFlightCount > 0;
 			if (generation === this.inventoryGeneration) {
 				this.inventoryLoading = false;
 			}
@@ -252,61 +314,188 @@ class LiveState {
 	// Cache
 	private cache = new Map<string, { data: unknown; timestamp: number; ttl: number }>();
 	private cacheEpoch = 0;
-	private readonly LIST_TTL = 30_000;
+	private forcedRefreshKeys = new Set<string>();
+	cacheStates = $state<Record<string, CacheFetchState>>({});
+	private readonly LIST_TTL = FRESHNESS_POLICY.poll.listCacheTtlMs;
+
+	/** Latest successful acquisition across inventory and cached page fetches. */
+	get lastSuccessfulFetchAt(): number | null {
+		let latest = this.inventoryLastSuccessAt;
+		for (const state of Object.values(this.cacheStates)) {
+			if (
+				state.lastSuccessAt !== null &&
+				(latest === null || state.lastSuccessAt > latest)
+			) {
+				latest = state.lastSuccessAt;
+			}
+		}
+		return latest;
+	}
+
+	/** True when any cached fetch is currently being attempted. */
+	get isUpdating(): boolean {
+		return (
+			this.inventoryUpdating ||
+			Object.values(this.cacheStates).some((state) => state.inFlightCount > 0)
+		);
+	}
+
+	/** True when a cached entry was served stale after a failed refresh. */
+	get hasCacheFallback(): boolean {
+		return Object.values(this.cacheStates).some((state) => state.fallback && state.stale);
+	}
+
+	/** True when a failed refresh or cached fallback has left stale data visible. */
+	get hasStaleData(): boolean {
+		return (
+			(this.inventoryError !== null && this.inventoryLoaded) ||
+			this.hasCacheFallback
+		);
+	}
 
 	private isCacheFresh(entry: { timestamp: number; ttl: number }) {
 		return Date.now() - entry.timestamp < entry.ttl;
 	}
 
+	private updateCacheState(key: string, patch: Partial<CacheFetchState>) {
+		const previous: CacheFetchState = this.cacheStates[key] ?? {
+			lastSuccessAt: null,
+			lastAttemptAt: null,
+			lastErrorAt: null,
+			lastError: null,
+			stale: false,
+			fallback: false,
+			failed: false,
+			inFlightCount: 0
+		};
+		this.cacheStates = {
+			...this.cacheStates,
+			[key]: { ...previous, ...patch }
+		};
+	}
+
+	private beginCacheRequest(key: string) {
+		const current = this.cacheStates[key]?.inFlightCount ?? 0;
+		this.updateCacheState(key, {
+			lastAttemptAt: Date.now(),
+			inFlightCount: current + 1
+		});
+	}
+
+	private endCacheRequest(key: string) {
+		const current = this.cacheStates[key]?.inFlightCount ?? 1;
+		this.updateCacheState(key, { inFlightCount: Math.max(0, current - 1) });
+	}
+
 	async cachedFetch<T>(key: string, fetcher: () => Promise<T>, ttlMs?: number): Promise<T> {
 		if (!browser) return fetcher();
-		const epoch = this.cacheEpoch;
+		const cacheEpoch = this.cacheEpoch;
 		const entry = this.cache.get(key) as { data: T; timestamp: number; ttl: number } | undefined;
-		if (entry && this.isCacheFresh(entry)) return entry.data;
+		const forced = this.forcedRefreshKeys.has(key);
+		if (forced) this.forcedRefreshKeys.delete(key);
+		if (entry && this.isCacheFresh(entry) && !forced) return entry.data;
 
+		this.beginCacheRequest(key);
 		try {
 			const data = await fetcher();
+			if (this.authExpired) {
+				throw Object.assign(new Error('Session expired. Please log in again.'), {
+					status: 401
+				});
+			}
 			// Do not re-populate an account-scoped cache with a response that
 			// belonged to a session cleared while the request was in flight.
-			if (epoch === this.cacheEpoch) {
-				this.cache.set(key, { data, timestamp: Date.now(), ttl: ttlMs ?? this.LIST_TTL });
-			}
+			if (cacheEpoch !== this.cacheEpoch) return data;
+			const now = Date.now();
+			this.cache.set(key, { data, timestamp: now, ttl: ttlMs ?? this.LIST_TTL });
+			this.updateCacheState(key, {
+				lastSuccessAt: now,
+				lastAttemptAt: now,
+				lastErrorAt: null,
+				lastError: null,
+				stale: false,
+				fallback: false,
+				failed: false
+			});
 			return data;
 		} catch (err) {
-			if (epoch !== this.cacheEpoch) throw err;
-			if (entry) {
+			if (cacheEpoch !== this.cacheEpoch) throw err;
+			const now = Date.now();
+			const message = err instanceof Error ? err.message : 'Request failed';
+			if (isAuthExpiryError(err)) {
+				this.markAuthExpired();
+			}
+			if (entry && !isAuthExpiryError(err)) {
 				// TODO: integrate structured logger instead of console
 				// eslint-disable-next-line no-console
 				console.warn(`[liveState] fetch error for key "${key}", returning stale data`, err);
+				this.updateCacheState(key, {
+					lastSuccessAt: entry.timestamp,
+					lastAttemptAt: now,
+					lastErrorAt: now,
+					lastError: message,
+					stale: true,
+					fallback: true,
+					failed: true
+				});
 				return entry.data;
 			}
+			this.updateCacheState(key, {
+				lastAttemptAt: now,
+				lastErrorAt: now,
+				lastError: message,
+				stale: true,
+				fallback: false,
+				failed: true
+			});
 			throw err;
+		} finally {
+			this.endCacheRequest(key);
 		}
 	}
 
 	invalidateCache(key: string) {
 		if (!browser) return;
 		this.cache.delete(key);
+		this.forcedRefreshKeys.delete(key);
+		if (key in this.cacheStates) {
+			const next = { ...this.cacheStates };
+			delete next[key];
+			this.cacheStates = next;
+		}
 	}
 
 	invalidateCachePattern(prefix: string) {
 		if (!browser) return;
-		for (const k of this.cache.keys()) {
+		for (const k of [...this.cache.keys()]) {
 			if (k.startsWith(prefix)) this.cache.delete(k);
 		}
+		let changed = false;
+		const next = { ...this.cacheStates };
+		for (const k of Object.keys(next)) {
+			if (k.startsWith(prefix)) {
+				delete next[k];
+				changed = true;
+			}
+		}
+		if (changed) this.cacheStates = next;
 	}
 
 	clearCache() {
 		this.cacheEpoch += 1;
 		this.cache.clear();
+		this.forcedRefreshKeys.clear();
+		this.cacheStates = {};
 	}
 
 	// Polling
 	private inventoryPollId: ReturnType<typeof setInterval> | null = null;
 
-	startInventoryPolling(intervalMs = 10_000) {
-		this.stopInventoryPolling();
+	startInventoryPolling(intervalMs = FRESHNESS_POLICY.poll.inventoryMs) {
+		// Idempotent: repeated mounts/recoveries must not stack pollers.
+		if (this.inventoryPollId) return;
 		this.inventoryPollId = setInterval(() => {
+			if (this.authExpired || !isLoggedIn()) return;
 			this.fetchInventory().catch(() => {
 				// Polling failures are logged by fetchInventory; the next tick retries.
 			});
@@ -317,6 +506,30 @@ class LiveState {
 		if (this.inventoryPollId) {
 			clearInterval(this.inventoryPollId);
 			this.inventoryPollId = null;
+		}
+	}
+
+	/** Accessible shell refresh: drop cached page data, refetch inventory and current route. */
+	async refreshNow(): Promise<void> {
+		if (!browser || this.authExpired) return;
+		// Force route data reloads while keeping the existing entries available
+		// as stale fallbacks if the refresh cannot reach the control plane.
+		for (const key of this.cache.keys()) this.forcedRefreshKeys.add(key);
+		const tasks: Promise<unknown>[] = [];
+		if (isLoggedIn()) {
+			tasks.push(this.fetchInventory());
+		} else {
+			this.inventoryLoading = false;
+		}
+		try {
+			tasks.push(Promise.resolve(refreshAll()));
+		} catch (err) {
+			tasks.push(Promise.reject(err));
+		}
+		try {
+			await Promise.allSettled(tasks);
+		} finally {
+			this.forcedRefreshKeys.clear();
 		}
 	}
 

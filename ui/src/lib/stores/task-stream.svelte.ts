@@ -1,5 +1,6 @@
 import { browser } from '$app/env';
-import { isLoggedIn } from '#lib/api/client.ts';
+import { clearToken, isLoggedIn } from '#lib/api/client.ts';
+import { FRESHNESS_POLICY } from '#lib/webui/freshness.ts';
 import {
 	isTerminalOutcomeState,
 	normalizeRecordedStatus
@@ -16,6 +17,8 @@ export interface TaskUpdate {
 	error_message?: string | null;
 }
 
+export type TaskStreamTransport = 'none' | 'sse' | 'polling';
+
 export class TaskStreamStore {
 	private abortCtrl: AbortController | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -23,8 +26,19 @@ export class TaskStreamStore {
 	// do not silently drop events that re-arrive after the window expires.
 	private seen = new Map<string, number>();
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
+	private pollIntervalMs = FRESHNESS_POLICY.poll.taskFallbackMs;
+	/** Preserved connection status vocabulary (#660/#799 compatibility). */
 	status = $state<'idle' | 'connecting' | 'open' | 'error'>('idle');
+	/** Transport actually delivering task updates, kept separate from status. */
+	transport = $state<TaskStreamTransport>('none');
+	/** A 401 stopped all stream/poll activity until re-login. */
+	authExpired = $state(false);
+	lastSseOpenedAt = $state<number | null>(null);
+	lastPollSuccessAt = $state<number | null>(null);
+	lastPollFailureAt = $state<number | null>(null);
+	pollError = $state<string | null>(null);
 	onTaskCompleted: ((task: TaskUpdate) => void) | null = null;
+	onAuthExpired: (() => void) | null = null;
 
 	private reconnectDelay = 1000;
 	private readonly initialReconnectDelay = 1000;
@@ -54,44 +68,90 @@ export class TaskStreamStore {
 		}
 	}
 
-	startPollingFallback(intervalMs = 10_000) {
+	/** Clear local auth-expiry gating after a successful re-login. */
+	clearAuthExpired(): void {
+		this.authExpired = false;
+	}
+
+	/** Mark auth expiry locally without re-notifying the originator. */
+	markAuthExpired(): void {
+		const wasExpired = this.authExpired;
+		this.authExpired = true;
+		this.status = 'error';
+		this.transport = 'none';
 		this.stopPollingFallback();
-		this.pollTimer = setInterval(async () => {
-			try {
-				if (!isLoggedIn()) return;
-				const res = await fetch('/v1/tasks', {
-					method: 'POST',
-					credentials: 'include',
-					headers: {
-						'Content-Type': 'application/json',
-					},
-					body: JSON.stringify({ page: 1, page_size: 50 }),
-				});
-				if (res.status === 401) {
-					// Token invalid/expired — match SSE semantics: stop and surface error.
-					this.status = 'error';
-					this.stopPollingFallback();
-					return;
-				}
-				if (!res.ok) return;
-				const data = await res.json();
-				const items: TaskUpdate[] = (data.items || []).map((item: any) => ({
-					task_id: item.task_id,
-					status: item.status,
-					summary: item.summary ?? item.operation ?? '',
-					resource_kind: item.resource_kind ?? '',
-					resource_id: item.resource_id ?? '',
-					event_unix_ms:
-						item.event_unix_ms ?? item.finished_unix_ms ?? item.started_unix_ms ?? Date.now(),
-					error_code: item.error_code ?? null,
-					error_message: item.error_message ?? null
-				}));
-				this.processTerminalItems(items, 'polling');
-			} catch (err) {
-				// TODO: integrate structured logger instead of console
-				// eslint-disable-next-line no-console
-				console.warn('[taskStream] polling fallback request failed:', err);
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		const ctrl = this.abortCtrl;
+		this.abortCtrl = null;
+		if (ctrl) ctrl.abort();
+		if (!wasExpired) clearToken();
+	}
+
+	private noteAuthExpired(): void {
+		this.markAuthExpired();
+		this.onAuthExpired?.();
+	}
+
+	async pollOnce(): Promise<void> {
+		if (this.authExpired || !isLoggedIn()) return;
+		try {
+			const res = await fetch('/v1/tasks', {
+				method: 'POST',
+				credentials: 'include',
+				headers: {
+					'Content-Type': 'application/json',
+				},
+				body: JSON.stringify({ page: 1, page_size: 50 }),
+			});
+			if (res.status === 401) {
+				// Token invalid/expired — stop polling and surface auth expiry.
+				this.noteAuthExpired();
+				return;
 			}
+			if (!res.ok) {
+				this.lastPollFailureAt = Date.now();
+				this.pollError = `HTTP ${res.status}`;
+				return;
+			}
+			const data = await res.json();
+			const items: TaskUpdate[] = (data.items || []).map((item: any) => ({
+				task_id: item.task_id,
+				status: item.status,
+				summary: item.summary ?? item.operation ?? '',
+				resource_kind: item.resource_kind ?? '',
+				resource_id: item.resource_id ?? '',
+				event_unix_ms:
+					item.event_unix_ms ?? item.finished_unix_ms ?? item.started_unix_ms ?? Date.now(),
+				error_code: item.error_code ?? null,
+				error_message: item.error_message ?? null
+			}));
+			this.processTerminalItems(items, 'polling');
+			this.lastPollSuccessAt = Date.now();
+			this.pollError = null;
+		} catch (err) {
+			this.lastPollFailureAt = Date.now();
+			this.pollError = err instanceof Error ? err.message : 'Polling request failed';
+			// TODO: integrate structured logger instead of console
+			// eslint-disable-next-line no-console
+			console.warn('[taskStream] polling fallback request failed:', err);
+		}
+	}
+
+	startPollingFallback(intervalMs = FRESHNESS_POLICY.poll.taskFallbackMs) {
+		if (this.authExpired) return;
+		// Idempotent for repeated failure/recovery calls with the same cadence.
+		if (this.pollTimer && this.pollIntervalMs === intervalMs) {
+			this.transport = 'polling';
+			return;
+		}
+		this.stopPollingFallback();
+		this.pollIntervalMs = intervalMs;
+		this.transport = 'polling';
+		this.pollTimer = setInterval(() => {
+			void this.pollOnce();
 		}, intervalMs);
 	}
 
@@ -103,28 +163,32 @@ export class TaskStreamStore {
 	}
 
 	private scheduleReconnect(resourceKinds?: string[]) {
-		if (this.reconnectTimer) return;
+		if (this.reconnectTimer || this.authExpired) return;
+		const delay = this.reconnectDelay;
+		this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
 		this.reconnectTimer = setTimeout(() => {
 			this.reconnectTimer = null;
-			this.connect(resourceKinds);
-		}, this.reconnectDelay);
-		this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
+			if (this.authExpired) return;
+			void this.openStream(resourceKinds);
+		}, delay);
 	}
 
-	async connect(resourceKinds?: string[]) {
-		if (!browser) return;
-		this.disconnect();
+	private async openStream(resourceKinds?: string[]) {
+		if (!browser || this.authExpired) return;
 		if (!isLoggedIn()) {
 			this.startPollingFallback();
 			return;
 		}
 
+		// Keep any fallback poll running while we attempt to re-open the stream;
+		// only a successful SSE open replaces it.
 		const url = new URL('/v1/tasks/stream', window.location.origin);
 		if (resourceKinds && resourceKinds.length > 0) {
 			url.searchParams.set('resource_kinds', resourceKinds.join(','));
 		}
 
-		this.abortCtrl = new AbortController();
+		const ctrl = new AbortController();
+		this.abortCtrl = ctrl;
 		this.status = 'connecting';
 
 		try {
@@ -133,13 +197,13 @@ export class TaskStreamStore {
 				headers: {
 					Accept: 'text/event-stream',
 				},
-				signal: this.abortCtrl.signal,
+				signal: ctrl.signal,
 			});
+			if (this.abortCtrl !== ctrl) return;
 
 			if (!res.ok) {
 				if (res.status === 401) {
-					this.status = 'error';
-					// Token invalid/expired — don't retry, let user re-login
+					this.noteAuthExpired();
 					return;
 				}
 				throw new Error(`HTTP ${res.status}`);
@@ -149,8 +213,11 @@ export class TaskStreamStore {
 				throw new Error('No response body');
 			}
 
+			this.stopPollingFallback();
 			this.status = 'open';
-			this.reconnectDelay = this.initialReconnectDelay; // Reset on successful connection
+			this.transport = 'sse';
+			this.lastSseOpenedAt = Date.now();
+			this.reconnectDelay = this.initialReconnectDelay;
 
 			const reader = res.body.getReader();
 			const decoder = new TextDecoder();
@@ -158,6 +225,7 @@ export class TaskStreamStore {
 
 			while (true) {
 				const { done, value } = await reader.read();
+				if (this.abortCtrl !== ctrl) return;
 				if (done) break;
 
 				buffer += decoder.decode(value, { stream: true });
@@ -188,17 +256,35 @@ export class TaskStreamStore {
 				}
 			}
 
-			// Stream ended normally — reconnect
+			// Stream ended normally — fall back to polling and reconnect.
+			this.abortCtrl = null;
 			this.status = 'idle';
+			this.transport = 'none';
+			this.startPollingFallback();
 			this.scheduleReconnect(resourceKinds);
 		} catch (err) {
 			if ((err as Error).name === 'AbortError') {
-				this.status = 'idle';
 				return;
 			}
+			if (this.abortCtrl !== ctrl) return;
+			this.abortCtrl = null;
 			this.status = 'error';
+			this.transport = 'none';
+			this.startPollingFallback();
 			this.scheduleReconnect(resourceKinds);
 		}
+	}
+
+	async connect(resourceKinds?: string[]) {
+		if (!browser) return;
+		// Avoid stacking a second stream when already connected/connecting.
+		if (this.status === 'connecting' || this.status === 'open') return;
+		this.disconnect();
+		if (!isLoggedIn()) {
+			this.startPollingFallback();
+			return;
+		}
+		await this.openStream(resourceKinds);
 	}
 
 	disconnect() {
@@ -210,11 +296,11 @@ export class TaskStreamStore {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
 		}
-		if (this.abortCtrl) {
-			this.abortCtrl.abort();
-			this.abortCtrl = null;
-		}
+		const ctrl = this.abortCtrl;
+		this.abortCtrl = null;
+		if (ctrl) ctrl.abort();
 		this.status = 'idle';
+		this.transport = 'none';
 	}
 
 	/** Test/operator helper: intentionally allow a previously seen task to re-notify. */

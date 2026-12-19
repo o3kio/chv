@@ -12,7 +12,16 @@ const _displayNodes = $derived(
 			...n,
 			x: 190 + (i % columns) * 260,
 			y: 245 + Math.floor(i / columns) * 230,
-			status: n.status === 'online' ? 'healthy' : n.status === 'error' ? 'danger' : 'warning',
+			status:
+				n.status === 'online'
+					? 'healthy'
+					: n.status === 'error'
+						? 'danger'
+						: n.status === 'maintenance'
+							? 'warning'
+							: n.status === 'offline'
+								? 'warning'
+								: 'unknown',
 			vmCount: hostVms.length
 		};
 	})

@@ -1,0 +1,127 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('$app/env/public', () => ({
+	PUBLIC_CHV_API_BASE_URL: ''
+}));
+vi.mock('$app/navigation', () => ({
+	refreshAll: vi.fn()
+}));
+vi.mock('#lib/api/client.ts', () => ({
+	getStoredToken: vi.fn(() => null)
+}));
+vi.mock('#lib/bff/overview.ts', () => ({
+	loadOverview: vi.fn()
+}));
+
+import { loadOverview } from '#lib/bff/overview.ts';
+import { DashboardStore } from './dashboard.svelte.ts';
+
+const baseResponse = {
+	clusters_total: 1,
+	clusters_healthy: 1,
+	clusters_degraded: 0,
+	nodes_total: 3,
+	nodes_degraded: 0,
+	vms_running: 2,
+	vms_desired_running: 3,
+	vms_observed_running: 2,
+	vms_observed_known: 2,
+	vms_observed_unknown: 1,
+	vms_total: 3,
+	active_tasks: 0,
+	unresolved_alerts: 0,
+	maintenance_nodes: 0,
+	capacity_hotspots: 0,
+	alerts: [],
+	recent_tasks: []
+};
+
+describe('DashboardStore freshness and retention', () => {
+	beforeEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+		vi.mocked(loadOverview).mockReset();
+	});
+
+	it('retains the last known overview and marks it stale on repeated failures, then recovers', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(1_000_000);
+			vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
+			const store = new DashboardStore();
+			await store.refresh();
+			expect(store.overview.state).toBe('ready');
+			expect(store.overview.nodes_total).toBe(3);
+			expect(store.lastSuccessAt).toBe(1_000_000);
+			expect(store.stale).toBe(false);
+
+			vi.advanceTimersByTime(50_000);
+			vi.mocked(loadOverview).mockRejectedValueOnce(new Error('offline'));
+			await store.refresh();
+			expect(store.overview.state).toBe('ready');
+			expect(store.overview.nodes_total).toBe(3);
+			expect(store.error).toBe('offline');
+			expect(store.lastSuccessAt).toBe(1_000_000);
+			expect(store.stale).toBe(true);
+
+			vi.advanceTimersByTime(50_000);
+			vi.mocked(loadOverview).mockRejectedValueOnce(new Error('offline again'));
+			await store.refresh();
+			expect(store.overview.nodes_total).toBe(3);
+			expect(store.stale).toBe(true);
+
+			vi.advanceTimersByTime(10_000);
+			vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
+			await store.refresh();
+			expect(store.stale).toBe(false);
+			expect(store.error).toBeNull();
+			expect(store.lastSuccessAt).toBe(1_110_000);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('shows an error only when the initial overview has no last-known data', async () => {
+		vi.mocked(loadOverview).mockRejectedValueOnce(new Error('BFF down'));
+		const store = new DashboardStore();
+		await store.refresh();
+		expect(store.overview.state).toBe('error');
+		expect(store.stale).toBe(false);
+	});
+
+	it('stops polling on 401 and refuses unauthorized refreshes', async () => {
+		vi.useFakeTimers();
+		try {
+			const authError = Object.assign(new Error('unauthorized'), { status: 401 });
+			vi.mocked(loadOverview).mockRejectedValueOnce(authError);
+			const store = new DashboardStore();
+			store.startPolling(1_000);
+			await store.refresh();
+			expect(store.authExpired).toBe(true);
+
+			const callsBefore = vi.mocked(loadOverview).mock.calls.length;
+			await vi.advanceTimersByTimeAsync(5_000);
+			await store.refresh();
+			expect(vi.mocked(loadOverview).mock.calls.length).toBe(callsBefore);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not stack polling timers when startPolling is repeated', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.mocked(loadOverview).mockResolvedValue(baseResponse as any);
+			const store = new DashboardStore();
+			store.startPolling(1_000);
+			store.startPolling(1_000);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(1);
+			store.stopPolling();
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+});

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { onMount, type Snippet } from 'svelte';
 	import { page } from '$app/state';
 	import MobileNav from '#lib/components/shell/MobileNav.svelte';
 	import SidebarNav from '#lib/components/shell/SidebarNav.svelte';
@@ -8,6 +8,10 @@
 	import FocusTrap from '#lib/components/shared/FocusTrap.svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
+	import { isLoggedIn } from '#lib/api/client.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import { taskStream } from '#lib/stores/task-stream.svelte.ts';
+	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
 
 	let { children }: { children?: Snippet } = $props();
 
@@ -15,6 +19,39 @@
 	const showInspector = $derived(Boolean(selection.active.id));
 	let inspectorOpen = $state(false);
 	let isDesktop = $state(false);
+
+	// The shell owns the single inventory poll and task-stream subscription so
+	// desktop/mobile nav variants can never start duplicate timers or streams.
+	onMount(() => {
+		// A client-side login can remount the shell without a full page reload;
+		// clear stale auth-expiry gating before starting authorized acquisition.
+		if (isLoggedIn()) {
+			liveState.clearAuthExpired();
+			taskStream.clearAuthExpired();
+			dashboard.clearAuthExpired();
+		}
+		liveState.fetchInventory().catch(() => {});
+		liveState.startInventoryPolling();
+		void taskStream.connect(['vm', 'node', 'network', 'volume', 'image']);
+
+		return () => {
+			liveState.stopInventoryPolling();
+			taskStream.disconnect();
+			dashboard.stopPolling();
+		};
+	});
+
+	$effect(() => {
+		if (liveState.authExpired || taskStream.authExpired || dashboard.authExpired) {
+			liveState.stopInventoryPolling();
+			dashboard.markAuthExpired();
+			if (!liveState.authExpired) {
+				liveState.markAuthExpired();
+			} else if (!taskStream.authExpired) {
+				taskStream.markAuthExpired();
+			}
+		}
+	});
 
 	$effect(() => {
 		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;

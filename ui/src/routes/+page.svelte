@@ -23,6 +23,7 @@
 		X
 	} from 'lucide-svelte';
 	import { inventory } from '#lib/stores/inventory.svelte.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
 	import {
@@ -120,6 +121,15 @@
 			hint="Enroll a cloud and hosts to see topology."
 		/>
 	{:else}
+		{#if dashboard.stale || liveState.hasCacheFallback || (inventory.error && inventory.nodes.length > 0)}
+			<div
+				class="mb-3 flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
+				role="status"
+				data-testid="dashboard-stale-notice"
+			>
+				Data may be stale — showing last known fleet overview while refresh is unavailable.
+			</div>
+		{/if}
 		<div class="cockpit-layout">
 			<div class="cockpit-metrics">
 				<CompactMetricCard

@@ -1,10 +1,13 @@
 import { listVms } from '#lib/bff/vms.ts';
 import { cachedFetch, LIST_TTL } from '#lib/stores/api-cache.svelte.ts';
+import { liveState } from '#lib/stores/live-state.svelte.ts';
 import type { ListVmsRequest, VmListItem } from '#lib/bff/types.ts';
 
 export type VmsListModel = {
 	items: VmListItem[];
 	state: 'ready' | 'empty' | 'error';
+	/** True when retained last-known rows are being shown after a failed refresh. */
+	stale?: boolean;
 	filters: {
 		current: Record<string, string>;
 		applied: Record<string, string>;
@@ -52,17 +55,20 @@ export async function buildVmsLoad({ searchParams, token }: VmsLoadDeps): Promis
 		filters
 	};
 
+	const cacheKey = `vms:list:${JSON.stringify(req)}`;
 	try {
 		const res = await cachedFetch(
-			`vms:list:${JSON.stringify(req)}`,
+			cacheKey,
 			() => listVms(req, token),
 			LIST_TTL
 		);
 		const fetchedItems = res.items;
+		const cacheState = liveState.cacheStates[cacheKey];
 
 		return {
 			items: fetchedItems,
 			state: fetchedItems.length === 0 ? 'empty' : 'ready',
+			stale: Boolean(cacheState?.stale || cacheState?.fallback),
 			filters: {
 				current: currentFilters,
 				applied: res.filters.applied

@@ -3,15 +3,39 @@
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { Activity } from 'lucide-svelte';
 	import { getMonitoringHealth, type MonitoringHealthResponse } from '#lib/bff/monitoring.ts';
-	import { BFFError } from '#lib/bff/client.ts';
 	import { formatAge, formatBytes } from '#lib/monitoring/format.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import {
+		FRESHNESS_POLICY,
+		classifyFetchFreshness,
+		formatAgeSeconds,
+		isAuthExpiryError
+	} from '#lib/webui/freshness.ts';
 
 	let health = $state<MonitoringHealthResponse | null>(null);
 	let failed = $state(false);
 	let nowMs = $state(Date.now());
+	let lastSuccessAt = $state<number | null>(null);
 	let pollInterval: number | null = null;
 
+	const freshness = $derived(
+		classifyFetchFreshness({
+			lastSuccessAt,
+			nowMs,
+			failed,
+			fallback: failed && health !== null,
+			staleAfterMs: FRESHNESS_POLICY.fetch.monitoringHealthStaleAfterMs
+		})
+	);
+
 	async function load() {
+		if (liveState.authExpired) {
+			if (pollInterval) {
+				clearInterval(pollInterval);
+				pollInterval = null;
+			}
+			return;
+		}
 		try {
 			const response = await getMonitoringHealth();
 			// A response that is not the documented shape (a proxy or
@@ -22,16 +46,25 @@
 			health = response;
 			failed = false;
 			nowMs = Date.now();
-		} catch {
-			// A failed request is a failed request — the card says so,
-			// it never guesses a state.
+			lastSuccessAt = nowMs;
+		} catch (err) {
+			// A failed request retains the last known health but marks it stale;
+			// it never invents a fresh state.
 			failed = true;
+			nowMs = Date.now();
+			if (isAuthExpiryError(err)) {
+				liveState.markAuthExpired();
+				if (pollInterval) {
+					clearInterval(pollInterval);
+					pollInterval = null;
+				}
+			}
 		}
 	}
 
 	onMount(() => {
 		load();
-		pollInterval = window.setInterval(load, 30_000);
+		pollInterval = window.setInterval(load, FRESHNESS_POLICY.poll.monitoringHealthMs);
 	});
 
 	onDestroy(() => {
@@ -58,11 +91,18 @@
 			<span class="status-label">{statusLabel === 'ok' ? 'Operational' : statusLabel === 'degraded' ? 'Degraded' : statusLabel === 'unreachable' ? 'Unreachable' : 'Loading…'}</span>
 		</div>
 
+		{#if freshness.stale}
+			<div class="health-row warn" role="status" data-testid="monitoring-stale">
+				<span>Data may be stale</span>
+				<strong>{freshness.ageMs === null ? 'refresh unavailable' : formatAgeSeconds(freshness.ageMs / 1000)}</strong>
+			</div>
+		{/if}
+
 		{#if health}
 			{#if health.available}
 				<div class="health-row">
-					<span>Last ingest</span>
-					<strong>{health.last_ingest_at_ms ? formatAge(health.last_ingest_at_ms, nowMs) : 'never'}</strong>
+					<span>Last observed</span>
+					<strong data-testid="monitoring-last-observed">{health.last_ingest_at_ms ? formatAge(health.last_ingest_at_ms, nowMs) : 'Not reported'}</strong>
 				</div>
 				{#if health.raw_samples !== undefined}
 					<div class="health-row">

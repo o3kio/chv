@@ -63,7 +63,11 @@ function mapNode(node: NodeListItem): NodeWithResources {
 			images: 0,
 			storage_pools: 0,
 			networks: 0
-		}
+		},
+		state: node.state,
+		health: node.health,
+		observation_age_seconds: node.placement?.evidence_age_seconds ?? null,
+		inventory_age_seconds: node.placement?.inventory_age_seconds ?? null
 	};
 }
 
@@ -192,9 +196,31 @@ function mapNodeStatus(state: string, health: string, maintenance: boolean): Nod
 	const normalizedState = state.trim().toLowerCase();
 	const normalizedHealth = health.trim().toLowerCase();
 	if (maintenance || normalizedState === 'maintenance') return 'maintenance';
-	if (normalizedHealth === 'failed' || normalizedHealth === 'error' || normalizedState === 'failed') return 'error';
-	if (normalizedState === 'unknown' || normalizedState === 'disconnected') return 'offline';
-	return 'online';
+	if (
+		normalizedHealth === 'failed' ||
+		normalizedHealth === 'error' ||
+		normalizedState === 'failed' ||
+		normalizedState === 'unreachable' ||
+		normalizedState === 'error'
+	) {
+		return 'error';
+	}
+	if (
+		normalizedState === 'degraded' ||
+		normalizedState === 'disconnected' ||
+		normalizedState === 'offline'
+	) {
+		return 'offline';
+	}
+	if (
+		normalizedState === 'online' ||
+		normalizedState.endsWith('ready') ||
+		normalizedState === 'active'
+	) {
+		return 'online';
+	}
+	// Missing/unrecognized observations stay Unknown — never healthy or offline.
+	return 'unknown';
 }
 
 function parsePositiveInt(value: string): number {

@@ -22,7 +22,8 @@
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
 	import { Activity, Box, Info, AlertTriangle, ShieldCheck } from 'lucide-svelte';
 	import TargetMonitoringPanel from '#lib/components/monitoring/TargetMonitoringPanel.svelte';
-	import type { ShellTone } from '#lib/shell/app-shell.ts';
+		import type { ShellTone } from '#lib/shell/app-shell.ts';
+	import { nodeObservationFromPlacement, nodeObservationLabel, nodeObservationStateLabel, nodeStateLabel, nodeStateTone } from '#lib/webui/node-state.ts';
 
 	let { data }: { data: PageData } = $props();
 
@@ -106,9 +107,12 @@
 		return succeeded;
 	}
 
+	const observation = $derived(nodeObservationFromPlacement(detail.summary.placement));
 	const postureProps = $derived([
-		{ label: 'Lifecycle state', value: detail.summary.state },
-		{ label: 'Health', value: detail.summary.health },
+		{ label: 'Lifecycle state', value: detail.summary.state || 'Unknown' },
+		{ label: 'Health', value: detail.summary.health || 'unknown' },
+		{ label: 'Last observed', value: nodeObservationLabel(detail.summary.placement) },
+		{ label: 'Observation state', value: nodeObservationStateLabel(detail.summary.placement) },
 		{ label: 'Storage capacity', value: detail.summary.storage },
 		{ label: 'Network', value: detail.summary.network },
 		{ label: 'KVM', value: detail.summary.hypervisor_capabilities?.includes('kvm') ? 'Enabled' : 'Unavailable' }
@@ -155,8 +159,8 @@
 		<ResourceDetailHeader 
 			title={detail.summary.name} 
 			eyebrow="Host ID {detail.summary.node_id}"
-			statusLabel={detail.summary.state}
-			tone={normalizeTone(detail.summary.state)}
+			statusLabel={nodeStateLabel(detail.summary.state, detail.summary.placement)}
+			tone={nodeStateTone(detail.summary.state, detail.summary.health) || normalizeTone(detail.summary.state)}
 			parentLabel="Hosts"
 			parentHref="/nodes"
 		>
@@ -247,6 +251,12 @@
 							<span>Health reported {detail.summary.health || 'unknown'}</span>
 						</div>
 					{/if}
+					{#if observation.stale}
+						<p class="mt-2 text-(length:--chv-text-xs) text-(--shell-text-muted)">
+							Agent observation is stale ({nodeObservationLabel(detail.summary.placement)}).
+							Lifecycle authority is unchanged; revalidate before depending on this state.
+						</p>
+					{/if}
 				</SectionCard>
 
 				<SectionCard title="Host details">
@@ -255,7 +265,9 @@
 						properties={[
 							{ label: 'Version', value: detail.summary.version },
 							{ label: 'Uptime', value: detail.summary.uptime || '—' },
-							{ label: 'Last check-in', value: detail.summary.last_checkin || '—' }
+							{ label: 'Last check-in', value: detail.summary.last_checkin || '—' },
+							{ label: 'Last observed', value: nodeObservationLabel(detail.summary.placement) },
+							{ label: 'Observation source', value: observation.source ?? 'Not supplied' }
 						]} 
 					/>
 				</SectionCard>
