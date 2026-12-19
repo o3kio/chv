@@ -185,71 +185,125 @@ const knownEnvKeys = new Set([
 	'virtual_env',
 	'conda_prefix',
 	'requests_ca_bundle',
-	'curl_ca_bundle',
-	'goroot',
-	'dotnet_root',
-	'rbenv_root',
-	'yarn_cache_folder',
-	'display',
-	'wayland_display',
-	'xauthority',
-	'userprofile',
-	'appdata',
-	'oldpwd',
-	'uid',
-	'euid',
-	'ppid',
-	'shlvl',
-	'hosttype',
-	'ostype',
-	'machtype',
-	'ifs',
-	'ps1',
-	'ps2',
-	'ps3',
-	'ps4',
-	'histfile',
-	'histcontrol',
-	'histsize',
-	'histfilesize',
-	'histignore',
-	'prompt_command',
-	'bash_env',
-	'bash_version',
-	'bash_versinfo',
-	'shellopts',
-	'bashopts',
-	'random',
-	'seconds',
-	'lineno',
-	'pipestatus',
-	'funcname',
-	'groups',
-	'optarg',
-	'optind',
-	'optstring',
-	'reply',
-	'columns',
-	'lines',
-	'editor',
-	'visual',
-	'pager',
-	'tz',
-	'logname',
-	'mail',
-	'mailpath',
-	'tmp',
-	'temp',
-	'colorterm',
-	'less',
-	'lessopen',
-	'lesscloseline',
-	'session_manager',
-	'desktop_session'
+	'curl_ca_bundle'
 ]);
-const knownUpperEnvKeys = new Set(
-	Array.from(knownEnvKeys, (key) => key.toUpperCase())
-);
+const standardUpperEnvKeys = [
+	'GOROOT',
+	'DOTNET_ROOT',
+	'RBENV_ROOT',
+	'YARN_CACHE_FOLDER',
+	'DISPLAY',
+	'WAYLAND_DISPLAY',
+	'XAUTHORITY',
+	'USERPROFILE',
+	'APPDATA',
+	'OLDPWD',
+	'UID',
+	'EUID',
+	'PPID',
+	'SHLVL',
+	'HOSTTYPE',
+	'OSTYPE',
+	'MACHTYPE',
+	'IFS',
+	'PS1',
+	'PS2',
+	'PS3',
+	'PS4',
+	'HISTFILE',
+	'HISTCONTROL',
+	'HISTSIZE',
+	'HISTFILESIZE',
+	'HISTIGNORE',
+	'PROMPT_COMMAND',
+	'PROMPT_DIRTRIM',
+	'BASH',
+	'BASHOPTS',
+	'BASHPID',
+	'BASH_ALIASES',
+	'BASH_ARGC',
+	'BASH_ARGV',
+	'BASH_CMDS',
+	'BASH_COMMAND',
+	'BASH_ENV',
+	'BASH_EXECUTION_STRING',
+	'BASH_LINENO',
+	'BASH_LOADABLES_PATH',
+	'BASH_REMATCH',
+	'BASH_SOURCE',
+	'BASH_SUBSHELL',
+	'BASH_VERSINFO',
+	'BASH_VERSION',
+	'BASH_XTRACEFD',
+	'ZSH_VERSION',
+	'ZSH_NAME',
+	'ZSH_SUBSHELL',
+	'ZSH_EVAL_CONTEXT',
+	'ZSH_ARGZERO',
+	'ZSH_PATCHLEVEL',
+	'ZSH_SCRIPT',
+	'ZSH_DEBUG',
+	'ZDOTDIR',
+	'SHELLOPTS',
+	'RANDOM',
+	'SECONDS',
+	'LINENO',
+	'PIPESTATUS',
+	'FUNCNAME',
+	'GROUPS',
+	'OPTARG',
+	'OPTIND',
+	'OPTSTRING',
+	'REPLY',
+	'COLUMNS',
+	'LINES',
+	'EDITOR',
+	'VISUAL',
+	'PAGER',
+	'TZ',
+	'LOGNAME',
+	'MAIL',
+	'MAILPATH',
+	'TMP',
+	'TEMP',
+	'COLORTERM',
+	'LESS',
+	'LESSOPEN',
+	'LESSCLOSELINE',
+	'LESSFLAGS',
+	'LESSCHARSET',
+	'LESSKEY',
+	'LESSHISTFILE',
+	'SESSION_MANAGER',
+	'DESKTOP_SESSION',
+	'DESKTOP_STARTUP_ID',
+	'DBUS_SESSION_BUS_ADDRESS',
+	'DBUS_SESSION_BUS_PID',
+	'DBUS_SESSION_BUS_WINDOWID',
+	'DBUS_STARTER_ADDRESS',
+	'DBUS_STARTER_BUS_TYPE',
+	'GPG_AGENT_INFO',
+	'GPG_TTY',
+	'LS_COLORS',
+	'LC_ALL',
+	'LC_COLLATE',
+	'LC_CTYPE',
+	'LC_MESSAGES',
+	'LC_MONETARY',
+	'LC_NUMERIC',
+	'LC_TIME',
+	'LC_PAPER',
+	'LC_NAME',
+	'LC_ADDRESS',
+	'LC_TELEPHONE',
+	'LC_MEASUREMENT',
+	'LC_IDENTIFICATION',
+	'LANGUAGE'
+];
+const knownUpperEnvKeys = new Set([
+	...Array.from(knownEnvKeys, (key) => key.toUpperCase()),
+	...standardUpperEnvKeys
+]);
 const knownEnvPrefixes = [
 	'CHV_',
 	'AWS_',
@@ -271,17 +325,7 @@ const knownEnvPrefixes = [
 	'MAVEN_',
 	'GRADLE_',
 	'CARGO_',
-	'RUSTUP_',
-	'BASH_',
-	'ZSH_',
-	'HIST',
-	'LC_',
-	'LESS_',
-	'LS_',
-	'GPG_',
-	'DBUS_',
-	'DESKTOP_',
-	'PROMPT_'
+	'RUSTUP_'
 ];
 
 const diagnosticFieldWords = new Set([
@@ -403,7 +447,9 @@ function isKnownEnvName(key: string): boolean {
 	const upper = key.toUpperCase();
 	const isUpperKey = key === upper && /[A-Z]/.test(key);
 	// Exact known variables win over diagnostic word matching (`DOCKER_HOST`,
-	// `HOSTNAME`, `PATH`, `LD_LIBRARY_PATH`, ...).
+	// `HOSTNAME`, `PATH`, `LD_LIBRARY_PATH`, ...). Standard shell variables
+	// are uppercase-only so lowercase logfmt fields (`temp`, `seconds`,
+	// `lines`, `groups`, `random`, `editor`, `tz`) remain diagnostics.
 	if (knownEnvKeys.has(lower)) return true;
 	if (isUpperKey && knownUpperEnvKeys.has(upper)) return true;
 	const words = splitIdentifierWords(key);
@@ -472,7 +518,6 @@ const filesystemPathSegments = new Set([
 	'certs',
 	'certificates',
 	'config',
-	'current',
 	'data',
 	'deploy',
 	'deployments',
@@ -483,7 +528,6 @@ const filesystemPathSegments = new Set([
 	'home',
 	'key',
 	'keys',
-	'latest',
 	'lib',
 	'lib64',
 	'log',
@@ -491,10 +535,6 @@ const filesystemPathSegments = new Set([
 	'media',
 	'mnt',
 	'opt',
-	'pkg',
-	'pkgs',
-	'package',
-	'packages',
 	'pki',
 	'private',
 	'proc',
@@ -509,8 +549,6 @@ const filesystemPathSegments = new Set([
 	'ssh',
 	'ssl',
 	'storage',
-	'store',
-	'stores',
 	'sys',
 	'temp',
 	'tmp',
@@ -521,10 +559,16 @@ const filesystemPathSegments = new Set([
 	'workspace'
 ]);
 
-// Segments commonly reused by versioned API routes (`/api/v1/config`,
-// `/api/v1/files`, `/api/v1/data`). They are filesystem evidence for plain
-// `path=` env dumps, but do not override an explicit versioned API route.
-const weakRouteCompatibleSegments = new Set(['cache', 'config', 'data', 'files', 'log', 'logs']);
+// Explicit filesystem roots are strong path evidence even when a line also
+// carries HTTP status context. Non-root segments are only filesystem evidence
+// when multiple segments corroborate (`/metrics/data/file`).
+const filesystemRootSegments = new Set([
+	...filesystemPathSegments,
+	'snap',
+	'nix',
+	'flatpak',
+	'ostree'
+]);
 
 const webAssetExtensions = new Set([
 	'css',
@@ -582,12 +626,6 @@ function pathHasNonWebExtension(segments: string[]): boolean {
 	return extension !== undefined && !webAssetExtensions.has(extension);
 }
 
-function pathHasWebAssetExtension(segments: string[]): boolean {
-	const last = segments[segments.length - 1] ?? '';
-	const extension = /\.([a-z0-9]{1,8})$/.exec(last)?.[1];
-	return extension !== undefined && webAssetExtensions.has(extension);
-}
-
 const sensitivePathWords = new Set([
 	'credential',
 	'credentials',
@@ -616,49 +654,6 @@ function pathHasCapitalizedSegment(pathValue: string): boolean {
 	return pathSegmentsWithCase(pathValue).some((segment) => /^[A-Z]/.test(segment));
 }
 
-function pathHasCollectionContext(pathValue: string): boolean {
-	return pathSegmentsWithCase(pathValue).some((segment) => {
-		const lower = segment.toLowerCase();
-		return (
-			/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*s$/i.test(segment) &&
-			!/ss$/i.test(lower) &&
-			!filesystemPathSegments.has(lower)
-		);
-	});
-}
-
-function pathHasIdLikeSegment(pathValue: string): boolean {
-	return pathSegmentsWithCase(pathValue).some(
-		(segment) =>
-			/^\d+$/.test(segment) ||
-			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment) ||
-			/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_]\d+$/i.test(segment)
-	);
-}
-
-function pathHasRouteParameterSegment(pathValue: string): boolean {
-	return pathHasCollectionContext(pathValue) && pathHasIdLikeSegment(pathValue);
-}
-
-const probeRouteSegments = new Set([
-	'health',
-	'healthz',
-	'healthcheck',
-	'live',
-	'liveness',
-	'ready',
-	'readiness',
-	'startup',
-	'status',
-	'ping',
-	'alive'
-]);
-
-function pathHasProbeRouteShape(pathValue: string): boolean {
-	const segments = pathSegments(pathValue);
-	return segments.length > 0 && segments.every((segment) => probeRouteSegments.has(segment));
-}
-
 function pathHasApiNamespace(pathValue: string): boolean {
 	return /^\/api(?:\/|$)/i.test(pathnameOnly(pathValue));
 }
@@ -667,24 +662,11 @@ function pathHasStrongFilesystemIndicators(pathValue: string): boolean {
 	if (!pathValue.startsWith('/')) return false;
 	const segments = pathSegments(pathValue);
 	if (segments.length === 0) return false;
-	const root = segments[0];
-	if (filesystemPathSegments.has(root)) return true;
-	if (
-		segments.some(
-			(segment) =>
-				filesystemPathSegments.has(segment) &&
-				!weakRouteCompatibleSegments.has(segment)
-		)
-	) {
-		return true;
-	}
-	return pathHasNonWebExtension(segments);
-}
-
-function pathHasFilesystemIndicators(pathValue: string): boolean {
-	if (!pathValue.startsWith('/')) return false;
-	const segments = pathSegments(pathValue);
-	if (segments.some((segment) => filesystemPathSegments.has(segment))) return true;
+	if (filesystemRootSegments.has(segments[0])) return true;
+	const filesystemSegmentCount = segments.filter((segment) =>
+		filesystemPathSegments.has(segment)
+	).length;
+	if (filesystemSegmentCount >= 2) return true;
 	return pathHasNonWebExtension(segments);
 }
 
@@ -727,23 +709,9 @@ function looksLikeRequestRoutePath(value: string, contextText = ''): boolean {
 	if (pathHasStrongFilesystemIndicators(pathname)) return false;
 	if (pathHasCapitalizedSegment(pathname)) return false;
 	if (hasQueryOrFragment) return true;
-	if (pathHasRouteParameterSegment(pathname)) return true;
-	if (pathHasFilesystemIndicators(pathname)) return false;
-	// Deep lowercase routes carry route shape: a plural collection/resource
-	// segment (`/users/alice/profile`), a probe chain
-	// (`/health/live/ready`), or a web asset extension. Unlisted-root
-	// filesystem paths (including ID-like suffixes such as `node-1` or
-	// `abc-123` without a collection context) remain filesystem evidence.
-	if (
-		segments.length >= 3 &&
-		!pathHasCollectionContext(pathname) &&
-		!pathHasProbeRouteShape(pathname) &&
-		!pathHasWebAssetExtension(segments)
-	) {
-		return false;
-	}
-	// Remaining absolute paths without filesystem indicators are route-like
-	// (`/login`, `/oauth/token`, `/ws/events`, ...).
+	// Remaining absolute paths without explicit filesystem roots/evidence are
+	// route-like (`/login`, `/oauth/token`, `/oauth/authorize/consent`,
+	// `/packages/list`, `/health/live/ready`, ...).
 	return true;
 }
 

@@ -1810,6 +1810,93 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('preserves lowercase diagnostic fields while keeping standard environment redactions', () => {
+		for (const preserved of [
+			'temp=37.5 status=ok',
+			'seconds=30 status=ok',
+			'lines=120 status=200',
+			'groups=3 status=ok',
+			'random=42 status=ok',
+			'editor=vim status=ok',
+			'tz=UTC status=ok',
+			'temp: 37.5\nstatus: ok',
+			'HISTOGRAM=foo',
+			'LS_ASSET=foo',
+			'LESS_THAN=1'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'OLDPWD=/root',
+			'HISTFILE=/home/u/.bash_history',
+			'UID=0',
+			'PPID=1',
+			'SHLVL=1',
+			'HOSTTYPE=x86_64',
+			'OSTYPE=linux-gnu',
+			'BASH_VERSION=5.2',
+			'IFS=:',
+			'PS1=\\u@\\h',
+			'LS_COLORS=di=1;34',
+			'LC_ALL=C',
+			'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/bus'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment entry]');
+		}
+		for (const preserved of [
+			'REGION=us-east-1 status=ok',
+			'ACTION: StartVm',
+			'PHASE=Ready status=ok',
+			'VERSION=v1.2.3',
+			'TARGET=vm-1',
+			'ZONE=eu-west-1',
+			'CLUSTER=prod',
+			'STAGE=Apply',
+			'CODE: ECONNREFUSED\nSTATUS: 503\nRETRY: yes',
+			'DURATION_MS=123 ERROR_TYPE=timeout HTTP_STATUS=500 LEVEL=error HOST=example.test'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves deep non-API routes and shallow routes with filesystem-like names', () => {
+		for (const preserved of [
+			'path=/oauth/authorize/consent status=302',
+			'path=/login/mfa/verify status=200',
+			'path=/auth/callback/github status=302',
+			'path=/static/css/main status=200',
+			'path=/packages/list status=200',
+			'path=/store/items status=200',
+			'path=/latest/release status=200',
+			'path=/health/live/ready status=200',
+			'path=/users/alice/profile status=200',
+			'path: /oauth/authorize/consent\nstatus: 302'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts unlisted-root filesystem paths with ambiguous route-like segments', () => {
+		for (const input of [
+			'path=/snap/apps/node-1 status=200',
+			'path=/snap/status/file_1 status=200',
+			'path=/snap/other/items/abc-123 status=200',
+			'path=/snap/pkg/current status=200',
+			'path=/nix/store/abc-secret status=200',
+			'path=/snap/pkg/node-1 status=200',
+			'path=/nix/store/abc-123 status=200',
+			'path=/data/secret status=ok',
+			'path=/app/config status=ok',
+			'path=/workspace/data status=ok',
+			'path=/Users/alice/customer-list status=404',
+			'path=/api/secrets/file status=ok',
+			'path=/v1/secrets/file status=ok',
+			'path=/metrics/data/file status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment entry]');
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
