@@ -31,11 +31,13 @@
 	let lifecycleAction = $state<NodeLifecycleAction | null>(null);
 	let lifecycleOpen = $state(false);
 	let role = $state<string | null>(null);
+	let roleResolved = $state(false);
 	let outcomeKey = $state<string | null>(null);
 	const outcome = $derived(operationOutcomes.byKey(outcomeKey));
 
 	onMount(() => {
 		role = getStoredRole();
+		roleResolved = true;
 	});
 
 	function openLifecycle(action: NodeLifecycleAction) {
@@ -163,6 +165,7 @@
 					maintenance={detail.summary.maintenance}
 					{pendingAction}
 					{role}
+					{roleResolved}
 					onAction={executeAction}
 					onLifecycle={openLifecycle}
 				/>

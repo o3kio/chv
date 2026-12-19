@@ -1,5 +1,7 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import type { InstanceActionDefinition } from '#lib/api/types.ts';
+	import { focusFirstMenuItem, handleMenuNavigation } from '#lib/components/shared/menu-keyboard.ts';
 	import {
 		Play,
 		Power,
@@ -22,6 +24,8 @@
 
 	let moreOpen = $state(false);
 	let menuRef = $state<HTMLDivElement | null>(null);
+	let menuElement = $state<HTMLDivElement | null>(null);
+	let triggerElement = $state<HTMLButtonElement | null>(null);
 
 	const iconMap: Record<string, typeof Play> = {
 		console: Terminal,
@@ -40,19 +44,41 @@
 	const rareActions = $derived(actions.filter((action) => action.placement === 'menu'));
 	const disabledCommon = $derived(commonActions.filter((action) => !action.enabled));
 
-	function handleAction(actionId: string) {
+	function closeMore(restoreFocus = false) {
+		if (!moreOpen) return;
 		moreOpen = false;
-		onAction(actionId);
+		if (restoreFocus && triggerElement?.isConnected) triggerElement.focus();
+	}
+
+	function handleAction(action: InstanceActionDefinition) {
+		if (!action.enabled) return;
+		if (moreOpen) closeMore(true);
+		onAction(action.id);
+	}
+
+	function toggleMore() {
+		if (moreOpen) closeMore(false);
+		else moreOpen = true;
 	}
 
 	function handleWindowClick(event: MouseEvent) {
 		if (!moreOpen) return;
-		if (menuRef && !menuRef.contains(event.target as Node)) moreOpen = false;
+		if (menuRef && !menuRef.contains(event.target as Node)) closeMore(false);
 	}
 
 	function handleKeydown(event: KeyboardEvent) {
-		if (event.key === 'Escape') moreOpen = false;
+		if (moreOpen && event.key === 'Escape') {
+			event.preventDefault();
+			closeMore(true);
+		}
 	}
+
+	$effect(() => {
+		if (!moreOpen) return;
+		void tick().then(() => {
+			if (moreOpen) focusFirstMenuItem(menuElement);
+		});
+	});
 </script>
 
 <svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
@@ -68,7 +94,7 @@
 				class:action-button--primary={action.id === 'start' && action.enabled}
 				disabled={!action.enabled}
 				title={action.disabledReason ?? action.label}
-				onclick={() => handleAction(action.id)}
+				onclick={() => handleAction(action)}
 			>
 				{#if Icon}<Icon size={13} aria-hidden="true" />{/if}
 				<span>{action.label}</span>
@@ -79,28 +105,46 @@
 	{#if rareActions.length > 0}
 		<div class="more-wrap" bind:this={menuRef}>
 			<button
+				bind:this={triggerElement}
 				type="button"
 				class="action-button more-button"
 				aria-haspopup="menu"
 				aria-expanded={moreOpen}
-				onclick={() => (moreOpen = !moreOpen)}
+				aria-controls="vm-detail-actions-menu"
+				onclick={toggleMore}
+				onkeydown={(event) => {
+					if (event.key === 'ArrowDown') {
+						event.preventDefault();
+						moreOpen = true;
+					}
+				}}
 			>
 				<MoreHorizontal size={13} aria-hidden="true" />
 				<span>More actions</span>
 			</button>
 			{#if moreOpen}
-				<div class="more-menu" role="menu" aria-label="More actions for {instanceName}">
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div
+					bind:this={menuElement}
+					id="vm-detail-actions-menu"
+					class="more-menu"
+					role="menu"
+					tabindex="-1"
+					aria-label="More actions for {instanceName}"
+					onkeydown={(event) => handleMenuNavigation(event, menuElement, () => closeMore(true))}
+				>
 					{#each rareActions as action (action.id)}
 						{@const Icon = iconMap[action.id]}
 						<button
 							type="button"
 							role="menuitem"
+							tabindex="-1"
 							data-action-id={action.id}
 							class="menu-item"
 							class:menu-item--danger={action.dangerous}
-							disabled={!action.enabled}
 							title={action.disabledReason ?? action.label}
-							onclick={() => handleAction(action.id)}
+							aria-disabled={!action.enabled}
+							onclick={() => handleAction(action)}
 						>
 							{#if Icon}<Icon size={14} aria-hidden="true" />{/if}
 							<span class="menu-item-body">
@@ -135,14 +179,12 @@
 		align-items: center;
 		justify-content: flex-end;
 	}
-
 	.common-actions {
 		display: flex;
 		flex-wrap: wrap;
 		gap: 0.25rem;
 		align-items: center;
 	}
-
 	.action-button {
 		display: inline-flex;
 		align-items: center;
@@ -156,44 +198,34 @@
 		font-size: var(--chv-text-xs);
 		font-weight: 600;
 		cursor: pointer;
-		transition:
-			background 120ms ease,
-			border-color 120ms ease,
-			color 120ms ease;
+		transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 	}
-
 	.action-button:hover:not(:disabled) {
 		border-color: var(--shell-accent);
 		background: var(--shell-accent-soft);
 		color: var(--shell-text);
 	}
-
 	.action-button:disabled {
 		cursor: not-allowed;
 		opacity: 0.5;
 	}
-
 	.action-button--primary {
 		background: var(--shell-accent);
 		border-color: var(--shell-accent);
 		color: var(--color-sidebar-text-active, #ffffff);
 	}
-
 	.action-button--primary:hover:not(:disabled) {
 		background: var(--color-primary-active);
 		color: var(--color-sidebar-text-active, #ffffff);
 	}
-
 	.more-wrap {
 		position: relative;
 	}
-
 	.more-button[aria-expanded='true'] {
 		border-color: var(--shell-accent);
 		background: var(--shell-accent-soft);
 		color: var(--shell-text);
 	}
-
 	.more-menu {
 		position: absolute;
 		right: 0;
@@ -207,7 +239,6 @@
 		background: var(--bg-surface);
 		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
 	}
-
 	.menu-item {
 		width: 100%;
 		display: flex;
@@ -218,26 +249,25 @@
 		font-size: var(--chv-text-sm);
 		color: var(--shell-text);
 	}
-
-	.menu-item:hover:not(:disabled) {
+	.menu-item:hover:not([aria-disabled='true']) {
 		background: var(--shell-surface-muted);
 	}
-
-	.menu-item--danger:hover:not(:disabled) {
+	.menu-item--danger:hover:not([aria-disabled='true']) {
 		background: var(--color-danger-light);
 		color: var(--color-danger-dark);
 	}
-
-	.menu-item:disabled {
+	.menu-item[aria-disabled='true'] {
 		cursor: not-allowed;
 		color: var(--shell-text-muted);
 	}
-
+	.menu-item:focus-visible {
+		outline: 2px solid var(--shell-accent);
+		outline-offset: -2px;
+	}
 	.menu-item :global(svg) {
 		flex-shrink: 0;
 		margin-top: 0.15rem;
 	}
-
 	.menu-item-body {
 		display: flex;
 		flex-direction: column;
@@ -245,13 +275,11 @@
 		min-width: 0;
 		flex: 1;
 	}
-
 	.menu-item-reason {
 		font-size: var(--chv-text-xs);
 		color: var(--shell-text-muted);
 		white-space: normal;
 	}
-
 	.action-hints {
 		display: flex;
 		flex-wrap: wrap;
@@ -259,12 +287,10 @@
 		gap: 0.25rem 0.75rem;
 		margin-top: 0.3rem;
 	}
-
 	.action-hint {
 		font-size: var(--chv-text-xs);
 		color: var(--shell-text-muted);
 	}
-
 	@media (max-width: 720px) {
 		.action-hints {
 			justify-content: flex-start;

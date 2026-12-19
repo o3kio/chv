@@ -10,7 +10,7 @@
 		getUnassignedExpansionKey,
 		isNavTreeExpanded
 	} from '#lib/shell/nav-infrastructure-tree.ts';
-	import { normalizeInstanceStatus } from '#lib/shell/instance-actions.ts';
+	import { vmToTreeItem } from '#lib/shell/instance-tree.ts';
 	import NavHostBranch from './NavHostBranch.svelte';
 	import NavInstanceRow from './NavInstanceRow.svelte';
 	import NavInventoryState from './NavInventoryState.svelte';
@@ -25,6 +25,7 @@
 		onSelectVm: (vmId: string, vmName: string) => void;
 		onContextMenu: (event: MouseEvent, instance: InstanceTreeItem) => void;
 		onKebabClick: (event: MouseEvent, instance: InstanceTreeItem) => void;
+		contextMenuVmId?: string | null;
 	}
 
 	let {
@@ -35,23 +36,13 @@
 		onToggleGroup,
 		onSelectVm,
 		onContextMenu,
-		onKebabClick
+		onKebabClick,
+		contextMenuVmId = null
 	}: Props = $props();
 
 	function isActive(href: string, pathname: string): boolean {
 		if (href === '/') return pathname === '/';
 		return pathname === href || pathname.startsWith(`${href}/`);
-	}
-
-	function vmToTreeItem(vm: (typeof liveState.vms)[number]): InstanceTreeItem {
-		// #799: preserve observed paused/failed/unknown rather than collapsing
-		// them into stopped; the shared action model consumes this status.
-		return {
-			id: vm.id,
-			name: vm.name,
-			nodeId: vm.node_id ?? '',
-			status: normalizeInstanceStatus(vm.actual_state)
-		};
 	}
 
 	const treeVms = $derived(liveState.vms.map(vmToTreeItem));

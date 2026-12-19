@@ -10,6 +10,7 @@
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
 	import { isNavTreeExpanded } from '#lib/shell/nav-infrastructure-tree.ts';
+	import { resolveContextMenuInstance } from '#lib/shell/instance-tree.ts';
 	import {
 		deleteSidebarInstance,
 		executeSidebarLifecycleAction,
@@ -33,13 +34,17 @@
 	let searchExpansionOverrides = $state<Record<string, boolean>>({});
 	const normalizedSearchQuery = $derived(searchQuery.trim());
 	const isSearching = $derived(normalizedSearchQuery.length > 0);
-	let contextMenuInstance = $state<InstanceTreeItem | null>(null);
+	let contextMenuVmId = $state<string | null>(null);
+	let contextMenuFallback = $state<InstanceTreeItem | null>(null);
 	let contextMenuOpen = $state(false);
 	let deleteDialogInstance = $state<InstanceTreeItem | null>(null);
 	let poweroffDialogInstance = $state<InstanceTreeItem | null>(null);
 	let pendingAction = $state<string | null>(null);
 	let contextMenuRef = $state<InstanceContextMenu | null>(null);
-	const openMenuVmId = $derived(contextMenuOpen ? (contextMenuInstance?.id ?? null) : null);
+	const contextMenuInstance = $derived(
+		resolveContextMenuInstance(contextMenuVmId, contextMenuFallback, liveState.vms)
+	);
+	const openMenuVmId = $derived(contextMenuOpen ? contextMenuVmId : null);
 
 	onMount(() => {
 		liveState.fetchInventory().catch(() => {});
@@ -95,21 +100,31 @@
 		}
 	}
 
+	function closeContextMenu() {
+		contextMenuVmId = null;
+		contextMenuFallback = null;
+		contextMenuOpen = false;
+	}
+
 	function handleInstanceContextMenu(event: MouseEvent, instance: InstanceTreeItem) {
 		event.preventDefault();
-		contextMenuInstance = instance;
+		const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+		contextMenuVmId = instance.id;
+		contextMenuFallback = instance;
 		requestAnimationFrame(() => {
-			contextMenuRef?.openAt(event.clientX, event.clientY);
+			contextMenuRef?.openAt(event.clientX, event.clientY, trigger);
 		});
 	}
 
 	function handleKebabClick(event: MouseEvent, instance: InstanceTreeItem) {
 		event.preventDefault();
 		event.stopPropagation();
-		const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-		contextMenuInstance = instance;
+		const trigger = event.currentTarget as HTMLElement;
+		const rect = trigger.getBoundingClientRect();
+		contextMenuVmId = instance.id;
+		contextMenuFallback = instance;
 		requestAnimationFrame(() => {
-			contextMenuRef?.openAt(rect.right - 8, rect.top + 8);
+			contextMenuRef?.openAt(rect.right - 8, rect.top + 8, trigger);
 		});
 	}
 
@@ -195,6 +210,7 @@
 		})}
 		onAction={handleInstanceAction}
 		onOpenChange={(open) => { contextMenuOpen = open; }}
+		onClose={closeContextMenu}
 		instanceName={contextMenuInstance.name}
 	/>
 {/if}

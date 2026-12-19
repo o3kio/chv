@@ -7,22 +7,32 @@
 		maintenance: boolean;
 		pendingAction: string | null;
 		role: string | null;
+		roleResolved?: boolean;
 		onAction: (action: string) => void;
 		onLifecycle: (action: NodeLifecycleAction) => void;
 	}
 
-	let { maintenance, pendingAction, role, onAction, onLifecycle }: Props = $props();
+	let {
+		maintenance,
+		pendingAction,
+		role,
+		roleResolved = true,
+		onAction,
+		onLifecycle
+	}: Props = $props();
 
 	const normalizedRole = $derived((role ?? '').trim().toLowerCase());
 	const isAdmin = $derived(normalizedRole === 'admin');
 	const canOperate = $derived(normalizedRole === 'admin' || normalizedRole === 'operator');
-	const busy = $derived(pendingAction !== null || !canOperate);
+	const busy = $derived(pendingAction !== null || !roleResolved || !canOperate);
 	const roleHint = $derived(
-		normalizedRole === 'viewer'
-			? 'Requires operator or admin role'
-			: canOperate
-				? null
-				: 'Role not confirmed; sign in again'
+		!roleResolved
+			? 'Checking permissions...'
+			: normalizedRole === 'viewer'
+				? 'Requires operator or admin role'
+				: canOperate
+					? null
+					: 'Role not confirmed; sign in again'
 	);
 	const actionLabels: Record<string, string> = {
 		drain: 'drain',

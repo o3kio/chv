@@ -7,7 +7,8 @@ import {
 	mockNodeDetail,
 	mockNodes,
 	mockOverview,
-	mockVms
+	mockVms,
+	waitForHydration
 } from './helpers';
 
 function vmDetail(overrides: Record<string, unknown> = {}) {
@@ -496,5 +497,180 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(page.getByRole('button', { name: /Drain host/ })).toBeDisabled();
 		await expect(page.getByRole('button', { name: /Enter maintenance/ })).toBeDisabled();
 		await expect(page.getByRole('button', { name: /Remove host/ })).toHaveCount(0);
+	});
+
+	test('VM detail More actions menu supports keyboard navigation, activation, Escape, and focus restoration', async ({
+		page
+	}) => {
+		await baseMocks(page, { nodes: migrationNodes });
+		await page.goto('/vms/vm-1');
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+
+		const trigger = page.getByRole('button', { name: 'More actions' });
+		await expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(trigger).toHaveAttribute('aria-controls', 'vm-detail-actions-menu');
+		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+
+		const menu = page.getByRole('menu', { name: 'More actions for web-server' });
+		await expect(menu).toBeVisible();
+		await expect(menu).toHaveAttribute('id', 'vm-detail-actions-menu');
+		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+		const powerOff = menu.getByRole('menuitem', { name: /Power Off/ });
+		const migrate = menu.getByRole('menuitem', { name: /Migrate/ });
+		const rename = menu.getByRole('menuitem', { name: /Rename/ });
+		const deleteItem = menu.getByRole('menuitem', { name: /Delete/ });
+		await expect(powerOff).toBeFocused();
+
+		await page.keyboard.press('ArrowDown');
+		await expect(migrate).toBeFocused();
+		await page.keyboard.press('ArrowDown');
+		await expect(rename).toBeFocused();
+		await expect(rename).toHaveAttribute('aria-disabled', 'true');
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeVisible();
+		await page.keyboard.press('End');
+		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('Home');
+		await expect(powerOff).toBeFocused();
+		await page.keyboard.press('ArrowUp');
+		await expect(deleteItem).toBeFocused();
+
+		await page.keyboard.press('Escape');
+		await expect(menu).toHaveCount(0);
+		await expect(trigger).toBeFocused();
+		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeVisible();
+		await expect(powerOff).toBeFocused();
+		await page.keyboard.press('Tab');
+		await expect(menu).toHaveCount(0);
+		await expect(trigger).toBeFocused();
+
+		await page.keyboard.press('Enter');
+		await expect(powerOff).toBeFocused();
+		await page.keyboard.press('ArrowDown');
+		await expect(migrate).toBeFocused();
+		await page.keyboard.press('Enter');
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect(dialog).toHaveCount(0);
+	});
+
+	test('sidebar instance context menu supports keyboard navigation, activation, Escape, and focus restoration', async ({
+		page
+	}) => {
+		await baseMocks(page);
+		await page.goto('/vms');
+		await waitForHydration(page);
+		const trigger = page.getByRole('button', {
+			name: 'Actions for instance web-server',
+			exact: true
+		});
+		await expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(trigger).toHaveAttribute('aria-controls', 'instance-context-menu');
+		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+
+		const menu = page.getByRole('menu', { name: 'Actions for instance web-server' });
+		await expect(menu).toBeVisible();
+		await expect(menu).toHaveAttribute('id', 'instance-context-menu');
+		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+		const open = menu.getByRole('menuitem', { name: 'Open' });
+		const start = menu.getByRole('menuitem', { name: /Start/ });
+		const rename = menu.getByRole('menuitem', { name: /Rename/ });
+		const deleteItem = menu.getByRole('menuitem', { name: /Delete/ });
+		await expect(open).toBeFocused();
+
+		await page.keyboard.press('ArrowDown');
+		await expect(menu.getByRole('menuitem', { name: 'Console' })).toBeFocused();
+		await page.keyboard.press('ArrowDown');
+		await expect(start).toBeFocused();
+		await expect(start).toHaveAttribute('aria-disabled', 'true');
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeVisible();
+		await page.keyboard.press('End');
+		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('Home');
+		await expect(open).toBeFocused();
+		await page.keyboard.press('Escape');
+		await expect(menu).toHaveCount(0);
+		await expect(trigger).toBeFocused();
+		await expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeVisible();
+		await expect(open).toBeFocused();
+		await page.keyboard.press('End');
+		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('Enter');
+		const dialog = page.getByRole('dialog');
+		await expect(
+			dialog.getByRole('heading', { name: /Delete instance "web-server"/ })
+		).toBeVisible();
+	});
+
+	test('migration deep link clears the query flag on cancel and does not reopen after reload', async ({
+		page
+	}) => {
+		await baseMocks(page, { nodes: migrationNodes });
+		await page.goto('/vms/vm-1?migrate=1');
+		await waitForHydration(page);
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await expect(page).toHaveURL(/migrate=1/);
+
+		await dialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect(dialog).toHaveCount(0);
+		await expect(page).not.toHaveURL(/migrate=/);
+		await expect(page).toHaveURL(/\/vms\/vm-1$/);
+
+		await page.reload();
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('dialog')).toHaveCount(0);
+	});
+
+	test('migration deep link clears the query flag on success and history navigation does not reopen the modal', async ({
+		page
+	}) => {
+		await baseMocks(page, { nodes: migrationNodes });
+		const mutations = await captureMutation(page, '**/v1/vms/mutate', {
+			accepted: true,
+			task_id: 'task-migrate-url-1',
+			vm_id: 'vm-1',
+			summary: 'Migration accepted'
+		});
+		await page.goto('/vms');
+		await waitForHydration(page);
+		await page.goto('/vms/vm-1?migrate=1');
+		await waitForHydration(page);
+		const dialog = page.getByRole('dialog');
+		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await dialog.locator('#migrate-target-node').selectOption('node-2');
+		await dialog.getByRole('button', { name: 'Migrate' }).click();
+
+		await expect.poll(() => mutations.length).toBe(1);
+		await expect(dialog).toHaveCount(0);
+		await expect(page).not.toHaveURL(/migrate=/);
+		await expect(page).toHaveURL(/\/vms\/vm-1$/);
+
+		await page.reload();
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('dialog')).toHaveCount(0);
+
+		await page.goBack();
+		await expect(page).toHaveURL(/\/vms$/);
+		await page.goForward();
+		await expect(page).toHaveURL(/\/vms\/vm-1$/);
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('dialog')).toHaveCount(0);
 	});
 });

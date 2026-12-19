@@ -11,6 +11,7 @@ describe('NodeLifecycleActions', () => {
 		maintenance?: boolean;
 		pendingAction?: string | null;
 		role?: string | null;
+		roleResolved?: boolean;
 	}) {
 		const onAction = vi.fn();
 		const onLifecycle = vi.fn();
@@ -19,6 +20,7 @@ describe('NodeLifecycleActions', () => {
 				maintenance: props.maintenance ?? false,
 				pendingAction: props.pendingAction ?? null,
 				role: props.role === undefined ? 'admin' : props.role,
+				roleResolved: props.roleResolved ?? true,
 				onAction,
 				onLifecycle
 			}
@@ -59,5 +61,19 @@ describe('NodeLifecycleActions', () => {
 		renderActions({ role: 'admin', pendingAction: 'drain' });
 		expect(screen.getByText(/Action in progress \(drain\)/)).toBeTruthy();
 		expect((screen.getByRole('button', { name: /^Draining host…$/ }) as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it('shows neutral permission-checking copy while the role hint is unresolved', () => {
+		renderActions({ role: null, roleResolved: false });
+		expect(screen.getByText('Checking permissions...')).toBeTruthy();
+		expect(screen.queryByText('Role not confirmed; sign in again')).toBeNull();
+		for (const name of [/Enter maintenance/i, /Drain host/i, /Pause scheduling/i, /Resume scheduling/i]) {
+			expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
+		}
+		cleanup();
+
+		renderActions({ role: 'admin', roleResolved: false });
+		expect(screen.getByText('Checking permissions...')).toBeTruthy();
+		expect((screen.getByRole('button', { name: /Drain host/i }) as HTMLButtonElement).disabled).toBe(true);
 	});
 });

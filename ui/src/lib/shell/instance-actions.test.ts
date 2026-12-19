@@ -149,6 +149,16 @@ describe('resolveInstanceActions role, capability, and pending matrix', () => {
 		expect(map.get('rename')?.disabledReason).toBe('Not yet supported');
 	});
 
+	it('distinguishes an unresolved role check from a missing role hint', () => {
+		const pending = byId(resolveInstanceActions({ status: 'running', role: null, roleResolved: false }));
+		for (const id of ['start', 'shutdown', 'restart', 'poweroff', 'migrate', 'delete'] as const) {
+			expect(pending.get(id)?.enabled).toBe(false);
+			expect(pending.get(id)?.disabledReason).toBe('Checking permissions...');
+		}
+		expect(pending.get('open')?.enabled).toBe(true);
+		expect(pending.get('console')?.enabled).toBe(true);
+	});
+
 	it('fails conservatively when role is missing or unrecognized', () => {
 		for (const role of [undefined, null, '', 'mystery'] as const) {
 			const map = byId(resolveInstanceActions({ status: 'stopped', role }));

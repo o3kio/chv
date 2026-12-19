@@ -258,6 +258,8 @@ export interface InstanceActionContext {
   status?: InstanceStatus | string | null;
   /** Non-credential role hint; backend remains authoritative. */
   role?: string | null;
+  /** False until the client-side role hint has been resolved after mount. */
+  roleResolved?: boolean;
   capabilities?: InstanceActionCapabilities;
   pendingAction?: string | null;
 }

@@ -55,6 +55,7 @@
 		class="app-nav__instance-action"
 		aria-label="Actions for instance {instance.name}"
 		aria-haspopup="menu"
+		aria-controls="instance-context-menu"
 		aria-expanded={menuOpen}
 		onclick={(event) => onKebabClick(event, instance)}
 	>

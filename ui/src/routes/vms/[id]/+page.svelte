@@ -11,6 +11,7 @@
 		migrateVmFromDetail,
 		readStoredRoleHint
 	} from '#lib/webui/vm-detail-actions.ts';
+	import { clearMigrateQuery } from '#lib/webui/vm-detail-migration.ts';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
 	import DetailTabs from '#lib/components/shared/DetailTabs.svelte';
 	import VmDetailErrorState from '#lib/components/vms/VmDetailErrorState.svelte';
@@ -36,6 +37,7 @@
 		() => detail.currentTab
 	);
 	let role = $state<string | null>(null);
+	let roleResolved = $state(false);
 	let pendingAction = $state<string | null>(null);
 	let supportRailOpen = $state(false);
 	let deleteDialogOpen = $state(false);
@@ -46,6 +48,7 @@
 
 	onMount(() => {
 		role = readStoredRoleHint();
+		roleResolved = true;
 	});
 
 	$effect(() => {
@@ -58,6 +61,7 @@
 		resolveInstanceActions({
 			status: actionPowerState(detail.summary),
 			role,
+			roleResolved,
 			pendingAction
 		})
 	);
@@ -128,12 +132,19 @@
 		return ok;
 	}
 
+	async function closeMigrateModal() {
+		migrateModalOpen = false;
+		await clearMigrateQuery();
+	}
+
 	async function executeMigrate(targetNodeId: string) {
 		if (migrateSubmitting || pendingAction) return;
 		migrateSubmitting = true;
 		pendingAction = 'migrate';
 		try {
-			if (await migrateVmFromDetail(detail.summary.vm_id, targetNodeId)) migrateModalOpen = false;
+			if (await migrateVmFromDetail(detail.summary.vm_id, targetNodeId)) {
+				await closeMigrateModal();
+			}
 		} finally {
 			migrateSubmitting = false;
 			pendingAction = null;
@@ -237,14 +248,7 @@
 	currentNodeId={detail.summary.node_id}
 	submitting={migrateSubmitting}
 	onmigrate={executeMigrate}
-	onclose={() => {
-		migrateModalOpen = false;
-		if (appPage.url.searchParams.has('migrate')) {
-			const url = new URL(appPage.url.href);
-			url.searchParams.delete('migrate');
-			window.history.replaceState({}, '', url);
-		}
-	}}
+	onclose={() => void closeMigrateModal()}
 />
 
 <style>

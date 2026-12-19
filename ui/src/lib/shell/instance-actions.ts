@@ -61,8 +61,10 @@ function classifyRole(role: string | null | undefined): RoleClass {
 
 function permissionReason(
 	role: RoleClass,
-	capabilities: InstanceActionContext['capabilities']
+	capabilities: InstanceActionContext['capabilities'],
+	roleResolved: boolean
 ): string | undefined {
+	if (!roleResolved) return 'Checking permissions...';
 	if (role === 'viewer') return 'Requires operator or admin role';
 	if (role === 'unknown') return 'Role not confirmed; sign in again';
 	if (capabilities?.manage === false) return 'Lifecycle actions are unavailable for this session';
@@ -194,7 +196,7 @@ export function resolveInstanceActions(context: InstanceActionContext = {}): Ins
 	const capabilities = context.capabilities;
 	const actions = initialStateActions(status);
 
-	const roleReason = permissionReason(role, capabilities);
+	const roleReason = permissionReason(role, capabilities, context.roleResolved !== false);
 	for (const action of actions) {
 		if (action.id === 'rename') continue;
 		if (MUTATING_ACTIONS.has(action.id)) {
