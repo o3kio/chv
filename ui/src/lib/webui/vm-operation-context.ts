@@ -1,3 +1,4 @@
+import { ACTION_LABELS } from '#lib/shell/operator-vocabulary.ts';
 import type { OperationContext } from './operation-outcome.ts';
 
 const ACTION_META: Record<
@@ -6,47 +7,47 @@ const ACTION_META: Record<
 > = {
 	delete: {
 		action: 'DeleteVm',
-		actionLabel: 'Delete VM',
+		actionLabel: ACTION_LABELS.deleteInstance,
 		pendingNote: 'The instance remains until the deletion operation completes.'
 	},
 	start: {
 		action: 'StartVm',
-		actionLabel: 'Start VM',
+		actionLabel: ACTION_LABELS.startInstance,
 		pendingNote: 'The guest is not running until the operation completes.'
 	},
 	stop: {
 		action: 'StopVm',
-		actionLabel: 'Shutdown VM',
+		actionLabel: ACTION_LABELS.shutdownInstance,
 		pendingNote: 'The guest is not stopped until the operation completes.'
 	},
 	shutdown: {
 		action: 'StopVm',
-		actionLabel: 'Shutdown VM',
+		actionLabel: ACTION_LABELS.shutdownInstance,
 		pendingNote: 'The guest is not stopped until the operation completes.'
 	},
 	poweroff: {
 		action: 'ForceStopVm',
-		actionLabel: 'Power off VM',
+		actionLabel: ACTION_LABELS.powerOffInstance,
 		pendingNote: 'The guest is not stopped until the operation completes.'
 	},
 	forceoff: {
 		action: 'ForceStopVm',
-		actionLabel: 'Power off VM',
+		actionLabel: ACTION_LABELS.powerOffInstance,
 		pendingNote: 'The guest is not stopped until the operation completes.'
 	},
 	restart: {
 		action: 'RebootVm',
-		actionLabel: 'Restart VM',
+		actionLabel: ACTION_LABELS.restartInstance,
 		pendingNote: 'The guest is not restarted until the operation completes.'
 	},
 	reboot: {
 		action: 'RebootVm',
-		actionLabel: 'Restart VM',
+		actionLabel: ACTION_LABELS.restartInstance,
 		pendingNote: 'The guest is not restarted until the operation completes.'
 	},
 	migrate: {
 		action: 'MigrateVm',
-		actionLabel: 'Migrate VM',
+		actionLabel: ACTION_LABELS.migrateInstance,
 		pendingNote: 'The migration target is not confirmed until the operation completes.'
 	}
 };
@@ -71,7 +72,7 @@ export function vmOperationContext(
 export function createVmOperationContext(name: string): Partial<OperationContext> {
 	return {
 		action: 'CreateVm',
-		actionLabel: 'Create VM',
+		actionLabel: ACTION_LABELS.createInstance,
 		targetKind: 'vm',
 		targetLabel: name.trim(),
 		pendingNote: 'The guest is not running until the operation completes.',

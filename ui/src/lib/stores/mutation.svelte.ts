@@ -299,7 +299,23 @@ export async function mutateWithRefresh<T>(
 				throw refreshUnknownError(refresh.entry, context, null);
 			}
 		}
-		return result;
+		// An accepted response without a real operation reference is ambiguous,
+		// not a confirmed success: callers must keep their form/dialog context
+		// and surface the outcome instead of running success callbacks.
+		const currentEntry = operationOutcomes.byKey(entry?.key ?? requestKey) ?? entry;
+		const phase = currentEntry?.phase === 'refresh-unknown' ? 'refresh-unknown' : 'ambiguous';
+		throw new MutationOutcomeError(
+			currentEntry?.message ||
+				normalized.errorMessage ||
+				'Request was accepted, but no operation reference was returned. Check the current state before retrying.',
+			{
+				phase,
+				outcomeKey: currentEntry?.key ?? entry?.key ?? requestKey,
+				operationId: currentEntry?.operationId ?? null,
+				code: normalized.errorCode ?? currentEntry?.errorCode ?? null,
+				context
+			}
+		);
 	}
 
 	if (disposition === 'operation' && normalized.operation) {

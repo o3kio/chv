@@ -24,7 +24,7 @@
 		hint?: string;
 		dangerous?: boolean;
 		disabled?: boolean;
-		run: () => void;
+		run: () => void | Promise<void>;
 	}
 
 	interface Props {
@@ -170,7 +170,7 @@
 					{ label: 'Open instances', hint: 'All instances', run: () => goto('/vms') },
 					{ label: 'Open tasks', hint: 'Mutation operations', run: () => goto('/tasks') },
 					{ label: 'Open events', hint: 'Audit records', run: () => goto('/events') },
-					{ label: 'Refresh topology', hint: 'Fetch latest', run: () => inventory.fetch() }
+					{ label: 'Refresh topology', hint: 'Fetch latest', run: () => { void inventory.fetch().catch(() => {}); } }
 				]
 			};
 		}
@@ -237,7 +237,7 @@
 		<TopologyContextMenu {contextMenu} onClose={() => contextMenu = null} />
 	</div>
 
-	<TopologyFooter />
+	<TopologyFooter error={inventory.error} />
 </div>
 
 <style>

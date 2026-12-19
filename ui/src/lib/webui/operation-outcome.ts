@@ -28,7 +28,7 @@ export type NormalizedRecordedState =
 export interface OperationContext {
 	/** BFF operation type, e.g. `CreateVm`, `DeleteVm`, `StartVm`. */
 	action: string;
-	/** Human label, e.g. `Create VM`, `Delete`. */
+	/** Human label, e.g. `Create instance`, `Delete instance`. */
 	actionLabel?: string;
 	targetKind?: string;
 	targetId?: string;

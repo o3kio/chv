@@ -7,7 +7,7 @@
 		hint?: string;
 		dangerous?: boolean;
 		disabled?: boolean;
-		run: () => void;
+		run: () => void | Promise<void>;
 	}
 
 	interface Props {
@@ -145,7 +145,16 @@
 	function runAction(action: MenuAction) {
 		if (action.disabled) return;
 		closeWithRestore();
-		action.run();
+		try {
+			const result = action.run();
+			if (result && typeof (result as Promise<void>).then === 'function') {
+				void Promise.resolve(result).catch((err) => {
+					console.error('Topology menu action failed:', err);
+				});
+			}
+		} catch (err) {
+			console.error('Topology menu action failed:', err);
+		}
 	}
 </script>
 

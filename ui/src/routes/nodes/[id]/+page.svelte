@@ -6,6 +6,7 @@
 	import { mutateNode } from '#lib/bff/nodes.ts';
 	import { mutateWithRefresh, isMutationOutcomeError } from '#lib/stores/mutation.svelte.ts';
 	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
+	import { nodeOperationContext } from '#lib/webui/node-operation-context.ts';
 	import OperationOutcomeNotice from '#lib/components/vms/OperationOutcomeNotice.svelte';
 	import NodeLifecycleDialog from '#lib/components/nodes/NodeLifecycleDialog.svelte';
 	import type { NodeLifecycleAction } from '#lib/components/nodes/node-lifecycle.ts';
@@ -67,13 +68,10 @@
 					successMessage: `Host action accepted`,
 					throwOnRefreshFailure: true,
 					errorMessage: 'Action failed',
-					operation: {
-						action,
-						actionLabel: `Node ${action.replace('_', ' ')}`,
-						targetKind: 'node',
-						targetId: node_id,
-						targetLabel: detail.summary.name
-					}
+					operation: nodeOperationContext(action, {
+						id: node_id,
+						name: detail.summary.name
+					})
 				}
 			);
 		} catch (err: unknown) {

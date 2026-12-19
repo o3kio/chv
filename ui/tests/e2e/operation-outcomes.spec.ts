@@ -206,7 +206,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await expect(notice).toHaveAttribute('data-phase', 'terminal-success');
 		await expect(notice).toContainText(/Completed/i);
 		await expect(page.getByTestId('operation-reference')).toHaveText('task-create-ok');
-		await expect(page.locator('.toast--success')).toContainText(/Completed: Create VM for demo-ok/i);
+		await expect(page.locator('.toast--success')).toContainText(/Completed: Create instance for demo-ok/i);
 
 		// Repeated terminal SSE delivery must not create a second terminal
 		// notification.
@@ -384,7 +384,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await page.getByRole('button', { name: /Permanently delete instance web-server/i }).click();
 
 		const toast = page.locator('.toast--info');
-		await expect(toast).toContainText(/Delete VM accepted for web-server/i);
+		await expect(toast).toContainText(/Delete instance accepted for web-server/i);
 		await expect(toast).toContainText('task-delete-1');
 		await expect(toast).not.toContainText(/deleted/i);
 		await expect(toast.getByTestId('toast-action')).toHaveAttribute(

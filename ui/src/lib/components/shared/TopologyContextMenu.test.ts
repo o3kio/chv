@@ -86,4 +86,27 @@ describe('TopologyContextMenu', () => {
 		expect(onClose).toHaveBeenCalledTimes(1);
 		expect(document.activeElement).toBe(otherButton);
 	});
+
+	it('catches rejected async actions so menu refresh failures do not leak unhandled rejections', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const failingRun = vi.fn().mockRejectedValue(new Error('refresh failed'));
+		const onClose = vi.fn();
+		render(TopologyContextMenu, {
+			props: {
+				contextMenu: {
+					...contextMenu,
+					actions: [{ label: 'Refresh topology', hint: 'Fetch latest', run: failingRun }]
+				},
+				onClose
+			}
+		});
+		const item = await screen.findByRole('menuitem', { name: /Refresh topology/i });
+
+		await fireEvent.click(item);
+
+		await waitFor(() => expect(consoleError).toHaveBeenCalled());
+		expect(failingRun).toHaveBeenCalledTimes(1);
+		expect(onClose).toHaveBeenCalledTimes(1);
+		consoleError.mockRestore();
+	});
 });

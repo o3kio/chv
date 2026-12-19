@@ -437,26 +437,29 @@ describe('mutateWithRefresh', () => {
 			summary: 'Snapshot snap-1 deleted'
 		});
 
-		await mutateWithRefresh(mutator, {
-			patterns: ['vms:'],
-			allowMissingOperationReference: true,
-			operation: {
-				action: 'DeleteSnapshot',
-				actionLabel: 'Delete snapshot',
-				targetKind: 'snapshot',
-				targetId: 'snap-1',
-				targetLabel: 'vm-1/snap-1'
-			}
-		});
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				allowMissingOperationReference: true,
+				operation: {
+					action: 'DeleteSnapshot',
+					actionLabel: 'Delete snapshot',
+					targetKind: 'snapshot',
+					targetId: 'snap-1',
+					targetLabel: 'vm-1/snap-1'
+				}
+			})
+		).rejects.toMatchObject({ outcomePhase: 'ambiguous', outcomeKey: 'request:1' });
 
 		expect(successSpy).not.toHaveBeenCalled();
 		const [message] = errorSpy.mock.calls[0] as any[];
 		expect(message).toContain('no operation reference was returned');
 		expect(message).toContain('vm-1/snap-1');
 		expect(message.toLowerCase()).not.toContain('deleted');
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it('handles an explicitly allowed no-task-id contract as accepted-without-reference, not success', async () => {
+	it('rejects an explicitly allowed no-task-id contract as ambiguous, not success', async () => {
 		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
 		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
 		const mutator = vi.fn().mockResolvedValue({
@@ -466,19 +469,24 @@ describe('mutateWithRefresh', () => {
 			summary: "Creating network 'net'"
 		});
 
-		const result = await mutateWithRefresh(mutator, {
-			patterns: ['networks:'],
-			successMessage: 'Network created successfully',
-			allowMissingOperationReference: true,
-			operation: {
-				action: 'CreateNetwork',
-				actionLabel: 'Create network',
-				targetKind: 'network',
-				targetLabel: 'net'
-			}
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['networks:'],
+				successMessage: 'Network created successfully',
+				allowMissingOperationReference: true,
+				operation: {
+					action: 'CreateNetwork',
+					actionLabel: 'Create network',
+					targetKind: 'network',
+					targetLabel: 'net'
+				}
+			})
+		).rejects.toMatchObject({
+			outcomePhase: 'ambiguous',
+			outcomeKey: 'request:1',
+			operationId: null
 		});
 
-		expect(result).toMatchObject({ network_id: 'net-1' });
 		expect(successSpy).not.toHaveBeenCalled();
 		const [message] = errorSpy.mock.calls[0] as any[];
 		expect(message).toContain('no operation reference was returned');
@@ -487,6 +495,82 @@ describe('mutateWithRefresh', () => {
 		expect(entry.phase).toBe('ambiguous');
 		expect(entry.operationId).toBeNull();
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('throws ambiguous but retains refresh-unknown store state when refresh fails without throwOnRefreshFailure', async () => {
+		refreshSpy.mockRejectedValue(new Error('inventory unavailable'));
+		vi.spyOn(toast, 'success').mockImplementation(() => {});
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			summary: "Creating network 'net'"
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['networks:'],
+				allowMissingOperationReference: true,
+				operation: {
+					action: 'CreateNetwork',
+					actionLabel: 'Create network',
+					targetKind: 'network',
+					targetLabel: 'net'
+				}
+			})
+		).rejects.toMatchObject({
+			outcomePhase: 'refresh-unknown',
+			outcomeKey: 'request:1',
+			operationId: null
+		});
+		expect(operationOutcomes.byKey('request:1')).toMatchObject({
+			phase: 'refresh-unknown',
+			previousPhase: 'ambiguous',
+			refreshError: 'inventory unavailable'
+		});
+	});
+
+	it('keeps accepted-without-reference non-success and reports refresh-unknown when refresh fails', async () => {
+		refreshSpy.mockRejectedValue(new Error('inventory unavailable'));
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			summary: "Creating network 'net'"
+		});
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				patterns: ['networks:'],
+				throwOnRefreshFailure: true,
+				allowMissingOperationReference: true,
+				operation: {
+					action: 'CreateNetwork',
+					actionLabel: 'Create network',
+					targetKind: 'network',
+					targetLabel: 'net'
+				}
+			})
+		).rejects.toMatchObject({
+			outcomePhase: 'refresh-unknown',
+			outcomeKey: 'request:1',
+			operationId: null
+		});
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining('State refresh failed'),
+			expect.anything()
+		);
+		expect(operationOutcomes.byKey('request:1')).toMatchObject({
+			phase: 'refresh-unknown',
+			previousPhase: 'ambiguous',
+			operationId: null,
+			refreshError: 'inventory unavailable'
+		});
 	});
 
 	it('reports refresh failure after an accepted operation as refresh-unknown while retaining operation context', async () => {
