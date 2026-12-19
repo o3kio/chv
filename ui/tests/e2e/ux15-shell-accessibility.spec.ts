@@ -192,6 +192,19 @@ async function gotoReady(page: Page, path: string) {
 	await waitForHydration(page);
 }
 
+async function getPlatformShortcutInfo(page: Page) {
+	const isMac = await page.evaluate(() => {
+		const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+		const platform = nav.userAgentData?.platform ?? nav.platform ?? '';
+		return /mac|iphone|ipad|ipod/i.test(platform);
+	});
+	return {
+		isMac,
+		modifier: isMac ? 'Meta' : 'Control',
+		paletteLabel: isMac ? '⌘K' : 'Ctrl+K'
+	};
+}
+
 async function expectNoAxeViolations(page: Page, label: string) {
 	const results = await new AxeBuilder({ page })
 		.options({
@@ -299,12 +312,10 @@ test.describe('UX15 shell and dialogs', () => {
 		// Ordinary shell navigation must not impersonate a desktop application menubar.
 		await expect(primaryNav.locator('[role="menubar"], [role="menuitem"]')).toHaveCount(0);
 
-		const expectedShortcut = await page.evaluate(() =>
-			/Mac|iPhone|iPad|iPod/i.test(navigator.platform) ? '⌘K' : 'Ctrl+K'
-		);
+		const { paletteLabel } = await getPlatformShortcutInfo(page);
 		await expect(
 			page.getByRole('button', { name: /search commands or jump to a resource/i })
-		).toContainText(expectedShortcut);
+		).toContainText(paletteLabel);
 
 		await expectNoAxeViolations(page, 'dashboard shell at 1280px');
 	});
@@ -315,6 +326,7 @@ test.describe('UX15 shell and dialogs', () => {
 		await installBaseMocks(page);
 		await gotoReady(page, '/');
 
+		const { modifier } = await getPlatformShortcutInfo(page);
 		const trigger = page.getByRole('button', {
 			name: /search commands or jump to a resource/i
 		});
@@ -323,14 +335,14 @@ test.describe('UX15 shell and dialogs', () => {
 		// Global shortcuts must not steal input from editable fields.
 		const fleetSearch = page.getByRole('searchbox', { name: 'Search fleet resources' });
 		await fleetSearch.focus();
-		await page.keyboard.press('Control+k');
+		await page.keyboard.press(`${modifier}+k`);
 		await expect(palette).toHaveCount(0);
 		await page.keyboard.press('Shift+?');
 		await expect(page.getByRole('dialog', { name: 'Keyboard shortcuts help' })).toHaveCount(0);
 		await expect(fleetSearch).toBeFocused();
 
 		await trigger.focus();
-		await page.keyboard.press('Control+k');
+		await page.keyboard.press(`${modifier}+k`);
 		await expect(palette).toBeVisible();
 		const commandSearch = palette.getByRole('textbox', { name: 'Command search' });
 		await expect(commandSearch).toBeFocused();
@@ -361,7 +373,7 @@ test.describe('UX15 shell and dialogs', () => {
 
 		// Escape closes and restores focus to the invoking trigger.
 		await trigger.focus();
-		await page.keyboard.press('Control+k');
+		await page.keyboard.press(`${modifier}+k`);
 		await expect(palette).toBeVisible();
 		await expectNoAxeViolations(page, 'command palette open');
 		await page.keyboard.press('Escape');
@@ -607,11 +619,12 @@ test.describe('UX15 shell and dialogs', () => {
 			await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
 			await expectNoAxeViolations(page, `dashboard shell (${theme})`);
 
+			const { modifier } = await getPlatformShortcutInfo(page);
 			const trigger = page.getByRole('button', {
 				name: /search commands or jump to a resource/i
 			});
 			await trigger.focus();
-			await page.keyboard.press('Control+k');
+			await page.keyboard.press(`${modifier}+k`);
 			const palette = page.getByRole('dialog', { name: 'Command palette' });
 			await expect(palette).toBeVisible();
 			await expect(palette.getByRole('textbox', { name: 'Command search' })).toBeFocused();
@@ -625,7 +638,7 @@ test.describe('UX15 shell and dialogs', () => {
 			// Quick actions (Ctrl/Cmd+Shift+P) owns focus, traps Tab, restores
 			// focus on Escape, and passes axe in the same theme.
 			await trigger.focus();
-			await page.keyboard.press('Control+Shift+P');
+			await page.keyboard.press(`${modifier}+Shift+P`);
 			const quickActions = page.getByRole('dialog', { name: 'Quick actions' });
 			await expect(quickActions).toBeVisible();
 			const quickInput = quickActions.getByRole('textbox', { name: 'Quick action search' });

@@ -102,6 +102,55 @@ describe('focus-trap-manager stack', () => {
 		expect(outside.hasAttribute('aria-hidden')).toBe(false);
 	});
 
+	it('keeps direct and nested data-focus-trap-ignore regions exposed while inerting background', async () => {
+		document.body.innerHTML = `
+			<div id="outside"><button id="outside-btn">Outside</button></div>
+			<section id="trap"><button id="trap-btn">Trap</button></section>
+			<div id="ignored" data-focus-trap-ignore><button id="ignored-btn">Live</button></div>
+			<div id="wrapper">
+				<button id="wrapper-btn">Background action</button>
+				<div id="nested">
+					<div id="deep-ignored" data-focus-trap-ignore><button id="deep-btn">Nested live</button></div>
+				</div>
+			</div>
+		`;
+
+		const entry = makeEntry(document.getElementById('trap')!);
+		registerFocusTrap(entry);
+		await flushFocusTimer();
+
+		const outside = document.getElementById('outside')!;
+		const outsideBtn = document.getElementById('outside-btn')!;
+		const ignored = document.getElementById('ignored')!;
+		const ignoredBtn = document.getElementById('ignored-btn')!;
+		const wrapper = document.getElementById('wrapper')!;
+		const wrapperBtn = document.getElementById('wrapper-btn')!;
+		const deepIgnored = document.getElementById('deep-ignored')!;
+		const deepBtn = document.getElementById('deep-btn')!;
+
+		expect(outside.hasAttribute('inert')).toBe(true);
+		expect(outside.getAttribute('aria-hidden')).toBe('true');
+		expect(outsideBtn.closest('[inert]')).not.toBeNull();
+		expect(ignored.hasAttribute('inert')).toBe(false);
+		expect(ignored.getAttribute('aria-hidden')).toBeNull();
+		expect(ignoredBtn.hasAttribute('inert')).toBe(false);
+		expect(ignoredBtn.getAttribute('aria-hidden')).toBeNull();
+		// Wrappers containing an exempt region cannot be inert themselves, but
+		// their non-exempt children are still hidden.
+		expect(wrapper.hasAttribute('inert')).toBe(false);
+		expect(wrapper.getAttribute('aria-hidden')).toBeNull();
+		expect(wrapperBtn.hasAttribute('inert')).toBe(true);
+		expect(wrapperBtn.getAttribute('aria-hidden')).toBe('true');
+		expect(deepIgnored.hasAttribute('inert')).toBe(false);
+		expect(deepIgnored.getAttribute('aria-hidden')).toBeNull();
+		expect(deepBtn.hasAttribute('inert')).toBe(false);
+		expect(deepBtn.getAttribute('aria-hidden')).toBeNull();
+
+		unregisterFocusTrap(entry);
+		expect(document.querySelectorAll('[inert]')).toHaveLength(0);
+		expect(document.querySelectorAll('[aria-hidden="true"]')).toHaveLength(0);
+	});
+
 	it('gives keyboard handling only to the topmost trap and restores layered focus', async () => {
 		const outside = document.getElementById('outside') as HTMLButtonElement;
 		const a = document.getElementById('a') as HTMLButtonElement;

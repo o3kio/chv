@@ -85,6 +85,37 @@ function restoreManagedElements() {
 	managedElements.clear();
 }
 
+function markElementHidden(element: HTMLElement) {
+	if (!managedElements.has(element)) {
+		managedElements.set(element, {
+			wasInert: element.hasAttribute('inert'),
+			previousAriaHidden: element.getAttribute('aria-hidden')
+		});
+	}
+	setInert(element, true);
+	element.setAttribute('aria-hidden', 'true');
+}
+
+/**
+ * Hide a background subtree, preserving any `data-focus-trap-ignore` regions
+ * (such as toast/live-region roots) even when they are nested inside a wrapper
+ * that is itself a background sibling. When an exempt descendant exists, the
+ * wrapper cannot be marked inert/aria-hidden because both attributes inherit to
+ * descendants, so hide its non-exempt children instead.
+ */
+function hideBackgroundSibling(sibling: HTMLElement) {
+	if (sibling.hasAttribute('data-focus-trap-ignore')) return;
+	const tag = sibling.tagName;
+	if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') return;
+	if (sibling.querySelector('[data-focus-trap-ignore]')) {
+		for (const child of Array.from(sibling.children)) {
+			if (child instanceof HTMLElement) hideBackgroundSibling(child);
+		}
+		return;
+	}
+	markElementHidden(sibling);
+}
+
 /**
  * Recompute background inertness from the current topmost trap. Recomputing
  * (instead of per-trap snapshots) keeps layered traps correct in both open and
@@ -102,15 +133,7 @@ function syncBackgroundInert() {
 			if (sibling === node || !(sibling instanceof HTMLElement)) continue;
 			const tag = sibling.tagName;
 			if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') continue;
-			if (sibling.hasAttribute('data-focus-trap-ignore')) continue;
-			if (!managedElements.has(sibling)) {
-				managedElements.set(sibling, {
-					wasInert: sibling.hasAttribute('inert'),
-					previousAriaHidden: sibling.getAttribute('aria-hidden')
-				});
-			}
-			setInert(sibling, true);
-			sibling.setAttribute('aria-hidden', 'true');
+			hideBackgroundSibling(sibling);
 		}
 		if (parent === document.body) break;
 		node = parent;

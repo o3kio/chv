@@ -61,8 +61,10 @@
 		switch (event.key) {
 			case 'ArrowDown':
 				event.preventDefault();
-				selectedIndex = Math.min(selectedIndex + 1, allItems.length - 1);
-				scrollToSelected();
+				if (allItems.length > 0) {
+					selectedIndex = Math.min(selectedIndex + 1, allItems.length - 1);
+					scrollToSelected();
+				}
 				break;
 			case 'ArrowUp':
 				event.preventDefault();

@@ -1,7 +1,12 @@
 import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/svelte';
 import { describe, expect, it, afterEach, beforeEach } from 'vitest';
 import SearchModal from './SearchModal.svelte';
-import { closeSearch, setSearchQuery } from '#lib/stores/search.svelte.ts';
+import {
+	addToRecentSearches,
+	clearRecentSearches,
+	closeSearch,
+	setSearchQuery
+} from '#lib/stores/search.svelte.ts';
 
 describe('SearchModal.svelte', () => {
 	let trigger: HTMLButtonElement;
@@ -19,6 +24,7 @@ describe('SearchModal.svelte', () => {
 		trigger.remove();
 		closeSearch();
 		setSearchQuery('');
+		clearRecentSearches();
 		document.body.style.overflow = '';
 	});
 
@@ -33,6 +39,22 @@ describe('SearchModal.svelte', () => {
 		render(SearchModal, { props: { open: false } });
 		const input = screen.queryByPlaceholderText(/Search/i);
 		expect(input).toBeNull();
+	});
+
+	it('does not move selection to -1 on ArrowDown when there are no items', async () => {
+		clearRecentSearches();
+		render(SearchModal, { props: { open: true } });
+		const input = screen.getByRole('textbox', { name: 'Search' });
+
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		expect(input.getAttribute('aria-activedescendant')).toBeNull();
+
+		// Populate results without an input event (which resets selection to 0)
+		// so a leaked -1 selection would be observable on the first option.
+		addToRecentSearches({ id: 'vms', type: 'page', name: 'Virtual Machines', route: '/vms' });
+		const option = await screen.findByRole('option', { name: /Virtual Machines/i });
+		expect(option.getAttribute('aria-selected')).toBe('true');
+		expect(input.getAttribute('aria-activedescendant')).toBe('search-item-0');
 	});
 
 	it('owns focus, traps Tab, marks background inert, and restores focus on Escape', async () => {
