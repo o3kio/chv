@@ -106,12 +106,13 @@ function buildDetailModel(summary: VmSummary | null, currentTab: string, console
 }
 
 export const load: PageLoad = async ({ params, url }) => {
-	liveState.setActiveRoutePath(url?.pathname ?? null);
 	const token = getStoredToken() ?? undefined;
 	const currentTab = resolveTab(url.searchParams.get('tab'));
+	const cacheKey = `vms:detail:${params.id}`;
+	liveState.setActiveRouteKey(cacheKey, url?.pathname ?? `/vms/${params.id}`);
 	try {
 		const res = await cachedFetch(
-			`vms:detail:${params.id}`,
+			cacheKey,
 			() => getVm({ vm_id: params.id }, token),
 			DETAIL_TTL
 		);

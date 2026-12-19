@@ -303,6 +303,54 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		await expect(page.getByTestId('update-stale')).toHaveCount(0);
 	});
 
+	test('dashboard mount, offline return, and refresh each acquire overview once', async ({ page }) => {
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		let overviewOffline = false;
+		let overviewRequests = 0;
+		await page.route('**/v1/overview', async (route) => {
+			overviewRequests += 1;
+			if (overviewOffline) {
+				await route.fulfill({
+					status: 503,
+					contentType: 'application/json',
+					body: JSON.stringify({ message: 'overview offline' })
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(mockOverview)
+			});
+		});
+		await mockApiResponse(page, '**/v1/nodes', fleetNodes);
+		await mockApiResponse(page, '**/v1/vms', fleetVms);
+
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+		await expect(page.locator('.cockpit-metrics').getByText('Hosts', { exact: true })).toBeVisible();
+		expect(overviewRequests).toBe(1);
+
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		await nav.getByRole('link', { name: 'Instances' }).click();
+		await expect(page).toHaveURL(/\/vms$/);
+
+		overviewOffline = true;
+		await nav.getByRole('link', { name: 'Overview' }).click();
+		await expect(page).toHaveURL(/\/$/);
+		await expect(page.getByTestId('dashboard-stale-notice')).toBeVisible();
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+		expect(overviewRequests).toBe(2);
+
+		overviewOffline = false;
+		await page.getByTestId('refresh-data').click();
+		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+		expect(overviewRequests).toBe(3);
+	});
+
 	test('stream failure falls back to polling and recovers without duplicate streams', async ({ page }) => {
 		await installStreamControl(page, 'error');
 		let taskPolls = 0;

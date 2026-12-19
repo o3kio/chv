@@ -42,12 +42,13 @@ export type NetworkDetailModel = {
 };
 
 export const load: PageLoad = async ({ params, url }) => {
-	liveState.setActiveRoutePath(url?.pathname ?? null);
 	const token = getStoredToken() ?? undefined;
+	const cacheKey = `networks:detail:${params.id}`;
+	liveState.setActiveRouteKey(cacheKey, url?.pathname ?? `/networks/${params.id}`);
 
 	try {
 		const res = await cachedFetch(
-			`networks:detail:${params.id}`,
+			cacheKey,
 			() => getNetwork(params.id, token),
 			DETAIL_TTL
 		);

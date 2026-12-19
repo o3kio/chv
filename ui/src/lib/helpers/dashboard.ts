@@ -27,6 +27,14 @@ export type OverviewTask = {
 	error_message?: string | null;
 };
 
+export type OverviewLoadMeta = {
+	lastSuccessAt: number | null;
+	lastAttemptAt: number | null;
+	stale: boolean;
+	failed: boolean;
+	error: string | null;
+};
+
 export type OverviewModel = {
 	clusters_total: number;
 	clusters_healthy: number;

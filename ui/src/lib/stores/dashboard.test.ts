@@ -16,6 +16,7 @@ vi.mock('#lib/bff/overview.ts', () => ({
 }));
 
 import { loadOverview } from '#lib/bff/overview.ts';
+import { toOverviewModel } from '#lib/helpers/dashboard.ts';
 import { DashboardStore } from './dashboard.svelte.ts';
 import { liveState } from './live-state.svelte.ts';
 
@@ -296,6 +297,106 @@ describe('DashboardStore freshness and retention', () => {
 		expect(store.error).toBeNull();
 		expect(store.stale).toBe(false);
 		expect(store.overview.nodes_total).toBe(5);
+	});
+
+	it('coalesces concurrent refreshes into a single overview request', async () => {
+		let resolveOverview: (value: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveOverview = resolve;
+			}) as any
+		);
+		const store = new DashboardStore();
+		const first = store.refresh();
+		const second = store.refresh();
+		expect(second).toBe(first);
+		expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(1);
+		expect(store.isLoading).toBe(true);
+
+		resolveOverview(baseResponse);
+		await Promise.all([first, second]);
+		expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(1);
+		expect(store.overview.nodes_total).toBe(3);
+		expect(store.isLoading).toBe(false);
+		expect(store.stale).toBe(false);
+	});
+
+	it('avoids a duplicate fetch when the route loader supplied overview metadata', () => {
+		const store = new DashboardStore();
+		store.applyRouteOverview(toOverviewModel(baseResponse as any), {
+			lastSuccessAt: 1_000,
+			lastAttemptAt: 1_000,
+			stale: false,
+			failed: false,
+			error: null
+		});
+		store.setRouteActive(true, { skipRefresh: true });
+		expect(vi.mocked(loadOverview)).not.toHaveBeenCalled();
+		expect(store.overview.nodes_total).toBe(3);
+		expect(store.lastSuccessAt).toBe(1_000);
+		expect(store.stale).toBe(false);
+
+		// A route-loader fallback keeps the dashboard stale without a second
+		// request, and a fresh loader acquisition clears it.
+		store.applyRouteOverview(toOverviewModel(baseResponse as any), {
+			lastSuccessAt: 1_000,
+			lastAttemptAt: 2_000,
+			stale: true,
+			failed: true,
+			error: 'overview offline'
+		});
+		expect(store.stale).toBe(true);
+		expect(store.error).toBe('overview offline');
+		store.applyRouteOverview(toOverviewModel({ ...baseResponse, nodes_total: 8 } as any), {
+			lastSuccessAt: 3_000,
+			lastAttemptAt: 3_000,
+			stale: false,
+			failed: false,
+			error: null
+		});
+		expect(vi.mocked(loadOverview)).not.toHaveBeenCalled();
+		expect(store.overview.nodes_total).toBe(8);
+		expect(store.stale).toBe(false);
+		expect(store.error).toBeNull();
+	});
+
+	it('ignores stale refresh and route-loader settlements after a newer overview success', async () => {
+		let rejectOldRefresh: (reason: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				rejectOldRefresh = reject;
+			}) as any
+		);
+		const store = new DashboardStore();
+		const inFlight = store.refresh();
+		store.applyRouteOverview(toOverviewModel({ ...baseResponse, nodes_total: 9 } as any), {
+			lastSuccessAt: 2_000,
+			lastAttemptAt: 2_000,
+			stale: false,
+			failed: false,
+			error: null
+		});
+		rejectOldRefresh(new Error('old refresh offline'));
+		await inFlight;
+		expect(store.overview.nodes_total).toBe(9);
+		expect(store.error).toBeNull();
+		expect(store.stale).toBe(false);
+
+		// A newer direct refresh must not be overwritten or marked stale by an
+		// older route-loader fallback result.
+		vi.mocked(loadOverview).mockResolvedValueOnce({ ...baseResponse, nodes_total: 12 } as any);
+		await store.refresh();
+		expect(store.overview.nodes_total).toBe(12);
+		store.applyRouteOverview(toOverviewModel({ ...baseResponse, nodes_total: 5 } as any), {
+			lastSuccessAt: 1_000,
+			lastAttemptAt: 1_000,
+			stale: true,
+			failed: true,
+			error: 'old route offline'
+		});
+		expect(store.overview.nodes_total).toBe(12);
+		expect(store.error).toBeNull();
+		expect(store.stale).toBe(false);
 	});
 
 	it('does not stack polling timers when startPolling is repeated', async () => {

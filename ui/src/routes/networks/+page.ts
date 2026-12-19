@@ -53,7 +53,7 @@ function filterNetworks(items: NetworkListItem[], current: Record<string, string
 }
 
 export const load: PageLoad = async ({ url }) => {
-	liveState.setActiveRoutePath(url?.pathname ?? null);
+	liveState.setActiveRouteKey('networks:list', url?.pathname ?? '/networks');
 	const token = getStoredToken() ?? undefined;
 	const page = Math.max(1, parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
 	const pageSize = 50;

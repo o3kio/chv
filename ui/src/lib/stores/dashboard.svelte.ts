@@ -1,7 +1,12 @@
 import { browser } from '$app/env';
 import { getStoredToken } from '#lib/api/client.ts';
 import { loadOverview } from '#lib/bff/overview.ts';
-import { createOverview, toOverviewModel, type OverviewModel } from '#lib/helpers/dashboard.ts';
+import {
+	createOverview,
+	toOverviewModel,
+	type OverviewLoadMeta,
+	type OverviewModel
+} from '#lib/helpers/dashboard.ts';
 import { FRESHNESS_POLICY, isAuthExpiryError } from '#lib/webui/freshness.ts';
 import { liveState } from './live-state.svelte.ts';
 
@@ -18,6 +23,11 @@ export class DashboardStore {
 	/** Bumped on auth-gate transitions so late responses from an old session are ignored. */
 	private authEpochValue = 0;
 	private refreshSeq = 0;
+	/** Invalidates an in-flight direct refresh when a newer route result arrives. */
+	private dataGeneration = 0;
+	/** Coalesces concurrent dashboard refreshes into one overview request. */
+	private refreshPromise: Promise<void> | null = null;
+	private refreshPromiseEpochs: { store: number; live: number } | null = null;
 	/** Whether the dashboard route is currently mounted. */
 	private routeActive = $state(true);
 	private intervalId: ReturnType<typeof setInterval> | null = null;
@@ -37,11 +47,68 @@ export class DashboardStore {
 		}
 	}
 
-	async refresh(): Promise<void> {
-		if (!browser || this.authExpired) return;
+	/**
+	 * Apply the overview supplied by the route loader together with the cache
+	 * acquisition metadata. Older route results must not overwrite a newer
+	 * direct refresh, and stale fallbacks keep the route-scoped stale marker.
+	 */
+	applyRouteOverview(overview: OverviewModel, meta?: OverviewLoadMeta): void {
+		const incomingSuccessAt = meta?.lastSuccessAt ?? null;
+		if (
+			incomingSuccessAt !== null &&
+			this.lastSuccessAt !== null &&
+			incomingSuccessAt < this.lastSuccessAt
+		) {
+			return;
+		}
+		// A newer route result supersedes any older in-flight direct refresh.
+		this.dataGeneration += 1;
+		this.overview = overview;
+		if (meta?.lastAttemptAt !== null && meta?.lastAttemptAt !== undefined) {
+			this.lastAttemptAt = meta.lastAttemptAt;
+		}
+		if (meta?.stale) {
+			this.overviewStale = true;
+			this.error = meta.error ?? this.error;
+			if (incomingSuccessAt !== null) this.lastSuccessAt = incomingSuccessAt;
+			return;
+		}
+		if (overview.state === 'ready' || overview.state === 'empty') {
+			this.overviewStale = false;
+			this.error = null;
+			if (incomingSuccessAt !== null) this.lastSuccessAt = incomingSuccessAt;
+			return;
+		}
+		this.overviewStale = false;
+		this.error = meta?.error ?? this.error;
+		if (incomingSuccessAt !== null) this.lastSuccessAt = incomingSuccessAt;
+	}
 
+	refresh(): Promise<void> {
+		if (!browser || this.authExpired) return Promise.resolve();
+		const epochs = { store: this.authEpochValue, live: liveState.authEpoch };
+		if (
+			this.refreshPromise &&
+			this.refreshPromiseEpochs?.store === epochs.store &&
+			this.refreshPromiseEpochs.live === epochs.live
+		) {
+			return this.refreshPromise;
+		}
+		const promise = this.performRefresh().finally(() => {
+			if (this.refreshPromise === promise) {
+				this.refreshPromise = null;
+				this.refreshPromiseEpochs = null;
+			}
+		});
+		this.refreshPromise = promise;
+		this.refreshPromiseEpochs = epochs;
+		return promise;
+	}
+
+	private async performRefresh(): Promise<void> {
 		const authEpoch = this.authEpochValue;
 		const liveAuthEpoch = liveState.authEpoch;
+		const dataGeneration = this.dataGeneration;
 		const seq = ++this.refreshSeq;
 		const token = getStoredToken();
 		this.isLoading = true;
@@ -50,12 +117,13 @@ export class DashboardStore {
 		try {
 			const payload = await loadOverview(token ?? undefined);
 			// Ignore a response that settled after another surface established
-			// auth expiry or after the session was re-authenticated.
+			// auth expiry, after re-authentication, or after a newer route result.
 			if (
 				this.authExpired ||
 				liveState.authExpired ||
 				authEpoch !== this.authEpochValue ||
-				liveAuthEpoch !== liveState.authEpoch
+				liveAuthEpoch !== liveState.authEpoch ||
+				dataGeneration !== this.dataGeneration
 			) {
 				return;
 			}
@@ -72,7 +140,8 @@ export class DashboardStore {
 				this.authExpired ||
 				liveState.authExpired ||
 				authEpoch !== this.authEpochValue ||
-				liveAuthEpoch !== liveState.authEpoch
+				liveAuthEpoch !== liveState.authEpoch ||
+				dataGeneration !== this.dataGeneration
 			) {
 				return;
 			}
@@ -101,6 +170,8 @@ export class DashboardStore {
 	markAuthExpired(): void {
 		if (!this.authExpired) this.authEpochValue += 1;
 		this.authExpired = true;
+		this.refreshPromise = null;
+		this.refreshPromiseEpochs = null;
 		this.stopPolling();
 	}
 
@@ -115,11 +186,12 @@ export class DashboardStore {
 	}
 
 	/** Scope dashboard stale state to the mounted route and revalidate on enter. */
-	setRouteActive(active: boolean): void {
+	setRouteActive(active: boolean, options: { skipRefresh?: boolean } = {}): void {
 		this.routeActive = active;
-		if (!active) return;
-		// Returning to the dashboard revalidates immediately instead of waiting
-		// for the next poll or being suppressed by a still-fresh route cache.
+		if (!active || options.skipRefresh) return;
+		// Returning to the dashboard without a route-loader acquisition
+		// revalidates immediately instead of waiting for the next poll or being
+		// suppressed by a still-fresh route cache.
 		if (browser && !this.authExpired) {
 			void this.refresh();
 		}

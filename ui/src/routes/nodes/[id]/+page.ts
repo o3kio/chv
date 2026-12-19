@@ -135,10 +135,10 @@ function mapDetail(
 }
 
 export const load: PageLoad = async ({ params, url }) => {
-	liveState.setActiveRoutePath(url?.pathname ?? null);
 	const token = getStoredToken() ?? undefined;
 	const currentTab = url.searchParams.get('tab') ?? 'summary';
 	const cacheKey = `nodes:detail:${params.id}`;
+	liveState.setActiveRouteKey(cacheKey, url?.pathname ?? `/nodes/${params.id}`);
 	try {
 		const res = await cachedFetch(
 			cacheKey,

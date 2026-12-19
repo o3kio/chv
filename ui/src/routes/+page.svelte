@@ -39,7 +39,7 @@
 	let { data }: { data: PageData } = $props();
 
 	$effect(() => {
-		dashboard.overview = data.overview;
+		dashboard.applyRouteOverview(data.overview, data.overviewMeta);
 	});
 
 	let panelVisible = $state<Record<PanelId, boolean>>({ ...defaultPanelState });
@@ -71,7 +71,9 @@
 	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
 
 	onMount(() => {
-		dashboard.setRouteActive(true);
+		// The route loader already revalidated the overview and supplied its
+		// staleness metadata; avoid an immediate duplicate refresh on mount.
+		dashboard.setRouteActive(true, { skipRefresh: true });
 		dashboard.startPolling();
 		const clock = setInterval(() => {
 			nowMs = Date.now();

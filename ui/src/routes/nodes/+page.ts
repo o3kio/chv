@@ -38,7 +38,6 @@ function filterNodes(items: NodeListItem[], current: Record<string, string>): No
 }
 
 export const load: PageLoad = async ({ url }) => {
-	liveState.setActiveRoutePath(url?.pathname ?? null);
 	const token = getStoredToken() ?? undefined;
 	const page = Math.max(1, parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
 	const pageSize = 50;
@@ -59,6 +58,7 @@ export const load: PageLoad = async ({ url }) => {
 	};
 
 	const cacheKey = `nodes:list:${JSON.stringify(req)}`;
+	liveState.setActiveRouteKey(cacheKey, url?.pathname ?? '/nodes');
 	try {
 		const res = await cachedFetch(
 			cacheKey,

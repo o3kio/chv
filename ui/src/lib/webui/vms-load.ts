@@ -56,6 +56,7 @@ export async function buildVmsLoad({ searchParams, token }: VmsLoadDeps): Promis
 	};
 
 	const cacheKey = `vms:list:${JSON.stringify(req)}`;
+	liveState.setActiveRouteKey(cacheKey, '/vms');
 	try {
 		const res = await cachedFetch(
 			cacheKey,

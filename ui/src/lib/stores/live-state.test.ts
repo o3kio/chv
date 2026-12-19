@@ -896,7 +896,7 @@ describe('liveState', () => {
 		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 
-	it('does not serve cached fallback or a late cache success after auth expiry', async () => {
+	it('does not serve cached fallback or mutate cache state for an old-session settlement after auth expiry', async () => {
 		vi.useFakeTimers();
 		try {
 			vi.setSystemTime(6_000_000);
@@ -912,8 +912,11 @@ describe('liveState', () => {
 			liveState.markAuthExpired();
 			rejectFetch(new Error('network failed'));
 			await expect(fallbackPromise).rejects.toThrow(/session expired/i);
-			expect(liveState.cacheStates['fallback-secret'].fallback).toBe(false);
-			expect(liveState.cacheStates['fallback-secret'].failed).toBe(true);
+			expect(liveState.cacheStates['fallback-secret']).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
 
 			liveState.clearAuthExpired();
 			let resolveFetch: (value: unknown) => void = () => {};
@@ -923,11 +926,56 @@ describe('liveState', () => {
 			const lateSuccess = liveState.cachedFetch('late-secret', () => pendingSuccess);
 			liveState.markAuthExpired();
 			resolveFetch({ secret: 'late' });
-			await expect(lateSuccess).rejects.toThrow(/session expired/i);
-			expect(liveState.cacheStates['late-secret']?.failed).toBe(true);
+			await expect(lateSuccess).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.cacheStates['late-secret']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(false);
+			expect(liveState.hasStaleData).toBe(false);
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('rejects old-session success settling after markAuthExpired or re-login without failed or stale state', async () => {
+		let resolveExpired: (value: unknown) => void = () => {};
+		const expiredSuccess = liveState.cachedFetch(
+			'old:expired:success',
+			() =>
+				new Promise((resolve) => {
+					resolveExpired = resolve;
+				})
+		);
+		liveState.markAuthExpired();
+		resolveExpired({ secret: 'old-expired-account' });
+		await expect(expiredSuccess).rejects.toMatchObject({
+			name: 'StaleSessionError',
+			code: 'STALE_SESSION'
+		});
+		expect(liveState.cacheStates['old:expired:success']).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+		expect(liveState.hasStaleData).toBe(false);
+
+		liveState.clearAuthExpired();
+		let resolveRelogin: (value: unknown) => void = () => {};
+		const reloginSuccess = liveState.cachedFetch(
+			'old:relogin:success',
+			() =>
+				new Promise((resolve) => {
+					resolveRelogin = resolve;
+				})
+		);
+		liveState.markAuthExpired();
+		liveState.clearAuthExpired();
+		resolveRelogin({ secret: 'old-relogin-account' });
+		await expect(reloginSuccess).rejects.toMatchObject({
+			name: 'StaleSessionError',
+			code: 'STALE_SESSION'
+		});
+		expect(liveState.cacheStates['old:relogin:success']).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+		expect(liveState.hasStaleData).toBe(false);
 	});
 
 	it('scopes cache recovery per key and preserves unrelated fallback/stale visibility', async () => {
@@ -1143,8 +1191,8 @@ describe('liveState', () => {
 		vi.useFakeTimers();
 		try {
 			vi.setSystemTime(9_050_000);
-			liveState.setActiveRoutePath('/vms');
 			const activeKey = 'vms:list:{"page":1,"page_size":50,"filters":{}}';
+			liveState.setActiveRouteKey(activeKey, '/vms');
 			await expect(
 				liveState.cachedFetch(activeKey, () => Promise.reject(new Error('vms offline')))
 			).rejects.toThrow('vms offline');
@@ -1182,9 +1230,10 @@ describe('liveState', () => {
 			});
 			expect(liveState.hasCacheFailure).toBe(false);
 
-			// A failure on a new active-route query persists until leaving or
-			// recovering; leaving the route prunes it as off-route/obsolete.
+			// A failure on the newly loaded active-route query persists until
+			// leaving or recovering; leaving the route prunes it as obsolete.
 			const secondActiveKey = 'vms:list:{"page":2,"page_size":50,"filters":{}}';
+			liveState.setActiveRouteKey(secondActiveKey, '/vms');
 			await expect(
 				liveState.cachedFetch(secondActiveKey, () =>
 					Promise.reject(new Error('page two offline'))
@@ -1197,6 +1246,47 @@ describe('liveState', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('retains only the exact active list key across page and filter changes', async () => {
+		const pageOneKey = 'vms:list:{"page":1,"page_size":50,"filters":{}}';
+		const pageTwoKey = 'vms:list:{"page":2,"page_size":50,"filters":{}}';
+		const filteredKey = 'vms:list:{"page":2,"page_size":50,"filters":{"query":"api"}}';
+
+		liveState.setActiveRouteKey(pageOneKey, '/vms');
+		await expect(
+			liveState.cachedFetch(pageOneKey, () => Promise.reject(new Error('page one offline')))
+		).rejects.toThrow('page one offline');
+		expect(liveState.cacheStates[pageOneKey]).toMatchObject({ failed: true, stale: true });
+
+		// Switching page replaces the active query key and prunes the obsolete
+		// failed key even though the pathname (and layout route) is unchanged.
+		liveState.setActiveRouteKey(pageTwoKey, '/vms');
+		expect(liveState.cacheStates[pageOneKey]).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+
+		await expect(
+			liveState.cachedFetch(pageTwoKey, () => Promise.reject(new Error('page two offline')))
+		).rejects.toThrow('page two offline');
+		expect(liveState.cacheStates[pageTwoKey]).toBeDefined();
+
+		// A same-pathname synchronization must not clear the exact active key.
+		liveState.setActiveRoutePath('/vms');
+		expect(liveState.cacheStates[pageTwoKey]).toBeDefined();
+
+		// A filter change produces a new exact key and prunes page two's failure.
+		liveState.setActiveRouteKey(filteredKey, '/vms');
+		expect(liveState.cacheStates[pageTwoKey]).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+
+		await expect(
+			liveState.cachedFetch(filteredKey, () => Promise.reject(new Error('filter offline')))
+		).rejects.toThrow('filter offline');
+		expect(liveState.cacheStates[filteredKey]).toBeDefined();
+		await expect(
+			liveState.cachedFetch(filteredKey, () => Promise.resolve({ items: [] }))
+		).resolves.toEqual({ items: [] });
+		expect(liveState.hasCacheFailure).toBe(false);
 	});
 
 	it('clears an off-route failed key without cached data once another fetch succeeds', async () => {
