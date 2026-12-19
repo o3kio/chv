@@ -1897,6 +1897,61 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts standard shell environment values with whitespace or function syntax', () => {
+		for (const input of [
+			'PROMPT_COMMAND=history -a',
+			'BASH_COMMAND=echo hello',
+			'PS1=\\u@\\h \\w \\$',
+			'PS1=\\u@\\h\\ \\w\\ \\$',
+			'LESSOPEN=|lesspipe %s',
+			'LESSOPEN=|/usr/bin/lesspipe.sh %s',
+			'HISTTIMEFORMAT=%F %T',
+			'PROMPT_COMMAND="history -a"',
+			'PROMPT_COMMAND=history -a # comment',
+			'BASH_FUNC_foo%%=() { echo hi; }',
+			'BASH_FUNC_my-func.v2%%=() { printf "%s" "$1"; }',
+			'export BASH_FUNC_foo%%=() { echo hi; }',
+			'env BASH_FUNC_foo%%=() { echo hi; }',
+			'environment=BASH_FUNC_foo%%=() { echo hi; }',
+			'- BASH_FUNC_foo%%=() { echo hi; }',
+			'PS0=\\[\\]',
+			'SRANDOM=12345',
+			'EPOCHSECONDS=1700000000',
+			'EPOCHREALTIME=1700000000.123456',
+			'ZSH_THEME=robbyrussell',
+			'PYENV_ROOT=/home/u/.pyenv',
+			'YARN_GLOBAL_FOLDER=/home/u/.yarn/global',
+			'GOMODCACHE=/root/go/pkg/mod',
+			'GOPROXY=https://proxy.golang.org,direct'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment entry]');
+		}
+		for (const preserved of [
+			'password= status=ok',
+			'path=/v1/tasks status=404',
+			'temp=37.5 status=ok',
+			'seconds=30 status=ok',
+			'lines=120 status=200',
+			'groups=3 status=ok',
+			'random=42 status=ok',
+			'editor=vim status=ok',
+			'tz=UTC status=ok',
+			'HISTOGRAM=foo',
+			'LS_ASSET=foo',
+			'LESS_THAN=1',
+			'user=alice status=ok',
+			'hostname=node-1 status=ok',
+			'user=alice path=/v1/tasks',
+			'REGION=us-east-1 status=ok',
+			'PHASE=Ready status=ok',
+			'VERSION=v1.2.3',
+			'DURATION_MS=123 ERROR_TYPE=timeout HTTP_STATUS=500 LEVEL=error HOST=example.test',
+			'request failed code=ECONNREFUSED status=503 retry=yes'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

@@ -189,9 +189,13 @@ const knownEnvKeys = new Set([
 ]);
 const standardUpperEnvKeys = [
 	'GOROOT',
+	'GOMODCACHE',
+	'GOPROXY',
 	'DOTNET_ROOT',
 	'RBENV_ROOT',
+	'PYENV_ROOT',
 	'YARN_CACHE_FOLDER',
+	'YARN_GLOBAL_FOLDER',
 	'DISPLAY',
 	'WAYLAND_DISPLAY',
 	'XAUTHORITY',
@@ -206,6 +210,7 @@ const standardUpperEnvKeys = [
 	'OSTYPE',
 	'MACHTYPE',
 	'IFS',
+	'PS0',
 	'PS1',
 	'PS2',
 	'PS3',
@@ -215,6 +220,7 @@ const standardUpperEnvKeys = [
 	'HISTSIZE',
 	'HISTFILESIZE',
 	'HISTIGNORE',
+	'HISTTIMEFORMAT',
 	'PROMPT_COMMAND',
 	'PROMPT_DIRTRIM',
 	'BASH',
@@ -243,10 +249,14 @@ const standardUpperEnvKeys = [
 	'ZSH_PATCHLEVEL',
 	'ZSH_SCRIPT',
 	'ZSH_DEBUG',
+	'ZSH_THEME',
 	'ZDOTDIR',
 	'SHELLOPTS',
 	'RANDOM',
+	'SRANDOM',
 	'SECONDS',
+	'EPOCHSECONDS',
+	'EPOCHREALTIME',
 	'LINENO',
 	'PIPESTATUS',
 	'FUNCNAME',
@@ -801,14 +811,32 @@ function splitAssignmentTokens(text: string): string[] {
 function isEnvAssignmentSequence(text: string): boolean {
 	const cleaned = stripListMarker(stripInlineComment(text)).trim();
 	if (!cleaned) return false;
+	// Bash exports shell functions using `BASH_FUNC_<name>%%=() { ... }`.
+	// This key shape is outside the regular identifier grammar and the value
+	// is arbitrary shell syntax, so recognize it before token splitting.
+	if (
+		/^(?:(?:export\s+)|(?:(?:environment_variables|environment|env_vars|env)\s*(?:[:=]\s*|\s+)))?["']?BASH_FUNC_[^=\s"'`]+%%["']?\s*=/.test(
+			cleaned
+		)
+	) {
+		return true;
+	}
 	const tokens = splitAssignmentTokens(cleaned);
 	if (tokens.length === 0) return false;
 	let hasStrongEnvKey = false;
 	let hasAmbiguousLowerEnv = false;
 	let hasDiagnosticKey = false;
-	for (const token of tokens) {
+	for (let tokenIndex = 0; tokenIndex < tokens.length; tokenIndex += 1) {
+		const token = tokens[tokenIndex];
 		const match = token.match(/^(["']?)([A-Za-z_][A-Za-z0-9_]*)\1=(.*)$/);
-		if (!match) return false;
+		if (!match) {
+			// A strong env assignment may have an unquoted shell value with
+			// whitespace/pipes/escapes (`PS1=\u@\h \w`, `LESSOPEN=|lesspipe %s`).
+			// Once that leading key is established, trailing non-assignment
+			// pieces belong to its value. Lowercase ambiguous keys (`user=...`)
+			// and diagnostic keys remain ordinary diagnostics.
+			return tokenIndex > 0 && hasStrongEnvKey;
+		}
 		const key = match[2];
 		const value = match[3];
 		if (isDiagnosticFieldKey(key)) {
