@@ -531,6 +531,110 @@ describe('task-get response normalization', () => {
 		expect(sanitizeDiagnosticText('tokenizer: failed')).toBe('tokenizer: failed');
 	});
 
+	it('stops unterminated and diagnostic-like cross-line quoted values safely at line boundaries', () => {
+		const first = sanitizeDiagnosticText('password="abc\nstatus=ok\nretry=yes');
+		expect(first).toBe('password="[redacted]\nstatus=ok\nretry=yes');
+		expect(first).not.toContain('abc');
+
+		const cli = sanitizeDiagnosticText('run --token "abc\nstatus=ok\nretry=yes');
+		expect(cli).toBe('run --token "[redacted]\nstatus=ok\nretry=yes');
+		expect(cli).not.toContain('abc');
+
+		const third = sanitizeDiagnosticText(
+			'password="abc\nfailed to parse "vm" config\nstatus=failed'
+		);
+		expect(third).toBe(
+			'password="[redacted]\nfailed to parse "vm" config\nstatus=failed'
+		);
+		expect(third).toContain('failed to parse "vm" config');
+		expect(third).toContain('status=failed');
+		expect(sanitizeDiagnosticText('password="abc\nstatus=ok"')).toBe(
+			'password="[redacted]\nstatus=ok"'
+		);
+	});
+
+	it('redacts plural credential identifiers while preserving counter metrics and tokenizer', () => {
+		expect(sanitizeDiagnosticText('tokens=abc')).toBe('tokens=[redacted]');
+		expect(sanitizeDiagnosticText('access_tokens=abc status=ok')).toBe(
+			'access_tokens=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('refresh_tokens=def')).toBe('refresh_tokens=[redacted]');
+		expect(sanitizeDiagnosticText('api_tokens=ghi')).toBe('api_tokens=[redacted]');
+		expect(
+			sanitizeDiagnosticText('secrets=shh passwords=pw api_keys=key credentials=cred')
+		).toBe('secrets=[redacted] passwords=[redacted] api_keys=[redacted] credentials=[redacted]');
+
+		const counters = 'max_tokens=4096 token_count=3 tokenizer=failed max_keys=4';
+		expect(sanitizeDiagnosticText(counters)).toBe(counters);
+	});
+
+	it('consumes embedded and trailing quoted or wrapped credential suffixes', () => {
+		expect(sanitizeDiagnosticText('password=abc"def" status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('password=abc`def` status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('password="abc"def status=ok')).toBe(
+			'password="[redacted]" status=ok'
+		);
+		expect(sanitizeDiagnosticText('password=(abc)def status=ok')).toBe(
+			'password=([redacted]) status=ok'
+		);
+	});
+
+	it('does not consume colon/CLI sibling assignments when a credential value is absent', () => {
+		expect(sanitizeDiagnosticText('password= status: ok')).toBe('password= status: ok');
+		expect(sanitizeDiagnosticText('password = status: ok')).toBe('password = status: ok');
+		expect(sanitizeDiagnosticText('tool --token status=ok --host x')).toBe(
+			'tool --token status=ok --host x'
+		);
+		expect(sanitizeDiagnosticText('tool --token status: ok --host x')).toBe(
+			'tool --token status: ok --host x'
+		);
+	});
+
+	it('preserves uppercase and key=value diagnostics instead of classifying them as env', () => {
+		expect(sanitizeDiagnosticText('STATUS=Failed')).toBe('STATUS=Failed');
+		expect(sanitizeDiagnosticText('CODE=ECONNREFUSED STATUS=503 RETRY=yes')).toBe(
+			'CODE=ECONNREFUSED STATUS=503 RETRY=yes'
+		);
+		expect(sanitizeDiagnosticText('path=/v1/tasks status=404')).toBe(
+			'path=/v1/tasks status=404'
+		);
+	});
+
+	it('decodes JSON unicode escapes in quoted keys before sensitivity classification', () => {
+		expect(sanitizeDiagnosticText('{"pass\\u0077ord":"abc"}')).toBe(
+			'{"pass\\u0077ord":"[redacted]"}'
+		);
+		expect(sanitizeDiagnosticText('{"\\u0070assword":"abc"}')).toBe(
+			'{"\\u0070assword":"[redacted]"}'
+		);
+		expect(sanitizeDiagnosticText('{"\\ud83d\\ude00password":"abc"}')).toBe(
+			'{"\\ud83d\\ude00password":"[redacted]"}'
+		);
+		expect(sanitizeDiagnosticText('{"note":"keep","\\u0074oken":"abc"}')).toBe(
+			'{"note":"keep","\\u0074oken":"[redacted]"}'
+		);
+	});
+
+	it('redacts YAML block-scalar credential continuations while preserving siblings', () => {
+		expect(sanitizeDiagnosticText('password: |\n  hunter2\nstatus: ok')).toBe(
+			'password: [redacted]\nstatus: ok'
+		);
+		expect(sanitizeDiagnosticText('password: >-\n  hunter2\nstatus: ok')).toBe(
+			'password: [redacted]\nstatus: ok'
+		);
+		const nested = sanitizeDiagnosticText(
+			'config:\n  password: |+\n    hunter2\n    secret2\n  status: ok\nnext: keep'
+		);
+		expect(nested).not.toContain('hunter2');
+		expect(nested).not.toContain('secret2');
+		expect(nested).toContain('status: ok');
+		expect(nested).toContain('next: keep');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
