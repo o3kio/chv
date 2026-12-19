@@ -877,6 +877,141 @@ describe('task-get response normalization', () => {
 		);
 	});
 
+	it('redacts multi-word cross-line quoted continuations while preserving inline quoted prose', () => {
+		const cases: Array<[string, string]> = [
+			['password="abc\ncorrect horse battery staple" status=ok', 'password="[redacted]" status=ok'],
+			['password="abc\nsecret part" status=ok', 'password="[redacted]" status=ok'],
+			['password="abc\n  secret part" status=ok', 'password="[redacted]" status=ok'],
+			["password='abc\ncorrect horse battery staple' status=ok", "password='[redacted]' status=ok"],
+			["password='abc\nsecret part' status=ok", "password='[redacted]' status=ok"],
+			['password=`abc\ncorrect horse battery staple` status=ok', 'password=`[redacted]` status=ok'],
+			['password=`abc\nsecret part` status=ok', 'password=`[redacted]` status=ok']
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('secret');
+			expect(cleaned).not.toContain('staple');
+		}
+		expect(sanitizeDiagnosticText('password="abc\nfailed to parse "vm" status=ok')).toBe(
+			'password="[redacted]\nfailed to parse "vm" status=ok'
+		);
+	});
+
+	it('redacts entire Authorization header values regardless of scheme or parameters', () => {
+		expect(sanitizeDiagnosticText('Authorization: Token abc123')).toBe('Authorization: [redacted]');
+		expect(
+			sanitizeDiagnosticText('Authorization: Digest username="u", response="secret"')
+		).toBe('Authorization: [redacted]');
+		expect(sanitizeDiagnosticText('Authorization: Bearer abc:def')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(
+			sanitizeDiagnosticText('Authorization: Digest username="u", response="secret"\nstatus=ok')
+		).toBe('Authorization: [redacted]\nstatus=ok');
+		expect(sanitizeDiagnosticText('authorization: Token abc123')).toBe(
+			'authorization: [redacted]'
+		);
+	});
+
+	it('redacts YAML block-scalar keys preceded by tags or anchors', () => {
+		expect(sanitizeDiagnosticText('!!str "password": |\n  hunter2\nstatus: ok')).toBe(
+			'!!str "password": [redacted]\nstatus: ok'
+		);
+		expect(sanitizeDiagnosticText('&pw password: |\n  hunter2\nstatus: ok')).toBe(
+			'&pw password: [redacted]\nstatus: ok'
+		);
+		const both = sanitizeDiagnosticText('&pw !!str password: >-\n  hunter2\nstatus: ok');
+		expect(both).not.toContain('hunter2');
+		expect(both).toContain('status: ok');
+	});
+
+	it('preserves request/path/log diagnostics while keeping required env redactions', () => {
+		for (const preserved of [
+			'REQUEST_PATH=/v1/tasks',
+			'request_path=/v1/tasks',
+			'route_path=/v1/tasks',
+			'path_length=12 status=ok',
+			'PATH_LENGTH=12',
+			'PATH_STATUS=200',
+			'AWS_REQUEST_ID=abc-123 status=ok',
+			'CHV_TASK_ID=task-1 status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const [input, leaked] of [
+			['PATH=/usr/bin', '/usr/bin'],
+			['HOME=/root', '/root'],
+			['KUBECONFIG=/root/.kube/config', '/root/.kube/config'],
+			['DOCKER_HOST=unix:///var/run/docker.sock', '/var/run/docker.sock'],
+			['GOPATH=/root/go', '/root/go'],
+			['AWS_REGION=eu-west-1', 'eu-west-1'],
+			['http_proxy=http://proxy.local:8080', 'proxy.local'],
+			['PATH_TO_STATUS_FILE=/tmp/status', '/tmp/status'],
+			['STATUS_PATH=/tmp/status', '/tmp/status']
+		]) {
+			expect(sanitizeDiagnosticText(input)).not.toContain(leaked);
+		}
+	});
+
+	it('distinguishes filesystem paths from request routes for lowercase path assignments', () => {
+		for (const input of [
+			'path=/data/secret status=ok',
+			'path=/app/config status=ok',
+			'path=/workspace/data status=ok',
+			'path=/data/secret'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/data');
+			expect(cleaned).not.toContain('/app');
+			expect(cleaned).not.toContain('/workspace');
+		}
+		expect(sanitizeDiagnosticText('path: /data/secret\nstatus: ok')).toBe(
+			'[redacted environment entry]\nstatus: ok'
+		);
+		expect(sanitizeDiagnosticText('path=/v1/tasks status=404')).toBe(
+			'path=/v1/tasks status=404'
+		);
+		expect(sanitizeDiagnosticText('path=/api/v1/tasks status=404')).toBe(
+			'path=/api/v1/tasks status=404'
+		);
+	});
+
+	it('preserves whitespace before flags and redacts suffix after unmatched embedded delimiters', () => {
+		expect(sanitizeDiagnosticText('password=abc"def --status=ok')).toBe(
+			'password=[redacted] --status=ok'
+		);
+		expect(sanitizeDiagnosticText('password=abc"def   --verbose')).toBe(
+			'password=[redacted]   --verbose'
+		);
+		const parenSuffix = sanitizeDiagnosticText('password=abc"def)ghi status=ok');
+		expect(parenSuffix).toBe('password=[redacted] status=ok');
+		expect(parenSuffix).not.toContain('ghi');
+		const bracketSuffix = sanitizeDiagnosticText('password=abc"def]ghi status=ok');
+		expect(bracketSuffix).toBe('password=[redacted] status=ok');
+		expect(bracketSuffix).not.toContain('ghi');
+		expect(sanitizeDiagnosticText("password=abc'def --status=ok")).toBe(
+			"password=[redacted] --status=ok"
+		);
+		expect(sanitizeDiagnosticText('password=abc`def --status=ok')).toBe(
+			'password=[redacted] --status=ok'
+		);
+	});
+
+	it('redacts bare indexed sensitive keys while preserving key structure', () => {
+		expect(sanitizeDiagnosticText('password[0]=secret status=ok')).toBe(
+			'password[0]=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('passwords[0]=secret status=ok')).toBe(
+			'passwords[0]=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('password[0] = secret status=ok')).toBe(
+			'password[0] = [redacted] status=ok'
+		);
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

@@ -242,6 +242,38 @@ const diagnosticSuffixWords = new Set([
 	'result'
 ]);
 
+function hasDiagnosticKeyShape(key: string): boolean {
+	const words = splitIdentifierWords(key);
+	if (words.length === 0) return false;
+	if (words.every((word) => diagnosticFieldWords.has(word))) return true;
+	return words.length > 1 && diagnosticSuffixWords.has(words[words.length - 1]);
+}
+
+/**
+ * A key containing `path` is a diagnostic when it names a request/route path
+ * (`request_path`, `route_path`, `REQUEST_PATH`) or a metric/diagnostic about
+ * paths (`PATH_LENGTH`, `PATH_STATUS`). Plain `PATH` and environment-style
+ * path variables (`STATUS_PATH`, `PATH_TO_STATUS_FILE`, `LD_LIBRARY_PATH`)
+ * remain environment keys.
+ */
+function isDiagnosticPathKeyName(key: string): boolean {
+	const words = splitIdentifierWords(key);
+	if (!words.includes('path') || words.length === 1) return false;
+	if (
+		words.some((word) =>
+			['request', 'route', 'http', 'https', 'url', 'uri', 'endpoint'].includes(word)
+		)
+	) {
+		return true;
+	}
+	const last = words[words.length - 1];
+	if (last === 'path') return false;
+	return (
+		diagnosticSuffixWords.has(last) ||
+		['length', 'size', 'count', 'limit'].includes(last)
+	);
+}
+
 /**
  * Recognize actual process-environment variable names/patterns only. Unknown
  * uppercase assignments are diagnostic/logfmt fields unless they match a
@@ -251,9 +283,13 @@ function isKnownEnvName(key: string): boolean {
 	const lower = key.toLowerCase();
 	const upper = key.toUpperCase();
 	const isUpperKey = key === upper && /[A-Z]/.test(key);
+	// Exact known variables win over diagnostic word matching (`DOCKER_HOST`,
+	// `HOSTNAME`, `PATH`, `LD_LIBRARY_PATH`, ...).
+	if (knownEnvKeys.has(lower)) return true;
+	if (isUpperKey && knownUpperEnvKeys.has(upper)) return true;
+	if (isDiagnosticPathKeyName(key) || hasDiagnosticKeyShape(key)) return false;
 	if (isUpperKey) {
 		if (!/^[A-Z][A-Z0-9_]*$/.test(key)) return false;
-		if (knownUpperEnvKeys.has(upper)) return true;
 		if (upper === 'PROXY' || upper.startsWith('PROXY_') || upper.endsWith('_PROXY')) {
 			return true;
 		}
@@ -261,7 +297,6 @@ function isKnownEnvName(key: string): boolean {
 		return knownEnvPrefixes.some((prefix) => upper.startsWith(prefix));
 	}
 	return (
-		knownEnvKeys.has(lower) ||
 		lower === 'proxy' ||
 		lower.startsWith('proxy_') ||
 		lower.endsWith('_proxy') ||
@@ -278,10 +313,7 @@ function isKnownEnvName(key: string): boolean {
  */
 function isDiagnosticFieldKey(key: string): boolean {
 	if (isKnownEnvName(key)) return false;
-	const words = splitIdentifierWords(key);
-	if (words.length === 0) return false;
-	if (words.every((word) => diagnosticFieldWords.has(word))) return true;
-	return words.length > 1 && diagnosticSuffixWords.has(words[words.length - 1]);
+	return isDiagnosticPathKeyName(key) || hasDiagnosticKeyShape(key);
 }
 
 function isEnvKeyName(key: string): boolean {
@@ -289,6 +321,10 @@ function isEnvKeyName(key: string): boolean {
 	return isKnownEnvName(key);
 }
 
+/**
+ * Distinguish HTTP/API request routes (`/v1/tasks`, `/api/...`, `/health`)
+ * from filesystem paths (`/usr/bin`, `/data/secret`, `/workspace/data`).
+ */
 function looksLikeRequestRoutePath(value: string): boolean {
 	let trimmed = value.trim();
 	if (
@@ -298,9 +334,7 @@ function looksLikeRequestRoutePath(value: string): boolean {
 		trimmed = trimmed.slice(1, -1);
 	}
 	if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
-	// Common filesystem roots indicate a PATH-style environment value rather
-	// than an HTTP request route (`/v1/tasks`, `/api/...`).
-	return !/^\/(?:bin|boot|dev|etc|home|lib|lib64|media|mnt|opt|proc|root|run|sbin|srv|sys|tmp|usr|var)(?:\/|$)/.test(
+	return /^\/(?:api|rest|graphql|healthz?|readyz?|livez?|metrics|openapi(?:\.json)?|swagger|debug|internal|v\d+(?:\.\d+)?)(?:\/|$)/i.test(
 		trimmed
 	);
 }
@@ -665,7 +699,20 @@ function matchKeyAssignmentAt(text: string, index: number): KeyAssignmentMatch |
 		if (first === '-' || !isDiagnosticKeyChar(first)) return null;
 		if (index > 0 && isDiagnosticKeyChar(text[index - 1])) return null;
 		let j = index + 1;
-		while (j < text.length && isDiagnosticKeyChar(text[j])) j += 1;
+		while (j < text.length) {
+			if (isDiagnosticKeyChar(text[j])) {
+				j += 1;
+				continue;
+			}
+			if (text[j] === '[') {
+				const indexed = /^\[(?:[0-9]+|"[^"\n]*"|'[^'\n]*')\]/.exec(text.slice(j));
+				if (indexed) {
+					j += indexed[0].length;
+					continue;
+				}
+			}
+			break;
+		}
 		key = text.slice(index, j);
 		if (!/[A-Za-z0-9]/.test(key)) return null;
 		pos = j;
@@ -925,11 +972,13 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 		}
 		const positions = findQuotePositionsOnLine(text, lineStart, lineEnd, quote);
 		if (positions.length > 0) {
-			// Natural-language diagnostic prose with spaces before the first
-			// quote (e.g. `failed to parse "vm" status=ok`) is not a credential
-			// continuation token (`s3cr3t:part"`, `--s3cr3t"`, `sec"ret"`).
+			// Multi-word credentials (`correct horse battery staple"`,
+			// `  secret part"`) are valid continuations. Natural-language prose
+			// that embeds a quoted term (`failed to parse "vm" status=ok`) has
+			// multiple quotes with words before the opening quote and is not a
+			// credential continuation.
 			const prefixBeforeQuote = text.slice(lineStart, positions[0]).trimStart();
-			if (/\s/.test(prefixBeforeQuote)) return -1;
+			if (positions.length > 1 && /\s/.test(prefixBeforeQuote)) return -1;
 			for (const closeIndex of positions) {
 				if (isPlausibleClosingQuoteAfter(text, closeIndex, lineEnd)) return closeIndex;
 			}
@@ -968,26 +1017,38 @@ function findEmbeddedQuoteEnd(text: string, openIndex: number, quote: string): n
 }
 
 function findUnmatchedEmbeddedTokenEnd(text: string, openIndex: number): number {
+	const siblingBoundary = (index: number): number => {
+		// Preserve the whitespace separating the credential token from the
+		// following sibling/flag (`status=ok`, `--verbose`).
+		let boundary = index;
+		while (
+			boundary > openIndex + 1 &&
+			(text[boundary - 1] === ' ' || text[boundary - 1] === '\t')
+		) {
+			boundary -= 1;
+		}
+		return boundary;
+	};
 	let i = openIndex + 1;
 	while (i < text.length) {
 		const ch = text[i];
 		if (ch === '\n' || ch === '\r') return i;
-		if ('&,;)}]'.includes(ch)) return i;
+		if ('&,;)}]'.includes(ch)) {
+			// A closing delimiter followed by more token characters is part of
+			// the credential suffix (`abc"def)ghi`, `abc"def]ghi`); only treat
+			// it as a structural boundary when it actually terminates a token.
+			const next = text[i + 1];
+			if (next === undefined || /\s/.test(next) || '&,;)}]'.includes(next)) {
+				return i;
+			}
+			i += 1;
+			continue;
+		}
 		const atTokenStart =
 			i === openIndex + 1 || text[i - 1] === ' ' || text[i - 1] === '\t';
 		if (atTokenStart) {
-			if (looksLikeCliFlagAt(text, i)) return i;
-			if (looksLikeSiblingAssignmentAt(text, i)) {
-				// Preserve the whitespace separating the credential token from
-				// the following sibling (`status=ok`).
-				let boundary = i;
-				while (
-					boundary > openIndex + 1 &&
-					(text[boundary - 1] === ' ' || text[boundary - 1] === '\t')
-				) {
-					boundary -= 1;
-				}
-				return boundary;
+			if (looksLikeCliFlagAt(text, i) || looksLikeSiblingAssignmentAt(text, i)) {
+				return siblingBoundary(i);
 			}
 		}
 		i += 1;
@@ -1134,6 +1195,30 @@ function redactAssignments(text: string): string {
 		}
 		const assignment = matchKeyAssignmentAt(text, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			// HTTP Authorization headers can carry arbitrary schemes/parameters
+			// (`Token ...`, `Digest username=..., response="..."`, colon-bearing
+			// bearer tokens). Redact the entire unquoted header value through
+			// the end of the line while preserving the header key.
+			const isAuthorizationHeader =
+				assignment.separator === ':' &&
+				splitIdentifierWords(assignment.key).includes('authorization');
+			const firstValueChar = text[assignment.valueStart];
+			if (
+				isAuthorizationHeader &&
+				firstValueChar !== undefined &&
+				firstValueChar !== '"' &&
+				firstValueChar !== "'" &&
+				firstValueChar !== '{' &&
+				firstValueChar !== '['
+			) {
+				const lineBreak = text.slice(assignment.valueStart).search(/[\r\n]/);
+				const end =
+					lineBreak === -1 ? text.length : assignment.valueStart + lineBreak;
+				result += text.slice(lastEmit, assignment.valueStart) + '[redacted]';
+				lastEmit = end;
+				i = end;
+				continue;
+			}
 			const spacedEquals = assignment.separator === '=' && assignment.spaced;
 			const redaction = redactSensitiveValue(text, assignment.valueStart, {
 				spaced: assignment.spaced,
@@ -1170,7 +1255,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		'[redacted private key]'
 	);
 	text = text.replace(
-		/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
+		/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=:-]+/gi,
 		'$1 [redacted]'
 	);
 	text = text.replace(
@@ -1197,7 +1282,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]/;
 	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const blockScalarHeader =
-		/^(([ \t]*(?:[-*][ \t]+)?)("(?:[^"\\\n]|\\.)*"|'(?:''|\\.|[^'\n])*'|[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:)[ \t]*(?:(?:&[^ \t#]+|![^ \t#]+)[ \t]+)*([|>][0-9+-]*)[ \t]*(?:#.*)?$/;
+		/^(([ \t]*(?:[-*][ \t]+)?)(?:(?:&[^ \t#]+|![^ \t#]+)[ \t]+)*("(?:[^"\\\n]|\\.)*"|'(?:''|\\.|[^'\n])*'|[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:)[ \t]*(?:(?:&[^ \t#]+|![^ \t#]+)[ \t]+)*([|>][0-9+-]*)[ \t]*(?:#.*)?$/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
 	let envBlockIndent: number | null = null;
