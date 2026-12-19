@@ -3945,6 +3945,159 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('treats multi-slash and known-command paths as executable while preserving slash prose', () => {
+		for (const input of [
+			'relative/dir/mytool top-secret-value',
+			'status=ok relative/dir/mytool top-secret-value',
+			'status=ok relative/dir/mytool',
+			'relative/dir/head data',
+			'relative/dir/head top-secret-value',
+			'relative/head data',
+			'usr/bin/echo top-secret-value',
+			'bin/printf %s top-secret-value',
+			'proc/self/../../bin/echo top-secret-value',
+			'status=ok usr/bin/echo',
+			'status=ok usr/bin/echo top-secret-value',
+			'message= relative/dir/mytool failed'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'input/output error',
+			'HTTP/2 error',
+			'request/response mismatch',
+			'TCP/IP connection refused',
+			'A/B test failed',
+			'read/write error',
+			'I/O error',
+			'TLS/SSL handshake failed',
+			'message=see https://example.test/api',
+			'message=see api/v1/tasks failed',
+			'message=see relative/dir/mytool failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('requires diagnostic status vocabulary for prose-ambiguous command operands', () => {
+		for (const input of [
+			'head data',
+			'head info',
+			'head status',
+			'head output',
+			'more data',
+			'diff data output',
+			'source data',
+			'status=ok head data',
+			'status=ok source data',
+			'status=source data',
+			'status=ok data'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+		}
+		for (const preserved of [
+			'write failed',
+			'write error',
+			'make failed',
+			'source unavailable',
+			'more info needed',
+			'head failed',
+			'head error',
+			'sort order invalid',
+			'cut off error',
+			'tail log missing',
+			'status=ok head failed',
+			'status=ok source unavailable',
+			'status=ok sort order invalid',
+			'message=more info needed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('handles wrapper-shaped launchers and installed aliases without redacting ordinary prose', () => {
+		for (const input of [
+			'fakeroot-sysv yes secretvalue',
+			'fakeroot-tcp yes secretvalue',
+			'perf stat yes secretvalue',
+			'fakeroot-sysv head data',
+			'fakeroot-sysv head secretvalue',
+			'status=ok fakeroot-sysv yes secretvalue',
+			'mystery-launcher yes secretvalue',
+			'mystery-launcher head data',
+			'launcher2 yes secretvalue'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('secretvalue');
+		}
+		for (const preserved of [
+			'failed to start node',
+			'The node is unavailable',
+			'connection to docker daemon failed',
+			'unable to reach git server',
+			'failed to curl endpoint',
+			'operation failed while starting podman',
+			'request to ssh failed',
+			'request cat failed',
+			'error in git config',
+			'failed to load python module',
+			'checking ssh connection',
+			'status=ok failed to start node',
+			'status=ok failed curl request'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves environment builtins only for assignment entries or diagnostic status prose', () => {
+		for (const preserved of [
+			'set failed',
+			'set error',
+			'set pending',
+			'set completed',
+			'export failed',
+			'export ready',
+			'declare failed',
+			'typeset failed',
+			'readonly failed',
+			'status=ok set failed',
+			'status=ok export failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of ['set data', 'export data', 'declare data', 'set failed extra', 'set -e']) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+	});
+
+	it('preserves plain reserved-word diagnostics while failing closed on shell constructs', () => {
+		for (const preserved of [
+			'for example',
+			'function failed',
+			'if failed',
+			'while failed',
+			'status=ok for example',
+			'status=ok function failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'if true; then echo top-secret-value; fi',
+			'while true; do echo top-secret-value; done',
+			'for x in a; do echo top-secret-value; done',
+			'function foo {\n echo top-secret-value\n}',
+			'function foo # comment\n{ echo top-secret-value; }; foo'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

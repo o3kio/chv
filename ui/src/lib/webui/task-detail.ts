@@ -1284,7 +1284,7 @@ const shellEnvironmentBuiltinWords = new Set([
 	'readonly'
 ]);
 
-type ShellEnvironmentBuiltinKind = 'none' | 'assignment' | 'dump';
+type ShellEnvironmentBuiltinKind = 'none' | 'assignment' | 'prose' | 'dump';
 
 function classifyShellEnvironmentBuiltinLine(
 	line: string
@@ -1317,6 +1317,9 @@ function classifyShellEnvironmentBuiltinLine(
 		) {
 			return 'assignment';
 		}
+	}
+	if (words.length > 1 && isSafeDiagnosticProseInvocation(words, false)) {
+		return 'prose';
 	}
 	// Bare and option-only environment builtins dump the shell environment
 	// or declare names without values; fail closed rather than preserving.
@@ -2128,6 +2131,9 @@ const shellWrapperSpecs: Record<string, ShellWrapperSpec> = {
 	eatmydata: {},
 	unbuffer: { shortOptionsWithArg: 'p' },
 	fakeroot: { shortOptionsWithArg: 'u' },
+	'fakeroot-sysv': { shortOptionsWithArg: 'u' },
+	'fakeroot-tcp': { shortOptionsWithArg: 'u' },
+	perf: {},
 	torsocks: {},
 	proxychains: {},
 	proxychains4: {},
@@ -2318,8 +2324,6 @@ const commonFilesystemRootSegments = new Set([
 	'snap'
 ]);
 
-const proseAmbiguousFinalPathCommandWords = proseAmbiguousShellCommandWords;
-
 function isExecutablePathToken(token: string): boolean {
 	if (/^[A-Za-z]:[\\/]/.test(token)) return true;
 	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(token)) return false;
@@ -2329,15 +2333,25 @@ function isExecutablePathToken(token: string): boolean {
 	if (segments.length === 0) return false;
 	const first = segments[0].toLowerCase();
 	if (commonFilesystemRootSegments.has(first)) return true;
+	const slashCount = (token.match(/\//g) ?? []).length;
+	// Two or more slash separators establish a relative path regardless of
+	// whether the final name is a known command (e.g. `relative/dir/mytool`).
+	if (slashCount >= 2) return true;
 	const finalRaw = segments[segments.length - 1];
-	// All-caps slash identifiers (`TCP/IP`, `TLS/SSL`) and very short
-	// names are prose/acronym tokens unless a filesystem root established
-	// a path above. A lower-case known command in the final segment is
-	// treated as a relative executable path.
+	if (!finalRaw) return false;
+	// Preserve one-slash prose/URL compounds: short/acronym tokens
+	// (`HTTP/2`, `TCP/IP`, `A/B`, `I/O`, `TLS/SSL`) and compounds whose
+	// segments are both safe diagnostic prose words (`input/output`,
+	// `request/response`, `read/write`).
 	if (finalRaw.length < 3 || /^[A-Z0-9_+-]+$/.test(finalRaw)) return false;
-	const final = finalRaw.toLowerCase();
-	if (proseAmbiguousFinalPathCommandWords.has(final)) return false;
-	return highRiskShellCommandWords.has(final);
+	const finalLower = finalRaw.toLowerCase();
+	if (
+		safeDiagnosticProseWords.has(first) &&
+		safeDiagnosticProseWords.has(finalLower)
+	) {
+		return false;
+	}
+	return shellCommandWords.has(finalLower) || highRiskShellCommandWords.has(finalLower);
 }
 
 interface ShellWrapperInvocation {
@@ -2710,6 +2724,7 @@ const safeDiagnosticProseWords = new Set([
 	'up',
 	'offline',
 	'online',
+	'off',
 	'healthy',
 	'unhealthy',
 	'degraded',
@@ -2798,6 +2813,11 @@ const safeDiagnosticProseWords = new Set([
 	'data',
 	'output',
 	'input',
+	'log',
+	'logs',
+	'order',
+	'example',
+	'examples',
 	'read',
 	'write',
 	'connect',
@@ -2815,9 +2835,140 @@ const safeDiagnosticProseWords = new Set([
 	'list',
 	'get',
 	'set',
+	'export',
+	'declare',
+	'typeset',
+	'readonly',
 	'run',
 	'exec',
 	'execute'
+]);
+
+// Status/error vocabulary that distinguishes diagnostics from arbitrary file
+// or command operands (`head data`, `more data`, `diff data output`). A
+// prose-ambiguous command is preserved only when every operand is safe prose
+// vocabulary and at least one operand carries diagnostic status/error meaning.
+const diagnosticStatusProseWords = new Set([
+	'failed',
+	'failure',
+	'error',
+	'ok',
+	'success',
+	'succeeded',
+	'pending',
+	'completed',
+	'cancelled',
+	'canceled',
+	'timeout',
+	'retry',
+	'denied',
+	'unavailable',
+	'unknown',
+	'stale',
+	'running',
+	'accepted',
+	'rejected',
+	'ready',
+	'complete',
+	'done',
+	'active',
+	'inactive',
+	'disabled',
+	'enabled',
+	'valid',
+	'invalid',
+	'missing',
+	'found',
+	'interrupted',
+	'aborted',
+	'refused',
+	'unreachable',
+	'disconnected',
+	'connected',
+	'dropped',
+	'ignored',
+	'warning',
+	'warn',
+	'fatal',
+	'critical',
+	'notice',
+	'empty',
+	'full',
+	'low',
+	'high',
+	'slow',
+	'fast',
+	'exceeded',
+	'limit',
+	'limited',
+	'mismatch',
+	'positive',
+	'negative',
+	'needed',
+	'required',
+	'optional',
+	'unsupported',
+	'supported',
+	'expired',
+	'waiting',
+	'loading',
+	'starting',
+	'stopping',
+	'stopped',
+	'started',
+	'shutting',
+	'down',
+	'up',
+	'offline',
+	'online',
+	'off',
+	'healthy',
+	'unhealthy',
+	'degraded',
+	'busy',
+	'idle',
+	'locked',
+	'unlocked',
+	'open',
+	'closed',
+	'readable',
+	'writable',
+	'conflict',
+	'corrupt',
+	'corrupted',
+	'malformed',
+	'unexpected',
+	'expected'
+]);
+
+const diagnosticFileOperandProseWords = new Set([
+	'data',
+	'info',
+	'status',
+	'output',
+	'input',
+	'log',
+	'logs',
+	'file',
+	'path'
+]);
+
+const reservedProseGrammarWords = new Set([
+	'if',
+	'then',
+	'else',
+	'elif',
+	'fi',
+	'for',
+	'while',
+	'until',
+	'do',
+	'done',
+	'case',
+	'esac',
+	'in',
+	'select',
+	'function'
 ]);
 
 function isShellCliFlagToken(token: string): boolean {
@@ -2844,13 +2995,15 @@ function isSafeDiagnosticProseInvocation(
 ): boolean {
 	if (words.length === 0) return false;
 	if (words.length === 1) return true;
+	let hasDiagnosticStatus = false;
 	for (let index = 1; index < words.length; index += 1) {
 		const token = words[index].decoded;
 		if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) continue;
 		const normalized = normalizeProseToken(token);
 		if (!normalized || !safeDiagnosticProseWords.has(normalized)) return false;
+		if (diagnosticStatusProseWords.has(normalized)) hasDiagnosticStatus = true;
 	}
-	return true;
+	return hasDiagnosticStatus;
 }
 
 function isSafeDiagnosticSlashOrUrlToken(token: string): boolean {
@@ -2862,14 +3015,44 @@ function isSafeDiagnosticSlashOrUrlToken(token: string): boolean {
 	return /^[A-Za-z0-9][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9][A-Za-z0-9._+-]*)*\/?$/.test(token);
 }
 
-function isNestedHighRiskCommandToken(word: DecodedShellWord): boolean {
-	const decoded = word.decoded;
+function isSlashOrUrlToken(token: string): boolean {
+	if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$/.test(token)) {
+		return true;
+	}
+	return (
+		token.includes('/') &&
+		/^[A-Za-z0-9._~+\-/]+$/.test(token)
+	);
+}
+
+function isWrapperShapedUnknownToken(token: string): boolean {
+	if (/[-0-9]/.test(token)) return true;
+	const lower = token.toLowerCase();
+	return (
+		shellCommandWords.has(lower) ||
+		shellEnvironmentBuiltinWords.has(lower) ||
+		Object.prototype.hasOwnProperty.call(shellWrapperSpecs, lower)
+	);
+}
+
+function nestedInvocationIsUnsafe(
+	words: DecodedShellWord[],
+	startIndex: number,
+	allowCurrency: boolean
+): boolean {
+	const first = words[startIndex];
+	if (!first) return false;
+	const decoded = first.decoded;
 	if (!decoded) return false;
 	if (isExecutablePathToken(decoded)) return true;
 	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(decoded)) return false;
 	const lower = decoded.toLowerCase();
-	if (proseAmbiguousShellCommandWords.has(lower)) return false;
-	return highRiskShellCommandWords.has(lower);
+	if (Object.prototype.hasOwnProperty.call(shellWrapperSpecs, lower)) return true;
+	if (highRiskShellCommandWords.has(lower)) return true;
+	if (proseAmbiguousShellCommandWords.has(lower)) {
+		return !isSafeDiagnosticProseInvocation(words.slice(startIndex), allowCurrency);
+	}
+	return false;
 }
 
 function wordHasShellOnlyMarker(
@@ -2905,6 +3088,8 @@ function lineHasShellOnlyMarkers(
 
 interface ExecutableLineOptions {
 	allowCurrency?: boolean;
+	allowSlashAfterFirst?: boolean;
+	allowLeadingSlashToken?: boolean;
 }
 
 function decodedWordsAreExecutableCommand(
@@ -2921,10 +3106,15 @@ function decodedWordsAreExecutableCommand(
 	if (first.decoded.length === 0) {
 		return first.hadQuote || first.hadEscape || first.hadSubstitution;
 	}
-	if (isExecutablePathToken(first.decoded)) return true;
+	if (isExecutablePathToken(first.decoded)) {
+		if (!(options.allowLeadingSlashToken && isSlashOrUrlToken(first.decoded))) {
+			return true;
+		}
+	}
 	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(first.decoded)) return false;
 	const lower = first.decoded.toLowerCase();
 	const allowCurrency = options.allowCurrency === true;
+	const markers = lineHasShellOnlyMarkers(line, words, allowCurrency);
 	const wrapper = resolveShellWrapperInvocation(words);
 	if (wrapper) {
 		// Hitting the recursion cap must fail closed instead of falling
@@ -2944,7 +3134,7 @@ function decodedWordsAreExecutableCommand(
 		}
 		if (
 			proseAmbiguousShellCommandWords.has(lower) &&
-			!lineHasShellOnlyMarkers(line, words, allowCurrency) &&
+			!markers &&
 			isSafeDiagnosticProseInvocation(words, allowCurrency)
 		) {
 			return false;
@@ -2952,8 +3142,31 @@ function decodedWordsAreExecutableCommand(
 		// A recognized execution wrapper is itself an executable command.
 		return true;
 	}
+	if (shellEnvironmentBuiltinWords.has(lower)) {
+		if (!markers && words.length > 1 && isSafeDiagnosticProseInvocation(words, allowCurrency)) {
+			return false;
+		}
+		return true;
+	}
+	if (reservedProseGrammarWords.has(lower)) {
+		if (markers) return true;
+		if (words.length === 1) return false;
+		if (
+			words
+				.slice(1)
+				.some((word) => reservedProseGrammarWords.has(word.decoded.toLowerCase()))
+		) {
+			return true;
+		}
+		if (
+			tokensArePlainProse(words, allowCurrency) ||
+			isSafeDiagnosticProseInvocation(words, allowCurrency)
+		) {
+			return false;
+		}
+		return true;
+	}
 	if (highRiskShellCommandWords.has(lower)) return true;
-	const markers = lineHasShellOnlyMarkers(line, words, allowCurrency);
 	if (shellCommandWords.has(lower)) {
 		if (markers) return true;
 		if (proseAmbiguousShellCommandWords.has(lower)) {
@@ -2962,12 +3175,17 @@ function decodedWordsAreExecutableCommand(
 		return !tokensArePlainProse(words, allowCurrency);
 	}
 	if (markers) return true;
-	// Unknown launcher/wrapper-shaped first token: fail closed if a later
-	// decoded token is an unambiguous high-risk command or executable path.
-	// Prose-ambiguous words (`file`, `head`, `write`, ...) are intentionally
-	// excluded here so ordinary diagnostics stay readable.
-	if (words.length > 1 && words.slice(1).some(isNestedHighRiskCommandToken)) {
-		return true;
+	// Unknown wrapper-shaped launcher tokens (`mystery-launcher`, `foo2`,
+	// known wrappers/commands) fail closed when a later nested token starts an
+	// unambiguous high-risk command or a prose-ambiguous command with unsafe
+	// operands. Plain alphabetic first tokens are ordinary prose (for example
+	// `failed to start node`) and are not subject to this fallback.
+	if (isWrapperShapedUnknownToken(first.decoded) && words.length > 1) {
+		for (let index = 1; index < words.length; index += 1) {
+			const nested = words[index].decoded;
+			if (options.allowSlashAfterFirst && nested.includes('/')) continue;
+			if (nestedInvocationIsUnsafe(words, index, allowCurrency)) return true;
+		}
 	}
 	return false;
 }
@@ -2976,13 +3194,16 @@ function isSafeDiagnosticTailToken(
 	token: string,
 	allowProse: boolean,
 	allowCurrency: boolean,
-	allowCommandWordProse = false
+	allowCommandWordProse = false,
+	allowSlashToken = false
 ): boolean {
 	if (isShellCliFlagToken(token)) return true;
 	if (isSafeDiagnosticSlashOrUrlToken(token)) return true;
+	if (allowSlashToken && isSlashOrUrlToken(token)) return true;
 	const normalized = token.replace(/[.,;:!?]+$/, '');
 	const lower = normalized.toLowerCase();
 	if (safeDiagnosticTailWords.has(lower)) return true;
+	if (allowProse && shellEnvironmentBuiltinWords.has(lower)) return true;
 	if (/^[1-5]\d\d$/.test(normalized)) return true;
 	if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) return true;
 	if (allowProse && /^[a-z][a-z'’-]*$/.test(normalized)) {
@@ -2991,7 +3212,11 @@ function isSafeDiagnosticTailToken(
 	return false;
 }
 
-function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boolean {
+function isSafeAssignmentCommandTail(
+	firstKey: string,
+	remainder: string,
+	allowLeadingSlashContinuation = false
+): boolean {
 	const tokens: DecodedShellWord[] = [];
 	let pos = 0;
 	while (pos < remainder.length) {
@@ -3052,19 +3277,43 @@ function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boole
 	const allowCurrency =
 		(firstLower === 'message' || firstLower === 'msg' || firstLower === 'error_message') &&
 		tokens.some((token) => /^\$\d+(?:[.,;:]?)$/.test(token.decoded));
-	if (decodedWordsAreExecutableCommand(tokens, remainder, { allowCurrency })) {
+	if (
+		decodedWordsAreExecutableCommand(tokens, remainder, {
+			allowCurrency,
+			allowSlashAfterFirst: true,
+			allowLeadingSlashToken: allowLeadingSlashContinuation
+		})
+	) {
 		return false;
 	}
-	return tokens.every((token, index) =>
+	const allTokensSafe = tokens.every((token, index) =>
 		isSafeDiagnosticTailToken(
 			token.decoded,
 			allowProse,
 			allowCurrency,
 			// Once the tail does not start with an executable command, ordinary
 			// prose words that overlap command names (`for`, `file`, ...) are safe.
-			index > 0
+			index > 0,
+			// Slash/URL tokens after the first tail token are diagnostic content,
+			// not command invocations; an executable path as the first tail token
+			// has already failed the command check above.
+			index > 0 ||
+				(allowLeadingSlashContinuation && isSlashOrUrlToken(token.decoded))
 		)
 	);
+	if (!allTokensSafe) return false;
+	if (tokens.length === 1) {
+		const normalized = normalizeProseToken(tokens[0].decoded);
+		if (
+			normalized &&
+			diagnosticFileOperandProseWords.has(normalized) &&
+			!diagnosticStatusProseWords.has(normalized) &&
+			!isSafeDiagnosticSlashOrUrlToken(tokens[0].decoded)
+		) {
+			return false;
+		}
+	}
+	return true;
 }
 
 /**
@@ -3079,6 +3328,11 @@ function lineHasAssignmentCommandTail(line: string): boolean {
 	let prefix = readShellAssignmentPrefixAt(line, pos);
 	if (!prefix) return false;
 	const firstKey = prefix.key;
+	const firstKeyLower = firstKey.toLowerCase();
+	const messageProseKey =
+		firstKeyLower === 'message' ||
+		firstKeyLower === 'msg' ||
+		firstKeyLower === 'error_message';
 	// Known environment assignments are already classified by the env-entry
 	// pass (which redacts the whole line). Only unknown/diagnostic/sensitive
 	// keys need this shell-command-tail fail-closed check.
@@ -3120,7 +3374,7 @@ function lineHasAssignmentCommandTail(line: string): boolean {
 			prefix = nextPrefix;
 			continue;
 		}
-		return !isSafeAssignmentCommandTail(firstKey, line.slice(pos));
+		return !isSafeAssignmentCommandTail(firstKey, line.slice(pos), messageProseKey);
 	}
 	return false;
 }
@@ -3331,7 +3585,7 @@ function lineHasStandaloneShellCommand(line: string, allowJsonObject = false): b
 	if (envKind === 'assignment') return false;
 	const builtinKind = classifyShellEnvironmentBuiltinLine(line);
 	if (builtinKind === 'dump') return true;
-	if (builtinKind === 'assignment') return false;
+	if (builtinKind === 'assignment' || builtinKind === 'prose') return false;
 	// Assignment-led lines are handled by the dedicated assignment-tail pass
 	// (including spaced `key = value` forms); do not misread the key as a
 	// standalone command when its value contains quoted diagnostics.
@@ -3616,7 +3870,7 @@ const shellFunctionContextPattern = `(?:^|[\\n;|&({)}])\\s*${shellFunctionPrefix
 const shellFunctionSignatureGapPattern = String.raw`(?:[ \t]|\\\r?\n)*`;
 const shellFunctionBodyGapPattern = String.raw`(?:[ \t]|\\\r?\n|\r?\n|#[^\n]*(?:\n|$))*`;
 const shellFunctionBodyStartPattern =
-	'(?:\{|\\(|\\[\\[?|!|(?:if|then|elif|else|while|until|for|select|case|in|do|done|time|function|coproc)(?=\\s|$)|$)';
+	'(?:\{|\\(|\\[\\[?|!|(?:if|then|elif|else|while|until|for|select|case|in|do|done|time|function|coproc)(?=\\s|$))';
 const shellFunctionKeywordDefinitionPattern = new RegExp(
 	`${shellFunctionContextPattern}function\\s+${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}(?:\\([ \\t]*\\))?[ \\t]*${shellFunctionBodyGapPattern}${shellFunctionBodyStartPattern}`
 );
