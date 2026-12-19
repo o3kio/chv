@@ -239,7 +239,9 @@ export function nodeObservationLabel(
 	receivedAtMs?: number | null
 ): string {
 	const observation = nodeObservationFromPlacement(placement, nowMs, receivedAtMs);
-	if (observation.ageSeconds === null) return 'Not observed';
+	if (observation.ageSeconds === null) {
+		return observation.stale ? 'Not observed (stale)' : 'Not observed';
+	}
 	const age = formatAgeSeconds(observation.ageSeconds);
 	return observation.stale ? `${age} (stale)` : age;
 }

@@ -3,6 +3,7 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { loadOverview } from '#lib/bff/overview.ts';
 import { createOverview, toOverviewModel, type OverviewModel } from '#lib/helpers/dashboard.ts';
 import { FRESHNESS_POLICY, isAuthExpiryError } from '#lib/webui/freshness.ts';
+import { liveState } from './live-state.svelte.ts';
 
 const POLL_INTERVAL_MS = FRESHNESS_POLICY.poll.dashboardMs;
 
@@ -14,6 +15,9 @@ export class DashboardStore {
 	lastAttemptAt = $state<number | null>(null);
 	private overviewStale = $state(false);
 	authExpired = $state(false);
+	/** Bumped on auth-gate transitions so late responses from an old session are ignored. */
+	private authEpochValue = 0;
+	private refreshSeq = 0;
 	/** Whether the dashboard route is currently mounted. */
 	private routeActive = $state(true);
 	private intervalId: ReturnType<typeof setInterval> | null = null;
@@ -36,26 +40,46 @@ export class DashboardStore {
 	async refresh(): Promise<void> {
 		if (!browser || this.authExpired) return;
 
+		const authEpoch = this.authEpochValue;
+		const liveAuthEpoch = liveState.authEpoch;
+		const seq = ++this.refreshSeq;
 		const token = getStoredToken();
 		this.isLoading = true;
 		this.lastAttemptAt = Date.now();
 
 		try {
 			const payload = await loadOverview(token ?? undefined);
-			// Ignore an unauthorized response that settled after another surface
-			// already established auth expiry.
-			if (this.authExpired) return;
-			this.overview = toOverviewModel(payload);
-			this.lastSuccessAt = Date.now();
-			this.error = null;
-			this.overviewStale = false;
-		} catch (err) {
-			if (isAuthExpiryError(err)) {
-				this.authExpired = true;
-				this.stopPolling();
+			// Ignore a response that settled after another surface established
+			// auth expiry or after the session was re-authenticated.
+			if (
+				this.authExpired ||
+				liveState.authExpired ||
+				authEpoch !== this.authEpochValue ||
+				liveAuthEpoch !== liveState.authEpoch
+			) {
 				return;
 			}
-			if (this.authExpired) return;
+			const now = Date.now();
+			this.overview = toOverviewModel(payload);
+			this.lastSuccessAt = now;
+			this.error = null;
+			this.overviewStale = false;
+			// Refresh the route-cached overview entry so a fallback created by
+			// routes/+page.ts clears once the dashboard itself recovers.
+			liveState.recordCacheSuccess('overview', payload, now);
+		} catch (err) {
+			if (
+				this.authExpired ||
+				liveState.authExpired ||
+				authEpoch !== this.authEpochValue ||
+				liveAuthEpoch !== liveState.authEpoch
+			) {
+				return;
+			}
+			if (isAuthExpiryError(err)) {
+				this.markAuthExpired();
+				return;
+			}
 			this.error = err instanceof Error ? err.message : 'Failed to load overview';
 			const hasKnownOverview =
 				this.overview.state === 'ready' || this.overview.state === 'empty';
@@ -70,16 +94,18 @@ export class DashboardStore {
 				this.overviewStale = false;
 			}
 		} finally {
-			this.isLoading = false;
+			if (seq === this.refreshSeq) this.isLoading = false;
 		}
 	}
 
 	markAuthExpired(): void {
+		if (!this.authExpired) this.authEpochValue += 1;
 		this.authExpired = true;
 		this.stopPolling();
 	}
 
 	clearAuthExpired(): void {
+		if (this.authExpired) this.authEpochValue += 1;
 		this.authExpired = false;
 	}
 

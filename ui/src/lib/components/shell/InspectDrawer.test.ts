@@ -13,7 +13,8 @@ vi.mock('$app/navigation', () => ({
 
 vi.mock('#lib/api/client.ts', () => ({
 	isLoggedIn: () => true,
-	getStoredToken: () => 'test-token',
+	// Browser sessions rely on HttpOnly cookies; there is no script-readable token.
+	getStoredToken: () => null,
 	clearToken: vi.fn()
 }));
 
@@ -100,6 +101,7 @@ describe('InspectDrawer node status freshness', () => {
 
 		const { unmount } = render(InspectDrawer);
 		await flush();
+		expect(getNode).toHaveBeenCalledWith({ node_id: 'node-1' });
 		expect(screen.getByText(/Status: ONLINE/)).toBeTruthy();
 
 		// Healthy observation is still fresh through the 15s boundary, then

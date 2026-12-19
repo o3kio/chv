@@ -2,7 +2,6 @@
 	import { onMount } from 'svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
-	import { getStoredToken } from '#lib/api/client.ts';
 	import { getVm } from '#lib/bff/vms.ts';
 	import { getNode } from '#lib/bff/nodes.ts';
 	import { fade } from 'svelte/transition';
@@ -77,14 +76,13 @@
 	}
 
 	async function fetchDetails(type: string, id: string) {
-		const token = getStoredToken();
-		if (!token) return;
-
+		// Browser sessions use HttpOnly cookies; getStoredToken() is always
+		// null there, so never gate detail loads on a bearer token.
 		isLoading = true;
 
 		try {
 			if (type === 'node') {
-				const res = await getNode({ node_id: id }, token);
+				const res = await getNode({ node_id: id });
 				const summary = res.summary;
 				const receivedAtMs = Date.now();
 				details = {
@@ -94,7 +92,7 @@
 					version: summary.version
 				};
 			} else if (type === 'vm') {
-				const res = await getVm({ vm_id: id }, token);
+				const res = await getVm({ vm_id: id });
 				const summary = res.summary;
 				// #799: never present the CP desired projection as an
 				// observation. `observed_power_state` is null when the agent

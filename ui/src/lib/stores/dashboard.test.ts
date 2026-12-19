@@ -7,7 +7,9 @@ vi.mock('$app/navigation', () => ({
 	refreshAll: vi.fn()
 }));
 vi.mock('#lib/api/client.ts', () => ({
-	getStoredToken: vi.fn(() => null)
+	getStoredToken: vi.fn(() => null),
+	clearToken: vi.fn(),
+	isLoggedIn: vi.fn(() => true)
 }));
 vi.mock('#lib/bff/overview.ts', () => ({
 	loadOverview: vi.fn()
@@ -15,6 +17,7 @@ vi.mock('#lib/bff/overview.ts', () => ({
 
 import { loadOverview } from '#lib/bff/overview.ts';
 import { DashboardStore } from './dashboard.svelte.ts';
+import { liveState } from './live-state.svelte.ts';
 
 const baseResponse = {
 	clusters_total: 1,
@@ -41,6 +44,8 @@ describe('DashboardStore freshness and retention', () => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 		vi.mocked(loadOverview).mockReset();
+		liveState.clearCache();
+		liveState.authExpired = false;
 	});
 
 	it('retains the last known overview and marks it stale on repeated failures, then recovers', async () => {
@@ -185,6 +190,112 @@ describe('DashboardStore freshness and retention', () => {
 		expect(store.authExpired).toBe(true);
 		expect(store.error).toBeNull();
 		expect(store.stale).toBe(false);
+	});
+
+	it('clears the cached overview fallback after a successful dashboard refresh', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(2_000_000);
+			const fallbackFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ ...baseResponse, nodes_total: 7 })
+				.mockRejectedValueOnce(new Error('overview offline'));
+			await liveState.cachedFetch('overview', fallbackFetcher);
+			vi.setSystemTime(2_031_000);
+			await expect(liveState.cachedFetch('overview', fallbackFetcher)).resolves.toMatchObject({
+				nodes_total: 7
+			});
+			expect(liveState.cacheStates.overview).toMatchObject({
+				fallback: true,
+				stale: true,
+				failed: true
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasStaleData).toBe(true);
+
+			vi.mocked(loadOverview).mockResolvedValueOnce({ ...baseResponse, nodes_total: 8 } as any);
+			const store = new DashboardStore();
+			vi.setSystemTime(2_040_000);
+			await store.refresh();
+
+			expect(store.overview.nodes_total).toBe(8);
+			expect(store.stale).toBe(false);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false,
+				lastError: null,
+				lastSuccessAt: 2_040_000
+			});
+			expect(liveState.hasCacheFallback).toBe(false);
+			expect(liveState.hasCacheFailure).toBe(false);
+			expect(liveState.hasStaleData).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('ignores pending overview settlements after auth expiry and re-login', async () => {
+		vi.mocked(loadOverview).mockResolvedValueOnce(baseResponse as any);
+		const store = new DashboardStore();
+		await store.refresh();
+		expect(store.overview.nodes_total).toBe(3);
+
+		// Old-session success that resolves after markAuthExpired +
+		// clearAuthExpired must not overwrite the new session's data.
+		let resolveOld: (value: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveOld = resolve;
+			}) as any
+		);
+		const oldSuccess = store.refresh();
+		liveState.markAuthExpired();
+		liveState.clearAuthExpired();
+		vi.mocked(loadOverview).mockResolvedValueOnce({ ...baseResponse, nodes_total: 5 } as any);
+		await store.refresh();
+		expect(store.overview.nodes_total).toBe(5);
+		const newSuccessAt = store.lastSuccessAt;
+		resolveOld({ ...baseResponse, nodes_total: 99 });
+		await oldSuccess;
+		expect(store.overview.nodes_total).toBe(5);
+		expect(store.lastSuccessAt).toBe(newSuccessAt);
+		expect(store.error).toBeNull();
+		expect(store.authExpired).toBe(false);
+
+		// Old-session failure after re-login must not record error/stale state.
+		let rejectOld: (reason: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				rejectOld = reject;
+			}) as any
+		);
+		const oldFailure = store.refresh();
+		store.markAuthExpired();
+		store.clearAuthExpired();
+		rejectOld(new Error('old session offline'));
+		await oldFailure;
+		expect(store.error).toBeNull();
+		expect(store.stale).toBe(false);
+		expect(store.overview.nodes_total).toBe(5);
+		expect(store.authExpired).toBe(false);
+
+		// Late 401 from the old session must not re-expire the fresh login.
+		let rejectOld401: (reason: unknown) => void = () => {};
+		vi.mocked(loadOverview).mockReturnValueOnce(
+			new Promise((_resolve, reject) => {
+				rejectOld401 = reject;
+			}) as any
+		);
+		const old401 = store.refresh();
+		store.markAuthExpired();
+		store.clearAuthExpired();
+		rejectOld401(Object.assign(new Error('unauthorized'), { status: 401 }));
+		await old401;
+		expect(store.authExpired).toBe(false);
+		expect(store.error).toBeNull();
+		expect(store.stale).toBe(false);
+		expect(store.overview.nodes_total).toBe(5);
 	});
 
 	it('does not stack polling timers when startPolling is repeated', async () => {

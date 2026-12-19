@@ -223,7 +223,7 @@ export function describeNodeObservation(
 	}
 	let label: string;
 	if (evidence.ageSeconds === null) {
-		label = 'Not observed';
+		label = stale ? 'Not observed · stale' : 'Not observed';
 	} else {
 		label = formatAgeSeconds(evidence.ageSeconds);
 		if (stale) label = `${label} · stale`;

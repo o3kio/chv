@@ -79,6 +79,29 @@ describe('freshness policy', () => {
 		expect(unknown.label).toBe('Not observed');
 	});
 
+	it('surfaces stale inventory even when no evidence age was reported', () => {
+		const inventoryOnly = describeNodeObservation({
+			evidence_age_seconds: null,
+			inventory_age_seconds: 50
+		});
+		expect(inventoryOnly.level).toBe('stale');
+		expect(inventoryOnly.stale).toBe(true);
+		expect(inventoryOnly.ageSeconds).toBeNull();
+		expect(inventoryOnly.inventory).toMatchObject({ level: 'stale', stale: true });
+		expect(inventoryOnly.label).toContain('Not observed');
+		expect(inventoryOnly.label.toLowerCase()).toContain('stale');
+
+		// Inventory age also ages with the metadata receipt clock.
+		const aged = describeNodeObservation(
+			{ evidence_age_seconds: null, inventory_age_seconds: 40 },
+			10_000,
+			0
+		);
+		expect(aged.evidence.ageSeconds).toBeNull();
+		expect(aged.stale).toBe(true);
+		expect(aged.label.toLowerCase()).toContain('stale');
+	});
+
 	it('summarizes fleet observation age, unknown hosts and staleness', () => {
 		const nowMs = 100_000;
 		expect(summarizeNodeObservations([], nowMs)).toEqual({

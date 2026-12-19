@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import { Database, Search } from 'lucide-svelte';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { clearToken, getStoredRole } from '#lib/api/client.ts';
 	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';

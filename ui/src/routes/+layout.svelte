@@ -24,7 +24,7 @@
 	import { goto } from '$app/navigation';
 	import { browser } from '$app/env';
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import '../app.css';
 
 	let { children }: { children?: Snippet } = $props();
@@ -53,13 +53,18 @@
 		const inventoryLoading = liveState.inventoryLoading;
 		const inventoryLoaded = liveState.inventoryLoaded;
 		const inventoryError = liveState.inventoryError;
-		buildSearchIndex({ nodes, vms, includeActions: true });
-		setSearchCoverage({
+		const coverage = {
 			inventoryLoading,
 			inventoryLoaded,
 			inventoryError,
 			hostsCount: nodes.length,
 			instancesCount: vms.length
+		};
+		// The search store owns reactive index/coverage state; untrack those
+		// writes so this effect depends only on the inventory inputs above.
+		untrack(() => {
+			buildSearchIndex({ nodes, vms, includeActions: true });
+			setSearchCoverage(coverage);
 		});
 	});
 
@@ -67,7 +72,11 @@
 	// search, selection, inventory, or cache state from a previous session.
 	$effect(() => {
 		if (!browser || !isPublicRoute) return;
-		void clearSessionScopedState();
+		// Session cleanup resets search/palette stores; keep those writes from
+		// becoming dependencies of this route-scoped effect.
+		untrack(() => {
+			void clearSessionScopedState();
+		});
 	});
 
 	onMount(() => {

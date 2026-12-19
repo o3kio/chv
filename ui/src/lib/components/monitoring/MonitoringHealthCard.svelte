@@ -48,12 +48,13 @@
 			stopPolling();
 			return;
 		}
+		const authEpoch = liveState.authEpoch;
 		try {
 			const response = await getMonitoringHealth();
-			// Ignore a response that settled after session expiry was established
-			// elsewhere; never apply unauthorized monitoring state.
-			if (liveState.authExpired) {
-				stopPolling();
+			// Ignore a response that settled after session expiry or re-login;
+			// never apply old-session monitoring state.
+			if (liveState.authExpired || authEpoch !== liveState.authEpoch) {
+				if (liveState.authExpired) stopPolling();
 				return;
 			}
 			// A response that is not the documented shape (a proxy or
@@ -66,6 +67,10 @@
 			nowMs = Date.now();
 			lastSuccessAt = nowMs;
 		} catch (err) {
+			if (authEpoch !== liveState.authEpoch) {
+				if (liveState.authExpired) stopPolling();
+				return;
+			}
 			if (liveState.authExpired) {
 				stopPolling();
 				return;

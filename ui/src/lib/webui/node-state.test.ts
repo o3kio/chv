@@ -222,4 +222,23 @@ describe('node state vocabulary', () => {
 		).toBe('Not observed');
 	});
 
+	it('keeps stale inventory-only observations visibly stale without an evidence age', () => {
+		const placement = { evidence_age_seconds: null, inventory_age_seconds: 50 };
+		const label = nodeObservationLabel(placement);
+		expect(label).toContain('Not observed');
+		expect(label.toLowerCase()).toContain('stale');
+		expect(nodeObservationTone(placement)).toBe('warning');
+		expect(nodeObservationStateLabel(placement)).toBe('Stale');
+		expect(nodeStateLabel('TenantReady', placement)).toContain('stale observation');
+
+		// Aging via receipt time also surfaces the stale marker.
+		const agedLabel = nodeObservationLabel(
+			{ evidence_age_seconds: null, inventory_age_seconds: 40 },
+			10_000,
+			0
+		);
+		expect(agedLabel).toContain('Not observed');
+		expect(agedLabel.toLowerCase()).toContain('stale');
+	});
+
 });
