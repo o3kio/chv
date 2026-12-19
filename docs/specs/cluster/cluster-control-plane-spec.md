@@ -2,7 +2,7 @@
 
 **Status:** Proposed — 2026-12-08
 **Owner:** `chv-controlplane-service` (orchestrator, enrollment, placement) and `chv-controlplane-store` (SQLite)
-**Authority:** [ADR-011](../adr/011-single-node-controlplane.md) (single active writer, amended by [ADR-051](../adr/051-active-passive-control-plane-replication.md)), [ADR-029](../adr/029-multi-host-dispatch.md) (remote dispatch), [ADR-003](../adr/003-node-state-machine.md) (partition policy), [ADR-030](../adr/030-cluster-topology-and-control-plane-availability.md) (Proposed; availability amended by ADR-051); [ADR-051](../adr/051-active-passive-control-plane-replication.md) (active-passive control-plane replication)
+**Authority:** [ADR-011](../adr/011-single-node-controlplane.md) (single active writer, amended by [ADR-051](../adr/051-active-passive-control-plane-replication.md) for active-passive control-plane replication), [ADR-029](../adr/029-multi-host-dispatch.md) (remote dispatch), [ADR-003](../adr/003-node-state-machine.md) (partition policy), [ADR-030](../adr/030-cluster-topology-and-control-plane-availability.md) (Proposed; availability amended by ADR-051)
 
 **Program:** [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §D2.
 **Contract:** proposed [`chv-cluster-api-v1`](../contracts/chv-cluster-api-v1.md). The contract owns wire numbering; this spec names fields only.
@@ -19,8 +19,10 @@ scheduler.
 
 ## 2. Scope
 
-- One active CP process/SQLite writer, one CA (ADR-011 as amended by ADR-051);
-one passive, non-serving replica on a second host when eligible.
+- One active CP process/SQLite writer and one control-plane trust authority
+  (single-host uses one CA; multi-host uses the separated node, CP server, and
+  CP client CAs of ADR-029; ADR-011 as amended by ADR-051); one passive,
+  non-serving replica on a second host when eligible.
 - Membership lifecycle: enroll, advertise, inventory, heartbeat, health, cordon,
   drain, maintenance, uncordon, remove, revoke.
 - Placement: required `node_id` when >1 schedulable node, least-allocated

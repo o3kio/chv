@@ -18,8 +18,11 @@ Relationship to existing decisions:
   feature flags, and N-1 is mandatory.
 - **Depends on** [ADR-033](033-live-migration-shared-storage.md) for
   evacuation, [ADR-030](030-cluster-topology-and-control-plane-availability.md)
-  for membership/quorum, and [ADR-036](036-backup-and-restore-architecture.md)
-  for the pre-upgrade backup.
+  for membership/quorum,
+  [ADR-051](051-active-passive-control-plane-replication.md) for the
+  pre-upgrade control-plane backup, and
+  [ADR-036](036-backup-and-restore-architecture.md) for tenant VM/volume
+  backup.
 - **Does not amend** ADR-011 (single active control plane), ADR-029
   (transport), ADR-031 (storage), or ADR-021 (fabric).
 - **Replaces the absent mechanism**: `DEPLOYMENT-ARCHITECTURE.md` §6 states
@@ -171,7 +174,7 @@ For each worker, in order:
      (ADR-051/E14);
    - every VM is `shared`-migratable (ADR-033 §4), or the operator explicitly
      set `allow_workload_stop = true`;
-   - a fresh pre-upgrade backup exists (ADR-036);
+   - a fresh pre-upgrade control-plane backup exists (ADR-051);
    - the new bundle's signature and version are verified, and the matrix admits
      the node's current version → target version;
    - the node has no in-flight operation, migration, snapshot, or restore;
@@ -358,7 +361,8 @@ Mapped to the program waves (brief §6). Rolling upgrade is part of Wave 5.
   protocol/schema/feature flags and to return typed `VersionIncompatible`.
 - Proposed migration (next free number): `node_component_versions`,
   `upgrade_runs`, `upgrade_node_steps`, `cluster_schema_version`.
-- Pre-upgrade backup hook (ADR-036) wired into the upgrade entry point.
+- Pre-upgrade control-plane backup hook (ADR-051) wired into the upgrade entry
+  point.
 
 **Wave 2 — Drain and maintenance**
 
@@ -377,8 +381,8 @@ Mapped to the program waves (brief §6). Rolling upgrade is part of Wave 5.
 
 **Wave 6 — Backup integration**
 
-- The pre-upgrade backup is a hard gate; a missing/failed backup refuses the
-  run (ADR-036).
+- The pre-upgrade control-plane backup is a hard gate; a missing/failed backup
+  refuses the run (ADR-051).
 
 **Wave 8 — Qualification**
 
@@ -439,6 +443,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/035-rolling-upgrade/`.
 - [ADR-033 — Live Migration on Shared Storage](033-live-migration-shared-storage.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
   (superseded by ADR-051)
+- [ADR-051 — Active-Passive Control-Plane Replication](051-active-passive-control-plane-replication.md)
 - [ADR-036 — Backup and Restore Architecture](036-backup-and-restore-architecture.md)
 - [ADR-011 — Single-Node Control Plane with SQLite](011-single-node-controlplane.md)
 - [`../../plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §4 D7, §6 Wave 5, §12
