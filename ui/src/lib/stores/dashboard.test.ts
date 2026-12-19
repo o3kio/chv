@@ -17,7 +17,8 @@ vi.mock('#lib/bff/overview.ts', () => ({
 
 import { loadOverview } from '#lib/bff/overview.ts';
 import { createOverview, toOverviewModel } from '#lib/helpers/dashboard.ts';
-import { DashboardStore } from './dashboard.svelte.ts';
+import { DashboardStore, dashboard } from './dashboard.svelte.ts';
+import { notifySessionReset } from './session-reset.ts';
 import { liveState } from './live-state.svelte.ts';
 
 const baseResponse = {
@@ -525,6 +526,27 @@ describe('DashboardStore freshness and retention', () => {
 			expect(store.authExpired).toBe(false);
 			expect(store.isLoading).toBe(false);
 		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('preserves polling across an ordinary 403 reset but stops it on session termination', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.mocked(loadOverview).mockResolvedValue(baseResponse as any);
+			dashboard.startPolling(1_000);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(1);
+
+			notifySessionReset({ sessionTerminated: false });
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(2);
+
+			notifySessionReset({ sessionTerminated: true });
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(vi.mocked(loadOverview)).toHaveBeenCalledTimes(2);
+		} finally {
+			dashboard.reset();
 			vi.useRealTimers();
 		}
 	});
