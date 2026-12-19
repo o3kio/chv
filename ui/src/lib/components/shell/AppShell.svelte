@@ -68,7 +68,7 @@
 				</span>
 				<button
 					type="button"
-					class="min-h-10 shrink-0 rounded-sm border border-(--border-subtle) bg-(--bg-surface-muted) px-3 text-(length:--chv-text-sm) font-medium text-(--shell-text) hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					class="min-h-10 shrink-0 rounded-sm border border-(--content-control-border) bg-(--content-surface-muted) px-3 text-(length:--chv-text-sm) font-medium text-(--shell-text) hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 					aria-expanded={inspectorOpen}
 					aria-controls="mobile-inspector"
 					onclick={() => (inspectorOpen = true)}

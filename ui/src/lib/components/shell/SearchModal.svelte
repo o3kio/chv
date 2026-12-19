@@ -72,6 +72,8 @@
 				scrollToSelected();
 				break;
 			case 'Enter': {
+				const target = event.target as HTMLElement | null;
+				if (target?.closest('button, a')) break;
 				event.preventDefault();
 				const selected = allItems[selectedIndex];
 				if (selected) selectItem(selected);

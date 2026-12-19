@@ -65,6 +65,16 @@ describe('ToastContainer.svelte', () => {
 			expect(isInertOrAriaHidden(region)).toBe(false);
 			expect(isInertOrAriaHidden(alert)).toBe(false);
 			expect(isInertOrAriaHidden(dismiss)).toBe(false);
+
+			dismiss.focus();
+			expect(document.activeElement).toBe(dismiss);
+			const close = dialog.querySelector<HTMLButtonElement>('#close')!;
+			window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+			expect(document.activeElement).toBe(close);
+			window.dispatchEvent(
+				new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })
+			);
+			expect(document.activeElement).toBe(dismiss);
 		} finally {
 			unregisterFocusTrap(entry);
 			dialog.remove();

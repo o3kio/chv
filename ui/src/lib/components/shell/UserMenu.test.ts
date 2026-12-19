@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import UserMenu from './UserMenu.svelte';
+import { theme } from '#lib/stores/theme.svelte.ts';
 
 vi.mock('#lib/api/client.ts', () => ({
 	createAPIClient: vi.fn(() => ({ logout: vi.fn(async () => {}) })),
@@ -47,6 +48,18 @@ describe('UserMenu menu states', () => {
 		expect(themeToggleTokens).toContain('bg-(--sidebar-selected-bg)');
 		expect(themeToggleTokens).toContain('text-(--sidebar-selected-text)');
 		expect(themeToggleTokens).not.toContain('text-(--sidebar-text)');
+	});
+
+	it('activates the pointer-focused item when Enter is pressed', async () => {
+		render(UserMenu);
+		const trigger = screen.getByRole('button', { name: /Administrator/ });
+		await fireEvent.click(trigger);
+		const themeToggle = screen.getByRole('menuitem', { name: /(Dark|Light) Mode/ });
+		const before = theme.value;
+		themeToggle.focus();
+		await fireEvent.keyDown(themeToggle, { key: 'Enter' });
+		expect(theme.value).not.toBe(before);
+		theme.toggle();
 	});
 
 	it('selected logout item uses danger text without the base sidebar text utility', async () => {

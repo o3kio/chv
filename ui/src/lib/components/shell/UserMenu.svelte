@@ -75,8 +75,22 @@
     }
   }
   
+  function handleFocusIn(event: FocusEvent) {
+    const target = event.target as HTMLElement | null;
+    if (!target || target === triggerElement) return;
+    const items = Array.from(menuElement?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+    const index = items.indexOf(target);
+    if (index >= 0) focusIndex = index;
+  }
+
   function handleKeyDown(event: KeyboardEvent) {
     if (!isOpen) {
+      return;
+    }
+    if (
+      event.target === triggerElement &&
+      (event.key === 'Enter' || event.key === ' ')
+    ) {
       return;
     }
     
@@ -138,7 +152,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="relative" onkeydown={handleKeyDown}>
+<div class="relative" onkeydown={handleKeyDown} onfocusin={handleFocusIn}>
   <!-- Trigger Button -->
   <button
     bind:this={triggerElement}

@@ -52,6 +52,36 @@ function getFocusableElements(container: HTMLElement): HTMLElement[] {
 	});
 }
 
+function getExposedIgnoredRegions(): HTMLElement[] {
+	return Array.from(document.querySelectorAll<HTMLElement>('[data-focus-trap-ignore]')).filter(
+		(el) => !el.closest('[inert], [aria-hidden="true"]')
+	);
+}
+
+function isInFocusTrapScope(container: HTMLElement, node: Node): boolean {
+	if (container.contains(node)) return true;
+	const element = node instanceof Element ? node : node.parentElement;
+	const ignored = element?.closest<HTMLElement>('[data-focus-trap-ignore]');
+	return Boolean(ignored && !ignored.closest('[inert], [aria-hidden="true"]'));
+}
+
+function getTrapFocusableElements(container: HTMLElement): HTMLElement[] {
+	const elements = getFocusableElements(container);
+	const seen = new Set(elements);
+	for (const region of getExposedIgnoredRegions()) {
+		for (const el of getFocusableElements(region)) {
+			if (!seen.has(el)) {
+				seen.add(el);
+				elements.push(el);
+			}
+		}
+	}
+	return elements.sort((a, b) => {
+		if (a === b) return 0;
+		return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+	});
+}
+
 function focusInitial(entry: FocusTrapEntry) {
 	const container = entry.container;
 	const candidates: HTMLElement[] = [];
@@ -172,7 +202,7 @@ function handleKeyDown(event: KeyboardEvent) {
 	if (event.key !== 'Tab') return;
 
 	const { container } = top;
-	const focusable = getFocusableElements(container);
+	const focusable = getTrapFocusableElements(container);
 	const dialog = container.querySelector<HTMLElement>('[role="dialog"]');
 	if (focusable.length === 0) {
 		event.preventDefault();
@@ -181,30 +211,25 @@ function handleKeyDown(event: KeyboardEvent) {
 	}
 
 	const activeElement = document.activeElement as HTMLElement | null;
-	const inside = Boolean(activeElement && container.contains(activeElement));
-	const first = focusable[0];
-	const last = focusable[focusable.length - 1];
-
-	if (!inside) {
+	const activeIndex = activeElement ? focusable.indexOf(activeElement) : -1;
+	if (activeIndex === -1) {
 		event.preventDefault();
-		(event.shiftKey ? last : first).focus();
-	} else if (event.shiftKey) {
-		if (activeElement === first || activeElement === dialog) {
-			event.preventDefault();
-			last.focus();
-		}
-	} else if (activeElement === last) {
-		event.preventDefault();
-		first.focus();
+		(event.shiftKey ? focusable[focusable.length - 1] : focusable[0]).focus();
+		return;
 	}
+
+	const delta = event.shiftKey ? -1 : 1;
+	const nextIndex = (activeIndex + delta + focusable.length) % focusable.length;
+	event.preventDefault();
+	focusable[nextIndex].focus();
 }
 
 function handleFocusIn(event: FocusEvent) {
 	const top = stack[stack.length - 1];
 	if (!top) return;
 	const target = event.target as Node | null;
-	if (target && top.container.contains(target)) return;
-	const focusable = getFocusableElements(top.container);
+	if (target && isInFocusTrapScope(top.container, target)) return;
+	const focusable = getTrapFocusableElements(top.container);
 	const dialog = top.container.querySelector<HTMLElement>('[role="dialog"]');
 	(focusable[0] ?? dialog)?.focus({ preventScroll: true });
 }

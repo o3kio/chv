@@ -123,6 +123,8 @@
         }
         break;
       case 'Enter': {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest('button, a')) break;
         event.preventDefault();
         const action = flatActions[selectedIndex];
         if (action) selectAction(action);

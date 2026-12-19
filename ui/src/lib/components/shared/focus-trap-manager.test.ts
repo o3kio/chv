@@ -146,6 +146,16 @@ describe('focus-trap-manager stack', () => {
 		expect(deepBtn.hasAttribute('inert')).toBe(false);
 		expect(deepBtn.getAttribute('aria-hidden')).toBeNull();
 
+		// Exempt controls remain focusable and join the trap's Tab cycle.
+		ignoredBtn.focus();
+		expect(document.activeElement).toBe(ignoredBtn);
+		pressKey('Tab');
+		expect(document.activeElement).toBe(deepBtn);
+		pressKey('Tab');
+		expect(document.activeElement).toBe(document.getElementById('trap-btn'));
+		pressKey('Tab', { shiftKey: true });
+		expect(document.activeElement).toBe(deepBtn);
+
 		unregisterFocusTrap(entry);
 		expect(document.querySelectorAll('[inert]')).toHaveLength(0);
 		expect(document.querySelectorAll('[aria-hidden="true"]')).toHaveLength(0);

@@ -57,6 +57,19 @@ describe('SearchModal.svelte', () => {
 		expect(input.getAttribute('aria-activedescendant')).toBe('search-item-0');
 	});
 
+	it('does not intercept Enter on the clear-search button', async () => {
+		addToRecentSearches({ id: 'vms', type: 'page', name: 'Virtual Machines', route: '/vms' });
+		render(SearchModal, { props: { open: true } });
+		const input = screen.getByRole('textbox', { name: 'Search' });
+
+		await fireEvent.input(input, { target: { value: ' ' } });
+		const clearButton = await waitFor(() =>
+			screen.getByRole('button', { name: 'Clear search' })
+		);
+		await fireEvent.keyDown(clearButton, { key: 'Enter' });
+		expect(screen.getByRole('dialog', { name: 'Global search' })).toBeTruthy();
+	});
+
 	it('owns focus, traps Tab, marks background inert, and restores focus on Escape', async () => {
 		render(SearchModal, { props: { open: true } });
 
