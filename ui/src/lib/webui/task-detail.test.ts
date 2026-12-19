@@ -440,6 +440,97 @@ describe('task-get response normalization', () => {
 		expect(envAssignments).not.toContain('/root');
 	});
 
+	it('redacts backtick, malformed wrapper, and multiline quoted credential values', () => {
+		expect(sanitizeDiagnosticText('password=`secret` status=ok')).toBe(
+			'password=`[redacted]` status=ok'
+		);
+		expect(sanitizeDiagnosticText('password=(a"b) status=ok')).toBe(
+			'password=([redacted]) status=ok'
+		);
+		const multiline = sanitizeDiagnosticText('password="abc\nsecret" status=ok');
+		expect(multiline).toBe('password="[redacted]" status=ok');
+		expect(multiline).not.toContain('abc');
+		expect(multiline).not.toContain('secret');
+		expect(sanitizeDiagnosticText('password="abc\nsecret"\nstatus=ok')).toBe(
+			'password="[redacted]"\nstatus=ok'
+		);
+	});
+
+	it('redacts camelCase and compound credential CLI flags while preserving ordinary flags', () => {
+		const flags: Array<[string, string, string]> = [
+			['run --apiKey=abc', '--apiKey=abc', 'run --apiKey=[redacted]'],
+			['run --clientSecret=cs', '--clientSecret=cs', 'run --clientSecret=[redacted]'],
+			['run --authToken=at', '--authToken=at', 'run --authToken=[redacted]'],
+			['run --sessionId=sid', '--sessionId=sid', 'run --sessionId=[redacted]'],
+			['run --privateKey=pem', '--privateKey=pem', 'run --privateKey=[redacted]'],
+			['run --accessKey=xyz', '--accessKey=xyz', 'run --accessKey=[redacted]'],
+			['run --access-key-id=AKIA123', '--access-key-id=AKIA123', 'run --access-key-id=[redacted]'],
+			['run --session-id=sid', '--session-id=sid', 'run --session-id=[redacted]'],
+			[
+				'{"command":"run --apiKey=abc --verbose --host example.test"}',
+				'abc',
+				'{"command":"run --apiKey=[redacted] --verbose --host example.test"}'
+			]
+		];
+		for (const [input, leaked, expected] of flags) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain(leaked);
+		}
+		expect(sanitizeDiagnosticText('"--apiKey=abc"')).toBe('"--apiKey=[redacted]"');
+		expect(sanitizeDiagnosticText('"--access-key-id=AKIA123"')).toBe(
+			'"--access-key-id=[redacted]"'
+		);
+		expect(sanitizeDiagnosticText('tool --verbose --host example.test')).toBe(
+			'tool --verbose --host example.test'
+		);
+	});
+
+	it('redacts common raw environment assignments, lowercase groups, and inline comments', () => {
+		const rawEnv = sanitizeDiagnosticText(
+			[
+				'KUBECONFIG=/root/.kube/config',
+				'DOCKER_HOST=tcp://docker:2375',
+				'GOPATH=/root/go',
+				'AWS_REGION=us-east-1',
+				'path=/usr/bin HOME=/root',
+				'path=/usr/local/bin # comment',
+				'http_proxy: http://proxy:3128 # comment'
+			].join('\n')
+		);
+		expect(rawEnv).toContain('[redacted environment');
+		for (const leaked of [
+			'/root/.kube/config',
+			'tcp://docker:2375',
+			'/root/go',
+			'us-east-1',
+			'/usr/bin',
+			'/root',
+			'/usr/local/bin',
+			'proxy:3128'
+		]) {
+			expect(rawEnv).not.toContain(leaked);
+		}
+	});
+
+	it('does not consume sibling tokens or comments when a credential value is absent', () => {
+		expect(sanitizeDiagnosticText('password= status=ok')).toBe('password= status=ok');
+		expect(sanitizeDiagnosticText('tool --token --verbose --host x')).toBe(
+			'tool --token --verbose --host x'
+		);
+		expect(sanitizeDiagnosticText('tool --token= --verbose --host x')).toBe(
+			'tool --token= --verbose --host x'
+		);
+		expect(sanitizeDiagnosticText('password: # comment')).toBe('password: # comment');
+		expect(sanitizeDiagnosticText('password= # comment')).toBe('password= # comment');
+	});
+
+	it('uses identifier segment boundaries and counter exclusions for non-secret diagnostics', () => {
+		const counters = 'token_count=3 max_tokens=4096 status=failed';
+		expect(sanitizeDiagnosticText(counters)).toBe(counters);
+		expect(sanitizeDiagnosticText('tokenizer: failed')).toBe('tokenizer: failed');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

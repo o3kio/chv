@@ -151,9 +151,10 @@ function redactStructuredEnvAssignments(text: string): string {
 	return result + text.slice(lastIndex);
 }
 
-// Explicit process-environment variable keys: known shell/system variables
-// plus proxy/path variables that commonly leak in diagnostics. Unknown
-// uppercase diagnostic fields such as CODE/STATUS/RETRY are not env dumps.
+// Explicit process-environment variable keys: known shell/system variables,
+// proxy/path variables, and raw shell assignments. Uppercase diagnostic
+// mappings using YAML `:` require a known env key so fields such as CODE,
+// STATUS, and RETRY are preserved.
 const knownEnvKeys = new Set([
 	'path',
 	'home',
@@ -171,17 +172,12 @@ const knownUpperEnvKeys = new Set(
 	Array.from(knownEnvKeys, (key) => key.toUpperCase())
 );
 
-function isEnvironmentAssignmentKey(key: string, value: string): boolean {
+function isEnvKeyName(key: string, allowArbitraryUpper: boolean): boolean {
 	const lower = key.toLowerCase();
 	const upper = key.toUpperCase();
-	const isEnvNamed =
-		knownEnvKeys.has(lower) ||
-		lower === 'proxy' ||
-		lower.endsWith('_proxy') ||
-		lower.endsWith('_path');
-	if (!isEnvNamed) return false;
 	const isUpperKey = key === upper && /[A-Z]/.test(key);
 	if (isUpperKey) {
+		if (allowArbitraryUpper) return /^[A-Z][A-Z0-9_]*$/.test(key);
 		return (
 			knownUpperEnvKeys.has(upper) ||
 			upper === 'PROXY' ||
@@ -189,32 +185,127 @@ function isEnvironmentAssignmentKey(key: string, value: string): boolean {
 			upper.endsWith('_PATH')
 		);
 	}
-	// Lowercase/mixed env-style names must carry a single-token value; this
-	// preserves diagnostic paths such as `path=/v1/tasks failed 404`.
-	const trimmedValue = value.trim();
-	return trimmedValue.length > 0 && !/\s/.test(trimmedValue);
+	return (
+		knownEnvKeys.has(lower) ||
+		lower === 'proxy' ||
+		lower.endsWith('_proxy') ||
+		lower.endsWith('_path')
+	);
 }
 
-const sensitiveKeyTokens = [
-	'password',
-	'passwd',
-	'secret',
-	'token',
-	'apikey',
-	'accesskey',
-	'privatekey',
-	'credential',
-	'cookie',
-	'authorization',
-	'session'
-];
-
-function isSensitiveDiagnosticKey(key: string): boolean {
-	const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
-	return sensitiveKeyTokens.some((token) => normalized.includes(token));
+function stripInlineComment(line: string): string {
+	let quote: string | null = null;
+	let escaped = false;
+	for (let i = 0; i < line.length; i += 1) {
+		const ch = line[i];
+		if (quote) {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				continue;
+			}
+			if (ch === quote) {
+				if (quote === "'" && line[i + 1] === "'") {
+					i += 1;
+					continue;
+				}
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			quote = ch;
+			continue;
+		}
+		if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+			return line.slice(0, i);
+		}
+	}
+	return line;
 }
 
-const cliSensitiveNameWords = new Set([
+function stripListMarker(text: string): string {
+	return text.replace(/^[ \t]*[-*][ \t]+/, '');
+}
+
+function splitAssignmentTokens(text: string): string[] {
+	const tokens: string[] = [];
+	let current = '';
+	let quote: string | null = null;
+	let escaped = false;
+	for (let i = 0; i < text.length; i += 1) {
+		const ch = text[i];
+		if (quote) {
+			current += ch;
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				continue;
+			}
+			if (ch === quote) {
+				if (quote === "'" && text[i + 1] === "'") {
+					current += text[i + 1];
+					i += 1;
+					continue;
+				}
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			quote = ch;
+			current += ch;
+			continue;
+		}
+		if (ch === ' ' || ch === '\t') {
+			if (current) {
+				tokens.push(current);
+				current = '';
+			}
+			continue;
+		}
+		current += ch;
+	}
+	if (current) tokens.push(current);
+	return tokens;
+}
+
+function isEnvAssignmentSequence(text: string): boolean {
+	const cleaned = stripListMarker(stripInlineComment(text)).trim();
+	if (!cleaned) return false;
+	const tokens = splitAssignmentTokens(cleaned);
+	if (tokens.length === 0) return false;
+	let hasEnvKey = false;
+	for (const token of tokens) {
+		const match = token.match(/^(["']?)([A-Za-z_][A-Za-z0-9_]*)\1=(.*)$/);
+		if (!match) return false;
+		if (isEnvKeyName(match[2], true)) hasEnvKey = true;
+	}
+	return hasEnvKey;
+}
+
+function isColonEnvAssignment(text: string): boolean {
+	const cleaned = stripListMarker(stripInlineComment(text)).trim();
+	if (!cleaned) return false;
+	const match = cleaned.match(/^(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*:[ \t]*(.+)$/);
+	if (!match) return false;
+	const key = match[2];
+	const value = match[3].trim();
+	if (!value) return false;
+	if (!isEnvKeyName(key, false)) return false;
+	const upper = key.toUpperCase();
+	const isUpperKey = key === upper && /[A-Z]/.test(key);
+	if (isUpperKey) return true;
+	return !/\s/.test(value);
+}
+
+const sensitiveIdentifierWords = new Set([
 	'password',
 	'passwd',
 	'secret',
@@ -226,19 +317,68 @@ const cliSensitiveNameWords = new Set([
 	'session'
 ]);
 
-function isSensitiveCliFlag(name: string): boolean {
-	const parts = name
+const sensitiveKeyPairs: Array<[string, string]> = [
+	['api', 'key'],
+	['access', 'key'],
+	['private', 'key'],
+	['secret', 'key'],
+	['auth', 'key']
+];
+
+const counterMetricWords = new Set([
+	'count',
+	'counts',
+	'limit',
+	'limits',
+	'length',
+	'len',
+	'size',
+	'total',
+	'usage',
+	'num',
+	'number',
+	'max',
+	'min',
+	'remaining',
+	'ttl'
+]);
+
+function splitIdentifierWords(value: string): string[] {
+	return value
+		.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+		.replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
 		.toLowerCase()
 		.split(/[^a-z0-9]+/)
 		.filter(Boolean);
-	if (parts.length === 0) return false;
-	const last = parts[parts.length - 1];
-	if (cliSensitiveNameWords.has(last)) return true;
-	const previous = parts.length > 1 ? parts[parts.length - 2] : '';
-	return (
-		last === 'key' &&
-		['api', 'access', 'private', 'secret', 'auth'].includes(previous)
-	);
+}
+
+function isSensitiveIdentifier(name: string): boolean {
+	const words = splitIdentifierWords(name);
+	if (words.length === 0) return false;
+	for (let i = 0; i < words.length; i += 1) {
+		if (!sensitiveIdentifierWords.has(words[i])) continue;
+		const previous = words[i - 1] ?? '';
+		const next = words[i + 1] ?? '';
+		if (counterMetricWords.has(previous) || counterMetricWords.has(next)) continue;
+		return true;
+	}
+	for (let i = 0; i < words.length - 1; i += 1) {
+		const isPair = sensitiveKeyPairs.some(
+			([first, second]) => words[i] === first && words[i + 1] === second
+		);
+		if (!isPair) continue;
+		if (counterMetricWords.has(words[i + 2] ?? '')) continue;
+		return true;
+	}
+	return false;
+}
+
+function isSensitiveDiagnosticKey(key: string): boolean {
+	return isSensitiveIdentifier(key);
+}
+
+function isSensitiveCliFlag(name: string): boolean {
+	return isSensitiveIdentifier(name);
 }
 
 interface SensitiveValueRedaction {
@@ -249,10 +389,19 @@ interface SensitiveValueRedaction {
 interface KeyAssignmentMatch {
 	key: string;
 	valueStart: number;
+	separator: ':' | '=';
+	spaced: boolean;
 }
 
 interface CliFlagMatch {
 	valueStart: number;
+	spaced: boolean;
+}
+
+interface ValueRedactionContext {
+	spaced: boolean;
+	allowSiblingFlag?: boolean;
+	allowSiblingAssignment?: boolean;
 }
 
 function isDiagnosticKeyChar(ch: string | undefined): boolean {
@@ -309,22 +458,36 @@ function matchKeyAssignmentAt(text: string, index: number): KeyAssignmentMatch |
 		if (!/[A-Za-z0-9]/.test(key)) return null;
 		pos = j;
 	}
-	let separatorPos = pos;
+	let separatorIndex = pos;
 	while (
-		separatorPos < text.length &&
-		(text[separatorPos] === ' ' || text[separatorPos] === '\t')
+		separatorIndex < text.length &&
+		(text[separatorIndex] === ' ' || text[separatorIndex] === '\t')
 	) {
-		separatorPos += 1;
+		separatorIndex += 1;
 	}
-	if (text[separatorPos] !== ':' && text[separatorPos] !== '=') return null;
-	separatorPos += 1;
+	const separator = text[separatorIndex];
+	if (separator !== ':' && separator !== '=') return null;
+	const afterSeparator = separatorIndex + 1;
+	let valueStart = afterSeparator;
 	while (
-		separatorPos < text.length &&
-		(text[separatorPos] === ' ' || text[separatorPos] === '\t')
+		valueStart < text.length &&
+		(text[valueStart] === ' ' || text[valueStart] === '\t')
 	) {
-		separatorPos += 1;
+		valueStart += 1;
 	}
-	return { key, valueStart: separatorPos };
+	return {
+		key,
+		valueStart,
+		separator,
+		spaced: valueStart > afterSeparator
+	};
+}
+
+function looksLikeCliFlagAt(text: string, index: number): boolean {
+	if (text[index] !== '-') return false;
+	let pos = index + 1;
+	if (text[pos] === '-') pos += 1;
+	return /[A-Za-z]/.test(text[pos] ?? '');
 }
 
 function matchCliFlagAt(text: string, index: number): CliFlagMatch | null {
@@ -337,15 +500,19 @@ function matchCliFlagAt(text: string, index: number): CliFlagMatch | null {
 	while (pos < text.length && /[A-Za-z0-9_-]/.test(text[pos])) pos += 1;
 	const flagName = text.slice(nameStart, pos);
 	if (!isSensitiveCliFlag(flagName)) return null;
+	let spaced = false;
 	if (text[pos] === '=') {
 		pos += 1;
 	} else if (text[pos] === ' ' || text[pos] === '\t') {
-		// Fall through to consume horizontal whitespace separator.
+		spaced = true;
 	} else {
 		return null;
 	}
-	while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
-	return { valueStart: pos };
+	while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) {
+		spaced = true;
+		pos += 1;
+	}
+	return { valueStart: pos, spaced };
 }
 
 function findMatchingWrapperClose(
@@ -360,7 +527,6 @@ function findMatchingWrapperClose(
 	let escaped = false;
 	for (let i = openIndex + 1; i < text.length; i += 1) {
 		const ch = text[i];
-		if (ch === '\n') return -1;
 		if (quote) {
 			if (escaped) {
 				escaped = false;
@@ -389,6 +555,46 @@ function findMatchingWrapperClose(
 			if (depth === 0) return i;
 		}
 	}
+	// An unmatched quote inside a wrapper must not hide the closing delimiter
+	// (e.g. `password=(a"b)`); retry by balancing delimiters on their own.
+	const lineEndIndex = text.indexOf('\n', openIndex + 1);
+	const fallbackLimit = lineEndIndex === -1 ? text.length : lineEndIndex;
+	depth = 1;
+	for (let i = openIndex + 1; i < fallbackLimit; i += 1) {
+		const ch = text[i];
+		if (ch === openChar) depth += 1;
+		else if (ch === closeChar) {
+			depth -= 1;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
+function findClosingQuoteIndex(text: string, openIndex: number, quote: string): number {
+	let i = openIndex + 1;
+	let escaped = false;
+	while (i < text.length) {
+		const ch = text[i];
+		if (escaped) {
+			escaped = false;
+			i += 1;
+			continue;
+		}
+		if (ch === '\\' && quote !== "'") {
+			escaped = true;
+			i += 1;
+			continue;
+		}
+		if (ch === quote) {
+			if (quote === "'" && text[i + 1] === "'") {
+				i += 2;
+				continue;
+			}
+			return i;
+		}
+		i += 1;
+	}
 	return -1;
 }
 
@@ -398,38 +604,29 @@ function findMatchingWrapperClose(
  * `password=([redacted])`). Scalar values stop at quotes, `&`, line breaks,
  * whitespace, and structural punctuation so adjacent parameters survive.
  */
-function redactSensitiveValue(text: string, valueStart: number): SensitiveValueRedaction | null {
+function redactSensitiveValue(
+	text: string,
+	valueStart: number,
+	context: ValueRedactionContext
+): SensitiveValueRedaction | null {
 	if (valueStart >= text.length) return null;
 	const first = text[valueStart];
 	if (first === '\n' || first === '\r' || first === ' ' || first === '\t') return null;
+	if (first === '#' && context.spaced) return null;
+	if (context.allowSiblingFlag && looksLikeCliFlagAt(text, valueStart)) return null;
+	if (
+		context.allowSiblingAssignment &&
+		/^[A-Za-z_][A-Za-z0-9_.-]*=/.test(text.slice(valueStart))
+	) {
+		return null;
+	}
 
-	if (first === '"' || first === "'") {
-		const quote = first;
-		let i = valueStart + 1;
-		let escaped = false;
-		while (i < text.length) {
-			const ch = text[i];
-			if (escaped) {
-				escaped = false;
-				i += 1;
-				continue;
-			}
-			if (ch === '\\' && quote !== "'") {
-				escaped = true;
-				i += 1;
-				continue;
-			}
-			if (ch === quote) {
-				if (quote === "'" && text[i + 1] === "'") {
-					i += 2;
-					continue;
-				}
-				return { end: i + 1, replacement: `${quote}[redacted]${quote}` };
-			}
-			if (ch === '\n') break;
-			i += 1;
+	if (first === '"' || first === "'" || first === '`') {
+		const closeIndex = findClosingQuoteIndex(text, valueStart, first);
+		if (closeIndex !== -1) {
+			return { end: closeIndex + 1, replacement: `${first}[redacted]${first}` };
 		}
-		return { end: i, replacement: `${quote}[redacted]` };
+		return { end: text.length, replacement: `${first}[redacted]` };
 	}
 
 	if (first === '{' || first === '[') {
@@ -488,7 +685,10 @@ function redactAssignments(text: string): string {
 	while (i < text.length) {
 		const cli = matchCliFlagAt(text, i);
 		if (cli) {
-			const redaction = redactSensitiveValue(text, cli.valueStart);
+			const redaction = redactSensitiveValue(text, cli.valueStart, {
+				spaced: cli.spaced,
+				allowSiblingFlag: cli.spaced
+			});
 			if (redaction) {
 				result += text.slice(lastEmit, cli.valueStart) + redaction.replacement;
 				lastEmit = redaction.end;
@@ -498,7 +698,12 @@ function redactAssignments(text: string): string {
 		}
 		const assignment = matchKeyAssignmentAt(text, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
-			const redaction = redactSensitiveValue(text, assignment.valueStart);
+			const spacedEquals = assignment.separator === '=' && assignment.spaced;
+			const redaction = redactSensitiveValue(text, assignment.valueStart, {
+				spaced: assignment.spaced,
+				allowSiblingFlag: spacedEquals,
+				allowSiblingAssignment: spacedEquals
+			});
 			if (redaction) {
 				result += text.slice(lastEmit, assignment.valueStart) + redaction.replacement;
 				lastEmit = redaction.end;
@@ -552,10 +757,6 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	const envPrefixedAssignment =
 		/^\s*(?:[-*]\s+)?(?:export\s+)?(?:environment_variables|environment|env_vars|env)\s*(?:[:=]\s*|\s+)(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:=]/i;
 	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]/;
-	const bulletAssignment =
-		/^[ \t]*[-*][ \t]+(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*[:=][ \t]*(.*)$/;
-	const plainAssignment =
-		/^[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*[:=][ \t]*(.*)$/;
 	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
@@ -597,14 +798,11 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		// assignments whose key is an env-style/proxy/path variable (using `=`
 		// or YAML `:`). Ordinary diagnostic `code=... status=... retry=...` and
 		// `code: ... status: ... retry: ...` lines pass through.
-		const bulletMatch = line.match(bulletAssignment);
-		const plainMatch = line.match(plainAssignment);
 		const isEnvDumpLine =
 			envPrefixedAssignment.test(line) ||
 			exportAssignment.test(line) ||
-			(bulletMatch !== null &&
-				isEnvironmentAssignmentKey(bulletMatch[2], bulletMatch[3])) ||
-			(plainMatch !== null && isEnvironmentAssignmentKey(plainMatch[2], plainMatch[3]));
+			isEnvAssignmentSequence(line) ||
+			isColonEnvAssignment(line);
 		if (isEnvDumpLine) {
 			sanitizedLines.push('[redacted environment entry]');
 			continue;
