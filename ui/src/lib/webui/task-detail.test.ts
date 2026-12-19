@@ -3615,6 +3615,131 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('fails closed when an empty assignment precedes a command while preserving assignment prose', () => {
+		for (const input of [
+			'status= env',
+			'status= printenv',
+			'message= env',
+			'error= printenv',
+			'status= echo top-secret-value',
+			'message= printf top-secret-value',
+			'status= echo -n top-secret-value',
+			"status= 'echo' top-secret-value",
+			'status= "echo" top-secret-value',
+			'status= e\\cho top-secret-value',
+			'status= /bin/echo top-secret-value',
+			'status= cat top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('/root');
+		}
+		for (const preserved of [
+			'password= status=ok',
+			'message= retry later',
+			'message=file not found',
+			'status=ok request failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('inspects after env -- and split-string option boundaries before failing closed', () => {
+		for (const input of [
+			'env -- echo top-secret-value',
+			'env -- printf %s top-secret-value',
+			'env -- sh -c "echo top-secret-value"',
+			'env -- /bin/echo top-secret-value',
+			'env --unset=HOME -- echo top-secret-value',
+			"env -S '-- echo top-secret-value'"
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of ['env -- HOME=/root', "env -S '-- HOME=/root'"]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe('[redacted environment entry]');
+		}
+	});
+
+	it('treats quoted commands inside brace groups as shell while preserving JSON-like objects', () => {
+		for (const input of [
+			'{ "echo" top-secret-value\n}',
+			"{ 'echo' top-secret-value\n}",
+			'{ "printf" %s top-secret-value\n}'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of ['{"key": "value"}', '{ "key": "value" }']) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('unwraps execution wrappers and reserved coproc before command recognition', () => {
+		for (const input of [
+			'ionice echo top-secret-value',
+			'taskset 1 echo top-secret-value',
+			'flock lock echo top-secret-value',
+			'coproc echo top-secret-value',
+			'status=ok ionice echo top-secret-value',
+			'status=ok chrt 1 echo top-secret-value',
+			'strace -f echo top-secret-value',
+			'status=ok command echo top-secret-value',
+			'time -p echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
+	it('preserves ordinary prose that overlaps remaining shell command names', () => {
+		for (const preserved of [
+			'write failed',
+			'write error',
+			'make failed',
+			'source unavailable',
+			'info unavailable',
+			'help unavailable',
+			'history unavailable',
+			'jobs pending',
+			'type mismatch',
+			'false positive',
+			'free memory low',
+			'stat failed',
+			'mail unavailable',
+			'more info needed',
+			'status=ok write failed',
+			'message=more info needed',
+			'yes',
+			'command failed',
+			'time failed',
+			'bind failed',
+			'enable failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('recognizes relative command paths with slashes while excluding URL-like tokens', () => {
+		for (const input of [
+			'usr/bin/echo top-secret-value',
+			'bin/printf %s top-secret-value',
+			'proc/self/../../bin/echo top-secret-value',
+			'status=ok usr/bin/echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of ['request failed at https://example.test/api']) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

@@ -1912,7 +1912,57 @@ const proseAmbiguousShellCommandWords = new Set([
 	'sleep',
 	'read',
 	'return',
-	'wait'
+	'wait',
+	// Ordinary diagnostic/prose words that also happen to be shell commands or
+	// builtins. They remain executable when shell markers or command-shaped
+	// arguments (flags, paths, quoting, escapes, substitutions) are present.
+	'write',
+	'make',
+	'source',
+	'info',
+	'help',
+	'history',
+	'jobs',
+	'type',
+	'false',
+	'true',
+	'free',
+	'stat',
+	'mail',
+	'more',
+	'yes',
+	'clear',
+	'top',
+	'mount',
+	'umount',
+	'touch',
+	'patch',
+	'diff',
+	'alias',
+	'shift',
+	'exit',
+	'break',
+	'continue',
+	'set',
+	'unset',
+	'local',
+	'man',
+	'logger',
+	'kill',
+	'killall',
+	'reboot',
+	'shutdown',
+	'halt',
+	'poweroff',
+	'bind',
+	'enable',
+	'command',
+	'builtin',
+	'time',
+	'watch',
+	'script',
+	'parallel',
+	'exec'
 ]);
 
 // Output, execution, interpreter, and file-reading commands are unambiguous
@@ -1950,6 +2000,247 @@ for (const command of [
 	'ts-node'
 ]) {
 	highRiskShellCommandWords.add(command);
+}
+
+interface ShellWrapperSpec {
+	shortOptionsWithArg?: string;
+	longOptionsWithArg?: string[];
+	shortCommandOptions?: string;
+	longCommandOptions?: string[];
+	operandsBeforeCommand?:
+		| number
+		| ((seenShort: Set<string>, seenLong: Set<string>) => number);
+}
+
+// Execution wrappers and interpreter launchers. Their leading options and
+// required operands are unwrapped so command recognition reaches the nested
+// command instead of relying on a finite top-level allowlist.
+const shellWrapperSpecs: Record<string, ShellWrapperSpec> = {
+	builtin: {},
+	command: {},
+	exec: {},
+	nohup: {},
+	setsid: {},
+	time: {},
+	coproc: {},
+	chronic: {},
+	eatmydata: {},
+	unbuffer: { shortOptionsWithArg: 'p' },
+	fakeroot: { shortOptionsWithArg: 'u' },
+	torsocks: {},
+	proxychains: {},
+	proxychains4: {},
+	bwrap: {},
+	chpst: {},
+	softlimit: {},
+	env: {
+		shortOptionsWithArg: 'uCSa',
+		longOptionsWithArg: ['unset', 'chdir', 'split-string', 'argv0']
+	},
+	nice: { shortOptionsWithArg: 'n', longOptionsWithArg: ['adjustment'] },
+	chroot: { longOptionsWithArg: ['groups', 'userspec'], operandsBeforeCommand: 1 },
+	watch: { shortOptionsWithArg: 'n', longOptionsWithArg: ['interval'] },
+	xargs: {
+		shortOptionsWithArg: 'adEILnPs',
+		longOptionsWithArg: [
+			'arg-file',
+			'delimiter',
+			'eof',
+			'replace',
+			'max-lines',
+			'max-args',
+			'max-procs',
+			'max-chars'
+		]
+	},
+	sudo: {
+		shortOptionsWithArg: 'ugpChDRTtU',
+		longOptionsWithArg: [
+			'user',
+			'group',
+			'prompt',
+			'close-from',
+			'chdir',
+			'chroot',
+			'command-timeout',
+			'host',
+			'other-user',
+			'type'
+		]
+	},
+	doas: { shortOptionsWithArg: 'uC' },
+	stdbuf: { shortOptionsWithArg: 'ioe', longOptionsWithArg: ['input', 'output', 'error'] },
+	runuser: { shortOptionsWithArg: 'ugGc' },
+	ionice: { shortOptionsWithArg: 'cnp', longOptionsWithArg: ['class', 'classdata', 'pid'] },
+	taskset: {
+		shortOptionsWithArg: 'c',
+		longOptionsWithArg: ['cpu-list'],
+		operandsBeforeCommand: (seenShort, seenLong) =>
+			seenShort.has('c') || seenLong.has('cpu-list') ? 0 : 1
+	},
+	flock: {
+		shortOptionsWithArg: 'wE',
+		shortCommandOptions: 'c',
+		longOptionsWithArg: ['timeout', 'conflict-exit-code'],
+		longCommandOptions: ['command'],
+		operandsBeforeCommand: 1
+	},
+	setpriv: {
+		longOptionsWithArg: [
+			'reuid',
+			'regid',
+			'groups',
+			'inh-caps',
+			'ambient-caps',
+			'bounding-set'
+		]
+	},
+	script: {
+		shortOptionsWithArg: 'cEIOBTm',
+		shortCommandOptions: 'c',
+		longOptionsWithArg: ['command', 'echo', 'log-in', 'log-out', 'timing'],
+		longCommandOptions: ['command']
+	},
+	parallel: {
+		shortOptionsWithArg: 'jS',
+		longOptionsWithArg: ['jobs', 'sshloginfile']
+	},
+	chrt: {
+		shortOptionsWithArg: 'epm',
+		longOptionsWithArg: ['pid', 'sched-priority', 'sched-runtime', 'sched-deadline', 'sched-period']
+	},
+	setarch: { longOptionsWithArg: ['uname', 'personality'] },
+	strace: {
+		shortOptionsWithArg: 'eopsuEIOXPa',
+		longOptionsWithArg: [
+			'expr',
+			'output',
+			'trace',
+			'status',
+			'signal',
+			'user',
+			'env',
+			'interruptible',
+			'open',
+			'write',
+			'read',
+			'path'
+		]
+	},
+	ltrace: { shortOptionsWithArg: 'efosuDFn' },
+	'xvfb-run': { shortOptionsWithArg: 'aefhnswe' },
+	firejail: { shortOptionsWithArg: 'cHp' },
+	proot: { shortOptionsWithArg: 'rRwbq0' },
+	openvt: { shortOptionsWithArg: 'csw' },
+	caffeinate: { shortOptionsWithArg: 'tw' },
+	's6-setuidgid': { operandsBeforeCommand: 1 },
+	's6-envuidgid': { operandsBeforeCommand: 1 },
+	uv: { operandsBeforeCommand: 1 },
+	poetry: { operandsBeforeCommand: 1 },
+	pipenv: { operandsBeforeCommand: 1 },
+	pdm: { operandsBeforeCommand: 1 },
+	hatch: { operandsBeforeCommand: 1 },
+	yarn: { operandsBeforeCommand: 1 },
+	pnpm: { operandsBeforeCommand: 1 },
+	corepack: { operandsBeforeCommand: 1 },
+	bundle: { operandsBeforeCommand: 1 },
+	composer: { operandsBeforeCommand: 1 }
+};
+
+function isExecutablePathToken(token: string): boolean {
+	if (/^[A-Za-z]:[\\/]/.test(token)) return true;
+	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(token)) return false;
+	if (/^(?:\/|\.{1,2}\/|~\/)/.test(token)) return true;
+	return token.includes('/');
+}
+
+interface ShellWrapperInvocation {
+	nestedWords: DecodedShellWord[];
+	commandWords: DecodedShellWord[];
+}
+
+function resolveShellWrapperInvocation(
+	words: DecodedShellWord[]
+): ShellWrapperInvocation | null {
+	if (words.length === 0) return null;
+	const wrapperName = words[0].decoded.toLowerCase();
+	if (!Object.prototype.hasOwnProperty.call(shellWrapperSpecs, wrapperName)) return null;
+	const spec = shellWrapperSpecs[wrapperName];
+	let index = 1;
+	const seenShort = new Set<string>();
+	const seenLong = new Set<string>();
+	let commandWords: DecodedShellWord[] = [];
+	const captureCommandString = (value: string) => {
+		if (value.trim()) commandWords = readDecodedShellWords(value);
+	};
+	while (index < words.length) {
+		const value = words[index].decoded;
+		if (value === '--') {
+			index += 1;
+			break;
+		}
+		if (value.startsWith('--') && value.length > 2) {
+			const equalsIndex = value.indexOf('=');
+			const name = equalsIndex === -1 ? value.slice(2) : value.slice(2, equalsIndex);
+			const attached = equalsIndex === -1 ? null : value.slice(equalsIndex + 1);
+			if (spec.longCommandOptions?.includes(name)) {
+				if (attached !== null) {
+					captureCommandString(attached);
+				} else if (index + 1 < words.length) {
+					captureCommandString(words[index + 1].decoded);
+					index += 1;
+				}
+				seenLong.add(name);
+				index += 1;
+				continue;
+			}
+			if (spec.longOptionsWithArg?.includes(name)) {
+				seenLong.add(name);
+				if (attached === null && index + 1 < words.length) index += 1;
+				index += 1;
+				continue;
+			}
+			index += 1;
+			continue;
+		}
+		if (value.startsWith('-') && value.length > 1) {
+			const flags = value.slice(1);
+			let consumedNext = false;
+			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
+				const flag = flags[flagIndex];
+				if (spec.shortCommandOptions?.includes(flag)) {
+					seenShort.add(flag);
+					const attached = flags.slice(flagIndex + 1);
+					if (attached) {
+						captureCommandString(attached);
+					} else if (index + 1 < words.length) {
+						captureCommandString(words[index + 1].decoded);
+						consumedNext = true;
+					}
+					break;
+				}
+				if (spec.shortOptionsWithArg?.includes(flag)) {
+					seenShort.add(flag);
+					if (flagIndex === flags.length - 1 && index + 1 < words.length) {
+						consumedNext = true;
+					}
+					break;
+				}
+			}
+			index += consumedNext ? 2 : 1;
+			continue;
+		}
+		break;
+	}
+	const preOperands =
+		typeof spec.operandsBeforeCommand === 'function'
+			? spec.operandsBeforeCommand(seenShort, seenLong)
+			: (spec.operandsBeforeCommand ?? 0);
+	index += preOperands;
+	return {
+		nestedWords: index < words.length ? words.slice(index) : [],
+		commandWords
+	};
 }
 
 interface DecodedShellWord {
@@ -2220,7 +2511,8 @@ interface ExecutableLineOptions {
 function decodedWordsAreExecutableCommand(
 	words: DecodedShellWord[],
 	line: string,
-	options: ExecutableLineOptions = {}
+	options: ExecutableLineOptions = {},
+	wrapperDepth = 0
 ): boolean {
 	if (words.length === 0) return false;
 	const first = words[0];
@@ -2230,11 +2522,37 @@ function decodedWordsAreExecutableCommand(
 	if (first.decoded.length === 0) {
 		return first.hadQuote || first.hadEscape || first.hadSubstitution;
 	}
+	if (isExecutablePathToken(first.decoded)) return true;
 	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(first.decoded)) return false;
-	if (/^(?:\/|\.{1,2}\/|~\/|[A-Za-z]:[\\/])/.test(first.decoded)) return true;
 	const lower = first.decoded.toLowerCase();
-	if (highRiskShellCommandWords.has(lower)) return true;
 	const allowCurrency = options.allowCurrency === true;
+	if (wrapperDepth < 8) {
+		const wrapper = resolveShellWrapperInvocation(words);
+		if (wrapper) {
+			if (
+				wrapper.commandWords.length > 0 &&
+				decodedWordsAreExecutableCommand(wrapper.commandWords, line, options, wrapperDepth + 1)
+			) {
+				return true;
+			}
+			if (
+				wrapper.nestedWords.length > 0 &&
+				decodedWordsAreExecutableCommand(wrapper.nestedWords, line, options, wrapperDepth + 1)
+			) {
+				return true;
+			}
+			if (
+				proseAmbiguousShellCommandWords.has(lower) &&
+				!lineHasShellOnlyMarkers(line, words, allowCurrency) &&
+				tokensArePlainProse(words, allowCurrency)
+			) {
+				return false;
+			}
+			// A recognized execution wrapper is itself an executable command.
+			return true;
+		}
+	}
+	if (highRiskShellCommandWords.has(lower)) return true;
 	const markers = lineHasShellOnlyMarkers(line, words, allowCurrency);
 	if (shellCommandWords.has(lower)) {
 		if (markers) return true;
@@ -2278,6 +2596,12 @@ function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boole
 			if (valueStart >= remainder.length) {
 				pos = remainder.length;
 				break;
+			}
+			if (valueStart > prefix.valueStart) {
+				// Whitespace after `=` means an empty assignment; do not swallow
+				// the following command word as its value.
+				pos = valueStart;
+				continue;
 			}
 			const valueWord = readShellWordAt(remainder, valueStart);
 			if (!valueWord) return false;
@@ -2362,6 +2686,18 @@ function lineHasAssignmentCommandTail(line: string): boolean {
 		) {
 			return false;
 		}
+		if (valueStart > prefix.valueStart) {
+			// Whitespace after `=` is an empty assignment. The next word is the
+			// command tail (or another assignment), not this assignment's value.
+			pos = valueStart;
+			if (line[pos] === '#') return false;
+			const nextPrefix = readShellAssignmentPrefixAt(line, pos);
+			if (nextPrefix) {
+				prefix = nextPrefix;
+				continue;
+			}
+			return !isSafeAssignmentCommandTail(firstKey, line.slice(pos));
+		}
 		const word = readShellWordAt(line, valueStart);
 		if (!word) return true;
 		pos = word.end;
@@ -2391,6 +2727,7 @@ function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalys
 	let hasAssignment = false;
 	let hasCommand = false;
 	let malformed = false;
+	let optionsEnded = false;
 	const mergeSplitString = (value: string) => {
 		if (depth >= 4) {
 			malformed = true;
@@ -2409,55 +2746,58 @@ function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalys
 			continue;
 		}
 		const value = token.decoded;
-		if (value === '--') {
-			index += 1;
-			break;
-		}
-		if (value.startsWith('--') && value.length > 2) {
-			const equalsIndex = value.indexOf('=');
-			const optionName = equalsIndex === -1 ? value : value.slice(0, equalsIndex);
-			const attachedValue = equalsIndex === -1 ? null : value.slice(equalsIndex + 1);
-			const spec = resolveEnvLongOption(optionName);
-			if (!spec) {
-				malformed = true;
+		if (!optionsEnded) {
+			if (value === '--') {
+				optionsEnded = true;
 				index += 1;
 				continue;
 			}
-			let optionValue = attachedValue;
-			if (spec.requiresArg && optionValue === null) {
-				if (index + 1 >= tokens.length || tokens[index + 1].unclosedQuote) {
+			if (value.startsWith('--') && value.length > 2) {
+				const equalsIndex = value.indexOf('=');
+				const optionName = equalsIndex === -1 ? value : value.slice(0, equalsIndex);
+				const attachedValue = equalsIndex === -1 ? null : value.slice(equalsIndex + 1);
+				const spec = resolveEnvLongOption(optionName);
+				if (!spec) {
 					malformed = true;
 					index += 1;
 					continue;
 				}
-				index += 1;
-				optionValue = tokens[index].decoded;
-			}
-			if (spec.splitString && optionValue !== null) mergeSplitString(optionValue);
-			index += 1;
-			continue;
-		}
-		if (value.startsWith('-') && value.length > 1) {
-			const flags = value.slice(1);
-			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
-				const flag = flags[flagIndex];
-				if (!envShortOptionsWithArg.has(flag)) continue;
-				let optionValue: string;
-				if (flagIndex < flags.length - 1) {
-					optionValue = flags.slice(flagIndex + 1);
-				} else {
+				let optionValue = attachedValue;
+				if (spec.requiresArg && optionValue === null) {
 					if (index + 1 >= tokens.length || tokens[index + 1].unclosedQuote) {
 						malformed = true;
-						break;
+						index += 1;
+						continue;
 					}
 					index += 1;
 					optionValue = tokens[index].decoded;
 				}
-				if (flag === 'S') mergeSplitString(optionValue);
-				break;
+				if (spec.splitString && optionValue !== null) mergeSplitString(optionValue);
+				index += 1;
+				continue;
 			}
-			index += 1;
-			continue;
+			if (value.startsWith('-') && value.length > 1) {
+				const flags = value.slice(1);
+				for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
+					const flag = flags[flagIndex];
+					if (!envShortOptionsWithArg.has(flag)) continue;
+					let optionValue: string;
+					if (flagIndex < flags.length - 1) {
+						optionValue = flags.slice(flagIndex + 1);
+					} else {
+						if (index + 1 >= tokens.length || tokens[index + 1].unclosedQuote) {
+							malformed = true;
+							break;
+						}
+						index += 1;
+						optionValue = tokens[index].decoded;
+					}
+					if (flag === 'S') mergeSplitString(optionValue);
+					break;
+				}
+				index += 1;
+				continue;
+			}
 		}
 		if (
 			/^[A-Za-z_][A-Za-z0-9_]*=/.test(value) ||
@@ -2494,14 +2834,15 @@ function lineStartsWithShellGrouping(line: string): boolean {
 	if (trimmed.startsWith('!') && !trimmed.startsWith('!!')) return true;
 	if (trimmed.startsWith('{')) {
 		const rest = trimmed.slice(1).trimStart();
-		if (
-			rest === '' ||
-			rest.startsWith('"') ||
-			rest.startsWith("'") ||
-			rest.startsWith('}') ||
-			rest.startsWith('[')
-		) {
+		if (rest === '' || rest.startsWith('}') || rest.startsWith('[')) {
 			return false;
+		}
+		if (rest.startsWith('"') || rest.startsWith("'")) {
+			// Preserve structurally JSON-like objects whose quoted key is
+			// followed by a colon; a quoted command after `{` is shell grouping.
+			const quotedKeyColon =
+				/^(?:"(?:[^"\\]|\\.)*"|'(?:''|[^'])*')[ \t]*:/.test(rest);
+			return !quotedKeyColon;
 		}
 		return true;
 	}
