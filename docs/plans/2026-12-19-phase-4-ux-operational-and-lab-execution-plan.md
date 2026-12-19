@@ -82,8 +82,10 @@ without rebasing onto current `main` and preserving both change sets.
    - P4-UX14 after UX06, UX07, UX15, and UX01 land.
    - P4-UX09 after UX08B, UX06, UX10, UX05, and UX15 land.
 4. **Wave 3 — qualification and test environment:**
-   - P4-UX16 runs after all child branches are merged; harness preparation may
-     begin earlier without claiming results.
+   - P4-UX16 post-change qualification runs after all child branches are
+     merged; harness/fixture preparation and baseline task measurements on the
+     recorded baseline commit (checked out in an isolated worktree) may be
+     captured earlier without claiming post-change results.
    - P4-LAB runs after reviewed/merged Phase 4 implementation state is built
      for the isolated lab; preflight read-only checks may be recorded earlier.
      It is a partial entry smoke only; expanded #480 failure/fabric/storage/
@@ -335,17 +337,22 @@ scopes below bound implementation and proof.
   accidental destructive submission. Define the human-study protocol and
   proposed targets (at least three infrastructure users unfamiliar with CHV
   and two experienced operators where available; >=90% unassisted completion
-  of common tasks, no accidental destructive submission, and correct
-  desired/observed/stale-state explanation). Do not fabricate participants,
-  timings, infrastructure outcomes or improvements; human evidence remains
-  explicitly pending until real participants run the study. The report names
-  tested commit, fixtures, participants/sample limits, failures and unresolved
-  findings; mocked tests are not production proof.
+  of common tasks, no accidental destructive submission, correct
+  desired/observed/stale-state explanation, finding an instance through one
+  search entry, reaching task context in one activation from the tray/resource,
+  and reaching technical details in one disclosure). Do not fabricate
+  participants, timings, infrastructure outcomes or improvements; human
+  evidence and manual screen-reader verification remain explicitly pending
+  until actually run. The report names tested commit, fixtures,
+  participants/sample limits, failures and unresolved findings; mocked tests
+  are not production proof.
 - **Proof:** run targeted E2E first, then UI check/unit/E2E/build and
-  appropriate repository gates; attach deterministic results, both-theme
-  width/zoom screenshots or reproducible capture commands, baseline/post-change
-  task metrics, and the human-study protocol/targets with pending status where
-  not run. Keep #1133/#1117 honest about unmet human qualification.
+  appropriate repository gates; attach deterministic results, actual
+  both-theme width/zoom screenshots (capture commands may supplement them; if a
+  required capture cannot be produced, record an explicit blocker), baseline/
+  post-change task metrics, and the human-study protocol/targets plus manual
+  keyboard/screen-reader verification status with pending where not run. Keep
+  #1133/#1117 honest about unmet human qualification.
 
 ### 3.12 P4-LAB — first Phase 4 isolated test-environment smoke
 
@@ -420,10 +427,11 @@ Completion for this phase means:
   before merge (or a precise documented blocker);
 - all automated acceptance criteria for #1124–#1132 are behaviorally tested,
   and #1133's deterministic workflow/evidence deliverable (including
-  baseline/post-change metrics, authorization/keyboard/a11y proof, both-theme
-  width/zoom screenshots or capture commands, and human-study protocol/targets)
-  exists with human usability honestly reported as pending unless real
-  participants ran it;
+  baseline/post-change metrics, authorization/keyboard/a11y proof, actual
+  both-theme width/zoom screenshots or an explicit capture blocker,
+  human-study protocol/targets including discoverability targets, and manual
+  keyboard/screen-reader verification status) exists with human usability
+  honestly reported as pending unless real participants ran it;
 - the P4-LAB partial entry-smoke lane has a truthful preflight/test record or
   exact blocker, is kept isolated and labelled lab-only, and does not claim the
   expanded #480 failure/fabric/storage/migration matrix;
