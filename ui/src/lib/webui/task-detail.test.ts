@@ -1540,6 +1540,137 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('consumes multiple quoted terms on continuation lines before the true closing quote', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'password="abc\nfoo "one" "two"\nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				'password="abc\nuse "quoted" "term"\nremaining secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				"password='abc\nfoo 'one' 'two'\nmore secret' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				"password='abc\nuse 'quoted' 'term'\nremaining secret' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				'password=`abc\nfoo `one` `two`\nmore secret` status=ok',
+				'password=`[redacted]` status=ok'
+			],
+			[
+				'password=`abc\nuse `quoted` `term`\nremaining secret` status=ok',
+				'password=`[redacted]` status=ok'
+			],
+			[
+				'password="abc\nfoo "one"\n"two"\nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				'password="abc\nfoo "one" "two"\nstatus=ok',
+				'password="[redacted]"\nstatus=ok'
+			],
+			[
+				'password="abc\nfailed to parse "vm" status=ok',
+				'password="[redacted]\nfailed to parse "vm" status=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['more secret', 'remaining secret', 'one', 'two', 'quoted', 'term']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('consumes comma and semicolon credential suffixes for CLI flags while preserving siblings', () => {
+		const cases: Array<[string, string]> = [
+			['tool --password=abc,def status=ok', 'tool --password=[redacted] status=ok'],
+			['tool --password:abc,def status=ok', 'tool --password:[redacted] status=ok'],
+			['tool --password abc,def status=ok', 'tool --password [redacted] status=ok'],
+			['tool --password=abc;def status=ok', 'tool --password=[redacted] status=ok'],
+			['tool --password:abc;def status=ok', 'tool --password:[redacted] status=ok'],
+			['tool --token=abc,def --host x', 'tool --token=[redacted] --host x'],
+			['tool --api-key=abc;def --host x', 'tool --api-key=[redacted] --host x'],
+			['tool --password=abc,def,status=ok --host x', 'tool --password=[redacted],status=ok --host x'],
+			['tool --password=abc,status=ok --host x', 'tool --password=[redacted],status=ok --host x'],
+			['tool --password=abc;status=ok --host x', 'tool --password=[redacted];status=ok --host x'],
+			['tool --password=abc;--host x', 'tool --password=[redacted];--host x']
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('def');
+		}
+	});
+
+	it('preserves ordinary uppercase diagnostics while redacting known environment variables', () => {
+		for (const preserved of [
+			'REGION=us-east-1 status=ok',
+			'ACTION: StartVm',
+			'PHASE=Ready status=ok',
+			'VERSION=v1.2.3',
+			'TARGET=vm-1',
+			'ZONE=eu-west-1',
+			'CLUSTER=prod',
+			'STAGE=Apply',
+			'REGION: us-east-1',
+			'CODE=ECONNREFUSED STATUS=503 RETRY=yes'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'GOROOT=/usr/local/go',
+			'DOTNET_ROOT=/usr/share/dotnet',
+			'RBENV_ROOT=/home/u/.rbenv',
+			'YARN_CACHE_FOLDER=/home/u/.cache/yarn',
+			'DISPLAY=:0',
+			'WAYLAND_DISPLAY=wayland-0',
+			'XAUTHORITY=/home/u/.Xauthority',
+			'USERPROFILE=C:\\Users\\u',
+			'APPDATA=C:\\Users\\u\\AppData\\Roaming',
+			'GOROOT=/usr/local/go REGION=us-east-1',
+			'env:\n  REGION=us-east-1\nstatus: ok',
+			'export CUSTOM_FLAG=1'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toContain('[redacted environment');
+		}
+	});
+
+	it('preserves deep lowercase request routes while redacting filesystem paths', () => {
+		for (const preserved of [
+			'path=/api/health/live/ready status=200',
+			'path=/users/42/profile status=200',
+			'path=/tasks/123/events status=200',
+			'path=/vms/vm-1/snapshots status=200',
+			'path: /tasks/123/events\nstatus: 200',
+			'path=/api/health/live/ready'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'path=/data/secret status=ok',
+			'path=/app/config status=ok',
+			'path=/workspace/data status=ok',
+			'path=/Users/alice/customer-list status=404',
+			'path=/snap/pkg/current status=200',
+			'path=/nix/store/abc-secret status=200',
+			'path=/api/secrets/file status=ok',
+			'path=/v1/secrets/file status=ok',
+			'path=/metrics/data/file status=ok',
+			'path=/usr/bin status=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

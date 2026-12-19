@@ -185,7 +185,16 @@ const knownEnvKeys = new Set([
 	'virtual_env',
 	'conda_prefix',
 	'requests_ca_bundle',
-	'curl_ca_bundle'
+	'curl_ca_bundle',
+	'goroot',
+	'dotnet_root',
+	'rbenv_root',
+	'yarn_cache_folder',
+	'display',
+	'wayland_display',
+	'xauthority',
+	'userprofile',
+	'appdata'
 ]);
 const knownUpperEnvKeys = new Set(
 	Array.from(knownEnvKeys, (key) => key.toUpperCase())
@@ -359,12 +368,11 @@ function isKnownEnvName(key: string): boolean {
 			return true;
 		}
 		if (knownEnvPrefixes.some((prefix) => upper.startsWith(prefix))) return true;
-		// Broader uppercase environment evidence: common tool/runtime roots and
-		// process variables (`GOROOT`, `DOTNET_ROOT`, `RBENV_ROOT`,
-		// `YARN_CACHE_FOLDER`, `DISPLAY`, `XAUTHORITY`, `APPDATA`, ...) use
-		// ordinary uppercase identifiers without a fixed prefix. Diagnostic and
-		// logfmt field names were already excluded by `hasDiagnosticKeyShape`.
-		return true;
+		// Unknown uppercase identifiers are not automatically environment
+		// variables: ordinary uppercase diagnostics (`REGION`, `PHASE`,
+		// `VERSION`, `TARGET`, ...) must survive. Actual env blocks/exports and
+		// multi-assignment dumps are handled by their surrounding context.
+		return false;
 	}
 	return (
 		lower === 'proxy' ||
@@ -539,6 +547,19 @@ function pathHasCapitalizedSegment(pathValue: string): boolean {
 	return pathSegmentsWithCase(pathValue).some((segment) => /^[A-Z]/.test(segment));
 }
 
+function pathHasRouteParameterSegment(pathValue: string): boolean {
+	return pathSegmentsWithCase(pathValue).some(
+		(segment) =>
+			/^\d+$/.test(segment) ||
+			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment) ||
+			/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_]\d+$/i.test(segment)
+	);
+}
+
+function pathHasApiNamespace(pathValue: string): boolean {
+	return /^\/api(?:\/|$)/i.test(pathnameOnly(pathValue));
+}
+
 function pathHasStrongFilesystemIndicators(pathValue: string): boolean {
 	if (!pathValue.startsWith('/')) return false;
 	const segments = pathSegments(pathValue);
@@ -601,9 +622,12 @@ function looksLikeRequestRoutePath(value: string, contextText = ''): boolean {
 	if (pathHasCapitalizedSegment(pathname)) return false;
 	if (hasQueryOrFragment) return true;
 	if (pathHasFilesystemIndicators(pathname)) return false;
-	// Unlisted absolute roots often surface as deeper lowercase paths
-	// (`/snap/pkg/current`, `/nix/store/...`). Route-like values either carry
-	// route evidence above (version/query/web extension) or stay shallow.
+	// Deep routes carry structural route evidence: an API namespace or a
+	// path-parameter segment (numeric/UUID/prefixed IDs such as `42` or
+	// `vm-1`). Unlisted-root filesystem paths without such evidence
+	// (`/snap/pkg/current`) stay filesystem-like even when shallow status
+	// context is present on the line.
+	if (pathHasApiNamespace(pathname) || pathHasRouteParameterSegment(pathname)) return true;
 	if (segments.length >= 3 && !pathHasWebAssetExtension(segments)) return false;
 	// Remaining shallow absolute paths without filesystem indicators are
 	// route-like (`/login`, `/tasks/123`, `/oauth/token`, `/ws/events`, ...).
@@ -894,6 +918,7 @@ interface ValueRedactionContext {
 	spaced: boolean;
 	allowSiblingFlag?: boolean;
 	allowSiblingAssignment?: boolean;
+	consumeCliSeparators?: boolean;
 }
 
 function isDiagnosticKeyChar(ch: string | undefined): boolean {
@@ -1330,13 +1355,48 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 	lineStart += 1;
 	while (lineStart <= text.length) {
 		let lineEnd = text.indexOf('\n', lineStart);
-		if (lineEnd === -1) lineEnd = text.length;
+		let nextLineStart = -1;
+		if (lineEnd === -1) {
+			lineEnd = text.length;
+		} else {
+			nextLineStart = lineEnd + 1;
+		}
 		const line = text.slice(lineStart, lineEnd);
 		if (line.trim().length > 0 && startsWithKnownDiagnosticAssignment(line)) {
 			return -1;
 		}
 		const positions = findQuotePositionsOnLine(text, lineStart, lineEnd, quote);
 		if (positions.length > 0) {
+			// Pair interior quoted terms (`"one" "two"`, `"two"` at line
+			// start) and keep only unmatched quotes as immediate closing
+			// candidates. A closing quote of a pair can still terminate the
+			// credential when no non-diagnostic continuation follows, but not
+			// while the next line keeps the credential open.
+			const pairedCloses = new Set<number>();
+			for (let p = 0; p < positions.length; ) {
+				const open = positions[p];
+				const close = positions[p + 1];
+				const prevChar = open === lineStart ? ' ' : text[open - 1];
+				const opensTerm =
+					open === lineStart || /[\s=:,(\[]/.test(prevChar);
+				const termContent = close === undefined ? '' : text.slice(open + 1, close);
+				if (close !== undefined && opensTerm && termContent.length > 0) {
+					pairedCloses.add(close);
+					p += 2;
+				} else {
+					p += 1;
+				}
+			}
+			let nextLine = '';
+			if (nextLineStart !== -1) {
+				let nextLineEnd = text.indexOf('\n', nextLineStart);
+				if (nextLineEnd === -1) nextLineEnd = text.length;
+				nextLine = text.slice(nextLineStart, nextLineEnd);
+			}
+			const nextLineContinues =
+				nextLineStart !== -1 &&
+				nextLine.trim().length > 0 &&
+				!startsWithKnownDiagnosticAssignment(nextLine);
 			// Multi-word credentials (`correct horse battery staple"`,
 			// `it is user's secret'`, `secret with "quote" pair`) are valid
 			// continuations. A balanced inline quoted term after prose
@@ -1357,6 +1417,7 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 				const closeIndex = positions[p];
 				if (closeIndex >= siblingStart) break;
 				if (inlineProseTerm && p === 1) continue;
+				if (pairedCloses.has(closeIndex) && nextLineContinues) continue;
 				if (!isPlausibleClosingQuoteAfter(text, closeIndex, lineEnd)) continue;
 				return closeIndex;
 			}
@@ -1369,7 +1430,6 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 	}
 	return -1;
 }
-
 function findEmbeddedQuoteEnd(text: string, openIndex: number, quote: string): number {
 	let escaped = false;
 	for (let i = openIndex + 1; i < text.length; i += 1) {
@@ -1438,12 +1498,32 @@ function findUnmatchedEmbeddedTokenEnd(text: string, openIndex: number): number 
 	return i;
 }
 
-function findValueTokenEnd(text: string, start: number): number {
+function findValueTokenEnd(
+	text: string,
+	start: number,
+	consumeCliSeparators = false
+): number {
 	let i = start;
 	const closers: string[] = [];
 	while (i < text.length) {
 		const ch = text[i];
-		if (/\s/.test(ch) || ch === '&' || ch === ',' || ch === ';') break;
+		if (ch === ',' || ch === ';') {
+			if (consumeCliSeparators) {
+				const next = text[i + 1];
+				const nextIsWhitespace = next === undefined || /\s/.test(next);
+				const nextIsSibling =
+					!nextIsWhitespace &&
+					(looksLikeCliFlagAt(text, i + 1) ||
+						looksLikeSiblingAssignmentAt(text, i + 1) ||
+						isSensitiveSiblingAssignmentAt(text, i + 1));
+				if (!nextIsWhitespace && !nextIsSibling) {
+					i += 1;
+					continue;
+				}
+			}
+			break;
+		}
+		if (/\s/.test(ch) || ch === '&') break;
 		if (ch === '"' || ch === "'" || ch === '`') {
 			// Embedded quoted/backtick segments ignore spaces and separators
 			// until their closing delimiter, then continue consuming any
@@ -1517,7 +1597,7 @@ function redactSensitiveValue(
 	if (first === '"' || first === "'" || first === '`') {
 		const closeIndex = findSafeClosingQuoteIndex(text, valueStart, first);
 		if (closeIndex !== -1) {
-			const end = findValueTokenEnd(text, closeIndex + 1);
+			const end = findValueTokenEnd(text, closeIndex + 1, context.consumeCliSeparators);
 			return { end, replacement: `${first}[redacted]${first}` };
 		}
 		const lineBreak = text.slice(valueStart).search(/[\r\n]/);
@@ -1528,7 +1608,7 @@ function redactSensitiveValue(
 	if (first === '{' || first === '[') {
 		const closeIndex = findMatchingStructuredClose(text, valueStart);
 		if (closeIndex !== -1) {
-			const end = findValueTokenEnd(text, closeIndex + 1);
+			const end = findValueTokenEnd(text, closeIndex + 1, context.consumeCliSeparators);
 			return { end, replacement: '[redacted]' };
 		}
 	}
@@ -1536,12 +1616,12 @@ function redactSensitiveValue(
 	if (first === '(') {
 		const closeIndex = findMatchingWrapperClose(text, valueStart, '(', ')');
 		if (closeIndex !== -1) {
-			const end = findValueTokenEnd(text, closeIndex + 1);
+			const end = findValueTokenEnd(text, closeIndex + 1, context.consumeCliSeparators);
 			return { end, replacement: '([redacted])' };
 		}
 	}
 
-	const end = findValueTokenEnd(text, valueStart);
+	const end = findValueTokenEnd(text, valueStart, context.consumeCliSeparators);
 	if (end === valueStart) return null;
 	const token = text.slice(valueStart, end);
 	// Preserve leading opening delimiters such as `(` in unmatched wrappers.
@@ -1910,7 +1990,8 @@ function redactAssignments(text: string): string {
 			const redaction = redactSensitiveValue(text, cli.valueStart, {
 				spaced: cli.spaced,
 				allowSiblingFlag: cli.spaced,
-				allowSiblingAssignment: cli.spaced
+				allowSiblingAssignment: cli.spaced,
+				consumeCliSeparators: true
 			});
 			if (redaction) {
 				result += text.slice(lastEmit, cli.valueStart) + redaction.replacement;
