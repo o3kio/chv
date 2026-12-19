@@ -28,8 +28,21 @@ test.describe('Host Management', () => {
 		await expect(page).toHaveURL(/nodes\/node-1/);
 		await expect(page.getByText('Host summary')).toBeVisible();
 		await expect(page.getByText('Host ID', { exact: true })).toBeVisible();
-		await expect(page.getByText('CPU capacity', { exact: true })).toBeVisible();
-		await expect(page.getByText('Memory capacity', { exact: true })).toBeVisible();
+		// "CPU capacity" and "Memory capacity" appear in both the metric cards
+		// and the Configuration card; scope each assertion so strict mode
+		// verifies both surfaces.
+		await expect(
+			page.locator('.inventory-metrics').getByText('CPU capacity', { exact: true })
+		).toBeVisible();
+		await expect(
+			page.locator('.inventory-metrics').getByText('Memory capacity', { exact: true })
+		).toBeVisible();
+		await expect(
+			page.locator('aside.support-area').getByText('CPU capacity', { exact: true })
+		).toBeVisible();
+		await expect(
+			page.locator('aside.support-area').getByText('Memory capacity', { exact: true })
+		).toBeVisible();
 		await expect(page.getByText('Instances on this host')).toBeVisible();
 		await expect(page.getByRole('columnheader', { name: 'Allocated vCPUs', exact: true })).toBeVisible();
 		await expect(page.getByText('Node ID', { exact: true })).toHaveCount(0);

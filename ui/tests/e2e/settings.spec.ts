@@ -38,5 +38,11 @@ test.describe('Settings', () => {
 		await expect(page).toHaveURL(/\/quotas$/);
 		await expect(page.getByRole('heading', { name: 'Quotas', exact: true })).toBeVisible();
 		await expect(page.getByText('vCPU quota used')).toBeVisible();
+		const memoryBlock = page.locator('.quota-block').filter({ hasText: 'Memory (GB)' });
+		await expect(memoryBlock.getByText('8 GB', { exact: true })).toBeVisible();
+		await expect(memoryBlock.getByText('64 GB', { exact: true })).toBeVisible();
+		const storageBlock = page.locator('.quota-block').filter({ hasText: 'Storage (GB)' });
+		await expect(storageBlock.getByText('20 GB', { exact: true })).toBeVisible();
+		await expect(storageBlock.getByText('500 GB', { exact: true })).toBeVisible();
 	});
 });
