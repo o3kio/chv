@@ -16,17 +16,72 @@ use crate::handlers::list_query::{
 use crate::router::AppState;
 use crate::BffError;
 
+/// Accepted `status` filter aliases mapped to the canonical echoed value and
+/// stored operation-status vocabulary. The validation error is derived from
+/// this table so the message cannot drift from the accepted aliases.
+const TASK_STATUS_FILTERS: &[(&str, &str, &[&str])] = &[
+    ("queued", "queued", &["Pending", "Accepted"]),
+    ("pending", "pending", &["Pending"]),
+    ("accepted", "accepted", &["Accepted"]),
+    ("running", "running", &["Running"]),
+    ("retry-pending", "retry-pending", &["RetryPending"]),
+    ("retry_pending", "retry-pending", &["RetryPending"]),
+    ("retrypending", "retry-pending", &["RetryPending"]),
+    ("succeeded", "succeeded", &["Succeeded"]),
+    ("success", "succeeded", &["Succeeded"]),
+    ("completed", "succeeded", &["Succeeded"]),
+    ("failed", "failed", &["Failed"]),
+    ("error", "failed", &["Failed"]),
+    ("rejected", "rejected", &["Rejected"]),
+    ("cancelled", "cancelled", &["Cancelled"]),
+    ("canceled", "cancelled", &["Cancelled"]),
+    ("superseded", "superseded", &["Stale"]),
+    ("stale", "superseded", &["Stale"]),
+    ("conflict", "conflict", &["Conflict"]),
+    (
+        "awaiting-operator-input",
+        "awaiting-operator-input",
+        &["AwaitingOperatorInput"],
+    ),
+    (
+        "awaiting_operator_input",
+        "awaiting-operator-input",
+        &["AwaitingOperatorInput"],
+    ),
+    (
+        "awaitingoperatorinput",
+        "awaiting-operator-input",
+        &["AwaitingOperatorInput"],
+    ),
+];
+
+fn task_status_filter(token: &str) -> Option<(&'static str, &'static [&'static str])> {
+    TASK_STATUS_FILTERS
+        .iter()
+        .find(|(alias, _, _)| *alias == token)
+        .map(|(_, canonical, statuses)| (*canonical, *statuses))
+}
+
+fn task_status_filter_expected() -> String {
+    TASK_STATUS_FILTERS
+        .iter()
+        .map(|(alias, _, _)| *alias)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub async fn list_tasks(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
     axum::Json(req): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     let page = parse_page(&req);
-    let raw_sort = parse_sort(&req, "started_unix_ms", SortDirection::Desc)?;
-    let (sort_field, order_clause) = task_sort_clause(&raw_sort)?;
+    let mut raw_sort = parse_sort(&req, "started_unix_ms", SortDirection::Desc)?;
+    let (sort_field, order_clause) = task_sort_clause(&mut raw_sort)?;
     let sort = SortState {
         field: sort_field,
         direction: raw_sort.direction,
+        direction_explicit: raw_sort.direction_explicit,
     };
     let filters = parse_filters(&req)?;
 
@@ -38,29 +93,11 @@ pub async fn list_tasks(
         match raw_key.to_ascii_lowercase().as_str() {
             "status" => {
                 if let Some(token) = normalize_token_filter(raw_value) {
-                    let (canonical, statuses): (&str, &[&str]) = match token.as_str() {
-                        "queued" => ("queued", &["Pending", "Accepted"]),
-                        "pending" => ("pending", &["Pending"]),
-                        "accepted" => ("accepted", &["Accepted"]),
-                        "running" => ("running", &["Running"]),
-                        "retrypending" | "retry-pending" | "retry_pending" => {
-                            ("retry-pending", &["RetryPending"])
-                        }
-                        "succeeded" | "success" | "completed" => ("succeeded", &["Succeeded"]),
-                        "failed" | "error" => ("failed", &["Failed"]),
-                        "rejected" => ("rejected", &["Rejected"]),
-                        "cancelled" | "canceled" => ("cancelled", &["Cancelled"]),
-                        "superseded" | "stale" => ("superseded", &["Stale"]),
-                        "conflict" => ("conflict", &["Conflict"]),
-                        "awaiting-operator-input" | "awaitingoperatorinput"
-                        | "awaiting_operator_input" => {
-                            ("awaiting-operator-input", &["AwaitingOperatorInput"])
-                        }
-                        _ => {
-                            return Err(BffError::BadRequest(format!(
-                                "invalid task status filter '{raw_value}': expected one of queued, running, succeeded, failed, cancelled, superseded, awaiting-operator-input"
-                            )))
-                        }
+                    let Some((canonical, statuses)) = task_status_filter(&token) else {
+                        return Err(BffError::BadRequest(format!(
+                            "invalid task status filter '{raw_value}': expected one of {}",
+                            task_status_filter_expected()
+                        )));
                     };
                     let placeholders = vec!["?"; statuses.len()].join(", ");
                     where_sql.push_str(&format!(" AND status IN ({placeholders})"));
@@ -80,7 +117,7 @@ pub async fn list_tasks(
                             )))
                         }
                     }
-                    where_sql.push_str(" AND resource_kind = ?");
+                    where_sql.push_str(" AND LOWER(resource_kind) = ?");
                     applied.insert("resource_kind".to_string(), token);
                 }
             }
@@ -225,7 +262,7 @@ pub async fn list_tasks(
     })))
 }
 
-fn task_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
+fn task_sort_clause(sort: &mut SortState) -> Result<(String, String), BffError> {
     let key = sort.field.trim().to_ascii_lowercase();
     let (canonical, expression, nullable) = match key.as_str() {
         "started_unix_ms" | "startedunixms" | "started" | "started_at" | "startedat"
@@ -253,7 +290,7 @@ fn task_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
             ("task_id", "operation_id", false)
         }
         "resource_kind" | "resourcekind" | "resource" => {
-            ("resource_kind", "resource_kind", false)
+            ("resource_kind", "LOWER(resource_kind)", false)
         }
         "resource_id" | "resourceid" => {
             ("resource_id", "LOWER(COALESCE(resource_id, ''))", false)
@@ -268,6 +305,16 @@ fn task_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
             )))
         }
     };
+    // Apply the default direction against the canonical field after aliases
+    // such as `started`/`requested_at` have been resolved. Otherwise aliases of
+    // the descending default field would fall back to ascending.
+    if !sort.direction_explicit {
+        sort.direction = if canonical == "started_unix_ms" {
+            SortDirection::Desc
+        } else {
+            SortDirection::Asc
+        };
+    }
     Ok((
         canonical.to_string(),
         order_by_clause(expression, sort.direction, nullable, "operation_id"),

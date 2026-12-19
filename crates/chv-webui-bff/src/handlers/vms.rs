@@ -41,6 +41,7 @@ pub async fn list_vms(
     let sort = SortState {
         field: sort_field,
         direction: raw_sort.direction,
+        direction_explicit: raw_sort.direction_explicit,
     };
     let filters = parse_filters(&payload)?;
 

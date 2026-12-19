@@ -48,6 +48,9 @@ pub(crate) struct SortState {
     /// included in cache identity.
     pub(crate) field: String,
     pub(crate) direction: SortDirection,
+    /// Whether the caller explicitly supplied a direction. Handlers use this
+    /// to apply the default direction only after canonicalizing aliases.
+    pub(crate) direction_explicit: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -139,6 +142,7 @@ pub(crate) fn parse_sort(
                 return Ok(SortState {
                     field: default_field.to_string(),
                     direction: default_direction,
+                    direction_explicit: false,
                 })
             }
             Value::String(s) => {
@@ -146,23 +150,29 @@ pub(crate) fn parse_sort(
                     return Ok(SortState {
                         field: default_field.to_string(),
                         direction: default_direction,
+                        direction_explicit: false,
                     });
                 }
                 let (field, direction) = split_sort_string(s);
                 if field.is_empty() {
                     return Err(BffError::BadRequest("sort field must not be empty".into()));
                 }
-                let direction = match direction.as_deref() {
-                    Some(d) if !d.is_empty() => parse_direction(d, &field)?,
+                let (direction, direction_explicit) = match direction.as_deref() {
+                    Some(d) if !d.is_empty() => (parse_direction(d, &field)?, true),
                     _ => {
-                        if field.eq_ignore_ascii_case(default_field) {
+                        let fallback = if field.eq_ignore_ascii_case(default_field) {
                             default_direction
                         } else {
                             SortDirection::Asc
-                        }
+                        };
+                        (fallback, false)
                     }
                 };
-                return Ok(SortState { field, direction });
+                return Ok(SortState {
+                    field,
+                    direction,
+                    direction_explicit,
+                });
             }
             Value::Object(map) => {
                 for key in map.keys() {
@@ -182,22 +192,27 @@ pub(crate) fn parse_sort(
                         return Err(BffError::BadRequest("sort field must be a string".into()))
                     }
                 };
-                let direction = match map.get("direction") {
+                let (direction, direction_explicit) = match map.get("direction") {
                     None | Some(Value::Null) => {
-                        if field.eq_ignore_ascii_case(default_field) {
+                        let fallback = if field.eq_ignore_ascii_case(default_field) {
                             default_direction
                         } else {
                             SortDirection::Asc
-                        }
+                        };
+                        (fallback, false)
                     }
-                    Some(Value::String(s)) => parse_direction(s, &field)?,
+                    Some(Value::String(s)) => (parse_direction(s, &field)?, true),
                     Some(_) => {
                         return Err(BffError::BadRequest(
                             "sort direction must be a string".into(),
                         ))
                     }
                 };
-                return Ok(SortState { field, direction });
+                return Ok(SortState {
+                    field,
+                    direction,
+                    direction_explicit,
+                });
             }
             _ => {
                 return Err(BffError::BadRequest(
@@ -217,6 +232,7 @@ pub(crate) fn parse_sort(
         return Ok(SortState {
             field: default_field.to_string(),
             direction: default_direction,
+            direction_explicit: false,
         });
     }
     let field = match raw_field {
@@ -227,22 +243,27 @@ pub(crate) fn parse_sort(
         }
         Some(_) => return Err(BffError::BadRequest("sort_field must be a string".into())),
     };
-    let direction = match raw_direction {
+    let (direction, direction_explicit) = match raw_direction {
         None | Some(Value::Null) => {
-            if field.eq_ignore_ascii_case(default_field) {
+            let fallback = if field.eq_ignore_ascii_case(default_field) {
                 default_direction
             } else {
                 SortDirection::Asc
-            }
+            };
+            (fallback, false)
         }
-        Some(Value::String(s)) => parse_direction(s, &field)?,
+        Some(Value::String(s)) => (parse_direction(s, &field)?, true),
         Some(_) => {
             return Err(BffError::BadRequest(
                 "sort_direction must be a string".into(),
             ))
         }
     };
-    Ok(SortState { field, direction })
+    Ok(SortState {
+        field,
+        direction,
+        direction_explicit,
+    })
 }
 
 /// Parse the `filters` map, rejecting non-object/non-string shapes. Empty

@@ -1105,3 +1105,443 @@ async fn task_list_filters_sorts_paginates_and_rejects_unsupported_filters() {
         );
     }
 }
+
+fn timestamp_seconds_ago(seconds: i64) -> String {
+    let ts = time::OffsetDateTime::now_utc() - time::Duration::seconds(seconds);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        ts.year(),
+        u8::from(ts.month()),
+        ts.day(),
+        ts.hour(),
+        ts.minute(),
+        ts.second()
+    )
+}
+
+async fn seed_health_node(
+    state: &AppState,
+    node_id: &str,
+    observation: Option<(&str, Option<&str>, &str)>,
+    inventory_reported_at: Option<&str>,
+) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+        .bind(node_id)
+        .bind(format!("{node_id}.example"))
+        .bind(node_id)
+        .execute(&state.pool)
+        .await
+        .expect("seed health node");
+    if let Some((observed_state, health_status, last_seen_at)) = observation {
+        sqlx::query(
+            "INSERT INTO node_observed_state \
+             (node_id, observed_generation, observed_state, health_status, runtime_status, last_seen_at) \
+             VALUES (?, 1, ?, ?, 'Running', ?)",
+        )
+        .bind(node_id)
+        .bind(observed_state)
+        .bind(health_status)
+        .bind(last_seen_at)
+        .execute(&state.pool)
+        .await
+        .expect("seed health node observation");
+    }
+    if let Some(last_reported_at) = inventory_reported_at {
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, disk_bytes, last_reported_at) \
+             VALUES (?, 'x86_64', 8, ?, ?, ?)",
+        )
+        .bind(node_id)
+        .bind(16 * GIB)
+        .bind(32 * GIB)
+        .bind(last_reported_at)
+        .execute(&state.pool)
+        .await
+        .expect("seed health node inventory");
+    }
+}
+
+type HealthNodeFixture<'a> = (
+    &'a str,
+    Option<(&'a str, Option<&'a str>, &'a str)>,
+    Option<&'a str>,
+);
+
+#[tokio::test]
+async fn node_health_sort_uses_derived_contract_health_not_raw_column() {
+    let state = build_state().await;
+    let token = token_for(&state, "u-node-health", "node-health", "viewer").await;
+    let fresh = timestamp_seconds_ago(2);
+    let stale_heartbeat = timestamp_seconds_ago(20);
+    let unreachable_heartbeat = timestamp_seconds_ago(40);
+    let stale_inventory = timestamp_seconds_ago(60);
+    let invalid_timestamp = "not-a-timestamp".to_string();
+
+    let fixtures: [HealthNodeFixture<'_>; 11] = [
+        // Raw healthy and fresh => healthy.
+        (
+            "health-01-raw-healthy-fresh",
+            Some(("TenantReady", Some("healthy"), fresh.as_str())),
+            Some(fresh.as_str()),
+        ),
+        // Raw warning/critical collapse to the same displayed degraded state.
+        (
+            "health-02-raw-warning-fresh",
+            Some(("TenantReady", Some("warning"), fresh.as_str())),
+            Some(fresh.as_str()),
+        ),
+        (
+            "health-03-raw-critical-fresh",
+            Some(("TenantReady", Some("critical"), fresh.as_str())),
+            Some(fresh.as_str()),
+        ),
+        // Raw healthy, stale heartbeat (15s < age <= 30s) => degraded.
+        (
+            "health-04-stale-heartbeat",
+            Some(("TenantReady", Some("healthy"), stale_heartbeat.as_str())),
+            Some(fresh.as_str()),
+        ),
+        // Raw healthy, stale inventory (>45s) => degraded.
+        (
+            "health-05-stale-inventory",
+            Some(("TenantReady", Some("healthy"), fresh.as_str())),
+            Some(stale_inventory.as_str()),
+        ),
+        // Raw healthy, missing inventory observation => degraded.
+        (
+            "health-06-missing-inventory",
+            Some(("TenantReady", Some("healthy"), fresh.as_str())),
+            None,
+        ),
+        // Raw healthy, unreachable heartbeat (>30s) => unreachable.
+        (
+            "health-07-unreachable-heartbeat",
+            Some((
+                "TenantReady",
+                Some("healthy"),
+                unreachable_heartbeat.as_str(),
+            )),
+            Some(fresh.as_str()),
+        ),
+        // Persisted Unreachable state overlay wins even with fresh heartbeat.
+        (
+            "health-08-state-unreachable",
+            Some(("Unreachable", Some("healthy"), fresh.as_str())),
+            Some(fresh.as_str()),
+        ),
+        // Missing observation row => unknown even with inventory.
+        ("health-09-missing-observation", None, Some(fresh.as_str())),
+        // Unrecognized raw health value => unknown, never healthy.
+        (
+            "health-10-raw-unknown-value",
+            Some(("TenantReady", Some("mystery"), fresh.as_str())),
+            Some(fresh.as_str()),
+        ),
+        // Unreadable receipt timestamp => unknown.
+        (
+            "health-11-invalid-timestamp",
+            Some(("TenantReady", Some("healthy"), invalid_timestamp.as_str())),
+            Some(fresh.as_str()),
+        ),
+    ];
+    let expected_health = [
+        ("health-01-raw-healthy-fresh", "healthy"),
+        ("health-02-raw-warning-fresh", "degraded"),
+        ("health-03-raw-critical-fresh", "degraded"),
+        ("health-04-stale-heartbeat", "degraded"),
+        ("health-05-stale-inventory", "degraded"),
+        ("health-06-missing-inventory", "degraded"),
+        ("health-07-unreachable-heartbeat", "unreachable"),
+        ("health-08-state-unreachable", "unreachable"),
+        ("health-09-missing-observation", "unknown"),
+        ("health-10-raw-unknown-value", "unknown"),
+        ("health-11-invalid-timestamp", "unknown"),
+    ];
+    for (node_id, observation, inventory) in fixtures {
+        seed_health_node(&state, node_id, observation, inventory).await;
+    }
+
+    for ascending in [true, false] {
+        let direction = if ascending { "asc" } else { "desc" };
+        let mut items = Vec::new();
+        for page in 1..=6 {
+            let (status, body) = post_json(
+                &state,
+                &token,
+                "/v1/nodes",
+                json!({
+                    "page": page,
+                    "page_size": 2,
+                    "filters": {},
+                    "sort": {"field": "health", "direction": direction}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "page {page}: {body}");
+            assert_eq!(body["page"]["total_items"], json!(11));
+            assert_eq!(body["page"]["total_pages"], json!(6));
+            assert_eq!(body["sort"]["field"], "health");
+            assert_eq!(body["sort"]["direction"], direction);
+            items.extend(body["items"].as_array().expect("items array").clone());
+        }
+        let seen: std::collections::BTreeMap<String, String> = items
+            .iter()
+            .map(|item| {
+                (
+                    item["node_id"].as_str().expect("node id").to_string(),
+                    item["health"].as_str().expect("health").to_string(),
+                )
+            })
+            .collect();
+        for (node_id, health) in expected_health {
+            assert_eq!(
+                seen.get(node_id).map(String::as_str),
+                Some(health),
+                "displayed health for {node_id}"
+            );
+        }
+        let mut expected: Vec<(&str, &str)> = expected_health.to_vec();
+        expected.sort_by(|a, b| {
+            let primary = if ascending {
+                a.1.cmp(b.1)
+            } else {
+                b.1.cmp(a.1)
+            };
+            primary.then_with(|| a.0.cmp(b.0))
+        });
+        let expected_ids: Vec<String> = expected
+            .into_iter()
+            .map(|(node_id, _)| node_id.to_string())
+            .collect();
+        assert_eq!(
+            item_ids(&items, "node_id"),
+            expected_ids,
+            "health {direction}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_list_mixed_case_kinds_aliases_and_status_validation_message() {
+    let state = build_state().await;
+    let token = token_for(&state, "u-task-regress", "task-regress", "operator").await;
+    let rows = [
+        ("op-01", "Volume", "2026-12-18T00:00:01Z"),
+        ("op-02", "volume", "2026-12-18T00:00:02Z"),
+        ("op-03", "Volume", "2026-12-18T00:00:03Z"),
+        ("op-04", "Vm", "2026-12-18T00:00:04Z"),
+        ("op-05", "vm", "2026-12-18T00:00:05Z"),
+        ("op-06", "Node", "2026-12-18T00:00:06Z"),
+        ("op-07", "Network", "2026-12-18T00:00:07Z"),
+    ];
+    for (operation_id, resource_kind, requested_at) in rows {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, requested_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, 'CreateVm', 'Succeeded', 'actor', ?, ?, ?)",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(resource_kind)
+        .bind(format!("res-{operation_id}"))
+        .bind(requested_at)
+        .bind(requested_at)
+        .bind(requested_at)
+        .execute(&state.pool)
+        .await
+        .expect("seed mixed-case task");
+    }
+
+    // Case-insensitive filter matching for stored capitalized ResourceKind values.
+    for (requested_kind, expected_ids) in [
+        ("volume", vec!["op-03", "op-02", "op-01"]),
+        ("VOLUME", vec!["op-03", "op-02", "op-01"]),
+        ("vm", vec!["op-05", "op-04"]),
+        ("Node", vec!["op-06"]),
+    ] {
+        let (status, body) = post_json(
+            &state,
+            &token,
+            "/v1/tasks",
+            json!({
+                "page": 1,
+                "page_size": 50,
+                "filters": {"resource_kind": requested_kind}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{requested_kind}: {body}");
+        assert_eq!(body["page"]["total_items"], json!(expected_ids.len()));
+        assert_eq!(
+            body["filters"]["applied"]["resource_kind"],
+            requested_kind.to_ascii_lowercase()
+        );
+        assert_eq!(
+            item_ids(body["items"].as_array().unwrap(), "task_id"),
+            expected_ids
+        );
+    }
+
+    // Resource-kind sorting uses LOWER(resource_kind) and keeps operation_id
+    // ascending as the deterministic tie-breaker in both directions.
+    for (ascending, expected_ids) in [
+        (
+            true,
+            vec![
+                "op-07", "op-06", "op-04", "op-05", "op-01", "op-02", "op-03",
+            ],
+        ),
+        (
+            false,
+            vec![
+                "op-01", "op-02", "op-03", "op-04", "op-05", "op-06", "op-07",
+            ],
+        ),
+    ] {
+        let direction = if ascending { "asc" } else { "desc" };
+        let mut items = Vec::new();
+        for page in 1..=4 {
+            let (status, body) = post_json(
+                &state,
+                &token,
+                "/v1/tasks",
+                json!({
+                    "page": page,
+                    "page_size": 2,
+                    "filters": {},
+                    "sort": {"field": "resource_kind", "direction": direction}
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "page {page}: {body}");
+            assert_eq!(body["page"]["total_items"], json!(7));
+            assert_eq!(body["page"]["total_pages"], json!(4));
+            assert_eq!(body["sort"]["field"], "resource_kind");
+            assert_eq!(body["sort"]["direction"], direction);
+            items.extend(body["items"].as_array().unwrap().clone());
+        }
+        assert_eq!(
+            item_ids(&items, "task_id"),
+            expected_ids,
+            "resource_kind {direction} order"
+        );
+    }
+
+    let desc_ids = vec![
+        "op-07", "op-06", "op-05", "op-04", "op-03", "op-02", "op-01",
+    ];
+    let asc_ids = vec![
+        "op-01", "op-02", "op-03", "op-04", "op-05", "op-06", "op-07",
+    ];
+    // Aliases of the default descending field inherit desc when direction is
+    // omitted, and the response echoes the canonical field/direction.
+    for extra in [
+        json!({}),
+        json!({"sort": {"field": "requested_at"}}),
+        json!({"sort": {"field": "started"}}),
+        json!({"sort": {"field": "started_at"}}),
+        json!({"sort": {"field": "startedunixms"}}),
+        json!({"sort": "started_at"}),
+        json!({"sort": "requested_at"}),
+        json!({"sort_field": "requested_at"}),
+        json!({"sort_by": "started"}),
+    ] {
+        let mut body = json!({"page": 1, "page_size": 50, "filters": {}});
+        if let Value::Object(extra_map) = extra {
+            body.as_object_mut().unwrap().extend(extra_map);
+        }
+        let (status, response) = post_json(&state, &token, "/v1/tasks", body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["sort"]["field"], "started_unix_ms");
+        assert_eq!(response["sort"]["direction"], "desc");
+        assert_eq!(
+            item_ids(response["items"].as_array().unwrap(), "task_id"),
+            desc_ids
+        );
+    }
+
+    // Explicit direction on an alias is still honored.
+    let (status, explicit_asc) = post_json(
+        &state,
+        &token,
+        "/v1/tasks",
+        json!({
+            "page": 1,
+            "page_size": 50,
+            "filters": {},
+            "sort": {"field": "requested_at", "direction": "asc"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{explicit_asc}");
+    assert_eq!(explicit_asc["sort"]["field"], "started_unix_ms");
+    assert_eq!(explicit_asc["sort"]["direction"], "asc");
+    assert_eq!(
+        item_ids(explicit_asc["items"].as_array().unwrap(), "task_id"),
+        asc_ids
+    );
+
+    // Non-default fields without an explicit direction still default asc.
+    let (status, status_sort) = post_json(
+        &state,
+        &token,
+        "/v1/tasks",
+        json!({
+            "page": 1,
+            "page_size": 50,
+            "filters": {},
+            "sort": {"field": "status"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{status_sort}");
+    assert_eq!(status_sort["sort"]["field"], "status");
+    assert_eq!(status_sort["sort"]["direction"], "asc");
+    assert_eq!(
+        item_ids(status_sort["items"].as_array().unwrap(), "task_id"),
+        asc_ids
+    );
+
+    // Status validation errors enumerate every accepted alias/variant.
+    let (status, invalid_status) = post_json(
+        &state,
+        &token,
+        "/v1/tasks",
+        json!({"filters": {"status": "bogus-status"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_status}");
+    assert_eq!(invalid_status["code"], "BAD_REQUEST");
+    let message = invalid_status["message"].as_str().expect("error message");
+    assert!(message.contains("'bogus-status'"), "{message}");
+    for alias in [
+        "queued",
+        "pending",
+        "accepted",
+        "running",
+        "retry-pending",
+        "retry_pending",
+        "retrypending",
+        "succeeded",
+        "success",
+        "completed",
+        "failed",
+        "error",
+        "rejected",
+        "cancelled",
+        "canceled",
+        "superseded",
+        "stale",
+        "conflict",
+        "awaiting-operator-input",
+        "awaiting_operator_input",
+        "awaitingoperatorinput",
+    ] {
+        assert!(
+            message.contains(alias),
+            "status validation message missing '{alias}': {message}"
+        );
+    }
+}

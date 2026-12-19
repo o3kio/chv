@@ -32,6 +32,7 @@ pub async fn list_nodes(
     let sort = SortState {
         field: sort_field,
         direction: raw_sort.direction,
+        direction_explicit: raw_sort.direction_explicit,
     };
     let filters = parse_filters(&payload)?;
 
@@ -191,13 +192,9 @@ pub async fn list_nodes(
                 JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
                 WHERE COALESCE(vds.target_node_id, v.node_id) = n.node_id
             ), 0) AS committed_memory,
-            CASE WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL
-                 ELSE MAX(0, (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000)
-            END AS evidence_age_seconds,
+            {evidence_age} AS evidence_age_seconds,
             CASE WHEN nos.node_id IS NULL THEN 0 ELSE 1 END AS has_observation,
-            CASE WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL
-                 ELSE MAX(0, (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000)
-            END AS inventory_age_seconds,
+            {inventory_age} AS inventory_age_seconds,
             CASE WHEN ni.node_id IS NULL THEN 0 ELSE 1 END AS has_inventory,
             COALESCE(ni.storage_classes, '') AS storage_classes,
             COALESCE(ni.network_capabilities, '') AS network_capabilities,
@@ -218,7 +215,9 @@ pub async fn list_nodes(
         {where_sql}
         ORDER BY {order_clause}
         LIMIT ? OFFSET ?
-        "#
+        "#,
+        evidence_age = NODE_EVIDENCE_AGE_SQL,
+        inventory_age = NODE_INVENTORY_AGE_SQL,
     );
 
     let mut query = sqlx::query_as::<_, NodeRow>(sqlx::AssertSqlSafe(select_sql.as_str()));
@@ -281,8 +280,36 @@ pub async fn list_nodes(
     Ok(response)
 }
 
+const NODE_EVIDENCE_AGE_SQL: &str = "CASE WHEN nos.last_seen_at IS NULL OR nos.last_seen_at = '' THEN NULL ELSE MAX(0, (CAST((julianday('now') - julianday(nos.last_seen_at)) * 86400000 AS INTEGER) + 999) / 1000) END";
+const NODE_INVENTORY_AGE_SQL: &str = "CASE WHEN ni.last_reported_at IS NULL OR ni.last_reported_at = '' THEN NULL ELSE MAX(0, (CAST((julianday('now') - julianday(ni.last_reported_at)) * 86400000 AS INTEGER) + 999) / 1000) END";
+
+/// SQL projection of `contract_health(derive_node_health(...))`.
+///
+/// The list response renders `operator_health(&row)`, which depends on
+/// observation presence, stale heartbeat/inventory evidence, and the
+/// `Unreachable` overlay. Sorting must use the exact same derived value rather
+/// than the raw persisted `health_status` column, otherwise SQL ordering can
+/// disagree with the health shown on the page.
+fn node_derived_health_sql() -> String {
+    format!(
+        "CASE \
+         WHEN nos.node_id IS NULL THEN 'unknown' \
+         WHEN COALESCE(nos.observed_state, 'Unknown') = 'Unreachable' THEN 'unreachable' \
+         WHEN ({evidence_age}) IS NULL THEN 'unknown' \
+         WHEN ({evidence_age}) > 30 THEN 'unreachable' \
+         WHEN ({inventory_age}) IS NULL OR ({inventory_age}) > 45 THEN 'degraded' \
+         WHEN ({evidence_age}) > 15 THEN 'degraded' \
+         WHEN LOWER(TRIM(COALESCE(nos.health_status, ''))) = 'healthy' THEN 'healthy' \
+         WHEN LOWER(TRIM(COALESCE(nos.health_status, ''))) IN ('degraded', 'warning', 'critical') THEN 'degraded' \
+         ELSE 'unknown' END",
+        evidence_age = NODE_EVIDENCE_AGE_SQL,
+        inventory_age = NODE_INVENTORY_AGE_SQL,
+    )
+}
+
 fn node_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
     let key = sort.field.trim().to_ascii_lowercase();
+    let derived_health_sql = node_derived_health_sql();
     let (canonical, expression, nullable) = match key.as_str() {
         "node_id" | "nodeid" | "id" => ("node_id", "n.node_id", false),
         "name" | "display_name" | "displayname" => ("name", "LOWER(n.display_name)", false),
@@ -292,11 +319,7 @@ fn node_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
             "LOWER(COALESCE(nos.observed_state, 'Unknown'))",
             false,
         ),
-        "health" => (
-            "health",
-            "LOWER(COALESCE(nos.health_status, 'unknown'))",
-            false,
-        ),
+        "health" => ("health", derived_health_sql.as_str(), false),
         "cpu" | "cpu_threads" | "cputhreads" | "cpu_count" | "cpucount" => {
             ("cpu", "ni.cpu_count", true)
         }
