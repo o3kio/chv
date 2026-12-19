@@ -436,7 +436,7 @@ test.describe('Computed navigation and content contrast', () => {
 			await page.goto('/');
 			await waitForHydration(page);
 			await page.getByRole('button', { name: 'Open menu' }).click();
-			const mobileMenu = page.locator('nav#mobile-nav-menu');
+			const mobileMenu = page.locator('#mobile-nav-menu');
 			await expect(mobileMenu).toBeVisible();
 			await settleThemeTransition(page);
 
