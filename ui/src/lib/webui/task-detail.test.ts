@@ -760,6 +760,123 @@ describe('task-get response normalization', () => {
 		);
 	});
 
+	it('never lets generic counter/metric qualifiers exempt singular credentials', () => {
+		const redactions: Array<[string, string]> = [
+			['input_password=hunter2 status=ok', 'input_password=[redacted] status=ok'],
+			['password_input=hunter2 status=ok', 'password_input=[redacted] status=ok'],
+			['input_api_key=AKIA123 status=ok', 'input_api_key=[redacted] status=ok'],
+			['api_key_input=AKIA123 status=ok', 'api_key_input=[redacted] status=ok'],
+			['input_token=abc123 status=ok', 'input_token=[redacted] status=ok'],
+			['output_token=abc123 status=ok', 'output_token=[redacted] status=ok'],
+			['avg_password=hunter2 status=ok', 'avg_password=[redacted] status=ok'],
+			['rate_secret=shh status=ok', 'rate_secret=[redacted] status=ok'],
+			['metric_secret=shh status=ok', 'metric_secret=[redacted] status=ok']
+		];
+		for (const [input, expected] of redactions) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+		for (const preserved of [
+			'prompt_tokens=120 status=ok',
+			'completion_tokens=45 status=ok',
+			'input_tokens=5 status=ok',
+			'output_tokens=10 status=ok',
+			'tokens_used=200 status=ok',
+			'max_api_keys=3',
+			'count_api_keys=3',
+			'api_keys_max=3'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves common logfmt diagnostic fields instead of treating them as env dumps', () => {
+		for (const preserved of [
+			'DURATION_MS=123',
+			'ERROR_TYPE=timeout',
+			'HTTP_STATUS=500',
+			'path=/v1/tasks http_status=500',
+			'path=/v1/tasks duration_ms=12',
+			'path=/v1/tasks error_type=timeout',
+			'path=/v1/tasks task_id=abc123',
+			'path=/v1/tasks trace_id=abc',
+			'path=/v1/tasks msg=hello',
+			'user=alice status=ok',
+			'hostname=node-1 status=ok',
+			'user=alice path=/v1/tasks'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const [input, leaked] of [
+			['KUBECONFIG=/root/.kube/config', '/root/.kube/config'],
+			['DOCKER_HOST=unix:///var/run/docker.sock', '/var/run/docker.sock'],
+			['GOPATH=/root/go', '/root/go'],
+			['AWS_REGION=eu-west-1', 'eu-west-1'],
+			['HOME=/root', '/root'],
+			['PATH=/usr/bin', '/usr/bin'],
+			['http_proxy=http://proxy.local:8080', 'proxy.local']
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain(leaked);
+		}
+	});
+
+	it('recognizes logfmt diagnostic siblings for absent and cross-line values', () => {
+		expect(sanitizeDiagnosticText('password= task_id=123')).toBe('password= task_id=123');
+		expect(sanitizeDiagnosticText('password= msg=hello')).toBe('password= msg=hello');
+		expect(sanitizeDiagnosticText('password= error_type=timeout')).toBe(
+			'password= error_type=timeout'
+		);
+		expect(sanitizeDiagnosticText('tool --token task_id=123 --host x')).toBe(
+			'tool --token task_id=123 --host x'
+		);
+		expect(
+			sanitizeDiagnosticText('password="abc\nerror_type="timeout"\nstatus=failed')
+		).toBe('password="[redacted]\nerror_type="timeout"\nstatus=failed');
+		const httpStatus = sanitizeDiagnosticText('password="abc\nhttp_status=500"\nstatus=failed');
+		expect(httpStatus).toBe('password="[redacted]\nhttp_status=500"\nstatus=failed');
+		expect(httpStatus).toContain('http_status=500');
+		expect(httpStatus).toContain('status=failed');
+	});
+
+	it('redacts unmatched embedded quote/backtick suffixes up to sibling boundaries', () => {
+		const cases: Array<[string, string]> = [
+			['password=abc"def ghi status=ok', 'password=[redacted] status=ok'],
+			['password=abc" def ghi status=ok', 'password=[redacted] status=ok'],
+			["password=abc'def ghi status=ok", 'password=[redacted] status=ok'],
+			["password=abc' def ghi status=ok", 'password=[redacted] status=ok'],
+			['password=abc`def ghi status=ok', 'password=[redacted] status=ok'],
+			['password=abc` def ghi status=ok', 'password=[redacted] status=ok'],
+			['password=abc"def\nsecret" status=ok', 'password=[redacted] status=ok'],
+			["password=abc'def\nsecret' status=ok", 'password=[redacted] status=ok'],
+			['password=abc`def\nsecret` status=ok', 'password=[redacted] status=ok']
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('def');
+			expect(cleaned).not.toContain('ghi');
+			expect(cleaned).not.toContain('secret');
+		}
+	});
+
+	it('preserves diagnostic prose with quoted terms in unterminated quoted values', () => {
+		expect(
+			sanitizeDiagnosticText('password="abc\nfailed to parse "vm" status=ok')
+		).toBe('password="[redacted]\nfailed to parse "vm" status=ok');
+	});
+
+	it('classifies lowercase path env assignments using filesystem vs request-route evidence', () => {
+		expect(sanitizeDiagnosticText('path=/usr/bin status=ok')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('path=/usr/bin code=0')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('path=/v1/tasks status=404')).toBe(
+			'path=/v1/tasks status=404'
+		);
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

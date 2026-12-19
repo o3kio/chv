@@ -166,11 +166,16 @@ const knownEnvKeys = new Set([
 	'term',
 	'hostname',
 	'tmpdir',
-	'ld_library_path'
+	'ld_library_path',
+	'kubeconfig',
+	'docker_host',
+	'gopath',
+	'aws_region'
 ]);
 const knownUpperEnvKeys = new Set(
 	Array.from(knownEnvKeys, (key) => key.toUpperCase())
 );
+const knownEnvPrefixes = ['CHV_', 'AWS_', 'DOCKER_', 'KUBE'];
 
 const diagnosticFieldWords = new Set([
 	'code',
@@ -195,36 +200,65 @@ const diagnosticFieldWords = new Set([
 	'host',
 	'method',
 	'request',
-	'id'
+	'id',
+	'task',
+	'trace',
+	'span',
+	'msg',
+	'err',
+	'type',
+	'http',
+	'ms',
+	'us',
+	'ns'
+]);
+const diagnosticSuffixWords = new Set([
+	'id',
+	'ms',
+	'us',
+	'ns',
+	'sec',
+	'secs',
+	'seconds',
+	'status',
+	'code',
+	'type',
+	'msg',
+	'message',
+	'err',
+	'error',
+	'reason',
+	'detail',
+	'details',
+	'duration',
+	'elapsed',
+	'level',
+	'method',
+	'attempt',
+	'attempts',
+	'retry',
+	'severity',
+	'state',
+	'result'
 ]);
 
 /**
- * A diagnostic/logfmt field is a single field name (`status`, `status_code`,
- * `request_id`) rather than merely containing a diagnostic word. This keeps
- * real environment variables such as `STATUS_PATH`, `PATH_TO_STATUS_FILE`,
- * `DOCKER_HOST`, or `HOSTNAME` classified as environment keys.
+ * Recognize actual process-environment variable names/patterns only. Unknown
+ * uppercase assignments are diagnostic/logfmt fields unless they match a
+ * known environment variable or env prefix (`CHV_`, `AWS_`, `DOCKER_`, ...).
  */
-function isDiagnosticFieldKey(key: string): boolean {
-	const words = splitIdentifierWords(key);
-	if (words.length === 0) return false;
-	return words.every((word) => diagnosticFieldWords.has(word));
-}
-
-function isEnvKeyName(key: string, allowArbitraryUpper: boolean): boolean {
-	if (isDiagnosticFieldKey(key)) return false;
+function isKnownEnvName(key: string): boolean {
 	const lower = key.toLowerCase();
 	const upper = key.toUpperCase();
 	const isUpperKey = key === upper && /[A-Z]/.test(key);
 	if (isUpperKey) {
-		if (allowArbitraryUpper) return /^[A-Z][A-Z0-9_]*$/.test(key);
-		return (
-			knownUpperEnvKeys.has(upper) ||
-			upper === 'PROXY' ||
-			upper.startsWith('PROXY_') ||
-			upper.endsWith('_PROXY') ||
-			upper.startsWith('PATH_') ||
-			upper.endsWith('_PATH')
-		);
+		if (!/^[A-Z][A-Z0-9_]*$/.test(key)) return false;
+		if (knownUpperEnvKeys.has(upper)) return true;
+		if (upper === 'PROXY' || upper.startsWith('PROXY_') || upper.endsWith('_PROXY')) {
+			return true;
+		}
+		if (upper.startsWith('PATH_') || upper.endsWith('_PATH')) return true;
+		return knownEnvPrefixes.some((prefix) => upper.startsWith(prefix));
 	}
 	return (
 		knownEnvKeys.has(lower) ||
@@ -233,6 +267,41 @@ function isEnvKeyName(key: string, allowArbitraryUpper: boolean): boolean {
 		lower.endsWith('_proxy') ||
 		lower.startsWith('path_') ||
 		lower.endsWith('_path')
+	);
+}
+
+/**
+ * A diagnostic/logfmt field covers common structured fields and suffixes
+ * (`duration_ms`, `error_type`, `http_status`, `task_id`, `trace_id`, `msg`)
+ * while keeping real environment variables such as `STATUS_PATH`,
+ * `PATH_TO_STATUS_FILE`, `DOCKER_HOST`, or `HOSTNAME` as env names.
+ */
+function isDiagnosticFieldKey(key: string): boolean {
+	if (isKnownEnvName(key)) return false;
+	const words = splitIdentifierWords(key);
+	if (words.length === 0) return false;
+	if (words.every((word) => diagnosticFieldWords.has(word))) return true;
+	return words.length > 1 && diagnosticSuffixWords.has(words[words.length - 1]);
+}
+
+function isEnvKeyName(key: string): boolean {
+	if (isDiagnosticFieldKey(key)) return false;
+	return isKnownEnvName(key);
+}
+
+function looksLikeRequestRoutePath(value: string): boolean {
+	let trimmed = value.trim();
+	if (
+		(trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+		(trimmed.startsWith("'") && trimmed.endsWith("'"))
+	) {
+		trimmed = trimmed.slice(1, -1);
+	}
+	if (!trimmed.startsWith('/') || trimmed.startsWith('//')) return false;
+	// Common filesystem roots indicate a PATH-style environment value rather
+	// than an HTTP request route (`/v1/tasks`, `/api/...`).
+	return !/^\/(?:bin|boot|dev|etc|home|lib|lib64|media|mnt|opt|proc|root|run|sbin|srv|sys|tmp|usr|var)(?:\/|$)/.test(
+		trimmed
 	);
 }
 
@@ -325,30 +394,39 @@ function isEnvAssignmentSequence(text: string): boolean {
 	const tokens = splitAssignmentTokens(cleaned);
 	if (tokens.length === 0) return false;
 	let hasStrongEnvKey = false;
-	let hasAmbiguousLowerPath = false;
+	let hasAmbiguousLowerEnv = false;
 	let hasDiagnosticKey = false;
 	for (const token of tokens) {
 		const match = token.match(/^(["']?)([A-Za-z_][A-Za-z0-9_]*)\1=(.*)$/);
 		if (!match) return false;
 		const key = match[2];
+		const value = match[3];
 		if (isDiagnosticFieldKey(key)) {
 			hasDiagnosticKey = true;
 			continue;
 		}
-		if (!isEnvKeyName(key, true)) continue;
+		if (!isEnvKeyName(key)) continue;
 		const isUpperKey = key === key.toUpperCase() && /[A-Z]/.test(key);
-		// Lowercase `path` is ambiguous with request diagnostics
-		// (`path=/v1/tasks status=404`). It is only an env dump when no
-		// diagnostic sibling establishes request context, unless another
-		// strong env variable (e.g. `HOME=/root`) is on the same line.
-		if (!isUpperKey && key.toLowerCase() === 'path') {
-			hasAmbiguousLowerPath = true;
-		} else {
-			hasStrongEnvKey = true;
+		const lower = key.toLowerCase();
+		if (!isUpperKey && lower === 'path') {
+			// Lowercase `path` is filesystem env evidence for `/usr/bin`-style
+			// values even with diagnostic siblings, but HTTP request routes
+			// (`/v1/tasks`) are request diagnostics.
+			if (looksLikeRequestRoutePath(value)) {
+				hasDiagnosticKey = true;
+			} else {
+				hasStrongEnvKey = true;
+			}
+			continue;
 		}
+		if (!isUpperKey && (lower === 'user' || lower === 'username' || lower === 'hostname')) {
+			hasAmbiguousLowerEnv = true;
+			continue;
+		}
+		hasStrongEnvKey = true;
 	}
 	if (hasStrongEnvKey) return true;
-	return hasAmbiguousLowerPath && !hasDiagnosticKey;
+	return hasAmbiguousLowerEnv && !hasDiagnosticKey;
 }
 
 function isColonEnvAssignment(text: string): boolean {
@@ -360,9 +438,12 @@ function isColonEnvAssignment(text: string): boolean {
 	const value = match[3].trim();
 	if (!value) return false;
 	if (isDiagnosticFieldKey(key)) return false;
-	if (!isEnvKeyName(key, false)) return false;
+	if (!isEnvKeyName(key)) return false;
 	const upper = key.toUpperCase();
 	const isUpperKey = key === upper && /[A-Z]/.test(key);
+	if (!isUpperKey && key.toLowerCase() === 'path' && looksLikeRequestRoutePath(value)) {
+		return false;
+	}
 	if (isUpperKey) return true;
 	return !/\s/.test(value);
 }
@@ -439,10 +520,17 @@ function isSensitiveIdentifier(name: string): boolean {
 	const words = splitIdentifierWords(name);
 	if (words.length === 0) return false;
 	for (let i = 0; i < words.length; i += 1) {
-		if (!sensitiveIdentifierWords.has(words[i])) continue;
+		const word = words[i];
+		if (!sensitiveIdentifierWords.has(word)) continue;
 		const previous = words[i - 1] ?? '';
 		const next = words[i + 1] ?? '';
-		if (counterMetricWords.has(previous) || counterMetricWords.has(next)) continue;
+		// Only plural token counts are metric-exempt (`prompt_tokens`,
+		// `tokens_used`, `max_tokens`). Singular `token` remains a credential
+		// except for the established `token_count` counter field.
+		if (word === 'tokens' && (counterMetricWords.has(previous) || counterMetricWords.has(next))) {
+			continue;
+		}
+		if (word === 'token' && (next === 'count' || next === 'counts')) continue;
 		return true;
 	}
 	for (let i = 0; i < words.length - 1; i += 1) {
@@ -450,9 +538,13 @@ function isSensitiveIdentifier(name: string): boolean {
 			([first, second]) => words[i] === first && words[i + 1] === second
 		);
 		if (!isPair) continue;
+		// Only plural key-pair metrics (`max_api_keys`, `api_keys_max`) are
+		// exempt. Singular key pairs (`input_api_key`, `api_key_input`) are
+		// credentials regardless of metric qualifiers.
 		if (
-			counterMetricWords.has(words[i - 1] ?? '') ||
-			counterMetricWords.has(words[i + 2] ?? '')
+			words[i + 1] === 'keys' &&
+			(counterMetricWords.has(words[i - 1] ?? '') ||
+				counterMetricWords.has(words[i + 2] ?? ''))
 		) {
 			continue;
 		}
@@ -833,6 +925,11 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 		}
 		const positions = findQuotePositionsOnLine(text, lineStart, lineEnd, quote);
 		if (positions.length > 0) {
+			// Natural-language diagnostic prose with spaces before the first
+			// quote (e.g. `failed to parse "vm" status=ok`) is not a credential
+			// continuation token (`s3cr3t:part"`, `--s3cr3t"`, `sec"ret"`).
+			const prefixBeforeQuote = text.slice(lineStart, positions[0]).trimStart();
+			if (/\s/.test(prefixBeforeQuote)) return -1;
 			for (const closeIndex of positions) {
 				if (isPlausibleClosingQuoteAfter(text, closeIndex, lineEnd)) return closeIndex;
 			}
@@ -870,6 +967,34 @@ function findEmbeddedQuoteEnd(text: string, openIndex: number, quote: string): n
 	return -1;
 }
 
+function findUnmatchedEmbeddedTokenEnd(text: string, openIndex: number): number {
+	let i = openIndex + 1;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === '\n' || ch === '\r') return i;
+		if ('&,;)}]'.includes(ch)) return i;
+		const atTokenStart =
+			i === openIndex + 1 || text[i - 1] === ' ' || text[i - 1] === '\t';
+		if (atTokenStart) {
+			if (looksLikeCliFlagAt(text, i)) return i;
+			if (looksLikeSiblingAssignmentAt(text, i)) {
+				// Preserve the whitespace separating the credential token from
+				// the following sibling (`status=ok`).
+				let boundary = i;
+				while (
+					boundary > openIndex + 1 &&
+					(text[boundary - 1] === ' ' || text[boundary - 1] === '\t')
+				) {
+					boundary -= 1;
+				}
+				return boundary;
+			}
+		}
+		i += 1;
+	}
+	return i;
+}
+
 function findValueTokenEnd(text: string, start: number): number {
 	let i = start;
 	const closers: string[] = [];
@@ -885,18 +1010,27 @@ function findValueTokenEnd(text: string, start: number): number {
 				i = closeIndex + 1;
 				continue;
 			}
-			// An unmatched quote at a token boundary closes an enclosing
-			// string/object (`"secret"`, `{"k":"v"}`) and must be preserved.
+			// An unmatched quote immediately before a structural delimiter or
+			// end of token closes an enclosing string/object (`"secret"`,
+			// `{"k":"v"}`) and must be preserved.
 			const next = text[i + 1];
 			if (
 				next === undefined ||
-				/\s/.test(next) ||
+				next === '\n' ||
+				next === '\r' ||
 				'&,;)}].:!?'.includes(next)
 			) {
 				break;
 			}
-			i += 1;
-			continue;
+			const crossLineClose = findSafeClosingQuoteIndex(text, i, ch);
+			if (crossLineClose !== -1) {
+				i = crossLineClose + 1;
+				continue;
+			}
+			// Unterminated embedded quote/backtick: consume the credential
+			// suffix up to the next recognizable sibling boundary rather than
+			// stopping at whitespace.
+			return findUnmatchedEmbeddedTokenEnd(text, i);
 		}
 		if (ch === '(' || ch === '[' || ch === '{') {
 			closers.push(ch === '(' ? ')' : ch === '[' ? ']' : '}');
