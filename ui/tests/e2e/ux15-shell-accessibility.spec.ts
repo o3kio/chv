@@ -333,7 +333,7 @@ test.describe('UX15 shell and dialogs', () => {
 		const palette = page.getByRole('dialog', { name: 'Command palette' });
 
 		// Global shortcuts must not steal input from editable fields.
-		const fleetSearch = page.getByRole('searchbox', { name: 'Search fleet resources' });
+		const fleetSearch = page.getByRole('searchbox', { name: 'Search resources' });
 		await fleetSearch.focus();
 		await page.keyboard.press(`${modifier}+k`);
 		await expect(palette).toHaveCount(0);
@@ -366,7 +366,7 @@ test.describe('UX15 shell and dialogs', () => {
 		await expect(commandSearch).toBeFocused();
 
 		// Palette search + Enter navigates and closes the surface.
-		await commandSearch.fill('Go to Nodes');
+		await commandSearch.fill('Go to Hosts');
 		await expect(options).toHaveCount(1);
 		await page.keyboard.press('Enter');
 		await expect(page).toHaveURL('/nodes');
@@ -399,17 +399,17 @@ test.describe('UX15 shell and dialogs', () => {
 		await installBaseMocks(page);
 		await gotoReady(page, '/vms');
 
-		const deploy = page.getByRole('button', { name: /deploy workload/i });
+		const deploy = page.getByRole('button', { name: /create instance/i });
 		await expect(deploy).toBeEnabled();
 		await deploy.focus();
 		await page.keyboard.press('Enter');
 
-		const step1 = page.getByRole('dialog', { name: 'Create VM - Step 1 of 3' });
+		const step1 = page.getByRole('dialog', { name: 'Create instance — Step 1 of 3' });
 		await expect(step1).toBeVisible();
 		const nameInput = page.locator('#vm-name');
 		await expect(nameInput).toBeFocused();
 		await expectNotUnderAriaHidden(page, '[role="dialog"]:not([hidden])');
-		await expectBackgroundInert(page, 'button:has-text("Deploy workload")');
+		await expectBackgroundInert(page, 'button:has-text("Create instance")');
 
 		await nameInput.fill('ux15-vm');
 		await expect(page.locator('#vm-image')).toHaveValue('img-1');
@@ -427,14 +427,14 @@ test.describe('UX15 shell and dialogs', () => {
 
 		// Keyboard activation advances to step 2 and moves focus to its first field.
 		await page.keyboard.press('Enter');
-		const step2 = page.getByRole('dialog', { name: 'Create VM - Step 2 of 3' });
+		const step2 = page.getByRole('dialog', { name: 'Create instance — Step 2 of 3' });
 		await expect(step2).toBeVisible();
 		const username = page.locator('#vm-username');
 		await expect(username).toBeFocused({ timeout: 3_000 });
 		await expectNoAxeViolations(page, 'create VM wizard step 2');
 
 		await page.keyboard.press('Escape');
-		await expect(page.getByRole('dialog', { name: /Create VM - Step/ })).toHaveCount(0);
+		await expect(page.getByRole('dialog', { name: /Create instance — Step/ })).toHaveCount(0);
 		await expect(deploy).toBeFocused();
 		await expect(page.locator('[inert]')).toHaveCount(0);
 	});
@@ -579,23 +579,23 @@ test.describe('UX15 shell and dialogs', () => {
 		await mockApiResponse(page, '**/v1/settings/hypervisor/update', mockHypervisorSettings);
 		await gotoReady(page, '/settings/hypervisor');
 
-		const trigger = page.getByRole('button', { name: /RESET_DEFAULTS/i });
+		const trigger = page.getByRole('button', { name: /reset to defaults/i });
 		await expect(trigger).toBeVisible();
 		await trigger.focus();
 		await page.keyboard.press('Enter');
 
-		const dialog = page.getByRole('dialog', { name: 'Restore Defaults' });
+		const dialog = page.getByRole('dialog', { name: 'Reset to defaults' });
 		await expect(dialog).toBeVisible();
 		const labelledBy = await dialog.getAttribute('aria-labelledby');
 		expect(labelledBy).toBeTruthy();
 		expect(labelledBy).not.toBe('modal-title');
-		await expect(page.locator(`[id="${labelledBy}"]`)).toHaveText('Restore Defaults');
+		await expect(page.locator(`[id="${labelledBy}"]`)).toHaveText('Reset to defaults');
 
 		const closeModal = dialog.getByRole('button', { name: 'Close modal' });
 		await expect(closeModal).toBeFocused();
-		await expectBackgroundInert(page, 'button:has-text("RESET_DEFAULTS")');
+		await expectBackgroundInert(page, 'button:has-text("Reset to defaults") >> nth=0');
 		await page.keyboard.press('Shift+Tab');
-		await expect(dialog.getByRole('button', { name: 'Restore Registry' })).toBeFocused();
+		await expect(dialog.getByRole('button', { name: 'Reset to defaults' })).toBeFocused();
 		await page.keyboard.press('Tab');
 		await expect(closeModal).toBeFocused();
 

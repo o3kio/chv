@@ -424,7 +424,7 @@ test.describe('Computed navigation and content contrast', () => {
 				'filter input boundary'
 			);
 			await expectTextContrast(
-				page.getByText('Operational', { exact: true }).first(),
+				page.locator('main#shell-main table tbody tr').first().locator('span.rounded-full').first(),
 				4.5,
 				'status badge'
 			);
@@ -527,7 +527,7 @@ test.describe('Disabled TextInput and Select rendered contrast', () => {
 			await page.getByRole('button', { name: 'Edit', exact: true }).click();
 
 			const dialog = page.locator('[role="dialog"]');
-			await expect(dialog.getByText('Edit Network')).toBeVisible();
+			await expect(dialog.getByText('Edit network', { exact: true })).toBeVisible();
 			await settleThemeTransition(page);
 
 			const disabledInput = page.locator('#bridge-name');
@@ -765,7 +765,7 @@ test.describe('Axe color-contrast scans on representative pages in both themes',
 			await seedTheme(page, theme);
 			await page.goto('/');
 			await waitForHydration(page);
-			await expect(page.getByText('Fleet Overview').first()).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Overview', level: 1 })).toBeVisible();
 			await expectNoColorContrastAxeViolations(page, `${theme} dashboard`);
 		});
 
