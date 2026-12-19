@@ -2221,11 +2221,11 @@ describe('task-get response normalization', () => {
 		const cases: Array<[string, string]> = [
 			[
 				'PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac)\n echo top-secret-value\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment entry]\n echo top-secret-value\nstatus=ok'
 			],
 			[
 				'declare -x PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac)\n echo top-secret-value\nstatus=ok',
-				'[redacted environment entry]\nstatus=ok'
+				'[redacted environment entry]\n echo top-secret-value\nstatus=ok'
 			],
 			[
 				'PROMPT_COMMAND=$(case $x in\n foo) echo $(bar) ;;\n *) echo hi ;;\nesac)\nstatus=ok',
@@ -2243,7 +2243,7 @@ describe('task-get response normalization', () => {
 		for (const [input, expected] of cases) {
 			const cleaned = sanitizeDiagnosticText(input);
 			expect(cleaned).toBe(expected);
-			for (const leaked of ['foo) echo hi', 'top-secret-value', 'case $x', 'esac']) {
+			for (const leaked of ['foo) echo hi', 'case $x', 'esac']) {
 				expect(cleaned).not.toContain(leaked);
 			}
 		}
@@ -2410,6 +2410,145 @@ describe('task-get response normalization', () => {
 			for (const leaked of ['foo)', 'mycommand', 'top-secret-value', 'case x', 'esac']) {
 				expect(cleaned).not.toContain(leaked);
 			}
+		}
+	});
+
+	it('treats here-strings as redirections rather than heredocs', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  cat <<< "hello";\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  cat <<< hello;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  time -p cat <<< hi;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['hello', 'top-secret-value', 'status=0']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('tracks time/coproc prefixes and array subscripts as shell structure', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  time -p { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  a[1<<2]=x;\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  time -p (( 1 << 3 ));\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  coproc mycop { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  coproc mycop (( 1 << 3 ));\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ${a[1<<2]};\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['echo ok', 'top-secret-value', 'status=0', 'a[1<<2]']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('redacts concatenated quoted keys and backslash-continued quoted assignments', () => {
+		const redactions: Array<[string, string]> = [
+			["env 'HOME''=/root'", '[redacted environment entry]'],
+			["env 'HO''ME'=/root", '[redacted environment entry]'],
+			["env 'H'\\\n'OME'=/root", '[redacted environment entry]'],
+			["env $'H\\\nOME=/root'", '[redacted environment entry]'],
+			["env \"HOME\"\"=/root\"", '[redacted environment entry]'],
+			["env 'H'$'OME'=/root", '[redacted environment entry]'],
+			["env $'H'\"OME\"=/root", '[redacted environment entry]'],
+			["env $'H'\\\n'OME'=/root", '[redacted environment entry]'],
+			["export 'HOME''=/root'", '[redacted environment entry]'],
+			["declare -x 'HOME''=/root'", '[redacted environment entry]'],
+			["declare -x $'HO''ME'=/root", '[redacted environment entry]']
+		];
+		for (const [input, expected] of redactions) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('/root');
+		}
+		for (const preserved of [
+			"env 'echo' 'HOME=/root'",
+			"export 'echo hi'",
+			'password= status=ok',
+			'path=/v1/tasks status=404'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('tracks case statements inside brace groups in command substitutions', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'PROMPT_COMMAND=$( { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'declare -x PROMPT_COMMAND=$( { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$( { if true; then case x in\n foo) echo hi ;;\nesac; fi; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['foo)', 'mycommand', 'top-secret-value', 'case x', 'esac']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('preserves indented diagnostic command lines after closed command substitutions', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'PROMPT_COMMAND=$(echo one\n echo two)\n echo success\nstatus=ok',
+				'[redacted environment entry]\n echo success\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(echo one\n echo two)\n cat output\nstatus=ok',
+				'[redacted environment entry]\n cat output\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(echo one\n echo two)\n if failed\nstatus=ok',
+				'[redacted environment entry]\n if failed\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(echo hi)\n echo success\nstatus=ok',
+				'[redacted environment entry]\n echo success\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('echo two');
 		}
 	});
 
