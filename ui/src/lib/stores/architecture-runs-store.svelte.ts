@@ -94,7 +94,17 @@ class ArchitectureRunsStore {
 				patterns: REFRESH_PATTERNS,
 				detailId: architectureId,
 				errorMessage:
-					mode === 'destroy' ? 'Failed to apply destroy plan' : 'Failed to apply plan'
+					mode === 'destroy' ? 'Failed to apply destroy plan' : 'Failed to apply plan',
+				// ApplyResponse is a run-based contract: `task_id` is the first
+				// operation and is legitimately null for empty/no-op plans.
+				skipOperationNormalization: true,
+				operation: {
+					action: mode === 'destroy' ? 'DestroyArchitecture' : 'ApplyArchitecture',
+					actionLabel: mode === 'destroy' ? 'Destroy architecture' : 'Apply architecture',
+					targetKind: 'architecture',
+					targetId: architectureId,
+					targetLabel: architectureId
+				}
 			}
 		);
 

@@ -5,6 +5,7 @@ import {
 	inferTargetId,
 	inferTargetKind,
 	normalizeMutationResponse,
+	type NormalizedMutationResponse,
 	type OperationContext,
 	type ResponseDisposition
 } from '#lib/webui/operation-outcome.ts';
@@ -21,6 +22,13 @@ export interface MutateOpts<T = unknown> {
 	operation?: Partial<OperationContext>;
 	expectOperationReference?: boolean;
 	allowMissingOperationReference?: boolean;
+	/**
+	 * Skip operation-outcome normalization for run-based mutation contracts
+	 * (for example architecture apply/destroy) whose result tracks lifecycle
+	 * via a run id and may legitimately carry `task_id: null`. The result is
+	 * handled like a synchronous mutation: refresh state and return it.
+	 */
+	skipOperationNormalization?: boolean;
 	/** Reject with a refresh-unknown outcome so callers retain form/navigation context. */
 	throwOnRefreshFailure?: boolean;
 }
@@ -222,13 +230,15 @@ export async function mutateWithRefresh<T>(
 	}
 
 	const context = mergeContext(baseContext, result);
-	const normalized = normalizeMutationResponse(result, {
-		...context,
-		expectOperationReference:
-			opts.expectOperationReference ?? context.expectOperationReference,
-		allowMissingOperationReference:
-			opts.allowMissingOperationReference ?? context.allowMissingOperationReference
-	});
+	const normalized: NormalizedMutationResponse = opts.skipOperationNormalization
+		? { disposition: 'synchronous' }
+		: normalizeMutationResponse(result, {
+				...context,
+				expectOperationReference:
+					opts.expectOperationReference ?? context.expectOperationReference,
+				allowMissingOperationReference:
+					opts.allowMissingOperationReference ?? context.allowMissingOperationReference
+			});
 	const disposition: ResponseDisposition = normalized.disposition;
 
 	if (disposition === 'rejected') {

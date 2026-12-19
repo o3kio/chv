@@ -114,6 +114,45 @@ describe('mutateWithRefresh', () => {
 		expect(refreshSpy).not.toHaveBeenCalled();
 	});
 
+	it('returns run-based results with nullable task_id after refresh without operation toasts', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const operation = {
+			action: 'ApplyArchitecture',
+			actionLabel: 'Apply architecture',
+			targetKind: 'architecture',
+			targetId: 'arch-1',
+			targetLabel: 'arch-1'
+		};
+
+		for (const task_id of [null, 'op-run-1']) {
+			const response = {
+				run_id: 'run-1',
+				task_id,
+				status: 'running',
+				started_at: null,
+				architecture_id: 'arch-1',
+				architecture_version_id: 'ver-1',
+				plan_id: 'plan-1'
+			};
+			const mutator = vi.fn().mockResolvedValue(response);
+			const result = await mutateWithRefresh(mutator, {
+				patterns: ['architectures:'],
+				detailId: 'arch-1',
+				skipOperationNormalization: true,
+				operation
+			});
+			expect(result).toEqual(response);
+		}
+
+		expect(refreshSpy).toHaveBeenCalledTimes(2);
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(infoSpy).not.toHaveBeenCalled();
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries).toHaveLength(0);
+	});
+
 	it('reports an accepted create with operation reference and never emits completed success', async () => {
 		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
 		const infoSpy = vi.spyOn(toast, 'info').mockImplementation(() => {});
