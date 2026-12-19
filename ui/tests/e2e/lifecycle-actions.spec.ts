@@ -548,8 +548,19 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(powerOff).toBeFocused();
 		await page.keyboard.press('Tab');
 		await expect(menu).toHaveCount(0);
-		await expect(trigger).toBeFocused();
+		await expect(trigger).not.toBeFocused();
+		await expect(
+			page.getByRole('navigation', { name: 'Detail sections' }).getByRole('link', { name: 'Summary' })
+		).toBeFocused();
 
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+		await expect(powerOff).toBeFocused();
+		await page.keyboard.press('Shift+Tab');
+		await expect(menu).toHaveCount(0);
+		await expect(page.getByRole('button', { name: /^Restart$/ })).toBeFocused();
+
+		await trigger.focus();
 		await page.keyboard.press('Enter');
 		await expect(powerOff).toBeFocused();
 		await page.keyboard.press('ArrowDown');
@@ -606,6 +617,15 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.keyboard.press('Enter');
 		await expect(menu).toBeVisible();
 		await expect(open).toBeFocused();
+		await page.keyboard.press('Tab');
+		await expect(menu).toHaveCount(0);
+		await expect(trigger).not.toBeFocused();
+		await expect(page.locator('.app-nav__instance-row').nth(1)).toBeFocused();
+
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+		await expect(menu).toBeVisible();
+		await expect(open).toBeFocused();
 		await page.keyboard.press('End');
 		await expect(deleteItem).toBeFocused();
 		await page.keyboard.press('Enter');
@@ -636,7 +656,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(page.getByRole('dialog')).toHaveCount(0);
 	});
 
-	test('migration deep link clears the query flag on success and history navigation does not reopen the modal', async ({
+	test('migration deep link clears the query flag on success and client-side history navigation does not reopen the modal', async ({
 		page
 	}) => {
 		await baseMocks(page, { nodes: migrationNodes });
@@ -648,8 +668,13 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		});
 		await page.goto('/vms');
 		await waitForHydration(page);
-		await page.goto('/vms/vm-1?migrate=1');
-		await waitForHydration(page);
+		await page
+			.getByRole('button', { name: 'Actions for instance web-server', exact: true })
+			.click();
+		const menu = page.getByRole('menu', { name: 'Actions for instance web-server' });
+		await expect(menu).toBeVisible();
+		await menu.getByRole('menuitem', { name: /Migrate/ }).click();
+		await expect(page).toHaveURL(/\/vms\/vm-1\?migrate=1$/);
 		const dialog = page.getByRole('dialog');
 		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
 		await dialog.locator('#migrate-target-node').selectOption('node-2');
@@ -660,15 +685,16 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(page).not.toHaveURL(/migrate=/);
 		await expect(page).toHaveURL(/\/vms\/vm-1$/);
 
-		await page.reload();
-		await waitForHydration(page);
-		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
-		await expect(page.getByRole('dialog')).toHaveCount(0);
-
+		// Both entries were created in the same document, so back/forward
+		// exercise SvelteKit's popstate path rather than a full reload.
 		await page.goBack();
 		await expect(page).toHaveURL(/\/vms$/);
 		await page.goForward();
 		await expect(page).toHaveURL(/\/vms\/vm-1$/);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('dialog')).toHaveCount(0);
+
+		await page.reload();
 		await waitForHydration(page);
 		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
 		await expect(page.getByRole('dialog')).toHaveCount(0);

@@ -66,7 +66,9 @@ export function handleMenuNavigation(
 			onClose();
 			break;
 		case 'Tab':
-			event.preventDefault();
+			// Close and place focus back on the trigger without preventing the
+			// browser's default Tab action so one Tab advances out of the menu
+			// to the next/previous tabbable element in document order.
 			onClose();
 			break;
 		case 'Enter':

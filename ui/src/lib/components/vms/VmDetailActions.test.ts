@@ -113,7 +113,7 @@ describe('VmDetailActions', () => {
 		expect(screen.getByRole('menu')).toBeTruthy();
 	});
 
-	it('closes on Escape and Tab and restores focus to the More actions trigger', async () => {
+	it('closes on Escape and Tab, restores focus to the More actions trigger, and lets Tab advance natively', async () => {
 		renderActions({ status: 'running', role: 'admin' });
 		const trigger = screen.getByRole('button', { name: /More actions/i });
 		await fireEvent.click(trigger);
@@ -126,7 +126,10 @@ describe('VmDetailActions', () => {
 
 		await fireEvent.click(trigger);
 		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Power Off/ })));
-		await fireEvent.keyDown(screen.getByRole('menuitem', { name: /Power Off/ }), { key: 'Tab' });
+		const tabAllowed = await fireEvent.keyDown(screen.getByRole('menuitem', { name: /Power Off/ }), {
+			key: 'Tab'
+		});
+		expect(tabAllowed).toBe(true);
 		expect(screen.queryByRole('menu')).toBeNull();
 		expect(document.activeElement).toBe(trigger);
 	});

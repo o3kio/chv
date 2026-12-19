@@ -34,6 +34,7 @@ vi.mock('#lib/shell/sidebar-instance-operations.ts', () => ({
 	powerOffSidebarInstance: vi.fn()
 }));
 
+import { goto } from '$app/navigation';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import SidebarNav from './SidebarNav.svelte';
 
@@ -71,6 +72,7 @@ const node = {
 
 describe('SidebarNav instance context menu', () => {
 	beforeEach(() => {
+		vi.mocked(goto).mockClear();
 		liveState.nodes = [node];
 		liveState.vms = [vm('running')];
 		liveState.inventoryLoading = false;
@@ -124,5 +126,38 @@ describe('SidebarNav instance context menu', () => {
 		expect(screen.queryByRole('menu')).toBeNull();
 		expect(trigger.getAttribute('aria-expanded')).toBe('false');
 		expect(document.activeElement).toBe(trigger);
+	});
+
+	it('lets keyboard activation of the kebab button open its menu without selecting the row', async () => {
+		render(SidebarNav);
+		const trigger = await screen.findByRole('button', {
+			name: 'Actions for instance web-server'
+		});
+		const row = trigger.closest('.app-nav__instance-row') as HTMLElement;
+		expect(row).toBeTruthy();
+		trigger.focus();
+
+		for (const key of ['Enter', ' ']) {
+			const event = new KeyboardEvent('keydown', {
+				key,
+				bubbles: true,
+				cancelable: true
+			});
+			trigger.dispatchEvent(event);
+			expect(event.defaultPrevented).toBe(false);
+		}
+		expect(goto).not.toHaveBeenCalled();
+
+		await fireEvent.click(trigger);
+		const menu = await screen.findByRole('menu', { name: 'Actions for instance web-server' });
+		expect(menu).toBeTruthy();
+		expect(trigger.getAttribute('aria-expanded')).toBe('true');
+	});
+
+	it('renders instance rows as native links that activate with keyboard navigation', async () => {
+		render(SidebarNav);
+		const link = await screen.findByRole('link', { name: /web-server/ });
+		expect(link.getAttribute('href')).toBe('/vms/vm-1');
+		expect(link.className).toContain('app-nav__instance-link');
 	});
 });

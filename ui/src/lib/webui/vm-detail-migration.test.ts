@@ -22,17 +22,17 @@ describe('clearMigrateQuery', () => {
 		appState.page.state = { from: 'test' };
 	});
 
-	it('uses shallow SvelteKit replace navigation and preserves other query params and page state', async () => {
+	it('uses non-shallow SvelteKit replace navigation and preserves other query params and page state', async () => {
 		await clearMigrateQuery();
 		expect(goto).toHaveBeenCalledTimes(1);
 		const [url, options] = vi.mocked(goto).mock.calls[0];
 		expect(String(url)).toBe('http://localhost/vms/vm-1?tab=console');
 		expect(options).toMatchObject({
 			replace: true,
-			shallow: true,
 			reset: false,
 			state: { from: 'test' }
 		});
+		expect(options?.shallow).toBeUndefined();
 	});
 
 	it('does nothing when the migrate flag is absent', async () => {
