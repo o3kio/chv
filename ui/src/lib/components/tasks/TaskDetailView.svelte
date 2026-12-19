@@ -27,6 +27,8 @@
 	const failure = $derived(getTaskFailureCause(task));
 	const active = $derived(
 		statusMeta.key === 'queued' ||
+			statusMeta.key === 'pending' ||
+			statusMeta.key === 'accepted' ||
 			statusMeta.key === 'running' ||
 			statusMeta.key === 'awaiting-operator-input'
 	);

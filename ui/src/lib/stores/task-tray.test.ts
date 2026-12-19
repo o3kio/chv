@@ -305,7 +305,7 @@ describe('TaskTrayStore session and refresh behavior', () => {
 			await taskTray.refresh();
 			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
 
-			notifySessionReset();
+			notifySessionReset({ sessionTerminated: false });
 			expect(taskTray.tasks).toEqual([]);
 			expect((taskTray as unknown as { refreshTimer: unknown }).refreshTimer).not.toBeNull();
 
@@ -315,6 +315,31 @@ describe('TaskTrayStore session and refresh behavior', () => {
 			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
 
 			taskTray.stop();
+			vi.mocked(listTasks).mockClear();
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			expect(listTasks).not.toHaveBeenCalled();
+		} finally {
+			taskTray.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it('stops polling after a terminating session reset and ignores late responses', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.mocked(listTasks).mockImplementation(async (req: ListTasksRequest) =>
+				req.filters.window === 'active'
+					? response([task({ task_id: 'active-1' })], 1)
+					: response([], 0)
+			);
+			taskTray.start();
+			await taskTray.refresh();
+			expect(taskTray.active).toHaveLength(1);
+
+			notifySessionReset();
+			expect(taskTray.tasks).toEqual([]);
+			expect((taskTray as unknown as { refreshTimer: unknown }).refreshTimer).toBeNull();
+
 			vi.mocked(listTasks).mockClear();
 			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
 			expect(listTasks).not.toHaveBeenCalled();

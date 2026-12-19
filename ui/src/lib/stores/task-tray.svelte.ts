@@ -15,7 +15,12 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { listTasks } from '#lib/bff/tasks.ts';
 import type { ListTasksResponse, TaskListItem } from '#lib/bff/types.ts';
 import { operationOutcomes, type OperationOutcomeEntry } from './operation-outcome.svelte.ts';
-import { registerSessionResetListener, type SessionResetOptions } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener,
+	type SessionResetOptions
+} from './session-reset.ts';
+import { taskStream } from './task-stream.svelte.ts';
 import {
 	buildTaskTrayView,
 	MAX_TRAY_TASKS,
@@ -114,6 +119,27 @@ export class TaskTrayStore {
 		return this.view.failureCount;
 	}
 
+	get updateLabel(): string {
+		const streamLabel =
+			taskStream.status === 'open'
+				? 'Live updates connected'
+				: taskStream.status === 'error'
+					? 'Updates reconnecting'
+					: taskStream.status === 'connecting'
+						? 'Connecting updates'
+						: 'Polling updates';
+		if (this.updateState === 'refreshing') return `Refreshing tasks · ${streamLabel}`;
+		if (this.updateState === 'error') return `Refresh unavailable · ${streamLabel}`;
+		const clock = this.lastUpdatedMs
+			? `Updated ${new Date(this.lastUpdatedMs).toLocaleTimeString('en-US', {
+					hour: '2-digit',
+					minute: '2-digit',
+					second: '2-digit'
+				})}`
+			: 'Not refreshed yet';
+		return `${clock} · ${streamLabel}`;
+	}
+
 	restorePreference(): void {
 		if (this.preferenceRestored) return;
 		this.collapsed = readCollapsedPreference();
@@ -158,6 +184,7 @@ export class TaskTrayStore {
 
 	refresh(): Promise<void> {
 		if (!browser) return Promise.resolve();
+		if (taskStream.authExpired) return Promise.resolve();
 		if (this.inFlight) return this.inFlight;
 
 		const generation = this.generation;
@@ -239,7 +266,7 @@ export class TaskTrayStore {
 				// Never retain task rows or operation outcomes after an
 				// authorization failure.
 				if (status === 401 || status === 403) {
-					this.reset();
+					this.reset({ reason: 'auth', sessionTerminated: status === 401 });
 					operationOutcomes.clear();
 					this.updateState = 'error';
 					return;
@@ -258,7 +285,7 @@ export class TaskTrayStore {
 	}
 
 	/** Test/lifecycle helper: clear in-memory rows without touching storage. */
-	reset(options?: Pick<SessionResetOptions, 'reason'>): void {
+	reset(options?: Pick<SessionResetOptions, 'reason' | 'sessionTerminated'>): void {
 		// Invalidate any in-flight request and abort its network work before
 		// clearing state so a late resolution or rejection is ignored. Only an
 		// auth-triggered reset may preserve an error state for the request that
@@ -278,10 +305,16 @@ export class TaskTrayStore {
 			this.inFlightController = null;
 		}
 		this.inFlight = null;
-		// Keep polling alive on a session reset (logout/401/403/account clear)
-		// while the shell remains mounted; unmount calls stop() to tear down the
-		// interval. Restart defensively if the timer was lost while started.
-		this.ensurePollingTimer();
+		if (isSessionTerminatingReset(options)) {
+			// Logout/401/PASSWORD_CHANGE_REQUIRED ends task polling until the
+			// shell is mounted again after re-authentication.
+			this.pollingStarted = false;
+			this.stop();
+		} else {
+			// An ordinary per-action 403 clears account-scoped rows but keeps
+			// mounted background polling alive for recovery on the next interval.
+			this.ensurePollingTimer();
+		}
 		this.tasks = [];
 		this.activeServerCount = 0;
 		this.failureServerCount = 0;

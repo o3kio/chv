@@ -65,6 +65,8 @@ function isActiveStatus(status: string | null | undefined): boolean {
 	const normalized = normalizeTaskStatus(status ?? undefined);
 	return (
 		normalized === 'queued' ||
+		normalized === 'pending' ||
+		normalized === 'accepted' ||
 		normalized === 'running' ||
 		normalized === 'awaiting-operator-input'
 	);

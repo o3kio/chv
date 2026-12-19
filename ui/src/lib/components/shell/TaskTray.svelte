@@ -9,9 +9,23 @@
 	import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
 	import { getTaskStatusMeta, taskDetailHref } from '#lib/webui/tasks.ts';
 
+	let started = false;
+
 	onMount(() => {
-		taskTray.start();
-		return () => taskTray.stop();
+		return () => {
+			started = false;
+			taskTray.stop();
+		};
+	});
+
+	$effect(() => {
+		if (started || taskStream.authExpired) return;
+		// Wait for the live stream to open or fall back to polling so an
+		// expired session's 401 never triggers task-list requests.
+		if (taskStream.status === 'open' || taskStream.transport === 'polling') {
+			started = true;
+			taskTray.start();
+		}
 	});
 
 	let toggleButton = $state<HTMLButtonElement | null>(null);
@@ -24,28 +38,7 @@
 		toggleButton?.focus();
 	}
 
-	function formatClock(unixMs: number | null): string {
-		if (!unixMs) return 'Not refreshed yet';
-		return `Updated ${new Date(unixMs).toLocaleTimeString('en-US', {
-			hour: '2-digit',
-			minute: '2-digit',
-			second: '2-digit'
-		})}`;
-	}
-
-	const updateStatus = $derived.by(() => {
-		const streamLabel =
-			taskStream.status === 'open'
-				? 'Live updates connected'
-				: taskStream.status === 'error'
-					? 'Updates reconnecting'
-					: taskStream.status === 'connecting'
-						? 'Connecting updates'
-						: 'Polling updates';
-		if (taskTray.updateState === 'refreshing') return `Refreshing tasks · ${streamLabel}`;
-		if (taskTray.updateState === 'error') return `Refresh unavailable · ${streamLabel}`;
-		return `${formatClock(taskTray.lastUpdatedMs)} · ${streamLabel}`;
-	});
+	const updateStatus = $derived(taskTray.updateLabel);
 
 	const activeTasks = $derived(taskTray.active);
 	const recentFailures = $derived(taskTray.recentFailures);
