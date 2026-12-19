@@ -3702,6 +3702,124 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('fails closed on path-qualified, wrapped, and deferred env and printenv invocations', () => {
+		for (const input of [
+			'/usr/bin/env',
+			'/bin/env',
+			'/usr/bin/env -0',
+			'command env',
+			'builtin env',
+			'exec env',
+			'sudo env',
+			'sudo -u root env',
+			'printenv',
+			'printenv PATH',
+			'/usr/bin/printenv',
+			'command printenv',
+			'command export -p',
+			'builtin set',
+			'builtin export',
+			'builtin declare -p',
+			'exec export',
+			'FOO=bar env'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		const multiline = sanitizeDiagnosticText('context\n/usr/bin/env\nmore');
+		expect(multiline).toBe('[redacted environment dump]');
+		expect(multiline).not.toContain('/usr/bin/env');
+		for (const input of [
+			'env PATH=/usr/bin',
+			'/usr/bin/env PATH=/usr/bin',
+			'command env PATH=/usr/bin'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/usr/bin');
+		}
+		for (const preserved of [
+			'env -- echo diagnostic value',
+			'env echo diagnostic value',
+			'env -i /bin/true',
+			'command env echo diagnostic value',
+			'status= env'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts bearer and basic credentials with flexible separators and trailing tokens', () => {
+		for (const [input, expected] of [
+			['bearer = hunter2', 'bearer [redacted]'],
+			['basic = hunter2', 'basic [redacted]'],
+			['Bearer: hunter2', 'Bearer [redacted]'],
+			['Basic: dXNlcjpwYXNz', 'Basic [redacted]'],
+			['Bearer abcdef hunter2', 'Bearer [redacted]'],
+			['Authorization: Bearer abc123 status=ok', 'Authorization: [redacted] status=ok'],
+			['Bearer: hunter2 status=ok', 'Bearer [redacted] status=ok']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+			expect(cleaned).not.toContain('dXNlcjpwYXNz');
+		}
+	});
+
+	it('redacts pass, passphrase, apikey, auth, database URL, and connection string keys', () => {
+		for (const [input, expected] of [
+			['pass = hunter2', 'pass = [redacted]'],
+			['passphrase = hunter2', 'passphrase = [redacted]'],
+			['apikey = hunter2', 'apikey = [redacted]'],
+			['DATABASE_URL = hunter2', 'DATABASE_URL = [redacted]'],
+			['connectionString = hunter2', 'connectionString = [redacted]'],
+			['{"passphrase":"hunter2"}', '{"passphrase":"[redacted]"}'],
+			['{"apikey":"hunter2"}', '{"apikey":"[redacted]"}'],
+			['pass: hunter2', 'pass: [redacted]'],
+			['DATABASE_URL=hunter2', 'DATABASE_URL=[redacted]'],
+			['connection_string: hunter2', 'connection_string: [redacted]'],
+			['api_key=hunter2', 'api_key=[redacted]'],
+			['auth = hunter2', 'auth = [redacted]'],
+			['{"auth":"hunter2"}', '{"auth":"[redacted]"}']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+		}
+		expect(sanitizeDiagnosticText('password= status=ok')).toBe('password= status=ok');
+		expect(sanitizeDiagnosticText('status=ok path=/api/v1')).toBe('status=ok path=/api/v1');
+	});
+
+	it('redacts empty-username and at-sign-containing URL credentials without leaving password tails', () => {
+		for (const [input, expected] of [
+			['postgres://:hunter2@host/db', 'postgres://[redacted]@host/db'],
+			['redis://:hunter2@host:6379', 'redis://[redacted]@host:6379'],
+			['https://:hunter2@host/path', 'https://[redacted]@host/path'],
+			['https://user:p@ss@host/path', 'https://[redacted]@host/path']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+			expect(cleaned).not.toContain('p@ss');
+		}
+		expect(sanitizeDiagnosticText('https://example.test/path')).toBe('https://example.test/path');
+		expect(sanitizeDiagnosticText('postgres://host/db')).toBe('postgres://host/db');
+	});
+
+	it('redacts complete PGP private-key blocks and unterminated private-key blocks', () => {
+		const pgp = sanitizeDiagnosticText(
+			'-----BEGIN PGP PRIVATE KEY BLOCK-----\nSECRETPGP\n-----END PGP PRIVATE KEY BLOCK-----'
+		);
+		expect(pgp).toBe('[redacted private key]');
+		expect(pgp).not.toContain('SECRETPGP');
+		const unterminated = sanitizeDiagnosticText('-----BEGIN RSA PRIVATE KEY-----\nABC');
+		expect(unterminated).toBe('[redacted private key]');
+		expect(unterminated).not.toContain('ABC');
+		const complete = sanitizeDiagnosticText(
+			'-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----'
+		);
+		expect(complete).toBe('[redacted private key]');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
