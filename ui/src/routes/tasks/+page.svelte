@@ -13,14 +13,13 @@
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { getTaskStatusMeta, normalizeTaskStatus } from '#lib/webui/tasks.ts';
 	import {
-		canonicalPageHref,
 		clearFiltersHref,
 		filterChangeHref,
 		pageChangeHref,
 		sortChangeHref
 	} from '#lib/webui/list-query.ts';
 	import { TASK_FILTER_ALIASES, TASK_FILTER_KEYS } from '#lib/webui/tasks-load.ts';
-	import { replaceCurrentUrl } from '#lib/webui/url-navigation.ts';
+	import { createPageCanonicalizer } from '#lib/webui/page-canonicalization.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import type { PageData } from './$types';
 	import { User } from 'lucide-svelte';
@@ -104,21 +103,13 @@
 		goto(pageChangeHref(appPage.url, nextPage), { reset: false });
 	}
 
-	let canonicalPending = false;
+	const syncCanonicalPage = createPageCanonicalizer();
 	afterNavigate(() => {
-		if (tasks.state === 'error') return;
-		const pageNumber = tasks.page.page;
-		if (!canonicalPageHref(appPage.url, pageNumber)) {
-			canonicalPending = false;
-			return;
-		}
-		if (canonicalPending) return;
-		canonicalPending = true;
-		void replaceCurrentUrl((current) => canonicalPageHref(current, pageNumber))
-			.catch(() => {})
-			.finally(() => {
-				canonicalPending = false;
-			});
+		syncCanonicalPage(appPage.url, tasks.state, tasks.page);
+	});
+	$effect(() => {
+		// Live refreshes and invalidations rerun loaders without afterNavigate.
+		syncCanonicalPage(appPage.url, tasks.state, tasks.page);
 	});
 
 	const columns = [

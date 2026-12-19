@@ -58,6 +58,8 @@ type TaskRecord = {
 	finished_unix_ms?: number;
 };
 
+type InventoryKind = 'vms' | 'nodes' | 'tasks';
+
 type InventoryFixture = {
 	state: {
 		vms: VmRecord[];
@@ -66,6 +68,7 @@ type InventoryFixture = {
 		failVms: boolean;
 		failNodes: boolean;
 		failTasks: boolean;
+		onListResponse?: (kind: InventoryKind, request: ListRequest) => void;
 	};
 	requests: {
 		vms: ListRequest[];
@@ -340,6 +343,7 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 			contentType: 'application/json',
 			body: JSON.stringify({ ...result, filters: { applied }, sort })
 		});
+		fixture.state.onListResponse?.('vms', body);
 	});
 
 	await page.route(/\/v1\/nodes$/, async (route) => {
@@ -429,6 +433,7 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 			contentType: 'application/json',
 			body: JSON.stringify({ ...result, filters: { applied }, sort })
 		});
+		fixture.state.onListResponse?.('nodes', body);
 	});
 
 	await page.route(/\/v1\/tasks$/, async (route) => {
@@ -530,6 +535,7 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 			contentType: 'application/json',
 			body: JSON.stringify({ ...result, filters: { applied }, sort })
 		});
+		fixture.state.onListResponse?.('tasks', body);
 	});
 }
 
@@ -1165,6 +1171,119 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		// Tasks are not cached, so the canonical non-shallow replace reloads the
 		// clamped page once and must not loop back to the out-of-range page.
 		expect(taskRequestsAfterReload.slice(2)).toEqual([2]);
+	});
+
+	test('live refresh canonicalizes out-of-range pages after last-row loss across inventories', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/vms?query=web&page=3');
+		await waitForHydration(page);
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–105 of 105')).toBeVisible();
+		fixture.state.vms = makeVms(100);
+		await page.getByTestId('refresh-data').click();
+		await expectUrlParams(page, { query: 'web', page: '2' }, SETTLE_TIMEOUT);
+		await expectPagerLabel(page, 'Page 2 of 2');
+		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
+
+		await page.goto('/nodes?query=hv&page=3');
+		await waitForHydration(page);
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–120 of 120')).toBeVisible();
+		fixture.state.nodes = makeNodes(100);
+		await page.getByTestId('refresh-data').click();
+		await expectUrlParams(page, { query: 'hv', page: '2' }, SETTLE_TIMEOUT);
+		await expectPagerLabel(page, 'Page 2 of 2');
+		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
+
+		await page.goto('/tasks?query=task&window=all&page=3');
+		await waitForHydration(page);
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–120 of 120')).toBeVisible();
+		fixture.state.tasks = makeTasks(100);
+		await page.getByTestId('refresh-data').click();
+		await expectUrlParams(
+			page,
+			{ query: 'task', window: 'all', page: '2' },
+			SETTLE_TIMEOUT
+		);
+		await expectPagerLabel(page, 'Page 2 of 2');
+		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
+	});
+
+	test('successful refresh after an error canonicalizes out-of-range inventory URLs', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		await installInventoryFixture(page, fixture);
+
+		const cases: {
+			failKey: 'failVms' | 'failNodes' | 'failTasks';
+			href: string;
+			expected: Record<string, string | null>;
+			range: string;
+		}[] = [
+			{
+				failKey: 'failVms',
+				href: '/vms?query=web&page=999',
+				expected: { query: 'web', page: '3' },
+				range: 'Showing 101–105 of 105'
+			},
+			{
+				failKey: 'failNodes',
+				href: '/nodes?query=hv&page=999',
+				expected: { query: 'hv', page: '3' },
+				range: 'Showing 101–120 of 120'
+			},
+			{
+				failKey: 'failTasks',
+				href: '/tasks?query=task&window=all&page=999',
+				expected: { query: 'task', window: 'all', page: '3' },
+				range: 'Showing 101–120 of 120'
+			}
+		];
+
+		for (const entry of cases) {
+			fixture.state[entry.failKey] = true;
+			await page.goto(entry.href);
+			await waitForHydration(page);
+			await expect(page.getByText('Infrastructure communication failure')).toBeVisible();
+			await expect(page.getByTestId('inventory-pager')).toHaveCount(0);
+			await expectUrlParams(page, { page: '999' });
+
+			fixture.state[entry.failKey] = false;
+			await page.getByTestId('refresh-data').click();
+			await expectUrlParams(page, entry.expected, SETTLE_TIMEOUT);
+			await expectPagerLabel(page, 'Page 3 of 3');
+			await expect(page.getByText(entry.range)).toBeVisible();
+		}
+	});
+
+	test('repeated clamping during a pending canonical replacement rewrites the URL again', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		let shrunk = false;
+		fixture.state.onListResponse = (kind, request) => {
+			if (kind === 'tasks' && request.page === 3 && !shrunk) {
+				shrunk = true;
+				fixture.state.tasks = makeTasks(100);
+			}
+		};
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/tasks?query=task&window=all&page=999');
+		await waitForHydration(page);
+		await expectUrlParams(
+			page,
+			{ query: 'task', window: 'all', page: '2' },
+			SETTLE_TIMEOUT
+		);
+		await expectPagerLabel(page, 'Page 2 of 2');
+		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
 	});
 
 	test('route intent and page recovery compose and consume the intent', async ({ page }) => {

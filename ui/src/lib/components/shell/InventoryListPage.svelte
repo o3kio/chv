@@ -10,8 +10,8 @@
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
-	import { canonicalPageHref, type ListPageMeta } from '#lib/webui/list-query.ts';
-	import { replaceCurrentUrl } from '#lib/webui/url-navigation.ts';
+	import type { ListPageMeta } from '#lib/webui/list-query.ts';
+	import { createPageCanonicalizer } from '#lib/webui/page-canonicalization.ts';
 	import { afterNavigate } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 
@@ -79,21 +79,13 @@
 		sidebar
 	}: Props = $props();
 
-	let canonicalPending = false;
+	const syncCanonicalPage = createPageCanonicalizer();
 	afterNavigate(() => {
-		if (state === 'error' || !pagination) return;
-		const pageNumber = pagination.page;
-		if (!canonicalPageHref(appPage.url, pageNumber)) {
-			canonicalPending = false;
-			return;
-		}
-		if (canonicalPending) return;
-		canonicalPending = true;
-		void replaceCurrentUrl((current) => canonicalPageHref(current, pageNumber))
-			.catch(() => {})
-			.finally(() => {
-				canonicalPending = false;
-			});
+		syncCanonicalPage(appPage.url, state, pagination);
+	});
+	$effect(() => {
+		// Live refreshes and invalidations rerun loaders without afterNavigate.
+		syncCanonicalPage(appPage.url, state, pagination);
 	});
 </script>
 
