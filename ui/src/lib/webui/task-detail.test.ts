@@ -3975,6 +3975,226 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts compound pass/auth credential keys while preserving metric and status keys', () => {
+		for (const input of [
+			'user_pass=hunter2',
+			'user_pass = hunter2',
+			'db_pass=hunter2',
+			'DB_PASS=hunter2',
+			'userPass=hunter2',
+			'basic_auth=hunter2',
+			'basicAuth=hunter2',
+			'basic_auth = hunter2',
+			'proxy_auth = hunter2',
+			'auth_code=hunter2',
+			'authCode=hunter2',
+			'auth_hash=hunter2',
+			'authHash=hunter2',
+			'pass_word=hunter2',
+			'pass_hash=hunter2',
+			'{"user_pass":"hunter2"}',
+			'{"basicAuth":"hunter2"}',
+			'{"auth_code":"hunter2"}',
+			'{"DB_PASS":"hunter2"}',
+			'--user-pass hunter2',
+			'--db-pass hunter2',
+			'--basic-auth hunter2',
+			'--auth-code hunter2',
+			'--proxy-auth hunter2'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toContain('[redacted]');
+			expect(cleaned).not.toContain('hunter2');
+		}
+		for (const preserved of [
+			'auth_status=failed',
+			'auth_mode=oauth',
+			'auth_count=5',
+			'pass_rate=95',
+			'pass_count=5',
+			'max_pass=100',
+			'{"auth_status":"failed"}',
+			'{"auth_mode":"oauth"}',
+			'{"pass_rate":95}',
+			'auth_enabled=false',
+			'pass_score=100'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts opaque bearer/basic tokens while strictly preserving diagnostic prose nouns', () => {
+		for (const input of [
+			'Bearer abcdef failed',
+			'Bearer ABCDEF failed',
+			'Bearer Abcdef expired',
+			'Bearer abc-def failed',
+			'Bearer alpha error',
+			'Bearer\nabcdef failed',
+			'Bearer failed',
+			'Basic failed'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toMatch(/^(?:Bearer|Basic) \[redacted\]$/);
+			expect(cleaned).not.toMatch(/abcdef|ABCDEF|Abcdef|abc-def|alpha|failed|expired|error/i);
+		}
+		for (const preserved of [
+			'basic info',
+			'basic information',
+			'basic details',
+			'Basic setup',
+			'Basic info',
+			'Bearer info',
+			'basic check failed',
+			'Basic authentication failed',
+			'Bearer token expired',
+			'basic connectivity check failed',
+			'BASIC CHECK FAILED',
+			'Bearer AUTHENTICATION FAILED'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('bearer = hunter2')).toBe('bearer [redacted]');
+		expect(sanitizeDiagnosticText('Authorization: Bearer\nhunter2')).toBe('Authorization: [redacted]');
+		expect(sanitizeDiagnosticText('Bearer\nhunter2')).toBe('Bearer [redacted]');
+		expect(sanitizeDiagnosticText('Bearer abcdef hunter2')).toBe('Bearer [redacted]');
+	});
+
+	it('fails closed on relative executable env/printenv paths and extended wrapper chains', () => {
+		for (const input of [
+			'./env',
+			'./printenv',
+			'../bin/env',
+			'bin/env',
+			'sbin/env',
+			'env ./env',
+			'env ./printenv',
+			'env ../bin/env',
+			'env relative/env',
+			'time env',
+			'time -p env',
+			'time /usr/bin/env',
+			'ionice env',
+			'ionice -c 3 env',
+			'stdbuf -o0 env',
+			'stdbuf --output=0 env',
+			'setsid env',
+			'setsid -f env',
+			'taskset 1 env',
+			'taskset -c 0 env',
+			'taskset --cpu-list 0 env',
+			'chroot / env',
+			'chroot --userspec=root / env',
+			'flock /tmp/lock env',
+			'flock -w 5 /tmp/lock env',
+			'flock -c env',
+			'chrt 1 env',
+			'chrt -f 1 env',
+			'unbuffer env',
+			'watch env',
+			'watch -n 1 env',
+			'su -c env',
+			'su --command=env',
+			'su --command env',
+			'su - root -c env',
+			'su -c "timeout 5 env"',
+			'strace env',
+			'ltrace env',
+			'unshare env',
+			'nsenter -t 1 env',
+			'systemd-run --unit=test env',
+			'xargs env'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		for (const preserved of [
+			'env -- echo diagnostic value',
+			'env echo diagnostic value',
+			'env -i /bin/true',
+			'su -c "echo diagnostic value"',
+			'command -v env',
+			'command -v set',
+			'command -V printenv',
+			'data/export top-secret-value',
+			'logs/set data',
+			'relative/dir/set data',
+			'api/v1/env status=ok',
+			'user/printenv error',
+			'relative/set PATH=/usr/bin',
+			'data/export FOO=bar',
+			'/var/log/export',
+			'/var/log/export data',
+			'/var/log/set data',
+			'/api/v1/env status=ok',
+			'/opt/bin/printenv error',
+			'/tmp/env status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts credential strings inside auth/pass containers without wiping benign fields', () => {
+		for (const input of [
+			'{"auth":["hunter2"]}',
+			'{"auth":["hunter2","other"]}',
+			'{"auth":["hunter2"],"status":"ok"}',
+			'{"auth":{"value":"hunter2"}}',
+			'auth = [hunter2]',
+			'auth=[hunter2]',
+			'auth: [hunter2]',
+			'{"pass":["hunter2"]}',
+			'pass = [hunter2]'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('hunter2');
+		}
+		expect(sanitizeDiagnosticText('auth = [hunter2]')).toBe('auth = [redacted]');
+		expect(sanitizeDiagnosticText('pass = [hunter2]')).toBe('pass = [redacted]');
+		const withStatus = sanitizeDiagnosticText('{"auth":["hunter2"],"status":"ok"}');
+		expect(withStatus).toContain('"status":"ok"');
+		const nested = sanitizeDiagnosticText(
+			'{"auth":{"credentials":{"password":"deep-secret"},"mode":"oauth"}}'
+		);
+		expect(nested).not.toContain('deep-secret');
+		expect(nested).toContain('"mode":"oauth"');
+		expect(sanitizeDiagnosticText('{"auth":{"mode":"oauth"}}')).toBe(
+			'{"auth":{"mode":"oauth"}}'
+		);
+		expect(sanitizeDiagnosticText('{"auth":["oauth","ldap"]}')).toBe(
+			'{"auth":["oauth","ldap"]}'
+		);
+	});
+
+	it('preserves benign auth/pass enum, metric, and percentage values', () => {
+		for (const preserved of [
+			'auth = none',
+			'auth = oauth',
+			'auth = ldap',
+			'auth = required',
+			'auth = oauth status=ok',
+			'{"auth":"none"}',
+			'{"auth":"oauth"}',
+			'{"auth":"ldap"}',
+			'pass = 100%',
+			'pass = required',
+			'pass = optional',
+			'{"pass":"required"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('auth = hunter2')).toBe('auth = [redacted]');
+		expect(sanitizeDiagnosticText('{"pass":"hunter2"}')).toBe('{"pass":"[redacted]"}');
+	});
+
+	it('redacts native AGE secret-key lines as private key material', () => {
+		const secret =
+			'AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ';
+		expect(sanitizeDiagnosticText(secret)).toBe('[redacted private key]');
+		const assigned = sanitizeDiagnosticText(`key=${secret}`);
+		expect(assigned).toBe('key=[redacted private key]');
+		expect(assigned).not.toContain('AGE-SECRET-KEY-1');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

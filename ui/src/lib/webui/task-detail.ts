@@ -2073,7 +2073,24 @@ const simpleCommandWrappers = new Set([
 	'nice',
 	'nohup',
 	'doas',
-	'busybox'
+	'busybox',
+	'time',
+	'ionice',
+	'stdbuf',
+	'setsid',
+	'taskset',
+	'chroot',
+	'flock',
+	'chrt',
+	'unbuffer',
+	'watch',
+	'su',
+	'strace',
+	'ltrace',
+	'unshare',
+	'nsenter',
+	'systemd-run',
+	'xargs'
 ]);
 const wrapperShortOptionsWithArg: Record<string, Set<string>> = {
 	command: new Set(),
@@ -2084,7 +2101,24 @@ const wrapperShortOptionsWithArg: Record<string, Set<string>> = {
 	nice: new Set(['n']),
 	nohup: new Set(),
 	doas: new Set(['a', 'C', 'u']),
-	busybox: new Set()
+	busybox: new Set(),
+	time: new Set(['f', 'o']),
+	ionice: new Set(['c', 'n', 'p', 'P', 'u']),
+	stdbuf: new Set(['i', 'o', 'e']),
+	setsid: new Set(),
+	taskset: new Set(['c']),
+	chroot: new Set(),
+	flock: new Set(['w', 'E', 'c']),
+	chrt: new Set(),
+	unbuffer: new Set(),
+	watch: new Set(['n']),
+	su: new Set(['c', 's', 'g', 'G', 'w']),
+	strace: new Set(['e', 'o', 'p', 's', 'S', 'u', 'E', 'a', 'b', 'I', 'P', 'U', 'X']),
+	ltrace: new Set(['e', 'o', 'p', 's', 'u', 'a', 'A', 'b', 'D', 'i', 'w', 'F', 'l', 'n']),
+	unshare: new Set(),
+	nsenter: new Set(['t']),
+	'systemd-run': new Set(['u', 'p', 'E', 'M', 'H']),
+	xargs: new Set(['I', 'L', 'n', 'P', 's', 'd', 'E', 'a'])
 };
 const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 	command: new Set(),
@@ -2108,7 +2142,82 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 	nice: new Set(['adjustment']),
 	nohup: new Set(),
 	doas: new Set(),
-	busybox: new Set()
+	busybox: new Set(),
+	time: new Set(['format', 'output']),
+	ionice: new Set(['class', 'classdata', 'pid', 'pgid', 'uid']),
+	stdbuf: new Set(['input', 'output', 'error']),
+	setsid: new Set(['ctty', 'fork', 'wait']),
+	taskset: new Set(['cpu-list']),
+	chroot: new Set(['userspec', 'groups']),
+	flock: new Set(['timeout', 'wait', 'conflict-exit-code', 'command']),
+	chrt: new Set(['sched-runtime', 'sched-period', 'sched-deadline', 'policy']),
+	unbuffer: new Set(),
+	watch: new Set(['interval']),
+	su: new Set([
+		'command',
+		'shell',
+		'group',
+		'supp-group',
+		'whitelist-environment',
+		'session-command'
+	]),
+	strace: new Set([
+		'trace',
+		'output',
+		'pid',
+		'string',
+		'size',
+		'user',
+		'env',
+		'align',
+		'columns',
+		'read',
+		'write',
+		'desc',
+		'signal',
+		'status',
+		'summary',
+		'paths',
+		'decode-fds'
+	]),
+	ltrace: new Set(['eval', 'output', 'pid', 'string', 'user', 'align', 'config', 'debug']),
+	unshare: new Set(['wd', 'setgroups', 'map-user', 'map-group', 'map-users', 'map-groups', 'propagation']),
+	nsenter: new Set(['target', 'wd', 'root']),
+	'systemd-run': new Set([
+		'unit',
+		'property',
+		'setenv',
+		'machine',
+		'host',
+		'slice',
+		'description',
+		'working-directory',
+		'uid',
+		'gid',
+		'nice',
+		'on-active',
+		'on-boot',
+		'on-startup',
+		'on-unit-active',
+		'on-unit-inactive',
+		'on-calendar',
+		'timer-property',
+		'service-type',
+		'kill-mode',
+		'restart',
+		'runtime-directory'
+	]),
+	xargs: new Set([
+		'replace',
+		'max-lines',
+		'max-args',
+		'max-procs',
+		'max-chars',
+		'delimiter',
+		'eof',
+		'arg-file',
+		'process-slot-var'
+	])
 };
 
 function shellCommandBasename(decoded: string): string {
@@ -2116,12 +2225,31 @@ function shellCommandBasename(decoded: string): string {
 	return slash === -1 ? decoded : decoded.slice(slash + 1);
 }
 
+const executableEnvPathPrefixes = [
+	'./',
+	'../',
+	'bin/',
+	'sbin/',
+	'/bin/',
+	'/sbin/',
+	'/usr/bin/',
+	'/usr/sbin/',
+	'/usr/local/bin/',
+	'/usr/local/sbin/'
+];
+
 function resolvedCommandName(decoded: string): string {
-	// Only absolute path-qualified executables are resolved to their basename.
-	// Relative slash tokens (`data/export`, `api/v1/env`, `user/printenv`)
-	// are ordinary diagnostic prose, not shell builtins/wrappers.
-	if (!decoded.startsWith('/')) return decoded;
-	return shellCommandBasename(decoded);
+	if (!decoded.includes('/')) return decoded;
+	// Resolve basenames only for env/printenv under executable-style prefixes.
+	// Arbitrary absolute paths to builtins/wrappers and relative slash prose
+	// (`data/export`, `/var/log/export`, `/tmp/env`, `/opt/bin/printenv`)
+	// remain ordinary text.
+	for (const prefix of executableEnvPathPrefixes) {
+		if (!decoded.startsWith(prefix)) continue;
+		const base = shellCommandBasename(decoded);
+		return base === 'env' || base === 'printenv' ? base : decoded;
+	}
+	return decoded;
 }
 
 function isLeadingShellAssignmentWord(word: DecodedShellWord): boolean {
@@ -2189,6 +2317,53 @@ function wrapperRequestsCommandQuery(
 	return false;
 }
 
+function extractWrapperCommandString(
+	words: DecodedShellWord[],
+	startIndex: number,
+	wrapper: string
+): string | null {
+	if (wrapper !== 'su' && wrapper !== 'flock') return null;
+	const shortWithArg = wrapperShortOptionsWithArg[wrapper] ?? new Set<string>();
+	const longWithArg = wrapperLongOptionsWithArg[wrapper] ?? new Set<string>();
+	let index = startIndex;
+	while (index < words.length) {
+		const token = words[index];
+		if (token.unclosedQuote) return null;
+		const value = token.decoded;
+		if (value === '--') return null;
+		if (value.startsWith('--') && value.length > 2) {
+			const equalsIndex = value.indexOf('=');
+			const name = equalsIndex === -1 ? value.slice(2) : value.slice(2, equalsIndex);
+			if (name === 'command' || name === 'session-command') {
+				if (equalsIndex !== -1) return value.slice(equalsIndex + 1);
+				const next = words[index + 1];
+				return next && !next.unclosedQuote ? next.decoded : null;
+			}
+			index += equalsIndex === -1 && longWithArg.has(name) ? 2 : 1;
+			continue;
+		}
+		if (value.startsWith('-') && value.length > 1 && value !== '-') {
+			const flags = value.slice(1);
+			let consumesNext = false;
+			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
+				const flag = flags[flagIndex];
+				if (flag === 'c') {
+					if (flagIndex < flags.length - 1) return flags.slice(flagIndex + 1);
+					const next = words[index + 1];
+					return next && !next.unclosedQuote ? next.decoded : null;
+				}
+				if (!shortWithArg.has(flag)) continue;
+				if (flagIndex === flags.length - 1) consumesNext = true;
+				break;
+			}
+			index += consumesNext ? 2 : 1;
+			continue;
+		}
+		index += 1;
+	}
+	return null;
+}
+
 function skipWrapperInvocation(
 	words: DecodedShellWord[],
 	startIndex: number,
@@ -2207,10 +2382,39 @@ function skipWrapperInvocation(
 		index = skipWrapperOptionTokens(words, index, wrapper);
 		return index;
 	}
+	if (wrapper === 'taskset') {
+		let index = skipWrapperOptionTokens(words, startIndex, wrapper);
+		if (index >= words.length) return index;
+		let usedCpuList = false;
+		for (let probe = startIndex; probe < index; probe += 1) {
+			const value = words[probe].decoded;
+			if (value.startsWith('--cpu-list')) {
+				usedCpuList = true;
+				break;
+			}
+			if (/^-[^-]/.test(value) && value.slice(1).includes('c')) {
+				usedCpuList = true;
+				break;
+			}
+		}
+		// `taskset MASK COMMAND` carries a positional mask unless `-c`/
+		// `--cpu-list` already supplied the CPU list as an option argument.
+		if (!usedCpuList) index += 1;
+		return Math.min(index, words.length);
+	}
+	if (wrapper === 'chroot' || wrapper === 'flock' || wrapper === 'chrt') {
+		let index = skipWrapperOptionTokens(words, startIndex, wrapper);
+		if (index < words.length) index += 1;
+		return Math.min(index, words.length);
+	}
 	return skipWrapperOptionTokens(words, startIndex, wrapper);
 }
 
-function resolveEffectiveCommandWords(words: DecodedShellWord[]): ResolvedShellCommand | null {
+function resolveEffectiveCommandWords(
+	words: DecodedShellWord[],
+	depth = 0
+): ResolvedShellCommand | null {
+	if (depth > 32) return null;
 	let index = 0;
 	while (index < words.length && isLeadingShellAssignmentWord(words[index])) index += 1;
 	for (let wrapperDepth = 0; wrapperDepth < 32 && index < words.length; wrapperDepth += 1) {
@@ -2219,6 +2423,14 @@ function resolveEffectiveCommandWords(words: DecodedShellWord[]): ResolvedShellC
 		const command = resolvedCommandName(token.decoded);
 		if (!simpleCommandWrappers.has(command)) {
 			return { command, commandIndex: index, words };
+		}
+		if (command === 'su' || command === 'flock') {
+			const commandString = extractWrapperCommandString(words, index + 1, command);
+			if (commandString !== null) {
+				const nestedWords = readDecodedShellWords(commandString);
+				if (nestedWords.length === 0) return null;
+				return resolveEffectiveCommandWords(nestedWords, depth + 1);
+			}
 		}
 		const nextIndex = skipWrapperInvocation(words, index + 1, command);
 		if (nextIndex === null) return null;
@@ -2235,10 +2447,10 @@ function resolveEffectiveCommandWords(words: DecodedShellWord[]): ResolvedShellC
 
 function isEnvOrPrintenvCommandWords(words: DecodedShellWord[]): boolean {
 	const resolved = resolveEffectiveCommandWords(words);
-	return (
-		resolved !== null &&
-		(resolved.command === 'env' || resolved.command === 'printenv')
-	);
+	if (!resolved) return false;
+	if (resolved.command === 'env' || resolved.command === 'printenv') return true;
+	const base = shellCommandBasename(resolved.command);
+	return base === 'env' || base === 'printenv';
 }
 
 // `env` with no command prints the environment (or manipulates it without
@@ -2899,11 +3111,298 @@ function isRelaxedCredentialKey(key: string): boolean {
 	return relaxedCredentialKeys.has(key.toLowerCase());
 }
 
+const safeRelaxedCredentialValues = new Set([
+	'none',
+	'oauth',
+	'oauth2',
+	'ldap',
+	'saml',
+	'oidc',
+	'basic',
+	'bearer',
+	'digest',
+	'mtls',
+	'tls',
+	'ssl',
+	'required',
+	'optional',
+	'enabled',
+	'disabled',
+	'active',
+	'inactive',
+	'anonymous',
+	'default',
+	'auto',
+	'manual',
+	'public',
+	'client',
+	'server',
+	'service',
+	'external',
+	'internal',
+	'local',
+	'remote'
+]);
+
+function isSafeRelaxedCredentialContent(content: string): boolean {
+	const normalized = content.trim().toLowerCase().replace(/[.!?]+$/, '');
+	if (!normalized) return false;
+	if (normalized === 'null' || normalized === 'true' || normalized === 'false') return true;
+	if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)%?$/.test(normalized)) return true;
+	if (safeRelaxedCredentialValues.has(normalized)) return true;
+	return environmentBuiltinProseWords.has(normalized);
+}
+
+interface RelaxedScalarInspection {
+	end: number;
+	safe: boolean;
+	replacement: string;
+}
+
+function inspectRelaxedScalarAt(
+	text: string,
+	pos: number,
+	limit: number
+): RelaxedScalarInspection | null {
+	if (pos >= limit) return null;
+	const first = text[pos];
+	if (first === '"' || first === "'") {
+		const quoted = readQuotedStringAt(text, pos);
+		if (!quoted) {
+			return { end: Math.min(pos + 1, limit), safe: false, replacement: `${first}[redacted]` };
+		}
+		return {
+			end: quoted.end,
+			safe: isSafeRelaxedCredentialContent(quoted.content),
+			replacement: `${first}[redacted]${first}`
+		};
+	}
+	if (first === '`') {
+		const close = findEmbeddedQuoteEnd(text, pos, '`');
+		if (close === -1) {
+			return { end: Math.min(pos + 1, limit), safe: false, replacement: '[redacted]' };
+		}
+		const content = text.slice(pos + 1, close);
+		return {
+			end: close + 1,
+			safe: isSafeRelaxedCredentialContent(content),
+			replacement: '[redacted]'
+		};
+	}
+	if (
+		first === '{' ||
+		first === '[' ||
+		first === '\n' ||
+		first === '\r' ||
+		first === ' ' ||
+		first === '\t' ||
+		first === ',' ||
+		first === ';' ||
+		first === ')' ||
+		first === ']' ||
+		first === '}'
+	) {
+		return null;
+	}
+	let end = pos;
+	while (end < limit) {
+		const ch = text[end];
+		if (
+			ch === '\n' ||
+			ch === '\r' ||
+			ch === ' ' ||
+			ch === '\t' ||
+			ch === ',' ||
+			ch === ';' ||
+			ch === ')' ||
+			ch === ']' ||
+			ch === '}'
+		) {
+			break;
+		}
+		end += 1;
+	}
+	if (end === pos) return null;
+	const content = text.slice(pos, end);
+	return {
+		end,
+		safe: isSafeRelaxedCredentialContent(content),
+		replacement: '[redacted]'
+	};
+}
+
+interface RelaxedContainerResult {
+	replacement: string;
+	changed: boolean;
+}
+
+function redactRelaxedContainer(
+	text: string,
+	start: number,
+	close: number,
+	depth = 0
+): RelaxedContainerResult {
+	const original = text.slice(start, close + 1);
+	if (depth > 8 || start >= close) return { replacement: original, changed: false };
+	const open = text[start];
+	if (open === '[') {
+		const inner = text.slice(start + 1, close);
+		const trimmedStart = inner.trimStart();
+		const firstInner = trimmedStart[0];
+		const looksStructural =
+			firstInner === undefined ||
+			firstInner === '"' ||
+			firstInner === "'" ||
+			firstInner === '{' ||
+			firstInner === '[' ||
+			/^[+-]?(?:\d|\.\d|true\b|false\b|null\b)/.test(trimmedStart);
+		if (!looksStructural) {
+			let unsafe = false;
+			let scan = start + 1;
+			while (scan < close) {
+				const ch = text[scan];
+				if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',') {
+					scan += 1;
+					continue;
+				}
+				if (ch === '{' || ch === '[') {
+					const nestedClose = findMatchingStructuredClose(text, scan);
+					if (nestedClose !== -1 && nestedClose <= close) {
+						if (redactRelaxedContainer(text, scan, nestedClose, depth + 1).changed) {
+							unsafe = true;
+						}
+						scan = nestedClose + 1;
+						continue;
+					}
+				}
+				const scalar = inspectRelaxedScalarAt(text, scan, close);
+				if (scalar) {
+					if (!scalar.safe) unsafe = true;
+					scan = scalar.end;
+					continue;
+				}
+				scan += 1;
+			}
+			if (unsafe) return { replacement: '[redacted]', changed: true };
+			return { replacement: original, changed: false };
+		}
+		let result = '[';
+		let last = start + 1;
+		let changed = false;
+		let i = start + 1;
+		while (i < close) {
+			const ch = text[i];
+			if (ch === '{' || ch === '[') {
+				const nestedClose = findMatchingStructuredClose(text, i);
+				if (nestedClose !== -1 && nestedClose <= close) {
+					const nested = redactRelaxedContainer(text, i, nestedClose, depth + 1);
+					if (nested.changed) {
+						result += text.slice(last, i) + nested.replacement;
+						last = nestedClose + 1;
+						changed = true;
+					}
+					i = nestedClose + 1;
+					continue;
+				}
+			}
+			if (ch !== ' ' && ch !== '\t' && ch !== '\n' && ch !== '\r' && ch !== ',') {
+				const scalar = inspectRelaxedScalarAt(text, i, close);
+				if (scalar) {
+					if (!scalar.safe) {
+						result += text.slice(last, i) + scalar.replacement;
+						last = scalar.end;
+						changed = true;
+					}
+					i = scalar.end;
+					continue;
+				}
+			}
+			i += 1;
+		}
+		result += text.slice(last, close + 1);
+		return { replacement: result, changed };
+	}
+
+	if (open === '{') {
+		let result = '{';
+		let last = start + 1;
+		let changed = false;
+		let i = start + 1;
+		while (i < close) {
+			const assignment = matchKeyAssignmentAt(text, i);
+			if (assignment && assignment.valueStart <= close) {
+				const first = text[assignment.valueStart];
+				const keySensitive = isSensitiveDiagnosticKey(assignment.key);
+				const keyRelaxed = isRelaxedCredentialKey(assignment.key);
+				if (first === '{' || first === '[') {
+					const nestedClose = findMatchingStructuredClose(text, assignment.valueStart);
+					if (nestedClose !== -1 && nestedClose <= close) {
+						if (keySensitive && !keyRelaxed) {
+							result += text.slice(last, assignment.valueStart) + '[redacted]';
+							last = nestedClose + 1;
+							changed = true;
+							i = nestedClose + 1;
+							continue;
+						}
+						const nested = redactRelaxedContainer(
+							text,
+							assignment.valueStart,
+							nestedClose,
+							depth + 1
+						);
+						if (nested.changed) {
+							result += text.slice(last, assignment.valueStart) + nested.replacement;
+							last = nestedClose + 1;
+							changed = true;
+						}
+						i = nestedClose + 1;
+						continue;
+					}
+				}
+				if (assignment.valueStart < close) {
+					const scalar = inspectRelaxedScalarAt(text, assignment.valueStart, close);
+					if (scalar) {
+						if (!keyRelaxed && keySensitive) {
+							result += text.slice(last, assignment.valueStart) + scalar.replacement;
+							last = scalar.end;
+							changed = true;
+						} else if (!scalar.safe) {
+							result += text.slice(last, assignment.valueStart) + scalar.replacement;
+							last = scalar.end;
+							changed = true;
+						}
+						i = scalar.end;
+						continue;
+					}
+				}
+			}
+			const ch = text[i];
+			if (ch === '"' || ch === "'") {
+				const quoted = readQuotedStringAt(text, i);
+				if (quoted) {
+					i = quoted.end;
+					continue;
+				}
+			}
+			i += 1;
+		}
+		result += text.slice(last, close + 1);
+		return { replacement: result, changed };
+	}
+
+	return { replacement: original, changed: false };
+}
+
 function isCredentialLikeRelaxedKeyValue(text: string, rawValueStart: number): boolean {
 	let pos = rawValueStart;
 	while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
 	if (pos >= text.length) return false;
 	const first = text[pos];
+	if (first === '{' || first === '[') {
+		const closeIndex = findMatchingStructuredClose(text, pos);
+		if (closeIndex === -1) return true;
+		return redactRelaxedContainer(text, pos, closeIndex).changed;
+	}
 	if (
 		first === '\n' ||
 		first === '\r' ||
@@ -2912,9 +3411,7 @@ function isCredentialLikeRelaxedKeyValue(text: string, rawValueStart: number): b
 		first === ';' ||
 		first === ')' ||
 		first === ']' ||
-		first === '}' ||
-		first === '{' ||
-		first === '['
+		first === '}'
 	) {
 		return false;
 	}
@@ -2948,18 +3445,64 @@ function isCredentialLikeRelaxedKeyValue(text: string, rawValueStart: number): b
 		}
 		content = text.slice(pos, end);
 	}
-	const normalized = content.trim().toLowerCase();
-	if (!normalized) return false;
-	if (normalized === 'null' || normalized === 'true' || normalized === 'false') return false;
-	if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) return false;
-	if (environmentBuiltinProseWords.has(normalized.replace(/[.!?]+$/, ''))) return false;
-	return true;
+	if (!content.trim()) return false;
+	return !isSafeRelaxedCredentialContent(content);
 }
+
+const passSafeContextWords = new Set([
+	'rate',
+	'count',
+	'total',
+	'max',
+	'min',
+	'avg',
+	'status',
+	'mode',
+	'score',
+	'ratio',
+	'percent',
+	'length',
+	'num',
+	'limit',
+	'threshold'
+]);
+
+const authSafeContextWords = new Set([
+	'status',
+	'mode',
+	'state',
+	'provider',
+	'method',
+	'scheme',
+	'type',
+	'flow',
+	'kind',
+	'mechanism',
+	'count',
+	'total',
+	'limit',
+	'max',
+	'min',
+	'enabled',
+	'disabled',
+	'required',
+	'failed',
+	'error'
+]);
 
 function isSensitiveIdentifier(name: string): boolean {
 	if (isRelaxedCredentialKey(name)) return true;
 	const words = splitIdentifierWords(name);
 	if (words.length === 0) return false;
+	for (let i = 0; i < words.length; i += 1) {
+		const word = words[i];
+		if (word !== 'pass' && word !== 'auth') continue;
+		const previous = words[i - 1] ?? '';
+		const next = words[i + 1] ?? '';
+		const safeContext = word === 'pass' ? passSafeContextWords : authSafeContextWords;
+		if (safeContext.has(previous) || safeContext.has(next)) continue;
+		return true;
+	}
 	for (let i = 0; i < words.length; i += 1) {
 		const word = words[i];
 		if (!sensitiveIdentifierWords.has(word)) continue;
@@ -4130,6 +4673,24 @@ function maskSensitiveCredentialValuesInLine(line: string): string {
 		}
 		const assignment = matchKeyAssignmentAt(line, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			const containerFirst = line[assignment.valueStart];
+			if (
+				isRelaxedCredentialKey(assignment.key) &&
+				(containerFirst === '{' || containerFirst === '[')
+			) {
+				const closeIndex = findMatchingStructuredClose(line, assignment.valueStart);
+				if (closeIndex !== -1) {
+					const container = redactRelaxedContainer(line, assignment.valueStart, closeIndex);
+					if (container.changed) {
+						result +=
+							line.slice(lastEmit, assignment.valueStart) +
+							maskSpan(line, assignment.valueStart, closeIndex + 1);
+						lastEmit = closeIndex + 1;
+					}
+					i = closeIndex + 1;
+					continue;
+				}
+			}
 			if (
 				isRelaxedCredentialKey(assignment.key) &&
 				!isCredentialLikeRelaxedKeyValue(line, assignment.valueStart)
@@ -4219,6 +4780,22 @@ function redactAssignments(text: string): string {
 		}
 		const assignment = matchKeyAssignmentAt(text, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			const containerFirst = text[assignment.valueStart];
+			if (
+				isRelaxedCredentialKey(assignment.key) &&
+				(containerFirst === '{' || containerFirst === '[')
+			) {
+				const closeIndex = findMatchingStructuredClose(text, assignment.valueStart);
+				if (closeIndex !== -1) {
+					const container = redactRelaxedContainer(text, assignment.valueStart, closeIndex);
+					if (container.changed) {
+						result += text.slice(lastEmit, assignment.valueStart) + container.replacement;
+						lastEmit = closeIndex + 1;
+					}
+					i = closeIndex + 1;
+					continue;
+				}
+			}
 			if (
 				isRelaxedCredentialKey(assignment.key) &&
 				!isCredentialLikeRelaxedKeyValue(text, assignment.valueStart)
@@ -4323,27 +4900,59 @@ function bearerBasicProsePhrase(text: string, contentStart: number, lineEnd: num
 	return text.slice(contentStart, phraseEnd).trim();
 }
 
+const bearerBasicDiagnosticNouns = new Set([
+	'check',
+	'checks',
+	'authentication',
+	'connectivity',
+	'connection',
+	'token',
+	'tokens',
+	'info',
+	'information',
+	'details',
+	'detail',
+	'setup',
+	'configuration',
+	'config',
+	'validation',
+	'verification',
+	'health',
+	'status',
+	'operation',
+	'request',
+	'response',
+	'handshake',
+	'flow',
+	'access',
+	'header',
+	'headers',
+	'format',
+	'syntax',
+	'usage',
+	'help',
+	'documentation',
+	'docs',
+	'service',
+	'services',
+	'support',
+	'mode'
+]);
+
 function isBearerBasicDiagnosticProse(text: string, contentStart: number, lineEnd: number): boolean {
 	const phrase = bearerBasicProsePhrase(text, contentStart, lineEnd);
 	if (!phrase) return false;
 	const words = phrase.split(/\s+/);
-	let statusWords = 0;
+	let diagnosticNouns = 0;
 	for (const rawWord of words) {
-		if (!/^[A-Za-z][A-Za-z'-]*[.!?]?$/.test(rawWord)) return false;
-		const body = rawWord.replace(/[.!?]+$/, '');
-		// Reject opaque mixed-case/base64 shapes while accepting ordinary
-		// lowercase, title-cased, or all-caps diagnostic prose.
-		if (
-			body !== body.toLowerCase() &&
-			!/^[A-Z][a-z'-]*$/.test(body) &&
-			!(body === body.toUpperCase() && /^[A-Z][A-Z'-]*$/.test(body))
-		) {
-			return false;
-		}
-		const normalized = body.toLowerCase();
-		if (environmentBuiltinProseWords.has(normalized)) statusWords += 1;
+		if (!/^[A-Za-z][A-Za-z']*[.!?]?$/.test(rawWord)) return false;
+		const normalized = rawWord.replace(/[.!?]+$/, '').toLowerCase();
+		const isStatusWord = environmentBuiltinProseWords.has(normalized);
+		const isDiagnosticNoun = bearerBasicDiagnosticNouns.has(normalized);
+		if (!isStatusWord && !isDiagnosticNoun) return false;
+		if (isDiagnosticNoun) diagnosticNouns += 1;
 	}
-	return statusWords > 0;
+	return diagnosticNouns > 0;
 }
 
 /**
@@ -4364,7 +4973,9 @@ function redactBearerBasicCredentials(text: string): string {
 		const schemeEnd = matchStart + match[0].length;
 		let pos = schemeEnd;
 		let sawWhitespace = false;
+		let sawNewline = false;
 		while (pos < text.length && /[ \t\r\n]/.test(text[pos])) {
+			if (text[pos] === '\n' || text[pos] === '\r') sawNewline = true;
 			pos += 1;
 			sawWhitespace = true;
 		}
@@ -4381,7 +4992,11 @@ function redactBearerBasicCredentials(text: string): string {
 		const lineStart = text.lastIndexOf('\n', matchStart) + 1;
 		let lineEnd = text.indexOf('\n', contentStart);
 		if (lineEnd === -1) lineEnd = text.length;
-		if (!explicitSeparator && isBearerBasicDiagnosticProse(text, contentStart, lineEnd)) {
+		if (
+			!explicitSeparator &&
+			!sawNewline &&
+			isBearerBasicDiagnosticProse(text, contentStart, lineEnd)
+		) {
 			continue;
 		}
 		const enclosingQuote = quoteStateBeforeOnLine(text, lineStart, matchStart);
@@ -4461,6 +5076,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		/-----BEGIN [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----|$)/gi,
 		'[redacted private key]'
 	);
+	text = text.replace(/\bAGE-SECRET-KEY-1[0-9A-Z]+\b/g, '[redacted private key]');
 	text = redactBearerBasicCredentials(text);
 	text = text.replace(
 		/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]*:[^\s/?#]*@/gi,
