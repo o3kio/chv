@@ -3820,6 +3820,161 @@ describe('task-get response normalization', () => {
 		expect(complete).toBe('[redacted private key]');
 	});
 
+	it('redacts bearer and basic credentials separated from values by newlines', () => {
+		for (const [input, expected] of [
+			['Bearer\nhunter2', 'Bearer [redacted]'],
+			['Basic\nabc123', 'Basic [redacted]'],
+			['bearer\n\nhunter2', 'bearer [redacted]'],
+			['Authorization: Bearer\nhunter2', 'Authorization: [redacted]'],
+			['Proxy-Authorization: Bearer\nhunter2', 'Proxy-Authorization: [redacted]'],
+			['Authorization: Basic\ndXNlcjpwYXNz', 'Authorization: [redacted]']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+			expect(cleaned).not.toContain('abc123');
+			expect(cleaned).not.toContain('dXNlcjpwYXNz');
+		}
+	});
+
+	it('fails closed on nested env and printenv wrapper chains and wrapper options', () => {
+		for (const input of [
+			'env env',
+			'env -i env',
+			'env /usr/bin/env',
+			'env -- /usr/bin/env',
+			'env command env',
+			'env sudo env',
+			'env command printenv',
+			'env sudo printenv',
+			'timeout 5 env',
+			'nice env',
+			'nohup env',
+			'doas env',
+			'busybox env',
+			'timeout 5 printenv',
+			'nice printenv',
+			'timeout -s KILL 5 env',
+			'timeout --signal=KILL 5 env',
+			'timeout -k 1 5 env',
+			'nice -n 10 env',
+			'nice --adjustment=5 env',
+			'doas -u root env',
+			'nohup -- env',
+			'busybox -- env',
+			'env timeout 5 env',
+			'env nice printenv',
+			'env env PATH=/usr/bin',
+			'command -p env',
+			'command -- env'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		for (const preserved of [
+			'env -- echo diagnostic value',
+			'env echo diagnostic value',
+			'env -i /bin/true',
+			'timeout 5 echo diagnostic value',
+			'nice echo diagnostic value'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves relative slash prose and command query forms while keeping absolute dumps closed', () => {
+		for (const preserved of [
+			'data/export top-secret-value',
+			'logs/set data',
+			'relative/dir/set data',
+			'api/v1/env status=ok',
+			'user/printenv error',
+			'relative/set PATH=/usr/bin',
+			'data/export FOO=bar',
+			'command -v env',
+			'command -v set',
+			'command -V printenv'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of ['/usr/bin/env', '/bin/env', '/usr/bin/printenv', 'command env', 'command printenv']) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+	});
+
+	it('preserves pass and auth metrics and non-credential values while redacting credential strings', () => {
+		for (const preserved of [
+			'auth_status=failed',
+			'auth_mode=oauth',
+			'auth_count=5',
+			'pass_rate=95',
+			'pass_count=5',
+			'max_pass=100',
+			'auth: failed status=ok',
+			'{"auth_status":"failed"}',
+			'{"auth_mode":"oauth"}',
+			'{"pass_rate":95}',
+			'{"auth":null}',
+			'{"auth":true}',
+			'{"auth":123}',
+			'{"auth":"failed"}',
+			'pass = failed',
+			'pass= status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const [input, expected] of [
+			['pass = hunter2', 'pass = [redacted]'],
+			['passphrase = hunter2', 'passphrase = [redacted]'],
+			['apikey = hunter2', 'apikey = [redacted]'],
+			['auth = hunter2', 'auth = [redacted]'],
+			['DATABASE_URL = hunter2', 'DATABASE_URL = [redacted]'],
+			['connectionString = hunter2', 'connectionString = [redacted]'],
+			['{"passphrase":"hunter2"}', '{"passphrase":"[redacted]"}'],
+			['{"apikey":"hunter2"}', '{"apikey":"[redacted]"}'],
+			['{"password":"hunter2"}', '{"password":"[redacted]"}'],
+			['{"api_key":"hunter2"}', '{"api_key":"[redacted]"}'],
+			['{"auth":"hunter2"}', '{"auth":"[redacted]"}']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+		}
+	});
+
+	it('preserves plain bearer and basic scheme prose while redacting opaque credentials', () => {
+		for (const preserved of [
+			'basic check failed',
+			'Basic authentication failed',
+			'Bearer token expired',
+			'basic connectivity check failed',
+			'BASIC CHECK FAILED',
+			'Bearer AUTHENTICATION FAILED'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('Bearer abcde')).toBe('Bearer [redacted]');
+		const trailing = sanitizeDiagnosticText('Bearer abcdef hunter2');
+		expect(trailing).toBe('Bearer [redacted]');
+		expect(trailing).not.toContain('abcdef');
+		expect(trailing).not.toContain('hunter2');
+		expect(sanitizeDiagnosticText('bearer = hunter2')).toBe('bearer [redacted]');
+		expect(sanitizeDiagnosticText('Bearer: hunter2')).toBe('Bearer [redacted]');
+	});
+
+	it('redacts PGP secret-key blocks and AGE secret-key armor, complete or unterminated', () => {
+		for (const input of [
+			'-----BEGIN PGP SECRET KEY BLOCK-----\nSECRETPGP\n-----END PGP SECRET KEY BLOCK-----',
+			'-----BEGIN PGP SECRET KEY BLOCK-----\nSECRETPGP',
+			'-----BEGIN AGE SECRET KEY-----\nAGEKEY\n-----END AGE SECRET KEY-----',
+			'-----BEGIN AGE SECRET KEY-----\nAGEKEY'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted private key]');
+			expect(cleaned).not.toContain('SECRETPGP');
+			expect(cleaned).not.toContain('AGEKEY');
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

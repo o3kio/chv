@@ -1944,6 +1944,7 @@ interface EnvTokenAnalysis {
 	malformed: boolean;
 	hasSplitString: boolean;
 	commandToken: string | null;
+	commandTokenIndex: number | null;
 }
 
 function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalysis {
@@ -1953,6 +1954,7 @@ function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalys
 	let malformed = false;
 	let hasSplitString = false;
 	let commandToken: string | null = null;
+	let commandTokenIndex: number | null = null;
 	let optionsEnded = false;
 	const mergeSplitString = (value: string) => {
 		if (depth >= 4) {
@@ -1963,7 +1965,10 @@ function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalys
 		hasAssignment = hasAssignment || inner.hasAssignment;
 		hasCommand = hasCommand || inner.hasCommand;
 		malformed = malformed || inner.malformed;
-		if (!commandToken && inner.commandToken) commandToken = inner.commandToken;
+		if (!commandToken && inner.commandToken) {
+			commandToken = inner.commandToken;
+			commandTokenIndex = inner.commandTokenIndex;
+		}
 	};
 	while (index < tokens.length) {
 		const token = tokens[index];
@@ -2040,9 +2045,17 @@ function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalys
 		}
 		hasCommand = true;
 		commandToken = value;
+		commandTokenIndex = index;
 		break;
 	}
-	return { hasAssignment, hasCommand, malformed, hasSplitString, commandToken };
+	return {
+		hasAssignment,
+		hasCommand,
+		malformed,
+		hasSplitString,
+		commandToken,
+		commandTokenIndex
+	};
 }
 
 interface ResolvedShellCommand {
@@ -2051,12 +2064,27 @@ interface ResolvedShellCommand {
 	words: DecodedShellWord[];
 }
 
-const simpleCommandWrappers = new Set(['command', 'builtin', 'exec', 'sudo']);
+const simpleCommandWrappers = new Set([
+	'command',
+	'builtin',
+	'exec',
+	'sudo',
+	'timeout',
+	'nice',
+	'nohup',
+	'doas',
+	'busybox'
+]);
 const wrapperShortOptionsWithArg: Record<string, Set<string>> = {
 	command: new Set(),
 	builtin: new Set(),
 	exec: new Set(['a']),
-	sudo: new Set(['u', 'g', 'p', 'h', 'r', 't', 'U', 'D', 'R', 'T', 'C', 'c'])
+	sudo: new Set(['u', 'g', 'p', 'h', 'r', 't', 'U', 'D', 'R', 'T', 'C', 'c']),
+	timeout: new Set(['k', 's']),
+	nice: new Set(['n']),
+	nohup: new Set(),
+	doas: new Set(['a', 'C', 'u']),
+	busybox: new Set()
 };
 const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 	command: new Set(),
@@ -2075,12 +2103,25 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'command-timeout',
 		'close-from',
 		'login-class'
-	])
+	]),
+	timeout: new Set(['kill-after', 'signal']),
+	nice: new Set(['adjustment']),
+	nohup: new Set(),
+	doas: new Set(),
+	busybox: new Set()
 };
 
 function shellCommandBasename(decoded: string): string {
 	const slash = decoded.lastIndexOf('/');
 	return slash === -1 ? decoded : decoded.slice(slash + 1);
+}
+
+function resolvedCommandName(decoded: string): string {
+	// Only absolute path-qualified executables are resolved to their basename.
+	// Relative slash tokens (`data/export`, `api/v1/env`, `user/printenv`)
+	// are ordinary diagnostic prose, not shell builtins/wrappers.
+	if (!decoded.startsWith('/')) return decoded;
+	return shellCommandBasename(decoded);
 }
 
 function isLeadingShellAssignmentWord(word: DecodedShellWord): boolean {
@@ -2091,7 +2132,7 @@ function isLeadingShellAssignmentWord(word: DecodedShellWord): boolean {
 	return /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=./s.test(word.raw);
 }
 
-function skipSimpleWrapperOptions(
+function skipWrapperOptionTokens(
 	words: DecodedShellWord[],
 	startIndex: number,
 	wrapper: string
@@ -2130,33 +2171,85 @@ function skipSimpleWrapperOptions(
 	return Math.min(index, words.length);
 }
 
+function wrapperRequestsCommandQuery(
+	words: DecodedShellWord[],
+	startIndex: number
+): boolean {
+	for (let index = startIndex; index < words.length; index += 1) {
+		const value = words[index].decoded;
+		if (value === '--') return false;
+		if (value.startsWith('--') && value.length > 2) continue;
+		if (value.startsWith('-') && value.length > 1) {
+			const flags = value.slice(1);
+			if (flags.includes('v') || flags.includes('V')) return true;
+			continue;
+		}
+		return false;
+	}
+	return false;
+}
+
+function skipWrapperInvocation(
+	words: DecodedShellWord[],
+	startIndex: number,
+	wrapper: string
+): number | null {
+	if (wrapper === 'command') {
+		if (wrapperRequestsCommandQuery(words, startIndex)) return null;
+		return skipWrapperOptionTokens(words, startIndex, wrapper);
+	}
+	if (wrapper === 'timeout') {
+		let index = skipWrapperOptionTokens(words, startIndex, wrapper);
+		if (index >= words.length) return index;
+		// `timeout [OPTIONS] DURATION COMMAND`: consume the duration operand
+		// and allow options that appear after the duration.
+		index += 1;
+		index = skipWrapperOptionTokens(words, index, wrapper);
+		return index;
+	}
+	return skipWrapperOptionTokens(words, startIndex, wrapper);
+}
+
 function resolveEffectiveCommandWords(words: DecodedShellWord[]): ResolvedShellCommand | null {
 	let index = 0;
 	while (index < words.length && isLeadingShellAssignmentWord(words[index])) index += 1;
-	for (let wrapperDepth = 0; wrapperDepth < 16 && index < words.length; wrapperDepth += 1) {
+	for (let wrapperDepth = 0; wrapperDepth < 32 && index < words.length; wrapperDepth += 1) {
 		const token = words[index];
-		if (token.unclosedQuote) break;
-		const command = shellCommandBasename(token.decoded);
+		if (token.unclosedQuote) return null;
+		const command = resolvedCommandName(token.decoded);
 		if (!simpleCommandWrappers.has(command)) {
 			return { command, commandIndex: index, words };
 		}
-		index = skipSimpleWrapperOptions(words, index + 1, command);
+		const nextIndex = skipWrapperInvocation(words, index + 1, command);
+		if (nextIndex === null) return null;
+		index = nextIndex;
 		while (index < words.length && isLeadingShellAssignmentWord(words[index])) index += 1;
 	}
 	if (index >= words.length) return null;
-	const command = shellCommandBasename(words[index].decoded);
+	const token = words[index];
+	if (token.unclosedQuote) return null;
+	const command = resolvedCommandName(token.decoded);
 	if (simpleCommandWrappers.has(command)) return null;
 	return { command, commandIndex: index, words };
 }
 
+function isEnvOrPrintenvCommandWords(words: DecodedShellWord[]): boolean {
+	const resolved = resolveEffectiveCommandWords(words);
+	return (
+		resolved !== null &&
+		(resolved.command === 'env' || resolved.command === 'printenv')
+	);
+}
+
 // `env` with no command prints the environment (or manipulates it without
 // running anything), so bare/option-only forms remain raw environment dumps.
-// Effective commands are resolved through filesystem path prefixes and simple
-// wrappers (`command`, `builtin`, `exec`, `sudo`) plus leading assignments.
-// Any `printenv` invocation fails closed. Normal `env` command invocations
-// such as `env -- echo ...` are preserved as diagnostic text; split-string
-// forms stay fail-closed because they can carry nested environment assignment
-// syntax.
+// Effective commands are resolved through absolute path prefixes and common
+// wrappers (`command`, `builtin`, `exec`, `sudo`, `timeout`, `nice`, `nohup`,
+// `doas`, `busybox`) plus leading assignments. Any `printenv` invocation fails
+// closed, as does an `env` command whose operand resolves to another
+// env/printenv invocation. Normal `env` command invocations such as
+// `env -- echo ...` are preserved as diagnostic text; split-string forms stay
+// fail-closed because they can carry nested environment assignment syntax.
 function isRawEnvInvocationLine(line: string): boolean {
 	const withoutMarker = line.replace(/^[ \t]*[-*][ \t]+/, '');
 	let start = 0;
@@ -2171,7 +2264,11 @@ function isRawEnvInvocationLine(line: string): boolean {
 	const analysis = analyzeEnvTokens(tokens);
 	if (analysis.hasCommand) {
 		if (analysis.hasSplitString || analysis.malformed) return true;
-		if (analysis.commandToken && shellCommandBasename(analysis.commandToken) === 'printenv') {
+		const commandIndex = analysis.commandTokenIndex;
+		if (
+			commandIndex !== null &&
+			isEnvOrPrintenvCommandWords(tokens.slice(commandIndex))
+		) {
 			return true;
 		}
 		// Command tails that still carry assignment-shaped words are treated as
@@ -2721,7 +2818,6 @@ const sensitiveIdentifierWords = new Set([
 	'password',
 	'passwords',
 	'passwd',
-	'pass',
 	'passphrase',
 	'passphrases',
 	'secret',
@@ -2732,7 +2828,6 @@ const sensitiveIdentifierWords = new Set([
 	'credentials',
 	'apikey',
 	'apikeys',
-	'auth',
 	'connectionstring',
 	'cookie',
 	'cookies',
@@ -2756,7 +2851,9 @@ const sensitiveKeyPairs: Array<[string, string]> = [
 	['x', 'key'],
 	['x', 'keys'],
 	['database', 'url'],
-	['connection', 'string']
+	['connection', 'string'],
+	['pass', 'phrase'],
+	['pass', 'phrases']
 ];
 
 const counterMetricWords = new Set([
@@ -2796,7 +2893,71 @@ function splitIdentifierWords(value: string): string[] {
 		.filter(Boolean);
 }
 
+const relaxedCredentialKeys = new Set(['pass', 'auth']);
+
+function isRelaxedCredentialKey(key: string): boolean {
+	return relaxedCredentialKeys.has(key.toLowerCase());
+}
+
+function isCredentialLikeRelaxedKeyValue(text: string, rawValueStart: number): boolean {
+	let pos = rawValueStart;
+	while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
+	if (pos >= text.length) return false;
+	const first = text[pos];
+	if (
+		first === '\n' ||
+		first === '\r' ||
+		first === '#' ||
+		first === ',' ||
+		first === ';' ||
+		first === ')' ||
+		first === ']' ||
+		first === '}' ||
+		first === '{' ||
+		first === '['
+	) {
+		return false;
+	}
+	let content = '';
+	if (first === '"' || first === "'") {
+		const quoted = readQuotedStringAt(text, pos);
+		if (!quoted) return true;
+		content = quoted.content;
+	} else if (first === '`') {
+		const close = findEmbeddedQuoteEnd(text, pos, '`');
+		if (close === -1) return true;
+		content = text.slice(pos + 1, close);
+	} else {
+		let end = pos;
+		while (end < text.length) {
+			const ch = text[end];
+			if (
+				ch === '\n' ||
+				ch === '\r' ||
+				ch === ' ' ||
+				ch === '\t' ||
+				ch === ',' ||
+				ch === ';' ||
+				ch === ')' ||
+				ch === ']' ||
+				ch === '}'
+			) {
+				break;
+			}
+			end += 1;
+		}
+		content = text.slice(pos, end);
+	}
+	const normalized = content.trim().toLowerCase();
+	if (!normalized) return false;
+	if (normalized === 'null' || normalized === 'true' || normalized === 'false') return false;
+	if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(normalized)) return false;
+	if (environmentBuiltinProseWords.has(normalized.replace(/[.!?]+$/, ''))) return false;
+	return true;
+}
+
 function isSensitiveIdentifier(name: string): boolean {
+	if (isRelaxedCredentialKey(name)) return true;
 	const words = splitIdentifierWords(name);
 	if (words.length === 0) return false;
 	for (let i = 0; i < words.length; i += 1) {
@@ -3118,6 +3279,9 @@ function matchCliFlagAt(text: string, index: number): CliFlagMatch | null {
 	while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) {
 		spaced = true;
 		pos += 1;
+	}
+	if (isRelaxedCredentialKey(flagName) && !isCredentialLikeRelaxedKeyValue(text, pos)) {
+		return null;
 	}
 	return { valueStart: pos, spaced };
 }
@@ -3966,6 +4130,13 @@ function maskSensitiveCredentialValuesInLine(line: string): string {
 		}
 		const assignment = matchKeyAssignmentAt(line, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			if (
+				isRelaxedCredentialKey(assignment.key) &&
+				!isCredentialLikeRelaxedKeyValue(line, assignment.valueStart)
+			) {
+				i += 1;
+				continue;
+			}
 			const firstValueChar = line[assignment.valueStart];
 			const headerAbsentStart =
 				(firstValueChar === '#' && assignment.spaced) ||
@@ -4048,6 +4219,13 @@ function redactAssignments(text: string): string {
 		}
 		const assignment = matchKeyAssignmentAt(text, i);
 		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			if (
+				isRelaxedCredentialKey(assignment.key) &&
+				!isCredentialLikeRelaxedKeyValue(text, assignment.valueStart)
+			) {
+				i += 1;
+				continue;
+			}
 			const firstValueChar = text[assignment.valueStart];
 			const headerAbsentStart =
 				(firstValueChar === '#' && assignment.spaced) ||
@@ -4130,11 +4308,51 @@ function findLineQuoteEnd(text: string, openIndex: number, quote: string, lineEn
 	return -1;
 }
 
+function bearerBasicProsePhrase(text: string, contentStart: number, lineEnd: number): string {
+	let phraseEnd = lineEnd;
+	for (let pos = contentStart; pos < lineEnd; pos += 1) {
+		const ch = text[pos];
+		if (ch !== ' ' && ch !== '\t') continue;
+		let next = pos + 1;
+		while (next < lineEnd && (text[next] === ' ' || text[next] === '\t')) next += 1;
+		if (next < lineEnd && looksLikeSiblingAssignmentAt(text, next)) {
+			phraseEnd = pos;
+			break;
+		}
+	}
+	return text.slice(contentStart, phraseEnd).trim();
+}
+
+function isBearerBasicDiagnosticProse(text: string, contentStart: number, lineEnd: number): boolean {
+	const phrase = bearerBasicProsePhrase(text, contentStart, lineEnd);
+	if (!phrase) return false;
+	const words = phrase.split(/\s+/);
+	let statusWords = 0;
+	for (const rawWord of words) {
+		if (!/^[A-Za-z][A-Za-z'-]*[.!?]?$/.test(rawWord)) return false;
+		const body = rawWord.replace(/[.!?]+$/, '');
+		// Reject opaque mixed-case/base64 shapes while accepting ordinary
+		// lowercase, title-cased, or all-caps diagnostic prose.
+		if (
+			body !== body.toLowerCase() &&
+			!/^[A-Z][a-z'-]*$/.test(body) &&
+			!(body === body.toUpperCase() && /^[A-Z][A-Z'-]*$/.test(body))
+		) {
+			return false;
+		}
+		const normalized = body.toLowerCase();
+		if (environmentBuiltinProseWords.has(normalized)) statusWords += 1;
+	}
+	return statusWords > 0;
+}
+
 /**
  * Redact Bearer/Basic scheme credentials with optional whitespace/`:`/`=`
- * separators. Trailing credential tokens are consumed until a clear
+ * separators, including newlines between the scheme/separator and the
+ * credential value. Trailing credential tokens are consumed until a clear
  * diagnostic assignment boundary (for example `status=ok`), a structural
- * quote/closer, or end-of-line.
+ * quote/closer, or end-of-line. Plain ordinary diagnostic prose carrying a
+ * status/error word (e.g. `Basic authentication failed`) is preserved.
  */
 function redactBearerBasicCredentials(text: string): string {
 	const schemePattern = /\b(Bearer|Basic)\b/gi;
@@ -4146,21 +4364,26 @@ function redactBearerBasicCredentials(text: string): string {
 		const schemeEnd = matchStart + match[0].length;
 		let pos = schemeEnd;
 		let sawWhitespace = false;
-		while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) {
+		while (pos < text.length && /[ \t\r\n]/.test(text[pos])) {
 			pos += 1;
 			sawWhitespace = true;
 		}
+		let explicitSeparator = false;
 		if (text[pos] === ':' || text[pos] === '=') {
+			explicitSeparator = true;
 			pos += 1;
-			while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
+			while (pos < text.length && /[ \t\r\n]/.test(text[pos])) pos += 1;
 		} else if (!sawWhitespace) {
 			continue;
 		}
-		if (pos >= text.length || text[pos] === '\n' || text[pos] === '\r') continue;
+		if (pos >= text.length) continue;
 		const contentStart = pos;
 		const lineStart = text.lastIndexOf('\n', matchStart) + 1;
 		let lineEnd = text.indexOf('\n', contentStart);
 		if (lineEnd === -1) lineEnd = text.length;
+		if (!explicitSeparator && isBearerBasicDiagnosticProse(text, contentStart, lineEnd)) {
+			continue;
+		}
 		const enclosingQuote = quoteStateBeforeOnLine(text, lineStart, matchStart);
 		let cursor = contentStart;
 		while (cursor < lineEnd) {
@@ -4235,7 +4458,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 
 	// Secret blocks and inline authorization material.
 	text = text.replace(
-		/-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/gi,
+		/-----BEGIN [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY(?: BLOCK)?-----|$)/gi,
 		'[redacted private key]'
 	);
 	text = redactBearerBasicCredentials(text);
