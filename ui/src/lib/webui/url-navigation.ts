@@ -11,6 +11,12 @@ interface PendingRewrite {
 
 let pending: PendingRewrite[] = [];
 let flushing = false;
+const activeReplaceNavigations = new Set<string>();
+
+/** True while a replace navigation initiated by replaceCurrentUrl is in flight. */
+export function isReplaceCurrentUrlNavigation(url: URL): boolean {
+	return activeReplaceNavigations.has(url.href);
+}
 
 /**
  * Serialize same-route URL rewrites against the latest browser URL and use a
@@ -57,11 +63,17 @@ async function flush(): Promise<void> {
 
 			try {
 				if (nextHref !== current.href) {
-					await goto(new URL(nextHref), {
-						replace: true,
-						reset: false,
-						state: appPage.state
-					});
+					const target = new URL(nextHref);
+					activeReplaceNavigations.add(target.href);
+					try {
+						await goto(target, {
+							replace: true,
+							reset: false,
+							state: appPage.state
+						});
+					} finally {
+						activeReplaceNavigations.delete(target.href);
+					}
 				}
 				for (const item of ready) item.resolve();
 			} catch (error) {

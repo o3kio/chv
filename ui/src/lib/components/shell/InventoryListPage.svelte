@@ -1,5 +1,5 @@
 <script lang="ts" generics="T extends Record<string, unknown>">
-	import type { Snippet } from 'svelte';
+	import { onDestroy, type Snippet } from 'svelte';
 	import PageHeaderWithAction from './PageHeaderWithAction.svelte';
 	import InventoryTable from './InventoryTable.svelte';
 	import InventoryPager from './InventoryPager.svelte';
@@ -12,7 +12,7 @@
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import type { ListPageMeta } from '#lib/webui/list-query.ts';
 	import { createPageCanonicalizer } from '#lib/webui/page-canonicalization.ts';
-	import { afterNavigate } from '$app/navigation';
+	import { afterNavigate, beforeNavigate } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 
 	interface FilterDef {
@@ -79,13 +79,19 @@
 		sidebar
 	}: Props = $props();
 
-	const syncCanonicalPage = createPageCanonicalizer();
+	const pageCanonicalizer = createPageCanonicalizer();
 	afterNavigate(() => {
-		syncCanonicalPage(appPage.url, state, pagination);
+		pageCanonicalizer.sync(appPage.url, state, pagination);
+	});
+	beforeNavigate(({ to }) => {
+		pageCanonicalizer.onBeforeNavigate(to?.url ?? null);
 	});
 	$effect(() => {
 		// Live refreshes and invalidations rerun loaders without afterNavigate.
-		syncCanonicalPage(appPage.url, state, pagination);
+		pageCanonicalizer.sync(appPage.url, state, pagination);
+	});
+	onDestroy(() => {
+		pageCanonicalizer.cancel();
 	});
 </script>
 

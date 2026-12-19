@@ -15,7 +15,7 @@ vi.mock('$app/navigation', () => ({
 }));
 
 import { goto } from '$app/navigation';
-import { replaceCurrentUrl } from './url-navigation.ts';
+import { isReplaceCurrentUrlNavigation, replaceCurrentUrl } from './url-navigation.ts';
 
 function calledPaths(): string[] {
 	return vi.mocked(goto).mock.calls.map(([url]) => {
@@ -88,6 +88,27 @@ describe('replaceCurrentUrl', () => {
 		]);
 		expect(calledPaths()).toEqual(['/vms']);
 		expect(window.location.pathname + window.location.search).toBe('/vms');
+	});
+
+	it('identifies only its own in-flight replace destination', async () => {
+		let release!: () => void;
+		const pending = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		vi.mocked(goto).mockImplementationOnce(async () => {
+			await pending;
+		});
+
+		window.history.replaceState({}, '', '/vms?page=999');
+		const target = new URL('/vms?page=3', window.location.href);
+		const rewrite = replaceCurrentUrl(() => '/vms?page=3');
+		await vi.waitFor(() => expect(goto).toHaveBeenCalledTimes(1));
+		expect(isReplaceCurrentUrlNavigation(target)).toBe(true);
+		expect(isReplaceCurrentUrlNavigation(new URL('/nodes', window.location.href))).toBe(false);
+
+		release();
+		await rewrite;
+		expect(isReplaceCurrentUrlNavigation(target)).toBe(false);
 	});
 
 	it('runs rewrites queued during a navigation against the updated browser URL', async () => {

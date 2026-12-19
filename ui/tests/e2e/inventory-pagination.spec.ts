@@ -68,6 +68,10 @@ type InventoryFixture = {
 		failVms: boolean;
 		failNodes: boolean;
 		failTasks: boolean;
+		beforeListResponse?: (
+			kind: InventoryKind,
+			request: ListRequest
+		) => Promise<void> | void;
 		onListResponse?: (kind: InventoryKind, request: ListRequest) => void;
 	};
 	requests: {
@@ -277,6 +281,7 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 			});
 			return;
 		}
+		await fixture.state.beforeListResponse?.('vms', body);
 		const filters = body.filters ?? {};
 		const applied: Record<string, string> = {};
 		let records = [...fixture.state.vms];
@@ -357,6 +362,7 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 			});
 			return;
 		}
+		await fixture.state.beforeListResponse?.('nodes', body);
 		const filters = body.filters ?? {};
 		const applied: Record<string, string> = {};
 		let records = [...fixture.state.nodes];
@@ -447,6 +453,7 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 			});
 			return;
 		}
+		await fixture.state.beforeListResponse?.('tasks', body);
 		const filters = body.filters ?? {};
 		const applied: Record<string, string> = {};
 		let records = [...fixture.state.tasks];
@@ -1284,6 +1291,151 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		);
 		await expectPagerLabel(page, 'Page 2 of 2');
 		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
+	});
+
+	test('stale canonical rewrite does not rewrite a destination route after navigating away', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		let taskPage3Requests = 0;
+		let releaseCanonicalTask!: () => void;
+		const canonicalTaskGate = new Promise<void>((resolve) => {
+			releaseCanonicalTask = resolve;
+		});
+		let refreshApplied = false;
+		let resolveRefreshApplied!: () => void;
+		const refreshTaskGate = new Promise<void>((resolve) => {
+			resolveRefreshApplied = resolve;
+		});
+		fixture.state.beforeListResponse = async (kind, request) => {
+			if (kind !== 'tasks' || request.page !== 3 || (request.page_size ?? 50) !== 50) return;
+			taskPage3Requests += 1;
+			if (taskPage3Requests === 2) await canonicalTaskGate;
+		};
+		fixture.state.onListResponse = (kind, request) => {
+			if (
+				kind === 'tasks' &&
+				request.page === 3 &&
+				(request.page_size ?? 50) === 50 &&
+				taskPage3Requests >= 3 &&
+				!refreshApplied
+			) {
+				refreshApplied = true;
+				resolveRefreshApplied();
+			}
+		};
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/tasks?query=task&window=all&page=999');
+		await waitForHydration(page);
+		await expect.poll(() => taskPage3Requests).toBe(2);
+
+		// Queue a live refresh while the canonical replacement is in flight so a
+		// duplicate transform is waiting behind the pending navigation.
+		await page.getByTestId('refresh-data').click();
+		await refreshTaskGate;
+		await page.evaluate(
+			() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+		);
+
+		await navigateClientSide(page, '/vms');
+		await expect.poll(() => new URL(page.url()).pathname).toBe('/vms');
+		await expect(page.getByRole('link', { name: 'web-001', exact: true })).toBeVisible();
+		await expectPagerLabel(page, 'Page 1 of 3');
+		const tasksBeforeRelease = listRequests(fixture.requests.tasks).filter(
+			(request) => request.page === 3
+		).length;
+		releaseCanonicalTask();
+		await page.waitForTimeout(250);
+
+		expect(new URL(page.url()).pathname).toBe('/vms');
+		expect(new URL(page.url()).searchParams.get('page')).toBeNull();
+		await expect(page.getByRole('link', { name: 'web-001', exact: true })).toBeVisible();
+		expect(
+			listRequests(fixture.requests.tasks).filter((request) => request.page === 3)
+		).toHaveLength(tasksBeforeRelease);
+	});
+
+	test('superseded canonical rewrite does not preempt an in-flight navigation to another route', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		let taskPage3Requests = 0;
+		let releaseCanonicalTask!: () => void;
+		const canonicalTaskGate = new Promise<void>((resolve) => {
+			releaseCanonicalTask = resolve;
+		});
+		let refreshApplied = false;
+		let resolveRefreshApplied!: () => void;
+		const refreshTaskGate = new Promise<void>((resolve) => {
+			resolveRefreshApplied = resolve;
+		});
+		let holdVmsDestination = false;
+		let releaseVmsDestination!: () => void;
+		const vmsDestinationGate = new Promise<void>((resolve) => {
+			releaseVmsDestination = resolve;
+		});
+		fixture.state.beforeListResponse = async (kind, request) => {
+			if (kind === 'tasks' && request.page === 3 && (request.page_size ?? 50) === 50) {
+				taskPage3Requests += 1;
+				if (taskPage3Requests === 2) await canonicalTaskGate;
+			}
+			if (
+				kind === 'vms' &&
+				holdVmsDestination &&
+				request.page === 1 &&
+				(request.page_size ?? 50) === 50
+			) {
+				holdVmsDestination = false;
+				await vmsDestinationGate;
+			}
+		};
+		fixture.state.onListResponse = (kind, request) => {
+			if (
+				kind === 'tasks' &&
+				request.page === 3 &&
+				(request.page_size ?? 50) === 50 &&
+				taskPage3Requests >= 3 &&
+				!refreshApplied
+			) {
+				refreshApplied = true;
+				resolveRefreshApplied();
+			}
+		};
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/tasks?query=task&window=all&page=999');
+		await waitForHydration(page);
+		await expect.poll(() => taskPage3Requests).toBe(2);
+		await page.getByTestId('refresh-data').click();
+		await refreshTaskGate;
+		await page.evaluate(
+			() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+		);
+
+		const vmsRequestsBefore = fixture.requests.vms.length;
+		holdVmsDestination = true;
+		await navigateClientSide(page, '/vms');
+		await expect.poll(() => fixture.requests.vms.length).toBeGreaterThan(vmsRequestsBefore);
+		const tasksBeforeRelease = listRequests(fixture.requests.tasks).filter(
+			(request) => request.page === 3
+		).length;
+
+		// Let the old canonical navigation reject while the destination route is
+		// still loading and the browser URL still points at the old route.
+		releaseCanonicalTask();
+		await page.waitForTimeout(250);
+		expect(
+			listRequests(fixture.requests.tasks).filter((request) => request.page === 3)
+		).toHaveLength(tasksBeforeRelease);
+
+		releaseVmsDestination();
+		await expect.poll(() => new URL(page.url()).pathname).toBe('/vms');
+		await expect(page.getByRole('link', { name: 'web-001', exact: true })).toBeVisible();
+		await expectPagerLabel(page, 'Page 1 of 3');
+		expect(
+			listRequests(fixture.requests.tasks).filter((request) => request.page === 3)
+		).toHaveLength(tasksBeforeRelease);
 	});
 
 	test('route intent and page recovery compose and consume the intent', async ({ page }) => {

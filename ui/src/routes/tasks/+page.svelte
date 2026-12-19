@@ -23,7 +23,8 @@
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import type { PageData } from './$types';
 	import { User } from 'lucide-svelte';
-	import { afterNavigate, goto } from '$app/navigation';
+	import { onDestroy } from 'svelte';
+	import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 
 	let { data }: { data: PageData } = $props();
@@ -103,13 +104,19 @@
 		goto(pageChangeHref(appPage.url, nextPage), { reset: false });
 	}
 
-	const syncCanonicalPage = createPageCanonicalizer();
+	const pageCanonicalizer = createPageCanonicalizer();
 	afterNavigate(() => {
-		syncCanonicalPage(appPage.url, tasks.state, tasks.page);
+		pageCanonicalizer.sync(appPage.url, tasks.state, tasks.page);
+	});
+	beforeNavigate(({ to }) => {
+		pageCanonicalizer.onBeforeNavigate(to?.url ?? null);
 	});
 	$effect(() => {
 		// Live refreshes and invalidations rerun loaders without afterNavigate.
-		syncCanonicalPage(appPage.url, tasks.state, tasks.page);
+		pageCanonicalizer.sync(appPage.url, tasks.state, tasks.page);
+	});
+	onDestroy(() => {
+		pageCanonicalizer.cancel();
 	});
 
 	const columns = [
