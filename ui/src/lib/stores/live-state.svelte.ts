@@ -322,9 +322,11 @@ class LiveState {
 			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
 			throw err;
 		} finally {
-			this.inventoryInFlightCount = Math.max(0, this.inventoryInFlightCount - 1);
-			this.inventoryUpdating = this.inventoryInFlightCount > 0;
+			// Requests from a previous session generation must not decrement or
+			// toggle the new session's in-flight/loading/freshness state.
 			if (generation === this.inventoryGeneration) {
+				this.inventoryInFlightCount = Math.max(0, this.inventoryInFlightCount - 1);
+				this.inventoryUpdating = this.inventoryInFlightCount > 0;
 				this.inventoryLoading = false;
 			}
 		}
@@ -343,6 +345,10 @@ class LiveState {
 		this.inventoryLoaded = false;
 		this.inventoryError = null;
 		this.inventoryLoading = false;
+		this.inventoryLastSuccessAt = null;
+		this.inventoryLastAttemptAt = null;
+		this.inventoryUpdating = false;
+		this.inventoryInFlightCount = 0;
 	}
 
 	// Cache
@@ -357,6 +363,8 @@ class LiveState {
 	 * query/page/filter state, so only this key may retain a dead failure record.
 	 */
 	private activeRouteKey: string | null = null;
+	/** In-flight keys that ceased to be active after a route/query change. */
+	private obsoleteInFlightKeys = new Set<string>();
 	cacheStates = $state<Record<string, CacheFetchState>>({});
 	private readonly LIST_TTL = FRESHNESS_POLICY.poll.listCacheTtlMs;
 
@@ -457,6 +465,13 @@ class LiveState {
 				: null;
 	}
 
+	private markObsoleteInFlightKey(previousKey: string | null, nextKey: string | null) {
+		if (!previousKey || previousKey === nextKey) return;
+		if ((this.cacheStates[previousKey]?.inFlightCount ?? 0) > 0) {
+			this.obsoleteInFlightKeys.add(previousKey);
+		}
+	}
+
 	/** Record the current browser pathname so route-scoped failures can be pruned. */
 	setActiveRoutePath(pathname: string | null) {
 		const normalized = this.normalizeRoutePath(pathname);
@@ -464,6 +479,7 @@ class LiveState {
 			// A cleared route pathname must not leave a previously loaded key
 			// active when resetting between routes/tests.
 			if (normalized === null && this.activeRouteKey !== null) {
+				this.markObsoleteInFlightKey(this.activeRouteKey, null);
 				this.activeRouteKey = null;
 				this.pruneObsoleteCacheStates();
 			}
@@ -471,6 +487,7 @@ class LiveState {
 		}
 		// Route loader and layout synchronization may run in either order; a
 		// pathname change invalidates any previously loaded route query key.
+		this.markObsoleteInFlightKey(this.activeRouteKey, null);
 		this.activeRoutePath = normalized;
 		this.activeRouteKey = null;
 		this.pruneObsoleteCacheStates();
@@ -489,6 +506,7 @@ class LiveState {
 			changed = true;
 		}
 		if (this.activeRouteKey !== key) {
+			this.markObsoleteInFlightKey(this.activeRouteKey, key);
 			this.activeRouteKey = key;
 			changed = true;
 		}
@@ -701,6 +719,15 @@ class LiveState {
 					this.cacheStates = next;
 				}
 			}
+			// An obsolete key whose request just settled must not keep its dead
+			// failure record pinning the global stale indicator until some
+			// unrelated fetch happens to prune it.
+			if (this.obsoleteInFlightKeys.has(key)) {
+				if ((this.cacheStates[key]?.inFlightCount ?? 0) === 0) {
+					this.obsoleteInFlightKeys.delete(key);
+				}
+				this.pruneObsoleteCacheStates();
+			}
 		}
 	}
 
@@ -708,6 +735,7 @@ class LiveState {
 		if (!browser) return;
 		this.cache.delete(key);
 		this.forcedRefreshKeys.delete(key);
+		this.obsoleteInFlightKeys.delete(key);
 		if (key in this.cacheStates) {
 			const next = { ...this.cacheStates };
 			delete next[key];
@@ -719,6 +747,9 @@ class LiveState {
 		if (!browser) return;
 		for (const k of [...this.cache.keys()]) {
 			if (k.startsWith(prefix)) this.cache.delete(k);
+		}
+		for (const k of [...this.obsoleteInFlightKeys]) {
+			if (k.startsWith(prefix)) this.obsoleteInFlightKeys.delete(k);
 		}
 		let changed = false;
 		const next = { ...this.cacheStates };
@@ -736,6 +767,7 @@ class LiveState {
 		this.cache.clear();
 		this.forcedRefreshKeys.clear();
 		this.cacheRequestIds.clear();
+		this.obsoleteInFlightKeys.clear();
 		this.cacheStates = {};
 	}
 

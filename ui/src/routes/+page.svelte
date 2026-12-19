@@ -121,6 +121,16 @@
 <div class="cockpit-dashboard">
 	<PageHeaderWithAction page={overviewPage} />
 
+	{#if acquisitionStale && overview.state !== 'error' && overview.state !== 'loading' && !inventory.isLoading}
+		<div
+			class="mb-3 flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
+			role="status"
+			data-testid="dashboard-stale-notice"
+		>
+			Data may be stale — showing last known fleet overview while refresh is unavailable.
+		</div>
+	{/if}
+
 	{#if overview.state === 'error'}
 		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
@@ -132,15 +142,6 @@
 			hint="Enroll a cloud and hosts to see topology."
 		/>
 	{:else}
-		{#if acquisitionStale}
-			<div
-				class="mb-3 flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
-				role="status"
-				data-testid="dashboard-stale-notice"
-			>
-				Data may be stale — showing last known fleet overview while refresh is unavailable.
-			</div>
-		{/if}
 		<div class="cockpit-layout">
 			<div class="cockpit-metrics">
 				<CompactMetricCard

@@ -174,6 +174,29 @@ export class DashboardStore {
 		}
 	}
 
+	/**
+	 * Drop all account-scoped dashboard state on session changes. Bump the
+	 * generations captured by in-flight requests so their late success/failure
+	 * settlements are ignored, and reset auth/route/polling state to a fresh
+	 * store default.
+	 */
+	reset(): void {
+		this.authEpochValue += 1;
+		this.dataGeneration += 1;
+		this.refreshSeq += 1;
+		this.stopPolling();
+		this.refreshPromise = null;
+		this.refreshPromiseEpochs = null;
+		this.overview = createOverview('loading');
+		this.isLoading = false;
+		this.error = null;
+		this.lastSuccessAt = null;
+		this.lastAttemptAt = null;
+		this.overviewStale = false;
+		this.authExpired = false;
+		this.routeActive = true;
+	}
+
 	markAuthExpired(): void {
 		if (!this.authExpired) this.authEpochValue += 1;
 		this.authExpired = true;

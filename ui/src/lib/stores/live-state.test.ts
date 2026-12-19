@@ -295,6 +295,128 @@ describe('liveState', () => {
 		expect(next).toEqual({ items: ['new-account'] });
 	});
 
+	it('resetInventory clears freshness metadata and ignores old in-flight updating state', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(10_000_000);
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.inventoryLastSuccessAt).toBe(10_000_000);
+			expect(liveState.inventoryLastAttemptAt).toBe(10_000_000);
+
+			let resolveOldNodes!: (value: any) => void;
+			let resolveOldVms!: (value: any) => void;
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOldNodes = resolve;
+				}) as any
+			);
+			vi.mocked(listVms).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOldVms = resolve;
+				}) as any
+			);
+			const oldPending = liveState.fetchInventory();
+			expect(liveState.inventoryUpdating).toBe(true);
+
+			liveState.resetInventory();
+			expect(liveState.inventoryLastSuccessAt).toBeNull();
+			expect(liveState.inventoryLastAttemptAt).toBeNull();
+			expect(liveState.inventoryUpdating).toBe(false);
+			expect(liveState.inventoryLoaded).toBe(false);
+			expect(liveState.inventoryError).toBeNull();
+
+			let resolveNewNodes!: (value: any) => void;
+			let resolveNewVms!: (value: any) => void;
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveNewNodes = resolve;
+				}) as any
+			);
+			vi.mocked(listVms).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveNewVms = resolve;
+				}) as any
+			);
+			vi.setSystemTime(10_005_000);
+			const newPending = liveState.fetchInventory();
+			expect(liveState.inventoryUpdating).toBe(true);
+			expect(liveState.inventoryLastAttemptAt).toBe(10_005_000);
+
+			// The old generation settling must not write data or clear the new
+			// session's in-flight indicator.
+			resolveOldNodes({
+				items: [{ node_id: 'old-node', name: 'old-host', state: 'ready' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			});
+			resolveOldVms({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			});
+			await oldPending;
+			expect(liveState.nodes).toEqual([]);
+			expect(liveState.inventoryLastSuccessAt).toBeNull();
+			expect(liveState.inventoryUpdating).toBe(true);
+
+			resolveNewNodes({
+				items: [{ node_id: 'new-node', name: 'new-host', state: 'TenantReady', health: 'healthy' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			});
+			resolveNewVms({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			});
+			await newPending;
+			expect(liveState.nodes.map((node) => node.id)).toEqual(['new-node']);
+			expect(liveState.inventoryLastSuccessAt).toBe(10_005_000);
+			expect(liveState.inventoryUpdating).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not mark a first new-session inventory failure stale after resetInventory', async () => {
+		vi.useFakeTimers();
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			vi.setSystemTime(10_100_000);
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.inventoryLastSuccessAt).toBe(10_100_000);
+
+			liveState.resetInventory();
+			vi.setSystemTime(10_105_000);
+			vi.mocked(listNodes).mockRejectedValueOnce(new Error('new session offline'));
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await expect(liveState.fetchInventory()).rejects.toThrow('new session offline');
+			expect(liveState.inventoryLastSuccessAt).toBeNull();
+			expect(liveState.inventoryLastAttemptAt).toBe(10_105_000);
+			expect(liveState.inventoryError).toBe('new session offline');
+			expect(liveState.hasStaleData).toBe(false);
+			expect(liveState.lastSuccessfulFetchAt).toBeNull();
+		} finally {
+			consoleError.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	it('ignores an in-flight fetchInventory that resolves after resetInventory', async () => {
 		let resolveNodes!: (value: any) => void;
 		let resolveVms!: (value: any) => void;
@@ -1253,6 +1375,38 @@ describe('liveState', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('prunes an obsolete in-flight failure when it settles after a route key change', async () => {
+		const oldKey = 'vms:list:{"page":1,"page_size":50,"filters":{}}';
+		const newKey = 'vms:list:{"page":2,"page_size":50,"filters":{}}';
+		liveState.setActiveRouteKey(oldKey, '/vms');
+		let rejectOld: (reason: unknown) => void = () => {};
+		const pending = liveState.cachedFetch(
+			oldKey,
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectOld = reject;
+				})
+		);
+		expect(liveState.cacheStates[oldKey]).toMatchObject({ inFlightCount: 1 });
+
+		// A page/query change makes the still-in-flight old key obsolete.
+		liveState.setActiveRouteKey(newKey, '/vms');
+		expect(liveState.cacheStates[oldKey]).toMatchObject({ inFlightCount: 1 });
+
+		rejectOld(new Error('old page offline'));
+		await expect(pending).rejects.toThrow('old page offline');
+		expect(liveState.cacheStates[oldKey]).toBeUndefined();
+		expect(liveState.cacheStates[newKey]).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+		expect(liveState.hasStaleData).toBe(false);
+
+		// The newly active key's own failure must still be retained.
+		await expect(
+			liveState.cachedFetch(newKey, () => Promise.reject(new Error('new page offline')))
+		).rejects.toThrow('new page offline');
+		expect(liveState.cacheStates[newKey]).toMatchObject({ failed: true, stale: true });
 	});
 
 	it('retains only the exact active list key across page and filter changes', async () => {

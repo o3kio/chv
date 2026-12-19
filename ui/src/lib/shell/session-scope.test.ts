@@ -20,6 +20,8 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 	listNodes: vi.fn()
 }));
 
+import { dashboard } from '#lib/stores/dashboard.svelte.ts';
+import { createOverview } from '#lib/helpers/dashboard.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import { selection } from '#lib/stores/selection.svelte.ts';
 import { getIsOpen, openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
@@ -38,6 +40,7 @@ describe('clearSessionScopedState', () => {
 		localStorage.clear();
 		resetSearchSession();
 		selection.clear();
+		dashboard.reset();
 		liveState.resetInventory();
 	});
 
@@ -60,6 +63,13 @@ describe('clearSessionScopedState', () => {
 		liveState.nodes = [{ id: 'node-1', name: 'hv-01' } as any];
 		liveState.vms = [{ id: 'vm-1', name: 'web-server' } as any];
 		liveState.inventoryLoaded = true;
+		dashboard.overview = createOverview('ready');
+		dashboard.overview.nodes_total = 4;
+		dashboard.lastSuccessAt = 1_000_000;
+		dashboard.lastAttemptAt = 1_001_000;
+		dashboard.error = 'old account offline';
+		dashboard.stale = true;
+		dashboard.authExpired = true;
 
 		const oldFetcher = vi.fn().mockResolvedValue({ items: ['old-account'] });
 		await liveState.cachedFetch('vms:list', oldFetcher);
@@ -79,6 +89,13 @@ describe('clearSessionScopedState', () => {
 		expect(liveState.nodes).toEqual([]);
 		expect(liveState.vms).toEqual([]);
 		expect(liveState.inventoryLoaded).toBe(false);
+		expect(dashboard.overview).toMatchObject({ state: 'loading', nodes_total: 0 });
+		expect(dashboard.lastSuccessAt).toBeNull();
+		expect(dashboard.lastAttemptAt).toBeNull();
+		expect(dashboard.error).toBeNull();
+		expect(dashboard.stale).toBe(false);
+		expect(dashboard.authExpired).toBe(false);
+		expect(dashboard.isLoading).toBe(false);
 
 		const newFetcher = vi.fn().mockResolvedValue({ items: ['new-account'] });
 		expect(await liveState.cachedFetch('vms:list', newFetcher)).toEqual({

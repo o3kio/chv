@@ -351,6 +351,69 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		expect(overviewRequests).toBe(3);
 	});
 
+	test('retains stale notice when a previously successful empty overview fails refresh', async ({ page }) => {
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		let overviewOffline = false;
+		const emptyOverview = {
+			clusters_total: 0,
+			clusters_healthy: 0,
+			clusters_degraded: 0,
+			nodes_total: 0,
+			nodes_degraded: 0,
+			vms_running: 0,
+			vms_desired_running: 0,
+			vms_observed_running: 0,
+			vms_observed_known: 0,
+			vms_observed_unknown: 0,
+			vms_total: 0,
+			active_tasks: 0,
+			unresolved_alerts: 0,
+			maintenance_nodes: 0,
+			capacity_hotspots: 0,
+			alerts: [],
+			recent_tasks: []
+		};
+		const emptyList = {
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 },
+			filters: { applied: {} }
+		};
+		await page.route('**/v1/overview', async (route) => {
+			if (overviewOffline) {
+				await route.fulfill({
+					status: 503,
+					contentType: 'application/json',
+					body: JSON.stringify({ message: 'overview offline' })
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(emptyOverview)
+			});
+		});
+		await mockApiResponse(page, '**/v1/nodes', emptyList);
+		await mockApiResponse(page, '**/v1/vms', emptyList);
+
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect(page.getByText('No resources yet', { exact: true })).toBeVisible();
+		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
+
+		overviewOffline = true;
+		await page.getByTestId('refresh-data').click();
+		await expect(page.getByTestId('dashboard-stale-notice')).toBeVisible();
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+		await expect(page.getByText('No resources yet', { exact: true })).toBeVisible();
+
+		overviewOffline = false;
+		await page.getByTestId('refresh-data').click();
+		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+	});
+
 	test('initial all-offline dashboard shows unavailable without stale banner or chip', async ({ page }) => {
 		await installStreamControl(page, 'open');
 		await loginAsAdmin(page);

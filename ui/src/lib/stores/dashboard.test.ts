@@ -414,6 +414,121 @@ describe('DashboardStore freshness and retention', () => {
 		expect(store.stale).toBe(false);
 	});
 
+	it('marks a retained empty overview stale on refresh failure', async () => {
+		const emptyResponse = {
+			...baseResponse,
+			clusters_total: 0,
+			clusters_healthy: 0,
+			nodes_total: 0,
+			vms_running: 0,
+			vms_desired_running: 0,
+			vms_observed_running: 0,
+			vms_observed_known: 0,
+			vms_observed_unknown: 0,
+			vms_total: 0
+		};
+		vi.mocked(loadOverview).mockResolvedValueOnce(emptyResponse as any);
+		const store = new DashboardStore();
+		await store.refresh();
+		expect(store.overview.state).toBe('empty');
+		expect(store.stale).toBe(false);
+
+		vi.mocked(loadOverview).mockRejectedValueOnce(new Error('offline'));
+		await store.refresh();
+		expect(store.overview.state).toBe('empty');
+		expect(store.stale).toBe(true);
+		expect(store.error).toBe('offline');
+	});
+
+	it('reset clears retained overview state and ignores old-session settlements', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(4_000_000);
+			vi.mocked(loadOverview).mockResolvedValueOnce({ ...baseResponse, nodes_total: 6 } as any);
+			const store = new DashboardStore();
+			await store.refresh();
+			expect(store.overview.nodes_total).toBe(6);
+
+			// Retain a stale warning and auth/route state before session cleanup.
+			vi.mocked(loadOverview).mockRejectedValueOnce(new Error('account offline'));
+			await store.refresh();
+			expect(store.stale).toBe(true);
+			store.setRouteActive(false);
+			store.markAuthExpired();
+			expect(store.authExpired).toBe(true);
+			store.clearAuthExpired();
+
+			let resolveOld: (value: unknown) => void = () => {};
+			vi.mocked(loadOverview).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}) as any
+			);
+			const oldSuccess = store.refresh();
+			expect(store.isLoading).toBe(true);
+
+			store.reset();
+			expect(store.overview).toMatchObject({ state: 'loading', nodes_total: 0 });
+			expect(store.isLoading).toBe(false);
+			expect(store.error).toBeNull();
+			expect(store.lastSuccessAt).toBeNull();
+			expect(store.lastAttemptAt).toBeNull();
+			expect(store.stale).toBe(false);
+			expect(store.authExpired).toBe(false);
+
+			// A new-session request can start while the old one is still pending,
+			// and the old settlement must not overwrite or clear it.
+			let resolveNew: (value: unknown) => void = () => {};
+			vi.mocked(loadOverview).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveNew = resolve;
+				}) as any
+			);
+			vi.setSystemTime(4_001_000);
+			const newRequest = store.refresh();
+			expect(store.isLoading).toBe(true);
+			resolveOld({ ...baseResponse, nodes_total: 99 });
+			await oldSuccess;
+			expect(store.overview).toMatchObject({ state: 'loading', nodes_total: 0 });
+			expect(store.lastSuccessAt).toBeNull();
+			expect(store.error).toBeNull();
+			expect(store.isLoading).toBe(true);
+
+			resolveNew({ ...baseResponse, nodes_total: 2 });
+			await newRequest;
+			expect(store.overview.nodes_total).toBe(2);
+			expect(store.lastSuccessAt).toBe(4_001_000);
+			expect(store.stale).toBe(false);
+			expect(store.isLoading).toBe(false);
+
+			// A reset route state must not permanently hide stale warnings for
+			// the next session.
+			vi.mocked(loadOverview).mockRejectedValueOnce(new Error('new session offline'));
+			await store.refresh();
+			expect(store.stale).toBe(true);
+
+			// An old-session failure settling after reset must be ignored too.
+			store.reset();
+			let rejectOld: (reason: unknown) => void = () => {};
+			vi.mocked(loadOverview).mockReturnValueOnce(
+				new Promise((_resolve, reject) => {
+					rejectOld = reject;
+				}) as any
+			);
+			const oldFailure = store.refresh();
+			store.reset();
+			rejectOld(Object.assign(new Error('unauthorized'), { status: 401 }));
+			await oldFailure;
+			expect(store.overview.state).toBe('loading');
+			expect(store.error).toBeNull();
+			expect(store.stale).toBe(false);
+			expect(store.authExpired).toBe(false);
+			expect(store.isLoading).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('does not stack polling timers when startPolling is repeated', async () => {
 		vi.useFakeTimers();
 		try {
