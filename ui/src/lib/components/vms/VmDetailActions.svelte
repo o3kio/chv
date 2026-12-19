@@ -1,133 +1,299 @@
 <script lang="ts">
-	import Button from '#lib/components/primitives/Button.svelte';
-	import { Play, Square, RotateCcw, Trash2, Power, ArrowRightLeft } from 'lucide-svelte';
+	import { tick } from 'svelte';
+	import type { InstanceActionDefinition } from '#lib/api/types.ts';
+	import { focusFirstMenuItem, handleMenuNavigation } from '#lib/components/shared/menu-keyboard.ts';
+	import {
+		Play,
+		Power,
+		RotateCcw,
+		Terminal,
+		Zap,
+		ArrowRightLeft,
+		Pencil,
+		Trash2,
+		MoreHorizontal
+	} from 'lucide-svelte';
 
 	interface Props {
-		pendingAction?: string | null;
-		powerState?: string;
-		onExecute?: (action: string) => void;
-		onMigrate?: () => void;
+		actions: InstanceActionDefinition[];
+		onAction: (actionId: string) => void;
+		instanceName?: string;
 	}
 
-	let {
-		pendingAction = null,
-		powerState = '',
-		onExecute = () => {},
-		onMigrate
-	}: Props = $props();
+	let { actions, onAction, instanceName = 'instance' }: Props = $props();
 
-	let confirmingAction = $state<string | null>(null);
+	let moreOpen = $state(false);
+	let menuRef = $state<HTMLDivElement | null>(null);
+	let menuElement = $state<HTMLDivElement | null>(null);
+	let triggerElement = $state<HTMLButtonElement | null>(null);
 
-	const ps = $derived(powerState.toLowerCase());
+	const iconMap: Record<string, typeof Play> = {
+		console: Terminal,
+		start: Play,
+		shutdown: Power,
+		restart: RotateCcw,
+		poweroff: Zap,
+		migrate: ArrowRightLeft,
+		rename: Pencil,
+		delete: Trash2
+	};
+
+	const commonActions = $derived(
+		actions.filter((action) => action.placement === 'toolbar' && action.id !== 'open')
+	);
+	const rareActions = $derived(actions.filter((action) => action.placement === 'menu'));
+	const disabledCommon = $derived(commonActions.filter((action) => !action.enabled));
+
+	function closeMore(restoreFocus = false) {
+		if (!moreOpen) return;
+		moreOpen = false;
+		if (restoreFocus && triggerElement?.isConnected) triggerElement.focus();
+	}
+
+	function handleAction(action: InstanceActionDefinition) {
+		if (!action.enabled) return;
+		if (moreOpen) closeMore(true);
+		onAction(action.id);
+	}
+
+	function toggleMore() {
+		if (moreOpen) closeMore(false);
+		else moreOpen = true;
+	}
+
+	function handleWindowClick(event: MouseEvent) {
+		if (!moreOpen) return;
+		if (menuRef && !menuRef.contains(event.target as Node)) closeMore(false);
+	}
+
+	function handleKeydown(event: KeyboardEvent) {
+		if (moreOpen && event.key === 'Escape') {
+			event.preventDefault();
+			closeMore(true);
+		}
+	}
+
+	$effect(() => {
+		if (!moreOpen) return;
+		void tick().then(() => {
+			if (moreOpen) focusFirstMenuItem(menuElement);
+		});
+	});
 </script>
 
+<svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
+
 <div class="header-actions">
-	{#if confirmingAction}
-		<div class="confirm-group">
-			<span class="confirm-text">Confirm {confirmingAction}?</span>
-			<Button variant="primary" size="sm" onclick={() => { onExecute(confirmingAction!); confirmingAction = null; }}>Confirm</Button>
-			<Button variant="secondary" size="sm" onclick={() => confirmingAction = null}>Cancel</Button>
+	<div class="common-actions" role="group" aria-label="Instance actions">
+		{#each commonActions as action (action.id)}
+			{@const Icon = iconMap[action.id]}
+			<button
+				type="button"
+				data-action-id={action.id}
+				class="action-button"
+				class:action-button--primary={action.id === 'start' && action.enabled}
+				disabled={!action.enabled}
+				title={action.disabledReason ?? action.label}
+				onclick={() => handleAction(action)}
+			>
+				{#if Icon}<Icon size={13} aria-hidden="true" />{/if}
+				<span>{action.label}</span>
+			</button>
+		{/each}
+	</div>
+
+	{#if rareActions.length > 0}
+		<div class="more-wrap" bind:this={menuRef}>
+			<button
+				bind:this={triggerElement}
+				type="button"
+				class="action-button more-button"
+				aria-haspopup="menu"
+				aria-expanded={moreOpen}
+				aria-controls={moreOpen ? 'vm-detail-actions-menu' : undefined}
+				onclick={toggleMore}
+				onkeydown={(event) => {
+					if (event.key === 'ArrowDown') {
+						event.preventDefault();
+						moreOpen = true;
+					}
+				}}
+			>
+				<MoreHorizontal size={13} aria-hidden="true" />
+				<span>More actions</span>
+			</button>
+			{#if moreOpen}
+				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+				<div
+					bind:this={menuElement}
+					id="vm-detail-actions-menu"
+					class="more-menu"
+					role="menu"
+					tabindex="-1"
+					aria-label="More actions for {instanceName}"
+					onkeydown={(event) => handleMenuNavigation(event, menuElement, () => closeMore(true))}
+				>
+					{#each rareActions as action (action.id)}
+						{@const Icon = iconMap[action.id]}
+						<button
+							type="button"
+							role="menuitem"
+							tabindex="-1"
+							data-action-id={action.id}
+							class="menu-item"
+							class:menu-item--danger={action.dangerous}
+							title={action.disabledReason ?? action.label}
+							aria-disabled={!action.enabled}
+							onclick={() => handleAction(action)}
+						>
+							{#if Icon}<Icon size={14} aria-hidden="true" />{/if}
+							<span class="menu-item-body">
+								<span class="menu-item-label">{action.label}</span>
+								{#if !action.enabled && action.disabledReason}
+									<span class="menu-item-reason">{action.disabledReason}</span>
+								{/if}
+							</span>
+						</button>
+					{/each}
+				</div>
+			{/if}
 		</div>
-	{:else}
-		<button class="vm-action vm-action--primary" type="button" disabled={ps === 'running' || pendingAction !== null} onclick={() => onExecute('start')} title={pendingAction === 'start' ? 'Starting' : 'Start instance'} aria-label={pendingAction === 'start' ? 'Starting instance' : 'Start instance'}>
-			<Play size={13} />
-		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'shutdown'} title={pendingAction === 'shutdown' ? 'Shutting down' : 'Shutdown instance'} aria-label={pendingAction === 'shutdown' ? 'Shutting down instance' : 'Shutdown instance'}>
-			<Power size={13} />
-		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'poweroff'} title={pendingAction === 'poweroff' ? 'Powering off' : 'Power off instance'} aria-label={pendingAction === 'poweroff' ? 'Powering off instance' : 'Power off instance'}>
-			<Square size={13} />
-		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => confirmingAction = 'restart'} title={pendingAction === 'restart' ? 'Rebooting' : 'Reboot instance'} aria-label={pendingAction === 'restart' ? 'Rebooting instance' : 'Reboot instance'}>
-			<RotateCcw size={13} />
-		</button>
-		<button class="vm-action" type="button" disabled={ps !== 'running' || pendingAction !== null} onclick={() => onMigrate?.()} title="Migrate instance" aria-label="Migrate instance to another host">
-			<ArrowRightLeft size={13} />
-		</button>
-		<button class="vm-action vm-action--danger" type="button" disabled={pendingAction !== null} onclick={() => confirmingAction = 'delete'} title={pendingAction === 'delete' ? 'Deleting' : 'Delete instance'} aria-label={pendingAction === 'delete' ? 'Deleting instance' : 'Delete instance'}>
-			<Trash2 size={13} />
-		</button>
 	{/if}
 </div>
+
+{#if disabledCommon.length > 0}
+	<div class="action-hints" role="status" aria-live="polite">
+		{#each disabledCommon as action (action.id)}
+			<span class="action-hint">
+				<strong>{action.label}:</strong> {action.disabledReason}
+			</span>
+		{/each}
+	</div>
+{/if}
 
 <style>
 	.header-actions {
 		display: flex;
 		flex-wrap: wrap;
-		gap: 0.25rem;
+		gap: 0.375rem;
 		align-items: center;
 		justify-content: flex-end;
 	}
-
-	.vm-action {
-		display: inline-grid;
-		place-items: center;
-		width: 1.85rem;
-		height: 1.85rem;
-		padding: 0;
+	.common-actions {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.25rem;
+		align-items: center;
+	}
+	.action-button {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.35rem;
+		min-height: 1.9rem;
+		padding: 0 0.65rem;
 		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
 		background: var(--shell-surface);
 		color: var(--shell-text-secondary);
+		font-size: var(--chv-text-xs);
+		font-weight: 600;
 		cursor: pointer;
-		transition:
-			background 120ms ease,
-			border-color 120ms ease,
-			color 120ms ease;
+		transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 	}
-
-	.vm-action:hover:not(:disabled) {
+	.action-button:hover:not(:disabled) {
 		border-color: var(--shell-accent);
 		background: var(--shell-accent-soft);
 		color: var(--shell-text);
 	}
-
-	.vm-action:disabled {
+	.action-button:disabled {
 		cursor: not-allowed;
-		opacity: 0.42;
+		opacity: 0.5;
 	}
-
-	.vm-action--primary {
+	.action-button--primary {
 		background: var(--shell-accent);
 		border-color: var(--shell-accent);
 		color: var(--color-sidebar-text-active, #ffffff);
 	}
-
-	.vm-action--primary:hover:not(:disabled) {
+	.action-button--primary:hover:not(:disabled) {
 		background: var(--color-primary-active);
 		color: var(--color-sidebar-text-active, #ffffff);
 	}
-
-	.vm-action--danger:hover:not(:disabled) {
-		border-color: var(--color-danger);
-		background: var(--color-danger-light);
-		color: var(--color-danger-dark);
+	.more-wrap {
+		position: relative;
 	}
-
-	.confirm-group {
+	.more-button[aria-expanded='true'] {
+		border-color: var(--shell-accent);
+		background: var(--shell-accent-soft);
+		color: var(--shell-text);
+	}
+	.more-menu {
+		position: absolute;
+		right: 0;
+		top: calc(100% + 0.25rem);
+		z-index: 50;
+		min-width: 15rem;
+		max-width: 20rem;
+		padding: 0.25rem 0;
+		border: 1px solid var(--shell-line);
+		border-radius: 0.375rem;
+		background: var(--shell-surface);
+		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+	}
+	.menu-item {
+		width: 100%;
 		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: 0.5rem;
-		background: var(--color-danger-light);
-		padding: 0.45rem 0.65rem;
-		border-radius: var(--radius-sm);
-		border: 1px solid var(--color-danger);
-	}
-
-	.confirm-text {
+		align-items: flex-start;
+		gap: 0.6rem;
+		padding: 0.45rem 0.75rem;
+		text-align: left;
 		font-size: var(--chv-text-sm);
-		color: var(--color-danger-dark);
-		font-weight: 600;
+		color: var(--shell-text);
 	}
-
+	.menu-item:hover:not([aria-disabled='true']) {
+		background: var(--shell-surface-muted);
+	}
+	.menu-item--danger:hover:not([aria-disabled='true']) {
+		background: var(--color-danger-light);
+		color: var(--color-danger-dark);
+	}
+	.menu-item[aria-disabled='true'] {
+		cursor: not-allowed;
+		color: var(--shell-text-muted);
+	}
+	.menu-item:focus-visible {
+		outline: 2px solid var(--shell-accent);
+		outline-offset: -2px;
+	}
+	.menu-item :global(svg) {
+		flex-shrink: 0;
+		margin-top: 0.15rem;
+	}
+	.menu-item-body {
+		display: flex;
+		flex-direction: column;
+		gap: 0.1rem;
+		min-width: 0;
+		flex: 1;
+	}
+	.menu-item-reason {
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
+		white-space: normal;
+	}
+	.action-hints {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: 0.25rem 0.75rem;
+		margin-top: 0.3rem;
+	}
+	.action-hint {
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
+	}
 	@media (max-width: 720px) {
-		.confirm-group {
-			align-items: stretch;
-		}
-		.header-actions :global(button),
-		.confirm-group :global(button) {
-			flex: 0 0 auto;
+		.action-hints {
+			justify-content: flex-start;
 		}
 	}
 </style>

@@ -8,6 +8,8 @@
 		width?: 'default' | 'wide';
 		closeOnBackdrop?: boolean;
 		closeOnEscape?: boolean;
+		/** Blocks Escape, backdrop, and close-button dismissal while an operation is in flight. */
+		closeDisabled?: boolean;
 		onClose?: () => void;
 		description?: string;
 		ariaLabel?: string;
@@ -23,6 +25,7 @@
 		width = 'default',
 		closeOnBackdrop = true,
 		closeOnEscape = true,
+		closeDisabled = false,
 		onClose,
 		description,
 		ariaLabel,
@@ -43,7 +46,7 @@
 	let fallbackLabel = $derived(ariaLabel ?? title ?? 'Dialog');
 
 	function handleClose() {
-		if (!open) return;
+		if (!open || closeDisabled) return;
 		open = false;
 		onClose?.();
 	}
@@ -54,7 +57,11 @@
 </script>
 
 {#if open}
-	<FocusTrap active={open} onEscape={closeOnEscape ? handleClose : undefined} {initialFocus}>
+	<FocusTrap
+		active={open}
+		onEscape={closeOnEscape && !closeDisabled ? handleClose : undefined}
+		{initialFocus}
+	>
 		<div class="fixed inset-0 z-50 flex items-center justify-center p-4">
 			<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
 			<div
@@ -62,7 +69,6 @@
 				aria-hidden="true"
 				onclick={handleBackdropClick}
 			></div>
-
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
 				role="dialog"
@@ -90,7 +96,8 @@
 					{/if}
 					<button
 						onclick={handleClose}
-						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-sm text-muted transition-colors hover:bg-(--content-hover) hover:text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--content-focus) focus-visible:ring-offset-2"
+						disabled={closeDisabled}
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-sm text-muted transition-colors hover:bg-(--content-hover) hover:text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--content-focus) focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
 						aria-label="Close modal"
 						type="button"
 					>

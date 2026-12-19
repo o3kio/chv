@@ -146,6 +146,12 @@ export type NodeHostedVm = {
 	vm_id: string;
 	name: string;
 	power_state: string;
+	/** #799: CP desired projection (never an observation). */
+	desired_power_state?: string;
+	/** #799: real observation; null when unobserved. */
+	observed_power_state?: string | null;
+	/** #799: where `power_state` came from. */
+	power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
 	/** #368 P3: the agent-reported failure code when power_state is 'Failed'. */
 	last_error?: string;
 	health: string;

@@ -30,15 +30,18 @@
 	let pendingAction = $state<string | null>(null);
 	let lifecycleAction = $state<NodeLifecycleAction | null>(null);
 	let lifecycleOpen = $state(false);
-	let isAdmin = $state(false);
+	let role = $state<string | null>(null);
+	let roleResolved = $state(false);
 	let outcomeKey = $state<string | null>(null);
 	const outcome = $derived(operationOutcomes.byKey(outcomeKey));
 
 	onMount(() => {
-		isAdmin = getStoredRole() === 'admin';
+		role = getStoredRole();
+		roleResolved = true;
 	});
 
 	function openLifecycle(action: NodeLifecycleAction) {
+		if (pendingAction) return;
 		lifecycleAction = action;
 		lifecycleOpen = true;
 	}
@@ -54,7 +57,8 @@
 	async function executeAction(
 		action: string,
 		options?: { allow_workload_stop?: boolean; force?: boolean; reason?: string }
-	) {
+	): Promise<boolean> {
+		if (pendingAction) return false;
 		pendingAction = action;
 		const token = getStoredToken() ?? undefined;
 		const node_id = detail.summary.node_id;
@@ -87,17 +91,19 @@
 			// its detail route would only render a 404 refresh.
 			await goto('/nodes');
 		}
+		return succeeded;
 	}
 
 	async function confirmLifecycle(options: {
 		allow_workload_stop: boolean;
 		force: boolean;
 		reason: string;
-	}) {
+	}): Promise<boolean> {
 		const action = lifecycleAction;
-		if (!action) return;
-		await executeAction(action, options);
-		lifecycleAction = null;
+		if (!action || pendingAction) return false;
+		const succeeded = await executeAction(action, options);
+		if (succeeded) lifecycleAction = null;
+		return succeeded;
 	}
 
 	const postureProps = $derived([
@@ -158,7 +164,8 @@
 				<NodeLifecycleActions
 					maintenance={detail.summary.maintenance}
 					{pendingAction}
-					{isAdmin}
+					{role}
+					{roleResolved}
 					onAction={executeAction}
 					onLifecycle={openLifecycle}
 				/>
@@ -265,6 +272,8 @@
 	bind:open={lifecycleOpen}
 	action={lifecycleAction ?? 'drain'}
 	nodeId={detail.summary.node_id}
+	nodeName={detail.summary.name}
+	workloads={detail.hosted_vms}
 	busy={pendingAction !== null}
 	onConfirm={confirmLifecycle}
 	onCancel={() => (lifecycleAction = null)}

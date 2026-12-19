@@ -1,14 +1,23 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
+	import { goto } from '$app/navigation';
+	import { page as appPage } from '$app/state';
 	import type { PageData } from './$types';
-	import { getStoredToken } from '#lib/api/client.ts';
-	import { mutateVm, deleteVm } from '#lib/bff/vms.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
-	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
-	import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
+	import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
+	import {
+		deleteVmFromDetail,
+		executeVmLifecycleAction,
+		migrateVmFromDetail,
+		readStoredRoleHint
+	} from '#lib/webui/vm-detail-actions.ts';
+	import { clearMigrateQuery } from '#lib/webui/vm-detail-migration.ts';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
 	import DetailTabs from '#lib/components/shared/DetailTabs.svelte';
 	import VmDetailErrorState from '#lib/components/vms/VmDetailErrorState.svelte';
 	import VmDetailSupportRail from '#lib/components/vms/VmDetailSupportRail.svelte';
+	import DeleteInstanceDialog from '#lib/components/vms/DeleteInstanceDialog.svelte';
+	import PowerOffInstanceDialog from '#lib/components/vms/PowerOffInstanceDialog.svelte';
 	import VmMigrateModal from '#lib/components/vms/VmMigrateModal.svelte';
 	import VmDetailHeader from '#lib/components/vms/VmDetailHeader.svelte';
 	import VmDetailTabContent from '#lib/components/vms/VmDetailTabContent.svelte';
@@ -27,88 +36,118 @@
 		() => detail.summary.vm_id,
 		() => detail.currentTab
 	);
+	let role = $state<string | null>(null);
+	let roleResolved = $state(false);
 	let pendingAction = $state<string | null>(null);
 	let supportRailOpen = $state(false);
-	let migrateModalOpen = $state(false);
+	let deleteDialogOpen = $state(false);
+	let poweroffDialogOpen = $state(false);
+	let migrateModalOpen = $state(appPage.url.searchParams.get('migrate') === '1');
 	let migrateSubmitting = $state(false);
 	let agentEnrollOpen = $state(false);
+
+	onMount(() => {
+		role = readStoredRoleHint();
+		roleResolved = true;
+	});
+
+	$effect(() => {
+		if (appPage.url.searchParams.get('migrate') === '1') {
+			migrateModalOpen = true;
+		}
+	});
+
+	const actions = $derived(
+		resolveInstanceActions({
+			status: actionPowerState(detail.summary),
+			role,
+			roleResolved,
+			pendingAction
+		})
+	);
 
 	async function retryDetailLoad() {
 		await liveState.invalidateAndRefresh();
 	}
 
-	async function executeAction(action: string) {
+	async function executeAction(action: string): Promise<boolean> {
+		if (pendingAction) return false;
+		if (action !== 'start' && action !== 'shutdown' && action !== 'restart' && action !== 'poweroff') {
+			return false;
+		}
 		pendingAction = action;
-		const token = getStoredToken() ?? undefined;
-		const vm_id = detail.summary.vm_id;
-		const target = { id: vm_id, name: detail.summary.name };
-
 		try {
-			if (action === 'delete') {
-				await mutateWithRefresh(
-					() => deleteVm({ vm_id, requested_by: 'webui' }, token),
-					{
-						patterns: ['vms:'],
-						detailId: vm_id,
-						delayMs: 2000,
-						successMessage: `Instance ${vm_id} delete accepted`,
-						errorMessage: 'Instance action failed',
-						operation: vmOperationContext('delete', target)
-					}
-				);
-			} else {
-				const apiAction = action === 'shutdown' ? 'stop' : action;
-				const isForce = action === 'poweroff';
-				await mutateWithRefresh(
-					() => mutateVm({ vm_id, action: apiAction, force: isForce }, token),
-					{
-						patterns: ['vms:'],
-						detailId: vm_id,
-						delayMs: 2000,
-						successMessage: `Instance ${action} accepted`,
-						errorMessage: 'Instance action failed',
-						operation: vmOperationContext(action, target)
-					}
-				);
-			}
-		} catch {
-			// Error already toasted by mutateWithRefresh
+			return await executeVmLifecycleAction(
+				detail.summary.vm_id,
+				detail.summary.name,
+				action
+			);
 		} finally {
 			pendingAction = null;
 		}
 	}
 
-	async function executeMigrate(targetNodeId: string, pauseFirst: boolean) {
-		migrateSubmitting = true;
-		const token = getStoredToken() ?? undefined;
+	async function handleAction(actionId: string) {
+		if (pendingAction || migrateSubmitting) return;
 		const vm_id = detail.summary.vm_id;
+		switch (actionId) {
+			case 'open':
+				await goto(`/vms/${vm_id}`);
+				break;
+			case 'console':
+				await goto(`/vms/${vm_id}?tab=console`);
+				break;
+			case 'start':
+			case 'shutdown':
+			case 'restart':
+				await executeAction(actionId);
+				break;
+			case 'poweroff':
+				poweroffDialogOpen = true;
+				break;
+			case 'migrate':
+				migrateModalOpen = true;
+				break;
+			case 'delete':
+				deleteDialogOpen = true;
+				break;
+		}
+	}
 
+	async function handleDeleteConfirm(): Promise<boolean> {
+		if (pendingAction || migrateSubmitting) return false;
+		pendingAction = 'delete';
 		try {
-			await mutateWithRefresh(
-				() =>
-					mutateVm(
-						{
-							vm_id,
-							action: 'migrate',
-							force: false,
-							target_node_id: targetNodeId,
-							pause_first: pauseFirst
-						},
-						token
-					),
-				{
-					patterns: ['vms:'],
-					detailId: vm_id,
-					successMessage: `Migration of instance ${vm_id} accepted`,
-					errorMessage: 'Migration failed',
-					operation: vmOperationContext('migrate', { id: vm_id, name: detail.summary.name })
-				}
-			);
-			migrateModalOpen = false;
-		} catch {
-			// Error already toasted by mutateWithRefresh
+			const ok = await deleteVmFromDetail(detail.summary.vm_id, detail.summary.name);
+			if (ok) deleteDialogOpen = false;
+			return ok;
+		} finally {
+			pendingAction = null;
+		}
+	}
+
+	async function handlePowerOffConfirm(): Promise<boolean> {
+		const ok = await executeAction('poweroff');
+		if (ok) poweroffDialogOpen = false;
+		return ok;
+	}
+
+	async function closeMigrateModal() {
+		migrateModalOpen = false;
+		await clearMigrateQuery();
+	}
+
+	async function executeMigrate(targetNodeId: string) {
+		if (migrateSubmitting || pendingAction) return;
+		migrateSubmitting = true;
+		pendingAction = 'migrate';
+		try {
+			if (await migrateVmFromDetail(detail.summary.vm_id, detail.summary.name, targetNodeId)) {
+				await closeMigrateModal();
+			}
 		} finally {
 			migrateSubmitting = false;
+			pendingAction = null;
 		}
 	}
 
@@ -141,12 +180,8 @@
 			tone={statusTone(detail.summary)}
 			parentLabel="Instances"
 			parentHref="/vms"
-			{pendingAction}
-			powerState={actionPowerState(detail.summary)}
-			onExecute={executeAction}
-			onMigrate={() => {
-				migrateModalOpen = true;
-			}}
+			instanceActions={actions}
+			onAction={handleAction}
 		/>
 
 		<div class="tabs-area">
@@ -192,15 +227,28 @@
 	onClose={() => (agentEnrollOpen = false)}
 />
 
+<DeleteInstanceDialog
+	bind:open={deleteDialogOpen}
+	instanceName={detail.summary.name}
+	instanceId={detail.summary.vm_id}
+	onConfirm={handleDeleteConfirm}
+	onCancel={() => (deleteDialogOpen = false)}
+/>
+<PowerOffInstanceDialog
+	bind:open={poweroffDialogOpen}
+	instanceName={detail.summary.name}
+	instanceId={detail.summary.vm_id}
+	onConfirm={handlePowerOffConfirm}
+	onCancel={() => (poweroffDialogOpen = false)}
+/>
 <VmMigrateModal
 	bind:open={migrateModalOpen}
 	vmId={detail.summary.vm_id}
+	vmName={detail.summary.name}
 	currentNodeId={detail.summary.node_id}
 	submitting={migrateSubmitting}
 	onmigrate={executeMigrate}
-	onclose={() => {
-		migrateModalOpen = false;
-	}}
+	onclose={() => void closeMigrateModal()}
 />
 
 <style>

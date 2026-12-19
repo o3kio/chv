@@ -381,7 +381,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await page.getByRole('button', { name: 'Actions for instance web-server', exact: true }).click();
 		await page.getByRole('menuitem', { name: 'Delete', exact: true }).click();
 		await page.getByLabel('Type instance name to confirm deletion').fill('web-server');
-		await page.getByRole('button', { name: /Permanently delete instance web-server/i }).click();
+		await page.getByRole('button', { name: 'Delete instance web-server' }).click();
 
 		const toast = page.locator('.toast--info');
 		await expect(toast).toContainText(/Delete instance accepted for web-server/i);

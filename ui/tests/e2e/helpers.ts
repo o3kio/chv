@@ -84,6 +84,9 @@ export const mockVms = {
 			name: 'web-server',
 			node_id: 'node-1',
 			power_state: 'running',
+			desired_power_state: 'running',
+			observed_power_state: 'running',
+			power_state_source: 'observed',
 			health: 'healthy',
 			cpu: '2',
 			memory: '4 GB',
@@ -97,6 +100,9 @@ export const mockVms = {
 			name: 'db-server',
 			node_id: 'node-1',
 			power_state: 'stopped',
+			desired_power_state: 'stopped',
+			observed_power_state: 'stopped',
+			power_state_source: 'observed',
 			health: 'healthy',
 			cpu: '4',
 			memory: '8 GB',
@@ -175,8 +181,28 @@ export const mockNodeDetail = {
 		{ id: 'configuration', label: 'Configuration' }
 	],
 	hostedVms: [
-		{ vm_id: 'vm-1', name: 'web-server', power_state: 'running', health: 'healthy', cpu: '2', memory: '4 GB' },
-		{ vm_id: 'vm-2', name: 'db-server', power_state: 'stopped', health: 'healthy', cpu: '4', memory: '8 GB' }
+		{
+			vm_id: 'vm-1',
+			name: 'web-server',
+			power_state: 'running',
+			desired_power_state: 'running',
+			observed_power_state: 'running',
+			power_state_source: 'observed',
+			health: 'healthy',
+			cpu: '2',
+			memory: '4 GB'
+		},
+		{
+			vm_id: 'vm-2',
+			name: 'db-server',
+			power_state: 'stopped',
+			desired_power_state: 'stopped',
+			observed_power_state: 'stopped',
+			power_state_source: 'observed',
+			health: 'healthy',
+			cpu: '4',
+			memory: '8 GB'
+		}
 	],
 	recentTasks: [],
 	configuration: [

@@ -1,91 +1,252 @@
 import type {
+	InstanceActionContext,
 	InstanceActionDefinition,
+	InstanceActionId,
 	InstanceStatus
 } from '#lib/api/types.ts';
 
+const NOT_OBSERVED = 'Power state not observed';
+const STOPPED_REASON = 'Instance is stopped';
+
+/** Lifecycle mutations that are refused to viewers by the BFF. */
+const MUTATING_ACTIONS: ReadonlySet<InstanceActionId> = new Set([
+	'start',
+	'shutdown',
+	'poweroff',
+	'restart',
+	'migrate',
+	'delete'
+]);
+
+const PENDING_ALIASES: Record<string, InstanceActionId> = {
+	stop: 'shutdown',
+	reboot: 'restart'
+};
+
+const ALL_ACTIONS: readonly InstanceActionId[] = [
+	'open',
+	'console',
+	'start',
+	'shutdown',
+	'restart',
+	'poweroff',
+	'migrate',
+	'rename',
+	'delete'
+];
+
 /**
- * Build the complete list of instance actions with availability
- * determined by the instance's current power state.
- *
- * @param status - current instance status
- * @returns ordered list of action definitions
+ * Normalize the backend/observed power vocabulary (including the BFF's
+ * `Failed` spelling) into the presentation status union. Anything unknown is
+ * treated conservatively as `unknown` so observation-dependent actions stay
+ * disabled.
  */
-export function buildInstanceActions(status: InstanceStatus): InstanceActionDefinition[] {
-	const s = status.toLowerCase() as InstanceStatus;
+export function normalizeInstanceStatus(status: unknown): InstanceStatus {
+	const value = typeof status === 'string' ? status.trim().toLowerCase() : '';
+	if (value === 'running') return 'running';
+	if (value === 'stopped') return 'stopped';
+	if (value === 'paused') return 'paused';
+	if (value === 'failed' || value === 'error') return 'error';
+	return 'unknown';
+}
 
-	const isRunning = s === 'running';
-	const isStopped = s === 'stopped';
-	const isError = s === 'error';
-	const isPaused = s === 'paused';
-	// #799: core-managed VMs report `actual_state='unknown'` because the
-	// agent has no independent observation — the state is the CP desired
-	// projection. `Start` must stay available (it sets the desired state);
-	// guest-console/shutdown/restart require an actual observation.
-	const isUnknown = s === 'unknown';
-	const notObserved = 'Power state not observed';
+type RoleClass = 'allowed' | 'viewer' | 'unknown';
 
-	return [
-		{
+function classifyRole(role: string | null | undefined): RoleClass {
+	const value = typeof role === 'string' ? role.trim().toLowerCase() : '';
+	if (value === 'admin' || value === 'operator') return 'allowed';
+	if (value === 'viewer') return 'viewer';
+	return 'unknown';
+}
+
+function permissionReason(
+	role: RoleClass,
+	capabilities: InstanceActionContext['capabilities'],
+	roleResolved: boolean
+): string | undefined {
+	if (!roleResolved) return 'Checking permissions...';
+	if (role === 'viewer') return 'Requires operator or admin role';
+	if (role === 'unknown') return 'Role not confirmed; sign in again';
+	if (capabilities?.manage === false) return 'Lifecycle actions are unavailable for this session';
+	return undefined;
+}
+
+function initialStateActions(status: InstanceStatus): InstanceActionDefinition[] {
+	const isRunning = status === 'running';
+	const isStopped = status === 'stopped';
+	const isError = status === 'error';
+	const isPaused = status === 'paused';
+	// #799: an unobserved VM keeps Start and Delete available (they set
+	// desired state / remove the record) while observation-dependent actions
+	// stay disabled.
+	const isUnknown = status === 'unknown';
+	const stoppedLike = isStopped || isError;
+	const observedActive = isRunning || isPaused;
+
+	const defs: Record<
+		InstanceActionId,
+		Omit<InstanceActionDefinition, 'enabled' | 'disabledReason'> & {
+			enabled: boolean;
+			disabledReason?: string;
+		}
+	> = {
+		open: {
 			id: 'open',
 			label: 'Open',
 			enabled: true,
 			dangerous: false,
-			requiresConfirmation: false
+			requiresConfirmation: false,
+			placement: 'toolbar'
 		},
-		{
+		console: {
 			id: 'console',
 			label: 'Console',
-			enabled: isRunning || isPaused,
+			enabled: observedActive,
 			dangerous: false,
 			requiresConfirmation: false,
-			disabledReason: isUnknown ? notObserved : isStopped || isError ? 'Instance is stopped' : undefined
+			placement: 'toolbar',
+			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
 		},
-		{
+		start: {
 			id: 'start',
 			label: 'Start',
 			enabled: isStopped || isError || isPaused || isUnknown,
 			dangerous: false,
 			requiresConfirmation: false,
+			placement: 'toolbar',
 			disabledReason: isRunning ? 'Already running' : undefined
 		},
-		{
+		shutdown: {
 			id: 'shutdown',
 			label: 'Shutdown',
-			enabled: isRunning || isPaused,
+			enabled: observedActive,
 			dangerous: false,
 			requiresConfirmation: false,
-			disabledReason: isUnknown ? notObserved : isStopped || isError ? 'Instance is stopped' : undefined
+			placement: 'toolbar',
+			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
 		},
-		{
-			id: 'poweroff',
-			label: 'Power Off',
-			enabled: isRunning || isPaused || isError,
-			dangerous: true,
-			requiresConfirmation: true,
-			disabledReason: isUnknown ? notObserved : isStopped ? 'Instance is stopped' : undefined
-		},
-		{
+		restart: {
 			id: 'restart',
 			label: 'Restart',
-			enabled: isRunning || isPaused,
+			enabled: observedActive,
 			dangerous: false,
 			requiresConfirmation: false,
-			disabledReason: isUnknown ? notObserved : isStopped || isError ? 'Instance is stopped' : undefined
+			placement: 'toolbar',
+			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
 		},
-		{
+		poweroff: {
+			id: 'poweroff',
+			label: 'Power Off',
+			enabled: observedActive || isError,
+			dangerous: true,
+			requiresConfirmation: true,
+			placement: 'menu',
+			disabledReason: isUnknown ? NOT_OBSERVED : isStopped ? STOPPED_REASON : undefined
+		},
+		migrate: {
+			id: 'migrate',
+			label: 'Migrate',
+			enabled: observedActive,
+			dangerous: false,
+			requiresConfirmation: false,
+			placement: 'menu',
+			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
+		},
+		rename: {
 			id: 'rename',
 			label: 'Rename',
 			enabled: false,
 			dangerous: false,
 			requiresConfirmation: false,
+			placement: 'menu',
 			disabledReason: 'Not yet supported'
 		},
-		{
+		delete: {
 			id: 'delete',
 			label: 'Delete',
 			enabled: true,
 			dangerous: true,
-			requiresConfirmation: true
+			requiresConfirmation: true,
+			placement: 'menu'
 		}
-	];
+	};
+
+	return ALL_ACTIONS.map((id) => {
+		const action = defs[id];
+		return {
+			...action,
+			disabledReason: action.enabled ? undefined : action.disabledReason
+		};
+	});
+}
+
+/**
+ * Shared instance action availability model for the sidebar and VM detail.
+ *
+ * Role and capability hints are UX-only: the BFF remains authoritative. An
+ * explicit viewer role or missing/unknown role disables lifecycle mutations
+ * (conservative), and a false capability disables its action; stale `true`
+ * capabilities never override an unobserved power state. While an action is
+ * pending every action is disabled so an in-flight mutation cannot be
+ * submitted twice.
+ */
+export function resolveInstanceActions(context: InstanceActionContext = {}): InstanceActionDefinition[] {
+	const status = normalizeInstanceStatus(context.status);
+	const role = classifyRole(context.role);
+	const capabilities = context.capabilities;
+	const actions = initialStateActions(status);
+
+	const roleReason = permissionReason(role, capabilities, context.roleResolved !== false);
+	for (const action of actions) {
+		if (action.id === 'rename') continue;
+		if (MUTATING_ACTIONS.has(action.id)) {
+			if (roleReason) {
+				action.enabled = false;
+				action.disabledReason = roleReason;
+			}
+		}
+		if (action.id === 'migrate' && capabilities?.migrate === false) {
+			action.enabled = false;
+			action.disabledReason = 'Migration is unavailable for this instance';
+		}
+		if (action.id === 'console' && capabilities?.console === false) {
+			action.enabled = false;
+			action.disabledReason = 'Console is unavailable for this instance';
+		}
+	}
+
+	const rawPending = typeof context.pendingAction === 'string' ? context.pendingAction.trim() : '';
+	if (rawPending) {
+		const pendingId = (PENDING_ALIASES[rawPending] ?? rawPending) as InstanceActionId;
+		const pendingAction = actions.find((action) => action.id === pendingId);
+		const pendingLabel = pendingAction?.label.toLowerCase();
+		for (const action of actions) {
+			action.enabled = false;
+			if (pendingAction && action.id === pendingId) {
+				action.disabledReason = `${pendingAction.label} in progress`;
+			} else if (pendingLabel) {
+				action.disabledReason = `Wait for ${pendingLabel} to finish`;
+			} else {
+				action.disabledReason = 'Another action is in progress';
+			}
+		}
+	}
+
+	return actions;
+}
+
+/**
+ * Backwards-compatible helper for callers that only pass a status string.
+ * The context form accepts role/capabilities/pending so both the sidebar and
+ * VM detail resolve availability from the same rules.
+ */
+export function buildInstanceActions(
+	statusOrContext: InstanceStatus | string | InstanceActionContext,
+	context: Omit<InstanceActionContext, 'status'> = {}
+): InstanceActionDefinition[] {
+	if (typeof statusOrContext === 'string') {
+		const role = 'role' in context ? context.role : 'operator';
+		return resolveInstanceActions({ ...context, status: statusOrContext, role });
+	}
+	return resolveInstanceActions(statusOrContext);
 }

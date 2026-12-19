@@ -10,6 +10,7 @@
 		getUnassignedExpansionKey,
 		isNavTreeExpanded
 	} from '#lib/shell/nav-infrastructure-tree.ts';
+	import { vmToTreeItem } from '#lib/shell/instance-tree.ts';
 	import NavHostBranch from './NavHostBranch.svelte';
 	import NavInstanceRow from './NavInstanceRow.svelte';
 	import NavInventoryState from './NavInventoryState.svelte';
@@ -24,6 +25,7 @@
 		onSelectVm: (vmId: string, vmName: string) => void;
 		onContextMenu: (event: MouseEvent, instance: InstanceTreeItem) => void;
 		onKebabClick: (event: MouseEvent, instance: InstanceTreeItem) => void;
+		contextMenuVmId?: string | null;
 	}
 
 	let {
@@ -34,32 +36,13 @@
 		onToggleGroup,
 		onSelectVm,
 		onContextMenu,
-		onKebabClick
+		onKebabClick,
+		contextMenuVmId = null
 	}: Props = $props();
 
 	function isActive(href: string, pathname: string): boolean {
 		if (href === '/') return pathname === '/';
 		return pathname === href || pathname.startsWith(`${href}/`);
-	}
-
-	function vmToTreeItem(vm: (typeof liveState.vms)[number]): InstanceTreeItem {
-		// #799: `actual_state` is `unknown` when the agent has not observed
-		// the VM. Do not downgrade that to `stopped` — an unobserved VM may
-		// well be running.
-		const status: InstanceTreeItem['status'] =
-			vm.actual_state === 'running'
-				? 'running'
-				: vm.actual_state === 'failed' || vm.actual_state === 'error'
-					? 'error'
-					: vm.actual_state === 'unknown'
-						? 'unknown'
-						: 'stopped';
-		return {
-			id: vm.id,
-			name: vm.name,
-			nodeId: vm.node_id ?? '',
-			status
-		};
 	}
 
 	const treeVms = $derived(liveState.vms.map(vmToTreeItem));

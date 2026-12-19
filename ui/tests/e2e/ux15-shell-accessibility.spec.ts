@@ -468,7 +468,7 @@ test.describe('UX15 shell and dialogs', () => {
 		await expectBackgroundInert(page, 'main#shell-main');
 
 		const confirmButton = dialog.getByRole('button', {
-			name: 'Permanently delete instance web-server'
+			name: 'Delete instance web-server'
 		});
 		await expect(confirmButton).toBeDisabled();
 		await expectNoAxeViolations(page, 'delete instance confirmation dialog');

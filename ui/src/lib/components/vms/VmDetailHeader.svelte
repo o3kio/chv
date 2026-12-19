@@ -1,6 +1,7 @@
 <script lang="ts">
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
 	import VmDetailActions from '#lib/components/vms/VmDetailActions.svelte';
+	import type { InstanceActionDefinition } from '#lib/api/types.ts';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 
 	interface Props {
@@ -10,10 +11,8 @@
 		tone: ShellTone;
 		parentLabel: string;
 		parentHref: string;
-		pendingAction: string | null;
-		powerState: string;
-		onExecute: (action: string) => void;
-		onMigrate: () => void;
+		instanceActions: InstanceActionDefinition[];
+		onAction: (actionId: string) => void;
 	}
 
 	let {
@@ -23,10 +22,8 @@
 		tone,
 		parentLabel,
 		parentHref,
-		pendingAction,
-		powerState,
-		onExecute,
-		onMigrate
+		instanceActions,
+		onAction
 	}: Props = $props();
 </script>
 
@@ -39,6 +36,6 @@
 	{parentHref}
 >
 	{#snippet actions()}
-		<VmDetailActions {pendingAction} {powerState} onExecute={onExecute} onMigrate={onMigrate} />
+		<VmDetailActions actions={instanceActions} {onAction} instanceName={title} />
 	{/snippet}
 </ResourceDetailHeader>
