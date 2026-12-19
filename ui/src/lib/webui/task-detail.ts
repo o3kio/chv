@@ -808,6 +808,261 @@ function splitAssignmentTokens(text: string): string[] {
 	return tokens;
 }
 
+function isBashFunctionEnvAssignment(text: string): boolean {
+	return /^["']?BASH_FUNC_[^=\s"'`]+%%["']?\s*=/.test(text);
+}
+
+function isShellEnvAssignmentStart(text: string): boolean {
+	return (
+		/^["']?[A-Za-z_][A-Za-z0-9_]*["']?\s*=/.test(text) ||
+		isBashFunctionEnvAssignment(text)
+	);
+}
+
+function readShellWordAt(text: string, start: number): { text: string; end: number } | null {
+	if (start >= text.length || /\s/.test(text[start])) return null;
+	let i = start;
+	let quote: string | null = null;
+	let escaped = false;
+	while (i < text.length) {
+		const ch = text[i];
+		if (quote) {
+			if (escaped) {
+				escaped = false;
+				i += 1;
+				continue;
+			}
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				i += 1;
+				continue;
+			}
+			if (ch === quote) {
+				if (quote === "'" && text[i + 1] === "'") {
+					i += 2;
+					continue;
+				}
+				quote = null;
+			}
+			i += 1;
+			continue;
+		}
+		if (ch === '\\') {
+			escaped = true;
+			i += 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			quote = ch;
+			i += 1;
+			continue;
+		}
+		if (/\s/.test(ch)) break;
+		i += 1;
+	}
+	return { text: text.slice(start, i), end: i };
+}
+
+const envLongOptionsWithArg = new Set(['--unset', '--chdir', '--split-string', '--argv0']);
+const envShortOptionsWithArg = new Set(['u', 'C', 'S', 'a']);
+
+function isEnvCommandAssignmentLine(text: string): boolean {
+	const cleaned = stripListMarker(stripInlineComment(text)).trim();
+	const match = cleaned.match(/^env(?:[ \t]+|$)(.*)$/s);
+	if (!match) return false;
+	let rest = match[1].trimStart();
+	while (rest.startsWith('-')) {
+		const word = readShellWordAt(rest, 0);
+		if (!word) return false;
+		const option = word.text;
+		rest = rest.slice(word.end).trimStart();
+		if (option === '--') break;
+		let requiresSeparateArg = false;
+		if (option.startsWith('--')) {
+			if (!option.includes('=') && envLongOptionsWithArg.has(option)) {
+				requiresSeparateArg = true;
+			}
+		} else {
+			const flags = option.slice(1);
+			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
+				if (envShortOptionsWithArg.has(flags[flagIndex])) {
+					if (flagIndex === flags.length - 1) requiresSeparateArg = true;
+					break;
+				}
+			}
+		}
+		if (requiresSeparateArg) {
+			const arg = readShellWordAt(rest, 0);
+			if (!arg) return false;
+			rest = rest.slice(arg.end).trimStart();
+		}
+	}
+	return rest.length > 0 && isShellEnvAssignmentStart(rest);
+}
+
+function parseDeclareTypesetAssignment(
+	text: string
+): { body: string; exported: boolean } | null {
+	const cleaned = stripListMarker(stripInlineComment(text)).trim();
+	const match = cleaned.match(/^(?:declare|typeset)(?:[ \t]+(.*))?$/s);
+	if (!match || match[1] === undefined) return null;
+	let rest = match[1].trimStart();
+	let exported = false;
+	while (rest.startsWith('-')) {
+		const word = readShellWordAt(rest, 0);
+		if (!word) break;
+		const option = word.text;
+		rest = rest.slice(word.end).trimStart();
+		if (option === '--') break;
+		if (option === '--export') {
+			exported = true;
+		} else if (/^-[^-]/.test(option) && option.slice(1).includes('x')) {
+			exported = true;
+		}
+	}
+	if (!rest || !isShellEnvAssignmentStart(rest)) return null;
+	return { body: rest, exported };
+}
+
+function isDeclareTypesetEnvAssignment(text: string): boolean {
+	const parsed = parseDeclareTypesetAssignment(text);
+	if (!parsed) return false;
+	return parsed.exported || isEnvAssignmentSequence(parsed.body);
+}
+
+interface ShellEnvScanState {
+	quote: string | null;
+	braceDepth: number;
+	parenDepth: number;
+}
+
+function scanShellEnvContinuationLine(
+	line: string,
+	state: ShellEnvScanState,
+	stopWhenClosed: boolean,
+	trackBraces: boolean,
+	trackParens: boolean
+): { stopPosition: number | null; backslashContinuation: boolean } {
+	let escaped = false;
+	for (let i = 0; i < line.length; i += 1) {
+		const ch = line[i];
+		if (state.quote) {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\' && state.quote !== "'") {
+				escaped = true;
+				continue;
+			}
+			if (ch === state.quote) {
+				if (state.quote === "'" && line[i + 1] === "'") {
+					i += 1;
+					continue;
+				}
+				state.quote = null;
+				if (stopWhenClosed && state.braceDepth <= 0 && state.parenDepth <= 0) {
+					return { stopPosition: i + 1, backslashContinuation: false };
+				}
+			}
+			continue;
+		}
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (ch === '\\') {
+			escaped = true;
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			state.quote = ch;
+			continue;
+		}
+		if (ch === '#' && (i === 0 || /[\s;|&()]/.test(line[i - 1]))) {
+			break;
+		}
+		if (trackBraces && ch === '{') {
+			state.braceDepth += 1;
+		} else if (trackBraces && ch === '}') {
+			if (state.braceDepth > 0) state.braceDepth -= 1;
+			if (
+				stopWhenClosed &&
+				state.braceDepth === 0 &&
+				state.parenDepth <= 0 &&
+				state.quote === null
+			) {
+				return { stopPosition: i + 1, backslashContinuation: false };
+			}
+		} else if (trackParens && ch === '(') {
+			state.parenDepth += 1;
+		} else if (trackParens && ch === ')') {
+			if (state.parenDepth > 0) state.parenDepth -= 1;
+			if (
+				stopWhenClosed &&
+				state.parenDepth === 0 &&
+				state.braceDepth === 0 &&
+				state.quote === null
+			) {
+				return { stopPosition: i + 1, backslashContinuation: false };
+			}
+		}
+	}
+	return { stopPosition: null, backslashContinuation: escaped };
+}
+
+function shellEnvContinuationSuffix(suffix: string): string {
+	const trimmed = suffix.trimStart();
+	if (!trimmed) return '';
+	const candidate = trimmed.replace(/^[;,][ \t]*/, '');
+	if (!candidate || candidate.startsWith('#') || !restStartsDiagnosticSibling(candidate)) return '';
+	return ` ${candidate}`;
+}
+
+function collectShellEnvContinuation(
+	lines: string[],
+	startIndex: number
+): { endIndex: number; suffix: string } {
+	const state: ShellEnvScanState = { quote: null, braceDepth: 0, parenDepth: 0 };
+	const firstLine = lines[startIndex];
+	const trackBraces =
+		/BASH_FUNC_[^=\s"'`]+%%/.test(firstLine) || /=\s*\(\)\s*\{/.test(firstLine);
+	const trackParens = trackBraces || /\$\(/.test(firstLine);
+	const hasOpenStructure = (): boolean =>
+		state.quote !== null ||
+		(trackBraces && state.braceDepth > 0) ||
+		(trackParens && state.parenDepth > 0);
+	const firstScan = scanShellEnvContinuationLine(
+		firstLine,
+		state,
+		false,
+		trackBraces,
+		trackParens
+	);
+	if (!hasOpenStructure() && !firstScan.backslashContinuation) {
+		return { endIndex: startIndex, suffix: '' };
+	}
+	let lastIndex = startIndex;
+	let suffix = '';
+	for (let lineIndex = startIndex + 1; lineIndex < lines.length; lineIndex += 1) {
+		const wasOpen = hasOpenStructure();
+		const scan = scanShellEnvContinuationLine(
+			lines[lineIndex],
+			state,
+			wasOpen,
+			trackBraces,
+			trackParens
+		);
+		lastIndex = lineIndex;
+		if (scan.stopPosition !== null) {
+			suffix = shellEnvContinuationSuffix(lines[lineIndex].slice(scan.stopPosition));
+			break;
+		}
+		if (!hasOpenStructure() && !scan.backslashContinuation) break;
+	}
+	return { endIndex: lastIndex, suffix };
+}
+
 function isEnvAssignmentSequence(text: string): boolean {
 	const cleaned = stripListMarker(stripInlineComment(text)).trim();
 	if (!cleaned) return false;
@@ -2293,13 +2548,22 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		// assignments whose key is an env-style/proxy/path variable (using `=`
 		// or YAML `:`). Ordinary diagnostic `code=... status=... retry=...` and
 		// `code: ... status: ... retry: ...` lines pass through.
-		const isEnvDumpLine =
+		const isShellEnvDumpLine =
 			envPrefixedAssignment.test(line) ||
 			exportAssignment.test(line) ||
-			isEnvAssignmentSequence(line) ||
-			isColonEnvAssignment(line, lines[lineIndex + 1] ?? '');
+			isDeclareTypesetEnvAssignment(line) ||
+			isEnvCommandAssignmentLine(line) ||
+			isEnvAssignmentSequence(line);
+		const isEnvDumpLine =
+			isShellEnvDumpLine || isColonEnvAssignment(line, lines[lineIndex + 1] ?? '');
 		if (isEnvDumpLine) {
-			sanitizedLines.push('[redacted environment entry]');
+			if (isShellEnvDumpLine) {
+				const block = collectShellEnvContinuation(lines, lineIndex);
+				sanitizedLines.push(`[redacted environment entry]${block.suffix}`);
+				lineIndex = block.endIndex;
+			} else {
+				sanitizedLines.push('[redacted environment entry]');
+			}
 			continue;
 		}
 

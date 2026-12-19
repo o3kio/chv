@@ -1952,6 +1952,108 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts multiline shell environment values and function blocks without leaking continuations', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\n echo top-secret-value\n}',
+				'[redacted environment entry]'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() { echo "one\nsecret"\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ok;\n echo top-secret-value\n} status=ok',
+				'[redacted environment entry] status=ok'
+			],
+			["PS1='line1\nline2'", '[redacted environment entry]'],
+			["PS1='line1\nline2'\nstatus=ok", '[redacted environment entry]\nstatus=ok'],
+			["PS1='line1\nline2' status=ok", '[redacted environment entry] status=ok'],
+			[
+				'PROMPT_COMMAND="echo one\necho two"',
+				'[redacted environment entry]'
+			],
+			[
+				'PROMPT_COMMAND="echo one\necho two"\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND="echo one\necho two" status=ok',
+				'[redacted environment entry] status=ok'
+			],
+			[
+				'PROMPT_COMMAND=echo one \\\n echo two\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(echo one\n echo two)\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['echo ok', 'echo one', 'echo two', 'top-secret-value', 'secret', 'line2', '}']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('redacts declare/typeset exports and option-bearing env prefixes with multiline values', () => {
+		const redactions: Array<[string, string]> = [
+			['declare -x HOME="/root"', '[redacted environment entry]'],
+			['typeset -x HOME=/root', '[redacted environment entry]'],
+			['declare -gx HOME=/root', '[redacted environment entry]'],
+			['declare --export HOME=/root', '[redacted environment entry]'],
+			[
+				'declare -x BASH_FUNC_foo%%="() { echo ok;\n echo top-secret-value\n}"',
+				'[redacted environment entry]'
+			],
+			[
+				'declare -x BASH_FUNC_foo%%="() { echo ok;\n echo top-secret-value\n}"\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				"typeset -x BASH_FUNC_foo%%='() { echo ok;\n echo top-secret-value\n}'",
+				'[redacted environment entry]'
+			],
+			['env -i HOME=/root', '[redacted environment entry]'],
+			['env -u FOO HOME=/root', '[redacted environment entry]'],
+			['env --unset FOO HOME=/root', '[redacted environment entry]'],
+			['env --unset=FOO HOME=/root', '[redacted environment entry]'],
+			['env -i -u FOO HOME=/root', '[redacted environment entry]'],
+			['env -iu FOO HOME=/root', '[redacted environment entry]'],
+			['env -i -C /tmp HOME=/root', '[redacted environment entry]'],
+			['env -- HOME=/root', '[redacted environment entry]'],
+			['env -u FOO HOME="/root with space"', '[redacted environment entry]'],
+			[
+				"env -i PS1='line1\nline2'\nstatus=ok",
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of redactions) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['/root', 'top-secret-value', 'echo ok', 'line2']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+		for (const preserved of [
+			'env -i /bin/true',
+			'env -u FOO',
+			'password= status=ok',
+			'path=/v1/tasks status=404',
+			'REGION=us-east-1 status=ok',
+			'request failed code=ECONNREFUSED status=503 retry=yes'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
