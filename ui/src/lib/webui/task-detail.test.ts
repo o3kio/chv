@@ -3958,7 +3958,8 @@ describe('task-get response normalization', () => {
 			'proc/self/../../bin/echo top-secret-value',
 			'status=ok usr/bin/echo',
 			'status=ok usr/bin/echo top-secret-value',
-			'message= relative/dir/mytool failed'
+			'message= relative/dir/mytool failed',
+			'message=see relative/dir/mytool failed'
 		]) {
 			const cleaned = sanitizeDiagnosticText(input);
 			expect(cleaned).toBe('[redacted environment dump]');
@@ -3974,8 +3975,7 @@ describe('task-get response normalization', () => {
 			'I/O error',
 			'TLS/SSL handshake failed',
 			'message=see https://example.test/api',
-			'message=see api/v1/tasks failed',
-			'message=see relative/dir/mytool failed'
+			'message=see api/v1/tasks failed'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
@@ -4169,7 +4169,8 @@ describe('task-get response normalization', () => {
 			'status=ok my-wrapper relative/dir/head data',
 			'message=see data/write top-secret-value',
 			'status=ok usr/bin/echo top-secret-value',
-			'status=ok usr/bin/echo failed'
+			'status=ok usr/bin/echo failed',
+			'message=see relative/dir/mytool failed'
 		]) {
 			const cleaned = sanitizeDiagnosticText(input);
 			expect(cleaned).toBe('[redacted environment dump]');
@@ -4178,7 +4179,6 @@ describe('task-get response normalization', () => {
 		for (const preserved of [
 			'message=see https://example.test/api',
 			'message=see api/v1/tasks failed',
-			'message=see relative/dir/mytool failed',
 			'message=more info needed'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
@@ -4261,7 +4261,142 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-		it('parses related events only when supplied, redacts them, and bounds the history', () => {
+	it('fails closed on JSON parameter expansion and multiline command-key brace groups', () => {
+		for (const input of [
+			'{"key":"$SECRET"}',
+			'{"key":"${SECRET}"}',
+			'{"key":"$[foo]"}',
+			'{"key":"$((1+1))"}',
+			'{"key":"$PATH"}',
+			'{\n  "echo" : "$SECRET"\n}',
+			'{\n  "cat" : "data"\n}',
+			'{\n  "echo" : "top-secret-value"\n}',
+			'{\n  "config": {\n    "echo": "top-secret-value"\n  }\n}',
+			'{\n  "items": [{"cat": "data"}]\n}'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'{"key": "value"}',
+			'{ "key": "value" }',
+			'{\n  "key": "value"\n}',
+			'{"price":"$5","note":"ok"}',
+			'{"command":"--token=abc --password=def"}',
+			'{\n  "auth": {\n    "mode": "oauth"\n  }\n}'
+		]) {
+			if (preserved.includes('--token=abc')) {
+				expect(sanitizeDiagnosticText(preserved)).toBe(
+					'{"command":"--token=[redacted] --password=[redacted]"}'
+				);
+			} else {
+				expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+			}
+		}
+	});
+
+	it('rejects relative paths with trailing status words and preserves structural slash prose', () => {
+		for (const input of [
+			'relative/mytool top-secret-value failed',
+			'relative/dir/mytool top-secret-value failed',
+			'relative/mytool top-secret-value ok',
+			'relative/dir/mytool top-secret-value error',
+			'relative/mytool top-secret-value status',
+			'relative/dir/mytool top-secret-value status',
+			'status=ok relative/dir/mytool top-secret-value failed',
+			'message=see relative/dir/mytool top-secret-value failed',
+			'relative:dir/mytool top-secret-value failed',
+			'data/write top-secret-value failed',
+			'data/export top-secret-value error'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'request/response validation',
+			'read/write access',
+			'input/output handling',
+			'TCP/IP networking',
+			'A/B testing',
+			'I/O operations',
+			'client/server communication',
+			'request/response',
+			'read/write',
+			'input/output',
+			'HTTP/2',
+			'I/O',
+			'A/B',
+			'TCP/IP',
+			'TLS/SSL',
+			'client/server',
+			'status=ok request/response',
+			'message=see failed request/response',
+			'message=see request/response validation',
+			'message=see read/write access',
+			'12:00/13:00',
+			'12:00/13:00 failed',
+			'error:foo/bar',
+			'status:ok/failed',
+			'api/v1/tasks failed',
+			'users/42/profile missing',
+			'client/server/protocol mismatch',
+			'read/write/execute error',
+			'request/response/status',
+			'HTTP/2/3 error'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('detects colon, plus, and at-sign wrapper-shaped launchers and nested unsafe payloads', () => {
+		for (const input of [
+			'my:tool echo top-secret-value',
+			'my:tool head data',
+			'my+tool echo top-secret-value',
+			'my+tool head data',
+			'my@tool echo top-secret-value',
+			'my@tool head data',
+			'status=ok my:tool echo top-secret-value',
+			'message=see my:tool echo top-secret-value',
+			'my-wrapper my+tool head data'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
+	it('preserves dotted and underscored diagnostic labels without treating later prose as nested commands', () => {
+		for (const preserved of [
+			'node_exporter failed to read file',
+			'kubelet.service failed to read config',
+			'example.com failed to read file',
+			'controller.example.com failed to read config',
+			'job_runner timeout occurred',
+			'load_balancer timeout occurred',
+			'job_runner read file failed',
+			'message=see node_exporter failed to read file'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves ordinary diagnostic status nouns under prose-ambiguous commands', () => {
+		for (const preserved of [
+			'tail line missing',
+			'sort record invalid',
+			'head entry failed',
+			'head signal failed',
+			'head code failed',
+			'message=see tail line missing'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
 		const supplied = normalizeTaskGetResponse({

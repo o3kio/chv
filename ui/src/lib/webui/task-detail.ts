@@ -2324,93 +2324,162 @@ const commonFilesystemRootSegments = new Set([
 	'snap'
 ]);
 
+// Slash-separated diagnostics are only prose when every segment fits this
+// explicit structural vocabulary/pattern. Unknown words, filesystem roots,
+// and path markers stay executable paths regardless of trailing status words.
+const slashProseSegments = new Set([
+	'api',
+	'tasks',
+	'task',
+	'users',
+	'user',
+	'profile',
+	'profiles',
+	'request',
+	'response',
+	'status',
+	'read',
+	'write',
+	'execute',
+	'input',
+	'output',
+	'client',
+	'server',
+	'protocol',
+	'http',
+	'https',
+	'tcp',
+	'ip',
+	'udp',
+	'dns',
+	'icmp',
+	'tls',
+	'ssl',
+	'ssh',
+	'sftp',
+	'ftp',
+	'smtp',
+	'imap',
+	'pop',
+	'pop3',
+	'grpc',
+	'rest',
+	'json',
+	'xml',
+	'yaml',
+	'html',
+	'css',
+	'ws',
+	'websocket',
+	'network',
+	'connection',
+	'socket',
+	'port',
+	'address',
+	'route',
+	'health',
+	'live',
+	'ready',
+	'metrics',
+	'events',
+	'event',
+	'config',
+	'settings',
+	'service',
+	'services',
+	'node',
+	'nodes',
+	'host',
+	'hosts',
+	'vm',
+	'vms',
+	'error',
+	'errors',
+	'warning',
+	'warn',
+	'info',
+	'debug',
+	'trace',
+	'ok',
+	'failed',
+	'success',
+	'pending',
+	'complete',
+	'done'
+]);
+
+const slashProseDiagnosticKeyPrefixes = new Set([
+	'error',
+	'errors',
+	'status',
+	'code',
+	'result',
+	'reason',
+	'message',
+	'msg',
+	'warning',
+	'warn',
+	'detail',
+	'details',
+	'state',
+	'retry'
+]);
+
 function isUrlLikeSlashToken(token: string): boolean {
 	return /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$/.test(token);
 }
 
-function slashPathSegments(token: string): string[] {
-	return token.split('/').filter((segment) => segment.length > 0 && segment !== '.');
-}
-
-function isSlashProseCompoundToken(token: string): boolean {
+function isStructuralSlashProseToken(token: string): boolean {
 	if (!token.includes('/')) return false;
-	const segments = slashPathSegments(token);
-	if (segments.length < 2) return false;
-	return segments.every((segment) => {
-		const lower = segment.toLowerCase();
-		return (
-			/^[A-Za-z0-9]+$/.test(segment) &&
-			safeDiagnosticProseWords.has(lower) &&
-			!diagnosticFileOperandProseWords.has(lower) &&
-			!nonOperandProseWords.has(lower) &&
-			!shellEnvironmentBuiltinWords.has(lower)
-		);
-	});
-}
-
-function isAlwaysExecutablePathToken(token: string): boolean {
-	if (/^[A-Za-z]:[\\/]/.test(token)) return true;
 	if (isUrlLikeSlashToken(token)) return false;
-	if (/^(?:\/|\.{1,2}\/|~\/)/.test(token)) return true;
-	if (!token.includes('/')) return false;
-	// Colon-before-slash non-URL tokens (for example `relative:dir/mytool`)
-	// are path-like, not prose compounds.
-	const firstSlash = token.indexOf('/');
-	const colon = token.indexOf(':');
-	if (colon >= 0 && colon < firstSlash) return true;
-	const segments = slashPathSegments(token);
-	if (segments.length === 0) return false;
-	if (segments.includes('..')) return true;
-	const first = segments[0].toLowerCase();
-	if (commonFilesystemRootSegments.has(first)) return true;
-	const finalRaw = segments[segments.length - 1];
-	if (!finalRaw) return false;
-	const finalIsKnownCommand =
-		shellCommandWords.has(finalRaw) ||
-		shellEnvironmentBuiltinWords.has(finalRaw) ||
-		Object.prototype.hasOwnProperty.call(shellWrapperSpecs, finalRaw);
-	if (!finalIsKnownCommand) return false;
-	// Keep the narrow slash-prose compounds (`read/write`, etc.) out of the
-	// hard path class; file-like segments (`data/write`, `data/export`) and
-	// unknown prefixes (`relative/head`) remain hard paths.
-	return !isSlashProseCompoundToken(token);
-}
-
-function hasDiagnosticSlashProseContext(
-	token: string,
-	words: DecodedShellWord[],
-	index: number
-): boolean {
-	if (isUrlLikeSlashToken(token)) return true;
-	if (isAlwaysExecutablePathToken(token)) return false;
-	if (!token.includes('/')) return false;
-	const segments = slashPathSegments(token);
-	const finalLower =
-		segments.length > 0 ? segments[segments.length - 1].toLowerCase() : '';
-	if (finalLower && slashProseStatusWords.has(finalLower)) return true;
-	for (let next = index + 1; next < words.length; next += 1) {
-		const normalized = normalizeProseToken(words[next].decoded);
-		if (normalized && slashProseStatusWords.has(normalized)) return true;
+	if (/^(?:\/|\.{1,2}\/|~\/|[A-Za-z]:[\\/])/.test(token)) return false;
+	const segments = token.split('/');
+	if (
+		segments.some(
+			(segment) =>
+				!segment ||
+				segment === '.' ||
+				segment === '..' ||
+				segment.includes('..') ||
+				segment.includes('\\')
+		)
+	) {
+		return false;
 	}
-	return false;
-}
-
-function isExecutablePathToken(token: string, slashProseContext = false): boolean {
-	if (isUrlLikeSlashToken(token)) return false;
-	if (isAlwaysExecutablePathToken(token)) return true;
-	if (!token.includes('/')) return false;
-	return !slashProseContext;
-}
-
-function isExecutablePathTokenAt(
-	token: string,
-	words: DecodedShellWord[],
-	index: number
-): boolean {
-	return isExecutablePathToken(
-		token,
-		hasDiagnosticSlashProseContext(token, words, index)
+	const firstLower = segments[0].toLowerCase();
+	if (commonFilesystemRootSegments.has(firstLower)) return false;
+	if (commonFilesystemRootSegments.has(firstLower.split(':')[0] ?? firstLower)) {
+		return false;
+	}
+	if (segments.every((segment) => /^\d{1,2}:\d{2}(?::\d{2})?$/.test(segment))) {
+		return true;
+	}
+	const colonIndex = segments[0].indexOf(':');
+	if (colonIndex >= 0) {
+		const prefix = segments[0].slice(0, colonIndex).toLowerCase();
+		const value = segments[0].slice(colonIndex + 1);
+		return (
+			slashProseDiagnosticKeyPrefixes.has(prefix) &&
+			/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value) &&
+			segments
+				.slice(1)
+				.every((segment) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(segment))
+		);
+	}
+	if (segments.some((segment) => !/^[A-Za-z0-9]+$/.test(segment))) return false;
+	return segments.every(
+		(segment) =>
+			/^\d+$/.test(segment) ||
+			/^[A-Z]$/.test(segment) ||
+			/^[vV]\d+$/.test(segment) ||
+			slashProseSegments.has(segment.toLowerCase())
 	);
+}
+
+function isExecutablePathToken(token: string): boolean {
+	if (isUrlLikeSlashToken(token)) return false;
+	if (!token.includes('/')) return false;
+	return !isStructuralSlashProseToken(token);
 }
 
 interface ShellWrapperInvocation {
@@ -2716,7 +2785,8 @@ const safeDiagnosticTailWords = new Set([
 	'stale',
 	'running',
 	'accepted',
-	'rejected'
+	'rejected',
+	'occurred'
 ]);
 
 // Safely recognizable diagnostic/status vocabulary allowed after a word that
@@ -2938,6 +3008,7 @@ const diagnosticStatusProseWords = new Set([
 	'invalid',
 	'missing',
 	'found',
+	'occurred',
 	'interrupted',
 	'aborted',
 	'refused',
@@ -3018,23 +3089,8 @@ const nonOperandProseWords = new Set([
 	'paths',
 	'source',
 	'sources',
-	'record',
-	'records',
-	'entry',
-	'entries',
-	'line',
-	'lines',
-	'code',
-	'codes',
-	'signal',
-	'signals',
 	'text',
 	'contents'
-]);
-
-const slashProseStatusWords = new Set([
-	...diagnosticStatusProseWords,
-	'status'
 ]);
 
 const safeDiagnosticProseOperandPhrases: ReadonlyArray<ReadonlyArray<string>> = [
@@ -3113,30 +3169,58 @@ function isSafeDiagnosticProseInvocation(
 	return hasDiagnosticStatus;
 }
 
-function isSafeDiagnosticSlashOrUrlToken(
-	token: string,
-	words: DecodedShellWord[] = [],
-	index = 0
-): boolean {
+function isSafeDiagnosticSlashOrUrlToken(token: string): boolean {
 	if (isUrlLikeSlashToken(token)) return true;
-	if (isAlwaysExecutablePathToken(token)) return false;
 	if (!token.includes('/')) return false;
-	if (!/^[A-Za-z0-9][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9][A-Za-z0-9._+-]*)*\/?$/.test(token)) {
-		return false;
-	}
-	return hasDiagnosticSlashProseContext(token, words, index);
+	return isStructuralSlashProseToken(token);
+}
+
+function isSafeDiagnosticLabelToken(token: string): boolean {
+	return /^[a-z][a-z0-9]*(?:[._][a-z0-9]+)+$/.test(token);
 }
 
 function isWrapperShapedUnknownToken(token: string): boolean {
 	const core = token.replace(/[.,;:!?]+$/, '');
 	if (!core) return false;
-	if (/[_.\-/0-9]/.test(core)) return true;
+	if (/[^A-Za-z'’]/.test(core)) return true;
 	const lower = core.toLowerCase();
 	return (
 		shellCommandWords.has(lower) ||
 		shellEnvironmentBuiltinWords.has(lower) ||
 		Object.prototype.hasOwnProperty.call(shellWrapperSpecs, lower)
 	);
+}
+
+function isUnknownWrapperShapedToken(token: string): boolean {
+	if (!isWrapperShapedUnknownToken(token)) return false;
+	const core = token.replace(/[.,;:!?]+$/, '').toLowerCase();
+	return (
+		!shellCommandWords.has(core) &&
+		!shellEnvironmentBuiltinWords.has(core) &&
+		!Object.prototype.hasOwnProperty.call(shellWrapperSpecs, core)
+	);
+}
+
+function isSafeNestedReadTimeoutProse(
+	words: DecodedShellWord[],
+	startIndex: number,
+	allowCurrency: boolean
+): boolean {
+	const command = words[startIndex]?.decoded.toLowerCase();
+	if (command !== 'read' && command !== 'timeout') return false;
+	for (let index = startIndex + 1; index < words.length; index += 1) {
+		const token = words[index].decoded;
+		if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) continue;
+		const normalized = normalizeProseToken(token);
+		if (!normalized || !safeDiagnosticProseWords.has(normalized)) return false;
+		if (
+			diagnosticFileOperandProseWords.has(normalized) &&
+			!(command === 'read' && normalized === 'file')
+		) {
+			return false;
+		}
+	}
+	return true;
 }
 
 function nestedInvocationIsUnsafe(
@@ -3148,15 +3232,48 @@ function nestedInvocationIsUnsafe(
 	if (!first) return false;
 	const decoded = first.decoded;
 	if (!decoded) return false;
-	if (isExecutablePathTokenAt(decoded, words, startIndex)) return true;
-	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(decoded)) return false;
+	if (isExecutablePathToken(decoded)) return true;
+	const colonLike = /^[A-Za-z_][A-Za-z0-9_.-]*:/.test(decoded);
+	if (
+		colonLike &&
+		(decoded.endsWith(':') || !isWrapperShapedUnknownToken(decoded))
+	) {
+		return false;
+	}
 	const lower = decoded.toLowerCase();
 	if (Object.prototype.hasOwnProperty.call(shellWrapperSpecs, lower)) return true;
 	if (highRiskShellCommandWords.has(lower)) return true;
 	if (proseAmbiguousShellCommandWords.has(lower)) {
+		if (
+			(lower === 'read' || lower === 'timeout') &&
+			isSafeNestedReadTimeoutProse(words, startIndex, allowCurrency)
+		) {
+			return false;
+		}
 		return !isSafeDiagnosticProseInvocation(words.slice(startIndex), allowCurrency);
 	}
+	if (isWrapperShapedUnknownToken(decoded) && startIndex + 1 < words.length) {
+		return wrapperPayloadIsUnsafe(words, startIndex, allowCurrency);
+	}
 	return false;
+}
+
+function nextWrapperPayloadIndex(words: DecodedShellWord[], wrapperIndex: number): number {
+	let index = wrapperIndex + 1;
+	while (index < words.length && isShellCliFlagToken(words[index].decoded)) {
+		index += 1;
+	}
+	return index;
+}
+
+function wrapperPayloadIsUnsafe(
+	words: DecodedShellWord[],
+	wrapperIndex: number,
+	allowCurrency: boolean
+): boolean {
+	const payloadIndex = nextWrapperPayloadIndex(words, wrapperIndex);
+	if (payloadIndex >= words.length) return false;
+	return nestedInvocationIsUnsafe(words, payloadIndex, allowCurrency);
 }
 
 function wordHasShellOnlyMarker(
@@ -3208,8 +3325,13 @@ function decodedWordsAreExecutableCommand(
 	if (first.decoded.length === 0) {
 		return first.hadQuote || first.hadEscape || first.hadSubstitution;
 	}
-	if (isExecutablePathTokenAt(first.decoded, words, 0)) return true;
-	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(first.decoded)) return false;
+	if (isExecutablePathToken(first.decoded)) return true;
+	if (
+		/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(first.decoded) &&
+		(first.decoded.endsWith(':') || !isWrapperShapedUnknownToken(first.decoded))
+	) {
+		return false;
+	}
 	const lower = first.decoded.toLowerCase();
 	const allowCurrency = options.allowCurrency === true;
 	const markers = lineHasShellOnlyMarkers(line, words, allowCurrency);
@@ -3278,10 +3400,11 @@ function decodedWordsAreExecutableCommand(
 	// unambiguous high-risk command or a prose-ambiguous command with unsafe
 	// operands. Plain alphabetic first tokens are ordinary prose (for example
 	// `failed to start node`) and are not subject to this fallback.
-	if (isWrapperShapedUnknownToken(first.decoded) && words.length > 1) {
-		for (let index = 1; index < words.length; index += 1) {
-			if (nestedInvocationIsUnsafe(words, index, allowCurrency)) return true;
-		}
+	if (
+		isUnknownWrapperShapedToken(first.decoded) &&
+		wrapperPayloadIsUnsafe(words, 0, allowCurrency)
+	) {
+		return true;
 	}
 	return false;
 }
@@ -3290,29 +3413,26 @@ function isSafeDiagnosticTailToken(
 	token: string,
 	allowProse: boolean,
 	allowCurrency: boolean,
-	allowCommandWordProse = false,
-	slashWords: DecodedShellWord[] = [],
-	slashIndex = 0
+	allowCommandWordProse = false
 ): boolean {
 	if (isShellCliFlagToken(token)) return true;
-	if (isSafeDiagnosticSlashOrUrlToken(token, slashWords, slashIndex)) return true;
+	if (isSafeDiagnosticSlashOrUrlToken(token)) return true;
 	const normalized = token.replace(/[.,;:!?]+$/, '');
 	const lower = normalized.toLowerCase();
 	if (safeDiagnosticTailWords.has(lower)) return true;
 	if (allowProse && shellEnvironmentBuiltinWords.has(lower)) return true;
 	if (/^[1-5]\d\d$/.test(normalized)) return true;
 	if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) return true;
+	if (allowProse && isSafeDiagnosticLabelToken(normalized)) {
+		return allowCommandWordProse || !highRiskShellCommandWords.has(lower);
+	}
 	if (allowProse && /^[a-z][a-z'’-]*$/.test(normalized)) {
 		return allowCommandWordProse || !highRiskShellCommandWords.has(lower);
 	}
 	return false;
 }
 
-function isSafeAssignmentCommandTail(
-	firstKey: string,
-	remainder: string,
-	rejectLeadingSlashPath = false
-): boolean {
+function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boolean {
 	const tokens: DecodedShellWord[] = [];
 	let pos = 0;
 	while (pos < remainder.length) {
@@ -3347,12 +3467,6 @@ function isSafeAssignmentCommandTail(
 	}
 	if (tokens.length === 0) return true;
 	if (tokens.some((token) => token.unclosedQuote)) return false;
-	if (
-		rejectLeadingSlashPath &&
-		isExecutablePathToken(tokens[0].decoded, false)
-	) {
-		return false;
-	}
 	const firstLower = firstKey.toLowerCase();
 	const firstIsDiagnostic =
 		isDiagnosticFieldKey(firstKey) ||
@@ -3382,6 +3496,14 @@ function isSafeAssignmentCommandTail(
 	if (decodedWordsAreExecutableCommand(tokens, remainder, { allowCurrency })) {
 		return false;
 	}
+	for (let index = 1; index < tokens.length; index += 1) {
+		if (
+			isUnknownWrapperShapedToken(tokens[index].decoded) &&
+			wrapperPayloadIsUnsafe(tokens, index, allowCurrency)
+		) {
+			return false;
+		}
+	}
 	const allTokensSafe = tokens.every((token, index) =>
 		isSafeDiagnosticTailToken(
 			token.decoded,
@@ -3389,9 +3511,7 @@ function isSafeAssignmentCommandTail(
 			allowCurrency,
 			// Once the tail does not start with an executable command, ordinary
 			// prose words that overlap command names (`for`, `file`, ...) are safe.
-			index > 0,
-			tokens,
-			index
+			index > 0
 		)
 	);
 	if (!allTokensSafe) return false;
@@ -3401,7 +3521,7 @@ function isSafeAssignmentCommandTail(
 			normalized &&
 			diagnosticFileOperandProseWords.has(normalized) &&
 			!diagnosticStatusProseWords.has(normalized) &&
-			!isSafeDiagnosticSlashOrUrlToken(tokens[0].decoded, tokens, 0)
+			!isSafeDiagnosticSlashOrUrlToken(tokens[0].decoded)
 		) {
 			return false;
 		}
@@ -3449,7 +3569,7 @@ function lineHasAssignmentCommandTail(line: string): boolean {
 				prefix = nextPrefix;
 				continue;
 			}
-			return !isSafeAssignmentCommandTail(firstKey, line.slice(pos), true);
+			return !isSafeAssignmentCommandTail(firstKey, line.slice(pos));
 		}
 		const word = readShellWordAt(line, valueStart);
 		if (!word) return true;
@@ -3580,11 +3700,71 @@ function classifyEnvCommandLine(line: string): EnvLineKind {
 	return 'options';
 }
 
+function jsonKeyLooksLikeShellCommand(key: string, value: unknown): boolean {
+	const trimmed = key.trim();
+	if (!trimmed) return false;
+	const lower = trimmed.toLowerCase();
+	// Preserve structured JSON environment dumps so their existing targeted
+	// environment redaction still runs instead of collapsing the whole field.
+	if (lower === 'env') {
+		return !(value !== null && typeof value === 'object');
+	}
+	if (
+		shellCommandWords.has(lower) ||
+		shellEnvironmentBuiltinWords.has(lower) ||
+		Object.prototype.hasOwnProperty.call(shellWrapperSpecs, lower) ||
+		highRiskShellCommandWords.has(lower) ||
+		proseAmbiguousShellCommandWords.has(lower)
+	) {
+		return true;
+	}
+	if (isExecutablePathToken(trimmed)) return true;
+	const words = readDecodedShellWords(trimmed);
+	if (words.length > 1) {
+		const first = words[0].decoded;
+		const firstLower = first.toLowerCase();
+		if (
+			shellCommandWords.has(firstLower) ||
+			shellEnvironmentBuiltinWords.has(firstLower) ||
+			Object.prototype.hasOwnProperty.call(shellWrapperSpecs, firstLower) ||
+			highRiskShellCommandWords.has(firstLower) ||
+			isExecutablePathToken(first)
+		) {
+			return true;
+		}
+	}
+	if (trimmed === lower && isWrapperShapedUnknownToken(trimmed)) {
+		return true;
+	}
+	return false;
+}
+
+function jsonValueHasShellCommandKeys(value: unknown): boolean {
+	if (Array.isArray(value)) {
+		return value.some((item) => jsonValueHasShellCommandKeys(item));
+	}
+	if (value && typeof value === 'object') {
+		for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+			if (jsonKeyLooksLikeShellCommand(key, child)) return true;
+			if (jsonValueHasShellCommandKeys(child)) return true;
+		}
+	}
+	return false;
+}
+
 function validJsonObjectHasShellSyntax(text: string): boolean {
 	if (scanShellSyntax(text).forbiddenSyntax) return true;
 	if (text.includes('`')) return true;
-	if (/\$[({[]/.test(text)) return true;
+	if (/\$(?:[A-Za-z_@*#?!$-]|\$|[({[]|['"])/.test(text)) return true;
 	if (/[<>]\(/.test(text)) return true;
+	if (text.includes('\n')) {
+		try {
+			const parsed = JSON.parse(text.trim());
+			if (jsonValueHasShellCommandKeys(parsed)) return true;
+		} catch {
+			return true;
+		}
+	}
 	return false;
 }
 
