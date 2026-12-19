@@ -12,6 +12,17 @@ const filters = [
 			{ value: 'running', label: 'Running' },
 			{ value: 'stopped', label: 'Stopped' }
 		]
+	},
+	{
+		key: 'window',
+		label: 'Window',
+		type: 'select' as const,
+		options: [
+			{ value: '7d', label: 'Last 7 days' },
+			{ value: 'all', label: 'All time' }
+		],
+		allIsActive: true,
+		clearValue: 'all'
 	}
 ];
 
@@ -67,9 +78,43 @@ describe('FilterBar.svelte', () => {
 
 		expect(screen.getByText('Name: web')).toBeTruthy();
 		expect(screen.getByText('State: Running')).toBeTruthy();
-		expect(screen.queryByText(/Window/)).toBeNull();
+		expect(screen.getByText('Window: All time')).toBeTruthy();
+		expect(screen.getByRole('button', { name: /Filters/ }).textContent).toContain('3');
 		const remove = screen.getByRole('button', { name: 'Remove State filter' });
 		await fireEvent.click(remove);
 		expect(onFilterChange).toHaveBeenCalledWith('state', '');
+		const removeWindow = screen.getByRole('button', { name: 'Remove Window filter' });
+		await fireEvent.click(removeWindow);
+		expect(onFilterChange).toHaveBeenCalledWith('window', 'all');
+	});
+
+	it('still treats literal all as inactive unless the filter opts in', () => {
+		render(FilterBar, {
+			props: {
+				filters,
+				activeFilters: { state: 'all' },
+				onFilterChange: vi.fn(),
+				onClearAll: vi.fn()
+			}
+		});
+
+		expect(screen.queryByText(/State:/)).toBeNull();
+		expect(screen.queryByRole('button', { name: /Filters/ })?.textContent).not.toContain('1');
+	});
+
+	it('maps the generic All select option to the configured clear value', async () => {
+		const onFilterChange = vi.fn();
+		render(FilterBar, {
+			props: {
+				filters,
+				activeFilters: { window: '7d' },
+				onFilterChange,
+				onClearAll: vi.fn()
+			}
+		});
+
+		const select = screen.getByLabelText('Window') as HTMLSelectElement;
+		await fireEvent.change(select, { target: { value: '' } });
+		expect(onFilterChange).toHaveBeenCalledWith('window', 'all');
 	});
 });

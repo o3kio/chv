@@ -186,4 +186,42 @@
 </InventoryListPage>
 
 <style>
+	.attention-list {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		list-style: none;
+		padding: 0;
+		margin: 0;
+	}
+
+	.attention-card {
+		display: flex;
+		align-items: center;
+		min-height: 44px;
+		padding: 0.5rem 0.75rem;
+		background: var(--bg-surface-muted);
+		border-radius: var(--radius-xs);
+		color: var(--chv-color-neutral-800);
+		border-left: 2px solid var(--color-danger);
+	}
+
+	.attention-card__main {
+		display: flex;
+		flex-direction: column;
+		gap: 0.125rem;
+	}
+
+	.res-name {
+		font-size: 11px;
+		font-weight: 800;
+		color: var(--chv-color-neutral-900);
+	}
+
+	.res-issue {
+		font-size: 9px;
+		color: var(--color-danger);
+		font-weight: 700;
+		text-transform: uppercase;
+	}
 </style>

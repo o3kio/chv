@@ -15,7 +15,7 @@
 		pageChangeHref,
 		sortChangeHref
 	} from '#lib/webui/list-query.ts';
-	import { VM_FILTER_KEYS } from '#lib/webui/vms-load.ts';
+	import { VM_FILTER_ALIASES, VM_FILTER_KEYS } from '#lib/webui/vms-load.ts';
 	import { Plus } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
 	import { page as appPage } from '$app/state';
@@ -62,7 +62,10 @@
 	];
 
 	function handleFilterChange(key: string, value: unknown) {
-		goto(filterChangeHref(appPage.url, key, value), { reset: false });
+		goto(
+			filterChangeHref(appPage.url, key, value, { aliases: VM_FILTER_ALIASES[key] }),
+			{ reset: false }
+		);
 	}
 
 	function handleClearFilters() {

@@ -10,7 +10,9 @@
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
-	import type { ListPageMeta } from '#lib/webui/list-query.ts';
+	import { canonicalPageHref, type ListPageMeta } from '#lib/webui/list-query.ts';
+	import { goto } from '$app/navigation';
+	import { page as appPage } from '$app/state';
 
 	interface FilterDef {
 		key: string;
@@ -75,6 +77,24 @@
 		onPageChange,
 		sidebar
 	}: Props = $props();
+
+	let pendingCanonical: string | null = null;
+	$effect(() => {
+		if (state === 'error' || !pagination) return;
+		const canonical = canonicalPageHref(appPage.url, pagination.page);
+		if (!canonical) {
+			pendingCanonical = null;
+			return;
+		}
+		if (pendingCanonical === canonical) return;
+		pendingCanonical = canonical;
+		void goto(canonical, {
+			replace: true,
+			shallow: true,
+			state: appPage.state,
+			reset: false
+		});
+	});
 </script>
 
 <div class="flex flex-col gap-3">

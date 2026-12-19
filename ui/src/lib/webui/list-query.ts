@@ -2,7 +2,7 @@ import type { ListSort, PageMeta } from '#lib/bff/types.ts';
 
 export type ListQueryUrl = {
 	pathname: string;
-	searchParams: { toString(): string };
+	searchParams: { toString(): string; get(name: string): string | null };
 };
 
 export const DEFAULT_PAGE_SIZE = 50;
@@ -175,22 +175,32 @@ function hrefWithParams(pathname: string, params: URLSearchParams): string {
 	return query ? `${pathname}?${query}` : pathname;
 }
 
+export interface FilterChangeOptions {
+	preserveAll?: boolean;
+	aliases?: readonly string[];
+}
+
 /** Update one filter and reset paging to page 1. */
 export function filterChangeHref(
 	current: ListQueryUrl,
 	key: string,
 	value: unknown,
-	options: { preserveAll?: boolean } = {}
+	options: FilterChangeOptions = {}
 ): string {
 	const params = new URLSearchParams(current.searchParams.toString());
+	const keys = new Set([key, ...(options.aliases ?? [])]);
 	const clear =
 		value === undefined ||
 		value === null ||
 		value === '' ||
 		(value === 'all' && !options.preserveAll) ||
 		value === false;
-	if (clear) params.delete(key);
-	else params.set(key, String(value));
+	if (clear) {
+		for (const candidate of keys) params.delete(candidate);
+	} else {
+		for (const candidate of keys) if (candidate !== key) params.delete(candidate);
+		params.set(key, String(value));
+	}
 	params.delete('page');
 	return hrefWithParams(current.pathname, params);
 }
@@ -228,6 +238,18 @@ export function pageChangeHref(current: ListQueryUrl, page: number): string {
 	if (safePage <= 1) params.delete('page');
 	else params.set('page', String(safePage));
 	return hrefWithParams(current.pathname, params);
+}
+
+/**
+ * Return the canonical URL when the browser's page parameter does not match
+ * the page actually rendered (for example after clamping an out-of-range
+ * request to the last page). Returns null when no rewrite is needed.
+ */
+export function canonicalPageHref(current: ListQueryUrl, page: number): string | null {
+	const safePage = Number.isFinite(page) ? Math.max(1, Math.trunc(page)) : 1;
+	const expectedRaw = safePage <= 1 ? null : String(safePage);
+	if (current.searchParams.get('page') === expectedRaw) return null;
+	return pageChangeHref(current, safePage);
 }
 
 export function resultRangeLabel(meta: ListPageMeta): string {

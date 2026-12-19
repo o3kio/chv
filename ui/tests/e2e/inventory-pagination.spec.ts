@@ -567,6 +567,18 @@ async function expectAxeClean(page: Page, label: string) {
 	expect(violations, `Axe violations for ${label}`).toEqual([]);
 }
 
+async function expectNoHorizontalOverflow(page: Page, label: string) {
+	const overflow = await page.evaluate(() => ({
+		document: document.documentElement.scrollWidth,
+		body: document.body.scrollWidth,
+		viewport: window.innerWidth
+	}));
+	expect(overflow.document, `${label}: document scroll width`).toBeLessThanOrEqual(
+		overflow.viewport + 1
+	);
+	expect(overflow.body, `${label}: body scroll width`).toBeLessThanOrEqual(overflow.viewport + 1);
+}
+
 test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)', () => {
 	test.describe.configure({ timeout: 90_000 });
 
@@ -765,7 +777,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		fixture.state.failVms = false;
 
 		fixture.state.vms = makeVms(101);
-		await page.goto('/vms?page=3');
+		await page.goto('/vms?query=web&page=3');
 		await expect(page.getByRole('link', { name: 'web-101', exact: true })).toBeVisible();
 		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
@@ -782,6 +794,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 2');
 		await expect(page.getByRole('button', { name: 'Next page' })).toBeDisabled();
+		await expectUrlParams(page, { query: 'web', page: '2' });
 		await expect(page.locator('body')).not.toContainText('NaN');
 		expect(
 			listRequests(fixture.requests.vms)
@@ -912,6 +925,40 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 			sort: { field: 'started_unix_ms', direction: 'asc' }
 		});
 
+		// The generic All option maps to explicit all-time (window=all), and the
+		// active chip/count remain visible instead of hiding that state.
+		await page.getByLabel('Window', { exact: true }).selectOption('');
+		await expectUrlParams(page, {
+			page: null,
+			window: 'all',
+			sort: 'started_unix_ms',
+			dir: 'asc'
+		});
+		await expect(page.getByText('Window: All time')).toBeVisible();
+		await expect(page.locator('.filter-badge')).toHaveText('1');
+		expect(listRequests(fixture.requests.tasks).at(-1)).toMatchObject({
+			page: 1,
+			filters: {},
+			sort: { field: 'started_unix_ms', direction: 'asc' }
+		});
+
+		// Removing the Window chip selects all-time instead of silently leaving 7 days.
+		await page.getByLabel('Window', { exact: true }).selectOption('30d');
+		await expectUrlParams(page, { window: '30d', page: null });
+		await expect(page.getByText('Window: Last 30 days')).toBeVisible();
+		await page.getByRole('button', { name: 'Remove Window filter' }).click();
+		await expectUrlParams(page, { window: 'all', page: null });
+		await expect(page.getByText('Window: All time')).toBeVisible();
+		await expect(page.locator('.filter-badge')).toHaveText('1');
+		expect(listRequests(fixture.requests.tasks).at(-1)).toMatchObject({
+			page: 1,
+			filters: {}
+		});
+
+		await page.getByLabel('Window', { exact: true }).selectOption('7d');
+		await expectUrlParams(page, { window: '7d', page: null });
+		await expect(page.getByText('Window: Last 7 days')).toBeVisible();
+
 		await page.getByLabel('Status', { exact: true }).selectOption('rejected');
 		await expectUrlParams(page, {
 			status: 'rejected',
@@ -957,12 +1004,223 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expect(page.getByText('Status: Rejected')).toHaveCount(0);
 		await expect(page.getByText('Resource: Instance')).toHaveCount(0);
 		await expect(page.getByText('Window: Last 7 days')).toHaveCount(0);
+		await expect(page.getByText('Window: All time')).toBeVisible();
+		await expect(page.locator('.filter-badge')).toHaveText('1');
 		await expect(page.getByText('Showing 1–50 of 120')).toBeVisible();
 		expect(listRequests(fixture.requests.tasks).at(-1)).toMatchObject({
 			page: 1,
 			filters: {},
 			sort: { field: 'started_unix_ms', direction: 'asc' }
 		});
+	});
+
+	test('snake_case filter aliases clear from chips and Clear all', async ({ page }) => {
+		const fixture = createFixture();
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/vms?power_state=running&node_id=node-1&page=2');
+		await waitForHydration(page);
+		await expect(page.getByText('Power: Running')).toBeVisible();
+		await expect(page.getByText('Host: node-1')).toBeVisible();
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 2');
+
+		await page.getByRole('button', { name: 'Remove Power filter' }).click();
+		await expectUrlParams(page, {
+			power_state: null,
+			powerState: null,
+			node_id: 'node-1',
+			page: null
+		});
+		await expect(page.getByText('Power: Running')).toHaveCount(0);
+		await expect(page.getByText('Host: node-1')).toBeVisible();
+		expect(listRequests(fixture.requests.vms).at(-1)).toMatchObject({
+			page: 1,
+			filters: { nodeId: 'node-1' }
+		});
+
+		await page.getByRole('button', { name: 'Clear all' }).click();
+		await expectUrlParams(page, {
+			power_state: null,
+			node_id: null,
+			nodeId: null,
+			powerState: null,
+			page: null
+		});
+		expect(listRequests(fixture.requests.vms).at(-1)).toMatchObject({
+			page: 1,
+			filters: {}
+		});
+
+		await page.goto('/tasks?resource_kind=vm&window=7d');
+		await waitForHydration(page);
+		await expect(page.getByText('Resource: Instance')).toBeVisible();
+		await page.getByRole('button', { name: 'Remove Resource filter' }).click();
+		await expectUrlParams(page, {
+			resource_kind: null,
+			resourceKind: null,
+			window: '7d',
+			page: null
+		});
+		await expect(page.getByText('Resource: Instance')).toHaveCount(0);
+		expect(listRequests(fixture.requests.tasks).at(-1)).toMatchObject({
+			page: 1,
+			filters: { window: '7d' }
+		});
+
+		await page.goto('/tasks?resource_kind=vm&status=failed&window=7d');
+		await waitForHydration(page);
+		await expect(page.getByText('Resource: Instance')).toBeVisible();
+		await page.getByRole('button', { name: 'Clear all' }).click();
+		await expectUrlParams(page, {
+			resource_kind: null,
+			resourceKind: null,
+			status: null,
+			window: 'all',
+			page: null
+		});
+		expect(listRequests(fixture.requests.tasks).at(-1)).toMatchObject({
+			page: 1,
+			filters: {}
+		});
+	});
+
+	test('out-of-range recovery canonicalizes host and task URLs while preserving query state', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		fixture.state.nodes = makeNodes(101);
+		fixture.state.tasks = makeTasks(101);
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/nodes?query=hv&sort=cpu&dir=desc&page=3');
+		await waitForHydration(page);
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+
+		fixture.state.nodes.pop();
+		const nodesBeforeReload = listRequests(fixture.requests.nodes).length;
+		await page.reload();
+		await waitForHydration(page);
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 2');
+		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
+		await expectUrlParams(page, { query: 'hv', sort: 'cpu', dir: 'desc', page: '2' });
+		expect(
+			listRequests(fixture.requests.nodes)
+				.slice(nodesBeforeReload)
+				.map((request) => request.page)
+		).toEqual([3, 2]);
+
+		await page.goto('/tasks?query=task&window=7d&sort=started_unix_ms&dir=desc&page=3');
+		await waitForHydration(page);
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+
+		fixture.state.tasks.pop();
+		const tasksBeforeReload = listRequests(fixture.requests.tasks).length;
+		await page.reload();
+		await waitForHydration(page);
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 2');
+		await expect(page.getByText('Showing 51–100 of 100')).toBeVisible();
+		await expectUrlParams(page, {
+			query: 'task',
+			window: '7d',
+			sort: 'started_unix_ms',
+			dir: 'desc',
+			page: '2'
+		});
+		expect(
+			listRequests(fixture.requests.tasks)
+				.slice(tasksBeforeReload)
+				.map((request) => request.page)
+		).toEqual([3, 2]);
+	});
+
+	test('host inventory controls are keyboard operable, contained at mobile width, and pass axe', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/nodes?query=hv&maintenance=false&sort=cpu&dir=desc');
+		await waitForHydration(page);
+		await expect(
+			page
+				.getByRole('region', { name: 'Inventory table' })
+				.getByRole('link', { name: 'hv-002', exact: true })
+		).toBeVisible();
+		await expectAxeClean(page, 'filtered, sorted host inventory');
+
+		const cpuSort = page.getByRole('button', { name: 'CPU capacity', exact: true });
+		await cpuSort.focus();
+		await page.keyboard.press('Enter');
+		await expectUrlParams(page, { sort: 'cpu', dir: 'asc', page: null });
+		await expect(
+			page.getByRole('columnheader', { name: 'CPU capacity', exact: true })
+		).toHaveAttribute('aria-sort', 'ascending');
+
+		const next = page.getByRole('button', { name: 'Next page' });
+		await next.focus();
+		await page.keyboard.press('Enter');
+		await expectUrlParams(page, { page: '2', sort: 'cpu', dir: 'asc' });
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 2');
+
+		const removeMaintenance = page.getByRole('button', { name: 'Remove Maintenance filter' });
+		await removeMaintenance.focus();
+		await page.keyboard.press('Enter');
+		await expectUrlParams(page, { maintenance: null, page: null });
+		await expect(page.getByText('Showing 1–50 of 120')).toBeVisible();
+
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expectNoHorizontalOverflow(page, 'host inventory at 390px');
+		const filterToggle = page.getByRole('button', { name: /Filters/ });
+		await filterToggle.click();
+		await expect(filterToggle).toHaveAttribute('aria-expanded', 'true');
+		await expectNoHorizontalOverflow(page, 'expanded host filters at 390px');
+		await expectAxeClean(page, 'host inventory at 390px');
+	});
+
+	test('task inventory controls are keyboard operable, contained at mobile width, and pass axe', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/tasks?query=task&window=7d&sort=started_unix_ms&dir=asc');
+		await waitForHydration(page);
+		await expect(page.getByText('task-120', { exact: true })).toBeVisible();
+		await expectAxeClean(page, 'filtered, sorted task inventory');
+
+		const startedSort = page.getByRole('button', { name: 'Started', exact: true });
+		await startedSort.focus();
+		await page.keyboard.press('Enter');
+		await expectUrlParams(page, {
+			sort: 'started_unix_ms',
+			dir: 'desc',
+			page: null
+		});
+		await expect(
+			page.getByRole('columnheader', { name: 'Started', exact: true })
+		).toHaveAttribute('aria-sort', 'descending');
+
+		const next = page.getByRole('button', { name: 'Next page' });
+		await next.focus();
+		await page.keyboard.press('Enter');
+		await expectUrlParams(page, { page: '2', sort: 'started_unix_ms', dir: 'desc' });
+		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 3');
+
+		const removeSearch = page.getByRole('button', { name: 'Remove Search filter' });
+		await removeSearch.focus();
+		await page.keyboard.press('Enter');
+		await expectUrlParams(page, { query: null, page: null, window: '7d' });
+		await expect(page.getByText('Search: task')).toHaveCount(0);
+
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expectNoHorizontalOverflow(page, 'task inventory at 390px');
+		const filterToggle = page.getByRole('button', { name: /Filters/ });
+		await filterToggle.click();
+		await expect(filterToggle).toHaveAttribute('aria-expanded', 'true');
+		await expectNoHorizontalOverflow(page, 'expanded task filters at 390px');
+		await expectAxeClean(page, 'task inventory at 390px');
 	});
 
 	test('inventory controls are keyboard operable, contained at mobile width, and pass axe', async ({
@@ -997,13 +1255,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expect(page.getByText('Search: web')).toHaveCount(0);
 
 		await page.setViewportSize({ width: 390, height: 844 });
-		const overflow = await page.evaluate(() => ({
-			document: document.documentElement.scrollWidth,
-			body: document.body.scrollWidth,
-			viewport: window.innerWidth
-		}));
-		expect(overflow.document).toBeLessThanOrEqual(overflow.viewport + 1);
-		expect(overflow.body).toBeLessThanOrEqual(overflow.viewport + 1);
+		await expectNoHorizontalOverflow(page, 'instance inventory at 390px');
 		await expectAxeClean(page, 'instance inventory at 390px');
 	});
 });

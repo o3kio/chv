@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	canonicalPageHref,
 	clearFiltersHref,
 	DEFAULT_PAGE_SIZE,
 	emptyPageMeta,
@@ -124,6 +125,37 @@ describe('list query helpers', () => {
 		expect(pageChangeHref(current, 2)).toBe('/vms?page=2&query=web&sort=cpu&dir=desc');
 		expect(pageChangeHref(current, 1)).toBe('/vms?query=web&sort=cpu&dir=desc');
 		expect(pageChangeHref(current, Number.NaN)).toBe('/vms?query=web&sort=cpu&dir=desc');
+	});
+
+	it('clears canonical and alias filter keys together and canonicalizes recovered pages', () => {
+		const vmAlias = new URL('http://localhost/vms?power_state=running&node_id=node-1&page=2&sort=cpu&dir=desc');
+		expect(filterChangeHref(vmAlias, 'powerState', '', { aliases: ['power_state'] })).toBe(
+			'/vms?node_id=node-1&sort=cpu&dir=desc'
+		);
+		expect(
+			filterChangeHref(vmAlias, 'powerState', 'stopped', { aliases: ['power_state'] })
+		).toBe('/vms?node_id=node-1&sort=cpu&dir=desc&powerState=stopped');
+		expect(
+			clearFiltersHref(vmAlias, ['query', 'powerState', 'power_state', 'health', 'nodeId', 'node_id'])
+		).toBe('/vms?sort=cpu&dir=desc');
+
+		const taskAlias = new URL('http://localhost/tasks?resource_kind=vm&status=failed&page=2&sort=actor&dir=asc');
+		expect(filterChangeHref(taskAlias, 'resourceKind', '', { aliases: ['resource_kind'] })).toBe(
+			'/tasks?status=failed&sort=actor&dir=asc'
+		);
+		expect(clearFiltersHref(taskAlias, ['status', 'resourceKind', 'resource_kind', 'window'])).toBe(
+			'/tasks?sort=actor&dir=asc'
+		);
+
+		const recovered = new URL('http://localhost/vms?query=web&sort=cpu&dir=desc&page=9');
+		expect(canonicalPageHref(recovered, 2)).toBe('/vms?query=web&sort=cpu&dir=desc&page=2');
+		expect(canonicalPageHref(new URL('http://localhost/vms?query=web&page=2'), 2)).toBeNull();
+		expect(canonicalPageHref(new URL('http://localhost/vms?query=web&page=1'), 1)).toBe(
+			'/vms?query=web'
+		);
+		expect(canonicalPageHref(new URL('http://localhost/vms?query=web&page=NaN'), 1)).toBe(
+			'/vms?query=web'
+		);
 	});
 
 	it('normalizes allowlisted tokens case-insensitively and ignores all/empty', () => {

@@ -13,12 +13,13 @@
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { getTaskStatusMeta, normalizeTaskStatus } from '#lib/webui/tasks.ts';
 	import {
+		canonicalPageHref,
 		clearFiltersHref,
 		filterChangeHref,
 		pageChangeHref,
 		sortChangeHref
 	} from '#lib/webui/list-query.ts';
-	import { TASK_FILTER_KEYS } from '#lib/webui/tasks-load.ts';
+	import { TASK_FILTER_ALIASES, TASK_FILTER_KEYS } from '#lib/webui/tasks-load.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import type { PageData } from './$types';
 	import { User } from 'lucide-svelte';
@@ -72,13 +73,20 @@
 			options: tasks.filters.options.windows.map((w: string) => ({
 				value: w,
 				label: WINDOW_LABELS[w] ?? w
-			}))
+			})),
+			allIsActive: true,
+			clearValue: 'all'
 		}
 	]);
 
 	function handleFilterChange(key: string, value: unknown) {
+		const nextValue =
+			key === 'window' && (value === '' || value === undefined || value === null) ? 'all' : value;
 		goto(
-			filterChangeHref(appPage.url, key, value, { preserveAll: key === 'window' }),
+			filterChangeHref(appPage.url, key, nextValue, {
+				preserveAll: key === 'window',
+				aliases: TASK_FILTER_ALIASES[key]
+			}),
 			{ reset: false }
 		);
 	}
@@ -94,6 +102,24 @@
 	function handlePageChange(nextPage: number) {
 		goto(pageChangeHref(appPage.url, nextPage), { reset: false });
 	}
+
+	let pendingCanonical: string | null = null;
+	$effect(() => {
+		if (tasks.state === 'error') return;
+		const canonical = canonicalPageHref(appPage.url, tasks.page.page);
+		if (!canonical) {
+			pendingCanonical = null;
+			return;
+		}
+		if (pendingCanonical === canonical) return;
+		pendingCanonical = canonical;
+		void goto(canonical, {
+			replace: true,
+			shallow: true,
+			state: appPage.state,
+			reset: false
+		});
+	});
 
 	const columns = [
 		{ key: 'operation', label: 'Task', sortable: true, sortKey: 'operation' },

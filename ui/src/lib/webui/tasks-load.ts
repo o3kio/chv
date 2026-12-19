@@ -36,6 +36,9 @@ export const TASK_FILTER_KEYS = [
 	'resource_kind',
 	'window'
 ] as const;
+export const TASK_FILTER_ALIASES: Record<string, readonly string[]> = {
+	resourceKind: ['resource_kind']
+};
 
 export const TASK_DEFAULT_SORT: ListSort = { field: 'started_unix_ms', direction: 'desc' };
 

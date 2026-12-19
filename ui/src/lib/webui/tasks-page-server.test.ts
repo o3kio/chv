@@ -96,6 +96,25 @@ describe('tasks page server load', () => {
 		expect(result.tasks.sort).toEqual({ field: 'started_unix_ms', direction: 'desc' });
 	});
 
+	it('treats explicit all-time as selected state while omitting the backend window filter', async () => {
+		const mockedListTasks = vi.mocked(listTasks);
+		mockedListTasks.mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 50, total_items: 0 },
+			filters: { applied: {} }
+		});
+
+		const result = (await load({
+			url: new URL('http://localhost/tasks?window=all')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(mockedListTasks).toHaveBeenCalledWith(
+			expect.objectContaining({ filters: {} }),
+			'token-123'
+		);
+		expect(result.tasks.filters.current.window).toBe('all');
+	});
+
 	it('exposes only allowlisted task filter options instead of deriving them from the page', async () => {
 		const mockedListTasks = vi.mocked(listTasks);
 		mockedListTasks.mockResolvedValue({
