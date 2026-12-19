@@ -139,7 +139,7 @@
 				<div><dt>Task</dt>
 					<dd data-testid="run-task-id">
 						{#if liveRun.task_id}
-							<a class="link" href={`/operations/${liveRun.task_id}`}>{liveRun.task_id}</a>
+							<a class="link" href={`/tasks/${encodeURIComponent(liveRun.task_id)}`}>{liveRun.task_id}</a>
 						{:else}
 							—
 						{/if}
@@ -175,13 +175,13 @@
 						<OperationProgressRow {op} />
 					{/each}
 				</ul>
-			{:else if showFallback}
+			{:else if showFallback && liveRun.task_id}
 				<p class="ops-fallback" data-testid="run-operations-fallback">
-					Operations are tracked individually; visit
-					<a class="link" href={`/operations/${liveRun.task_id}`}>
-						/operations/{liveRun.task_id}
+					Operations are tracked individually; open
+					<a class="link" href={`/tasks/${encodeURIComponent(liveRun.task_id)}`}>
+						task {liveRun.task_id}
 					</a>
-					to stream progress.
+					for diagnostic detail.
 				</p>
 			{:else}
 				<p class="ops-fallback" data-testid="run-operations-empty">

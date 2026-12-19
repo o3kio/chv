@@ -99,7 +99,7 @@ describe('operation-outcome normalization', () => {
 		expect(message).toContain('op-del-1');
 		expect(message.toLowerCase()).not.toContain('deleted');
 		expect(operationLink('op-1')).toEqual({
-			href: '/tasks?query=op-1',
+			href: '/tasks/op-1',
 			label: 'View operation'
 		});
 	});

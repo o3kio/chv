@@ -497,5 +497,18 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 		await expect(rows).toHaveCount(2);
 		const failedRow = rows.filter({ has: page.getByTestId('operation-progress-error') });
 		await expect(failedRow).toContainText(/host capacity exceeded/);
+
+		// Architecture run operations link to the canonical task detail route
+		// (not the legacy /operations/{id} path).
+		await expect(page.getByTestId('operation-progress-link')).toHaveCount(2);
+		await expect(page.getByTestId('operation-progress-link').nth(0)).toHaveAttribute(
+			'href',
+			'/tasks/op_1'
+		);
+		await expect(page.getByTestId('operation-progress-link').nth(1)).toHaveAttribute(
+			'href',
+			'/tasks/op_2'
+		);
+		await expect(page.locator('a[href^="/operations/"]')).toHaveCount(0);
 	});
 });

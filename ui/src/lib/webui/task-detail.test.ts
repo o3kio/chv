@@ -1,0 +1,222 @@
+import { describe, expect, it } from 'vitest';
+import {
+	classifyTaskLoadError,
+	formatTaskDuration,
+	formatTaskTimestamp,
+	MAX_RELATED_EVENTS,
+	normalizeTaskGetResponse,
+	paginateRelatedEvents,
+	sanitizeDiagnosticText,
+	canLinkTaskTarget
+} from './task-detail';
+
+const baseDetail = {
+	task_id: 'task-1',
+	status: 'Failed',
+	operation: 'CreateVm',
+	resource_kind: 'vm',
+	resource_id: 'vm-1',
+	resource_name: 'web-1',
+	actor: 'admin',
+	started_unix_ms: 1_700_000_000_000,
+	finished_unix_ms: 1_700_000_005_000,
+	error_code: 'AGENT_REJECTED',
+	error_message: 'vm.sock refused boot'
+};
+
+describe('task-get response normalization', () => {
+	it('normalizes the { detail } contract and keeps recorded fields', () => {
+		const normalized = normalizeTaskGetResponse({ detail: baseDetail });
+		expect(normalized).toMatchObject({
+			task_id: 'task-1',
+			status: 'Failed',
+			operation: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			resource_name: 'web-1',
+			actor: 'admin',
+			started_unix_ms: 1_700_000_000_000,
+			finished_unix_ms: 1_700_000_005_000,
+			error_code: 'AGENT_REJECTED',
+			error_message: 'vm.sock refused boot',
+			related_events: []
+		});
+	});
+
+	it('rejects malformed, missing-detail, or mismatched-id responses without inventing a task', () => {
+		expect(normalizeTaskGetResponse(null)).toBeNull();
+		expect(normalizeTaskGetResponse({})).toBeNull();
+		expect(normalizeTaskGetResponse({ detail: null })).toBeNull();
+		expect(normalizeTaskGetResponse({ detail: { status: 'Failed' } })).toBeNull();
+		expect(normalizeTaskGetResponse({ detail: baseDetail }, 'task-other')).toBeNull();
+	});
+
+	it('drops uncatalogued authorization and environment fields', () => {
+		const normalized = normalizeTaskGetResponse({
+			detail: {
+				...baseDetail,
+				authorization: 'Bearer super-secret-token',
+				credentials: { password: 'hunter2' },
+				environment: { PATH: '/usr/bin', CHV_SECRET: 'top-secret' }
+			}
+		});
+		expect(normalized).not.toBeNull();
+		const serialized = JSON.stringify(normalized);
+		expect(serialized).not.toContain('super-secret-token');
+		expect(serialized).not.toContain('hunter2');
+		expect(serialized).not.toContain('CHV_SECRET');
+		expect(serialized).not.toContain('/usr/bin');
+	});
+
+	it('redacts credentials and raw environment dumps from diagnostics while preserving complete non-sensitive text', () => {
+		const longPrefix = 'prefix-marker ' + 'diagnostic detail '.repeat(160);
+		const longSuffix = ' suffix-marker';
+		const raw = [
+			longPrefix,
+			'password=hunter2',
+			'Authorization: Bearer abcdef123456',
+			'https://user:pass@example.test/path',
+			'PATH=/usr/local/sbin:/usr/local/bin',
+			'HOME=/root',
+			'CHV_SESSION_TOKEN=session-secret',
+			longSuffix
+		].join('\n');
+		const cleaned = sanitizeDiagnosticText(raw);
+		expect(cleaned).not.toBeNull();
+		expect(cleaned!).toContain('prefix-marker');
+		expect(cleaned!).toContain('suffix-marker');
+		expect(cleaned!).toContain('diagnostic detail');
+		expect(cleaned!.length).toBeGreaterThan(2000);
+		expect(cleaned).not.toContain('hunter2');
+		expect(cleaned).not.toContain('abcdef123456');
+		expect(cleaned).not.toContain('user:pass');
+		expect(cleaned).not.toContain('/usr/local/sbin');
+		expect(cleaned).not.toContain('/root');
+		expect(cleaned).not.toContain('session-secret');
+
+		const normalized = normalizeTaskGetResponse({
+			detail: { ...baseDetail, error_message: raw, failure_summary: 'password=summary-secret' }
+		});
+		expect(normalized?.error_message).toBe(cleaned);
+		expect(normalized?.error_message?.length).toBeGreaterThan(2000);
+		expect(normalized?.failure_summary).not.toContain('summary-secret');
+	});
+
+	it('redacts JSON-formatted environment dumps and all credential-bearing keys', () => {
+		const jsonEnv = 'failure context {"environment": {"PATH": "/usr/bin", "HOME": "/root", "CHV_SECRET": "top-secret"}}';
+		const cleanedEnv = sanitizeDiagnosticText(jsonEnv);
+		expect(cleanedEnv).toContain('failure context');
+		expect(cleanedEnv).toContain('[redacted environment]');
+		expect(cleanedEnv).not.toContain('/usr/bin');
+		expect(cleanedEnv).not.toContain('top-secret');
+		expect(sanitizeDiagnosticText('failure context {"PATH": "/usr/bin", "HOME": "/root"}')).toBe(
+			'failure context [redacted environment]'
+		);
+		const mixed = sanitizeDiagnosticText(
+			'{"password": "json-secret", "api_key": "key-secret", "authorization": "Bearer token-secret"}'
+		);
+		expect(mixed).not.toContain('json-secret');
+		expect(mixed).not.toContain('key-secret');
+		expect(mixed).not.toContain('token-secret');
+	});
+
+	it('parses related events only when supplied, redacts them, and bounds the history', () => {
+		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
+
+		const supplied = normalizeTaskGetResponse({
+			detail: {
+				...baseDetail,
+				related_events: [
+					{
+						event_id: 'evt-1',
+						type: 'task.progress',
+						severity: 'info',
+						message: 'started',
+						occurred_unix_ms: 1_700_000_000_000
+					}
+				]
+			}
+		});
+		expect(supplied?.related_events).toHaveLength(1);
+		expect(supplied?.related_events[0]).toMatchObject({
+			event_id: 'evt-1',
+			type: 'task.progress',
+			message: 'started',
+			occurred_unix_ms: 1_700_000_000_000
+		});
+
+		const many = Array.from({ length: MAX_RELATED_EVENTS + 25 }, (_, index) => ({
+			event_id: `evt-${index}`,
+			type: 'task.progress',
+			severity: 'info',
+			message: `event ${index}`,
+			occurred_unix_ms: 1_700_000_000_000 + index
+		}));
+		const bounded = normalizeTaskGetResponse({
+			detail: { ...baseDetail, events: many }
+		});
+		expect(bounded?.related_events).toHaveLength(MAX_RELATED_EVENTS);
+	});
+
+	it('paginates related events and clamps out-of-range pages', () => {
+		const events = Array.from({ length: 12 }, (_, index) => ({
+			event_id: `evt-${index}`,
+			type: 'event',
+			severity: 'info',
+			message: `event ${index}`,
+			occurred_at: null,
+			occurred_unix_ms: index
+		}));
+		const page1 = paginateRelatedEvents(events, 1);
+		expect(page1.items).toHaveLength(5);
+		expect(page1).toMatchObject({ page: 1, totalPages: 3, total: 12, hasPrevious: false, hasNext: true });
+
+		const page3 = paginateRelatedEvents(events, 3);
+		expect(page3.items).toHaveLength(2);
+		expect(page3.hasNext).toBe(false);
+
+		const clamped = paginateRelatedEvents(events, 99);
+		expect(clamped.page).toBe(3);
+		expect(clamped.items).toHaveLength(2);
+	});
+});
+
+describe('task load error classification', () => {
+	it('distinguishes forbidden, not-found, and unavailable without echoing upstream bodies', () => {
+		const secretError = { status: 503, message: 'password=leaked-token internal stack' };
+		expect(classifyTaskLoadError({ status: 403, message: 'secret' }).state).toBe('forbidden');
+		expect(classifyTaskLoadError({ status: 401 }).state).toBe('forbidden');
+		expect(classifyTaskLoadError({ status: 404 }).state).toBe('not_found');
+		const unavailable = classifyTaskLoadError(secretError);
+		expect(unavailable.state).toBe('unavailable');
+		expect(JSON.stringify(unavailable)).not.toContain('leaked-token');
+		expect(JSON.stringify(unavailable)).not.toContain('internal stack');
+		expect(classifyTaskLoadError(new Error('network down')).state).toBe('unavailable');
+		expect(classifyTaskLoadError(null).state).toBe('unavailable');
+	});
+});
+
+describe('task detail formatting helpers', () => {
+	it('includes a timezone in formatted timestamps and handles missing timestamps honestly', () => {
+		const formatted = formatTaskTimestamp(1_700_000_000_000);
+		expect(formatted).toMatch(/2023/);
+		expect(formatted).toMatch(/(UTC|GMT|[A-Z]{2,5})/);
+		expect(formatTaskTimestamp(null)).toBe('Not recorded');
+		expect(formatTaskTimestamp(undefined)).toBe('Not recorded');
+	});
+
+	it('formats durations from real timestamps only', () => {
+		expect(formatTaskDuration(1000, 1000 + 500)).toBe('< 1s');
+		expect(formatTaskDuration(1000, 1000 + 5_000)).toBe('5s');
+		expect(formatTaskDuration(1000, 1000 + 125_000)).toBe('2m 5s');
+		expect(formatTaskDuration(1000, 1000 + 3_725_000)).toBe('1h 2m');
+		expect(formatTaskDuration(null, null)).toBe('Not recorded');
+	});
+
+	it('only marks supported resource kinds as linkable targets', () => {
+		expect(canLinkTaskTarget('vm', 'vm-1')).toBe(true);
+		expect(canLinkTaskTarget('node', 'node-1')).toBe(true);
+		expect(canLinkTaskTarget('vm', '')).toBe(false);
+		expect(canLinkTaskTarget('job', 'job-1')).toBe(false);
+	});
+});

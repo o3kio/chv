@@ -716,7 +716,7 @@ describe('OperationOutcomeStore', () => {
 			targetLabel: 'web-1',
 			refreshError: 'inventory 503'
 		});
-		expect((errorSpy.mock.calls[0]?.[1] as any)?.action.href).toBe('/tasks?query=op-1');
+		expect((errorSpy.mock.calls[0]?.[1] as any)?.action.href).toBe('/tasks/op-1');
 	});
 
 	it('clears terminal refresh errors and the keyed refresh toast after a successful state refresh', () => {

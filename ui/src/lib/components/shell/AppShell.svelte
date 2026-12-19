@@ -5,6 +5,7 @@
 	import SidebarNav from '#lib/components/shell/SidebarNav.svelte';
 	import TopCommandBar from '#lib/components/shell/TopCommandBar.svelte';
 	import InspectDrawer from '#lib/components/shell/InspectDrawer.svelte';
+	import TaskTray from '#lib/components/shell/TaskTray.svelte';
 	import FocusTrap from '#lib/components/shared/FocusTrap.svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
@@ -75,6 +76,7 @@
 		}
 		if (pathname.startsWith('/vms/')) return 'Instance details · CellHV';
 		if (pathname.startsWith('/nodes/')) return 'Host details · CellHV';
+		if (pathname.startsWith('/tasks/')) return 'Task details · CellHV';
 		return `${currentPage.title} · CellHV`;
 	});
 </script>
@@ -116,7 +118,7 @@
 		{/if}
 		<div class="flex-1 grid min-h-0 {showInspector ? 'max-[1280px]:grid-cols-1!' : ''}" style="grid-template-columns: {showInspector ? 'minmax(0, 1fr) minmax(18rem, var(--inspector-width, 320px))' : 'minmax(0, 1fr)'};">
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-			<main id="shell-main" tabindex="-1" class="min-w-0 px-5 py-4 pb-6 overflow-y-auto max-[960px]:px-3.5 max-[960px]:py-3.5 max-[960px]:pb-5 focus:outline-hidden">
+			<main id="shell-main" tabindex="-1" class="min-w-0 px-5 py-4 pb-24 overflow-y-auto max-[960px]:px-3.5 max-[960px]:py-3.5 max-[960px]:pb-24 focus:outline-hidden">
 				{@render children?.()}
 			</main>
 			{#if showInspector && isDesktop}
@@ -127,6 +129,18 @@
 		</div>
 	</div>
 </div>
+
+<style>
+	#shell-main :global(a),
+	#shell-main :global(button),
+	#shell-main :global(input),
+	#shell-main :global(select),
+	#shell-main :global([tabindex]) {
+		scroll-margin-bottom: 5rem;
+	}
+</style>
+
+<TaskTray />
 
 {#if showInspector && inspectorOpen && !isDesktop}
 	<FocusTrap onEscape={() => (inspectorOpen = false)}>

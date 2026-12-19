@@ -185,10 +185,10 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 			page.getByRole('dialog').getByRole('button', { name: 'Create instance', exact: true })
 		).toHaveCount(0);
 		await expect(page.getByRole('button', { name: 'Close', exact: true })).toBeVisible();
-		await expect(page.getByTestId('operation-link')).toHaveAttribute('href', '/tasks?query=task-create-ok');
+		await expect(page.getByTestId('operation-link')).toHaveAttribute('href', '/tasks/task-create-ok');
 
 		const toastAction = page.getByTestId('toast-action').first();
-		await expect(toastAction).toHaveAttribute('href', '/tasks?query=task-create-ok');
+		await expect(toastAction).toHaveAttribute('href', '/tasks/task-create-ok');
 		await expect(toastAction).toHaveAttribute('aria-label', /task-create-ok/);
 
 		stream.pushTerminal(
@@ -218,7 +218,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await expect(page.locator('.toast--success')).toContainText('task-create-ok');
 		await expect(page.locator('.toast--success').getByTestId('toast-action')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-create-ok'
+			'/tasks/task-create-ok'
 		);
 	});
 
@@ -285,7 +285,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await expect(notice).toContainText(/reconcile before retrying/i);
 		await expect(page.getByTestId('operation-link')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-create-refresh'
+			'/tasks/task-create-refresh'
 		);
 		await expect(page.locator('.toast--error')).toContainText(/reconcile before retrying/i);
 		await expect(page.locator('.toast--success')).toHaveCount(0);
@@ -389,7 +389,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await expect(toast).not.toContainText(/deleted/i);
 		await expect(toast.getByTestId('toast-action')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-delete-1'
+			'/tasks/task-delete-1'
 		);
 		await expect(toast.getByTestId('toast-action')).toHaveAttribute('aria-label', /task-delete-1/);
 

@@ -1,6 +1,8 @@
 <script lang="ts">
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
+	import { taskDetailHref } from '#lib/webui/tasks.ts';
+	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
 	import type { TaskListItem } from '#lib/bff/types.ts';
 	import { History, ShieldAlert } from 'lucide-svelte';
 
@@ -33,11 +35,17 @@
 	{:else}
 		<ul class="attention-list">
 			{#each failedTasks as task (task.task_id)}
-				{@const failure = getTaskFailureCause(task)}
+				{@const rawFailure = getTaskFailureCause(task)}
+				{@const failure = rawFailure
+					? {
+							code: sanitizeDiagnosticText(rawFailure.code),
+							message: sanitizeDiagnosticText(rawFailure.message)
+						}
+					: null}
 				<li>
 					<div class="attention-card">
 						<div class="attention-card__main">
-							<span class="res-name">{task.operation}</span>
+							<a href={taskDetailHref(task.task_id)} class="res-name no-underline hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" data-testid="failed-task-link">{task.operation}</a>
 							<span class="res-issue">
 								{#if failure?.code}
 									<!-- #502: the journaled terminal-failure code, as a

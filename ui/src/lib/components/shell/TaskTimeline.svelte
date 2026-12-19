@@ -2,6 +2,8 @@
 	import StatusBadge from './StatusBadge.svelte';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 	import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
+	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+	import { taskDetailHref } from '#lib/webui/tasks.ts';
 	import { ExternalLink } from 'lucide-svelte';
 
 	interface Task {
@@ -29,7 +31,13 @@
 		<p class="text-(length:--chv-text-xs) text-(--shell-text-muted) py-2 text-center">{emptyText ?? 'No recent tasks recorded for this resource.'}</p>
 	{:else}
 		{#each tasks as task (task.task_id)}
-			{@const failure = getTaskFailureCause(task)}
+			{@const rawFailure = getTaskFailureCause(task)}
+			{@const failure = rawFailure
+				? {
+						code: sanitizeDiagnosticText(rawFailure.code),
+						message: sanitizeDiagnosticText(rawFailure.message)
+					}
+				: null}
 			<div class="flex justify-between items-center p-2 bg-(--shell-surface-muted) border border-(--shell-line) rounded-sm gap-4">
 				<div class="flex flex-col gap-[0.15rem] min-w-0 flex-1">
 					<div class="flex items-center gap-2 justify-between">
@@ -58,7 +66,13 @@
 						</div>
 					{/if}
 				</div>
-				<a href={`/tasks?query=${encodeURIComponent(task.task_id)}`} class="text-(--shell-text-muted) transition-colors duration-150 ease-in-out flex p-1 hover:text-(--shell-accent)" title="View detail">
+				<a
+					href={taskDetailHref(task.task_id)}
+					class="text-(--shell-text-muted) transition-colors duration-150 ease-in-out flex min-h-6 min-w-6 items-center justify-center p-1 hover:text-(--shell-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					title="View detail"
+					aria-label={`View task ${task.task_id}`}
+					data-testid="task-timeline-link"
+				>
 					<ExternalLink size={14} />
 				</a>
 			</div>

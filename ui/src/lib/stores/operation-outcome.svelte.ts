@@ -171,7 +171,7 @@ function toastActionFor(operationId: string): ToastAction {
 	return {
 		label: link.label,
 		href: link.href,
-		ariaLabel: `View operation ${operationId} in task history`
+		ariaLabel: `View task ${operationId}`
 	};
 }
 

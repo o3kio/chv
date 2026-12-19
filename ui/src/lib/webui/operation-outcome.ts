@@ -330,7 +330,7 @@ export function describeAction(ctx: Partial<OperationContext>): string {
 
 export function operationLink(operationId: string): { href: string; label: string } {
 	return {
-		href: `/tasks?query=${encodeURIComponent(operationId)}`,
+		href: `/tasks/${encodeURIComponent(operationId)}`,
 		label: 'View operation'
 	};
 }

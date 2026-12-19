@@ -3,6 +3,8 @@
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { operationRetryGuidance } from '#lib/webui/operation-outcome.ts';
+	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+	import { taskDetailHref } from '#lib/webui/tasks.ts';
 
 	interface Props {
 		entry: OperationOutcomeEntry;
@@ -61,11 +63,16 @@
 	const taskQuery = $derived(entry.operationId ?? entry.targetId ?? entry.targetLabel ?? fallbackTarget);
 	const taskHref = $derived(
 		entry.operationId
-			? `/tasks?query=${encodeURIComponent(entry.operationId)}`
+			? taskDetailHref(entry.operationId)
 			: taskQuery
 				? `/tasks?query=${encodeURIComponent(taskQuery)}`
 				: '/tasks'
 	);
+	const displayMessage = $derived(sanitizeDiagnosticText(entry.message) ?? entry.message);
+	const displayErrorCode = $derived(sanitizeDiagnosticText(entry.errorCode));
+	const displayErrorMessage = $derived(sanitizeDiagnosticText(entry.errorMessage));
+	const displayRefreshError = $derived(sanitizeDiagnosticText(entry.refreshError));
+	const displayReconcileError = $derived(sanitizeDiagnosticText(reconcileError));
 
 	async function reconcile() {
 		if (!entry.operationId || reconciling) return;
@@ -148,16 +155,16 @@
 			<code class="outcome-id" data-testid="operation-reference">{entry.operationId}</code>
 		{/if}
 	</div>
-	<p class="outcome-message">{entry.message}</p>
+	<p class="outcome-message">{displayMessage}</p>
 	{#if entry.phase === 'terminal-success'}
 		<p class="outcome-target">The operation completed successfully; no retry is needed.</p>
 	{:else if guidance}
 		<p class="outcome-target" data-testid="operation-guidance">{guidance}</p>
 	{/if}
-	{#if entry.errorCode || entry.errorMessage}
+	{#if displayErrorCode || displayErrorMessage}
 		<p class="outcome-cause">
-			{#if entry.errorCode}<span data-testid="operation-error-code">{entry.errorCode}</span>{/if}
-			{#if entry.errorMessage}<span data-testid="operation-error-message">{entry.errorMessage}</span>{/if}
+			{#if displayErrorCode}<span data-testid="operation-error-code">{displayErrorCode}</span>{/if}
+			{#if displayErrorMessage}<span data-testid="operation-error-message">{displayErrorMessage}</span>{/if}
 		</p>
 	{/if}
 	{#if entry.targetLabel || entry.targetId}
@@ -168,21 +175,21 @@
 			Retried after operation {entry.retriedAfter}
 		</p>
 	{/if}
-	{#if entry.refreshError && entry.phase !== 'refresh-unknown'}
+	{#if displayRefreshError && entry.phase !== 'refresh-unknown'}
 		<p class="outcome-target" data-testid="operation-refresh-error">
-			Last state refresh failed: {entry.refreshError}. Displayed data may be stale; retry the state refresh before relying on it.
+			Last state refresh failed: {displayRefreshError}. Displayed data may be stale; retry the state refresh before relying on it.
 		</p>
 	{/if}
-	{#if reconcileError}
+	{#if displayReconcileError}
 		<p class="outcome-reconcile-error" role="alert" data-testid="operation-reconcile-error">
-			{reconcileError}
+			{displayReconcileError}
 		</p>
 	{/if}
 	<div class="outcome-actions">
 		{#if entry.operationId}
 			<a
 				href={taskHref}
-				aria-label={`View operation ${entry.operationId} in task history`}
+				aria-label={`View task ${entry.operationId}`}
 				data-testid="operation-link"
 			>
 				View operation {entry.operationId}

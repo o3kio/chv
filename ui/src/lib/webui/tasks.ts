@@ -149,3 +149,8 @@ export function normalizeTaskStatus(state: string | undefined): TaskStatusKey {
 export function getTaskStatusMeta(state: string | undefined): TaskStatusMeta {
 	return TASK_STATUS_META[normalizeTaskStatus(state)];
 }
+
+/** Canonical deep-linkable task detail route (#1126). */
+export function taskDetailHref(taskId: string): string {
+	return `/tasks/${encodeURIComponent(taskId)}`;
+}

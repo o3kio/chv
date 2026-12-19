@@ -179,7 +179,7 @@ describe('mutateWithRefresh', () => {
 		expect(message).toContain('op-create-1');
 		expect(message).toContain('not running');
 		expect(options.key).toBe('op:op-create-1');
-		expect(options.action.href).toBe('/tasks?query=op-create-1');
+		expect(options.action.href).toBe('/tasks/op-create-1');
 		expect(operationOutcomes.byOperationId('op-create-1')?.phase).toBe('accepted-running');
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
 	});
@@ -604,7 +604,7 @@ describe('mutateWithRefresh', () => {
 		expect(message).toContain('State refresh failed after operation op-start-1');
 		expect(message).toContain('inventory unavailable');
 		expect(message).toContain('reconcile before retrying');
-		expect(options.action.href).toBe('/tasks?query=op-start-1');
+		expect(options.action.href).toBe('/tasks/op-start-1');
 		const entry = operationOutcomes.byOperationId('op-start-1');
 		expect(entry).toMatchObject({
 			phase: 'refresh-unknown',
@@ -741,7 +741,7 @@ describe('mutateWithRefresh', () => {
 		expect(successSpy).not.toHaveBeenCalled();
 		expect(infoSpy).toHaveBeenCalledWith(
 			expect.stringContaining('Cancelled: Delete VM for web-1'),
-			expect.objectContaining({ action: expect.objectContaining({ href: '/tasks?query=op-del-cancelled' }) })
+			expect.objectContaining({ action: expect.objectContaining({ href: '/tasks/op-del-cancelled' }) })
 		);
 		expect(operationOutcomes.byOperationId('op-del-cancelled')?.phase).toBe('terminal-cancelled');
 	});
