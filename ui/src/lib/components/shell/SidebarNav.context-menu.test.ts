@@ -160,4 +160,21 @@ describe('SidebarNav instance context menu', () => {
 		expect(link.getAttribute('href')).toBe('/vms/vm-1');
 		expect(link.className).toContain('app-nav__instance-link');
 	});
+
+	it('restores focus to the focusable row link when closing a right-click menu', async () => {
+		render(SidebarNav);
+		const link = await screen.findByRole('link', { name: /web-server/ });
+		const row = link.closest('.app-nav__instance-row') as HTMLElement;
+		await fireEvent.contextMenu(row, { clientX: 12, clientY: 12 });
+
+		const menu = await screen.findByRole('menu', { name: 'Actions for instance web-server' });
+		await waitFor(() =>
+			expect(document.activeElement).toBe(
+				screen.getByRole('menuitem', { name: 'Open' })
+			)
+		);
+		await fireEvent.keyDown(menu, { key: 'Escape' });
+		expect(screen.queryByRole('menu')).toBeNull();
+		expect(document.activeElement).toBe(link);
+	});
 });

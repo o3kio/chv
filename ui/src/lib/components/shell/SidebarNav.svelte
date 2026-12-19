@@ -108,7 +108,12 @@
 
 	function handleInstanceContextMenu(event: MouseEvent, instance: InstanceTreeItem) {
 		event.preventDefault();
-		const trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+		const row = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+		const clicked = event.target instanceof Element ? event.target : null;
+		const trigger =
+			clicked?.closest<HTMLElement>('a[href], button') ??
+			row?.querySelector<HTMLElement>('a[href], button') ??
+			row;
 		contextMenuVmId = instance.id;
 		contextMenuFallback = instance;
 		requestAnimationFrame(() => {

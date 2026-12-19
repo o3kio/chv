@@ -236,7 +236,7 @@
 		padding: 0.25rem 0;
 		border: 1px solid var(--shell-line);
 		border-radius: 0.375rem;
-		background: var(--bg-surface);
+		background: var(--shell-surface);
 		box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
 	}
 	.menu-item {
