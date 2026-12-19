@@ -52,10 +52,12 @@
 
 	function handleKeyDown(event: KeyboardEvent) {
 		if (!isOpen) return;
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('button, a')) return;
 		switch (event.key) {
 			case 'ArrowDown': event.preventDefault(); if (filtered.length > 0) { selectedIndex = Math.min(selectedIndex + 1, filtered.length - 1); scrollToSelected(); } break;
 			case 'ArrowUp': event.preventDefault(); if (filtered.length > 0) { selectedIndex = Math.max(selectedIndex - 1, 0); scrollToSelected(); } break;
-			case 'Enter': { const target = event.target as HTMLElement | null; if (target?.closest('button, a')) break; event.preventDefault(); if (filtered[selectedIndex]) execute(filtered[selectedIndex]); break; }
+			case 'Enter': { event.preventDefault(); if (filtered[selectedIndex]) execute(filtered[selectedIndex]); break; }
 			case 'Home': event.preventDefault(); if (filtered.length > 0) { selectedIndex = 0; scrollToSelected(); } break;
 			case 'End': event.preventDefault(); if (filtered.length > 0) { selectedIndex = filtered.length - 1; scrollToSelected(); } break;
 		}

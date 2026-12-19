@@ -58,6 +58,8 @@
 
 	function handleKeyDown(event: KeyboardEvent) {
 		if (!open) return;
+		const target = event.target as HTMLElement | null;
+		if (target?.closest('button, a')) return;
 		switch (event.key) {
 			case 'ArrowDown':
 				event.preventDefault();
@@ -72,8 +74,6 @@
 				scrollToSelected();
 				break;
 			case 'Enter': {
-				const target = event.target as HTMLElement | null;
-				if (target?.closest('button, a')) break;
 				event.preventDefault();
 				const selected = allItems[selectedIndex];
 				if (selected) selectItem(selected);

@@ -57,8 +57,9 @@ describe('SearchModal.svelte', () => {
 		expect(input.getAttribute('aria-activedescendant')).toBe('search-item-0');
 	});
 
-	it('does not intercept Enter on the clear-search button', async () => {
+	it('does not intercept Enter or arrows on clear and option buttons', async () => {
 		addToRecentSearches({ id: 'vms', type: 'page', name: 'Virtual Machines', route: '/vms' });
+		addToRecentSearches({ id: 'images', type: 'page', name: 'Images', route: '/images' });
 		render(SearchModal, { props: { open: true } });
 		const input = screen.getByRole('textbox', { name: 'Search' });
 
@@ -66,7 +67,40 @@ describe('SearchModal.svelte', () => {
 		const clearButton = await waitFor(() =>
 			screen.getByRole('button', { name: 'Clear search' })
 		);
-		await fireEvent.keyDown(clearButton, { key: 'Enter' });
+		const clearEvent = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			bubbles: true,
+			cancelable: true
+		});
+		clearButton.dispatchEvent(clearEvent);
+		expect(clearEvent.defaultPrevented).toBe(false);
+
+		const clearRecent = await screen.findByRole('button', { name: 'Clear' });
+		const clearRecentEvent = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			bubbles: true,
+			cancelable: true
+		});
+		clearRecent.dispatchEvent(clearRecentEvent);
+		expect(clearRecentEvent.defaultPrevented).toBe(false);
+
+		const options = await screen.findAllByRole('option');
+		expect(options.length).toBeGreaterThan(1);
+		const optionEnter = new KeyboardEvent('keydown', {
+			key: 'Enter',
+			bubbles: true,
+			cancelable: true
+		});
+		options[0].dispatchEvent(optionEnter);
+		expect(optionEnter.defaultPrevented).toBe(false);
+		const optionArrow = new KeyboardEvent('keydown', {
+			key: 'ArrowDown',
+			bubbles: true,
+			cancelable: true
+		});
+		options[0].dispatchEvent(optionArrow);
+		expect(optionArrow.defaultPrevented).toBe(false);
+		expect(options[0].getAttribute('aria-selected')).toBe('true');
 		expect(screen.getByRole('dialog', { name: 'Global search' })).toBeTruthy();
 	});
 
