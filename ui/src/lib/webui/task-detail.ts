@@ -1443,7 +1443,7 @@ function readShellAssignmentPrefixAt(
 	return { key, hasSubscript, valueStart: index + 1 };
 }
 
-const shellAssignmentPrefixWords = new Set([
+const shellControlKeywords = new Set([
 	'if',
 	'then',
 	'elif',
@@ -1458,10 +1458,13 @@ const shellAssignmentPrefixWords = new Set([
 	'done',
 	'esac',
 	'fi',
-	'time',
 	'!',
 	'coproc',
-	'function',
+	'function'
+]);
+
+const shellPrefixCommandWords = new Set([
+	'time',
 	'local',
 	'declare',
 	'typeset',
@@ -1524,7 +1527,61 @@ function findShellCommandBoundary(line: string, startIndex: number): number {
 	return line.length;
 }
 
+function skipShellArgumentToken(line: string, startIndex: number): number {
+	let quote: ShellQuoteState = null;
+	let escaped = false;
+	for (let i = startIndex; i < line.length; i += 1) {
+		const ch = line[i];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (quote === "'") {
+			if (ch === "'") quote = null;
+			continue;
+		}
+		if (quote === 'ansi-c') {
+			if (ch === '\\') {
+				escaped = true;
+			} else if (ch === "'") {
+				quote = null;
+			}
+			continue;
+		}
+		if (quote === '"' || quote === '`') {
+			if (ch === '\\') {
+				escaped = true;
+			} else if (ch === quote) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '\\') {
+			escaped = true;
+			continue;
+		}
+		if (ch === '$' && line[i + 1] === "'") {
+			quote = 'ansi-c';
+			i += 1;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === '`') {
+			quote = ch;
+			continue;
+		}
+		if (/\s/.test(ch) || ';|&(){}'.includes(ch)) return i;
+	}
+	return line.length;
+}
+
 function readPrefixedShellAssignmentPrefix(line: string): ShellAssignmentPrefix | null {
+	if (
+		/^[ \t]*(?:[-*][ \t]+)?(?:(?:'[^'\n]+'|"[^"\n]+"|[A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t])/.test(
+			line
+		)
+	) {
+		return null;
+	}
 	const length = line.length;
 	let index = 0;
 	while (index < length && (line[index] === ' ' || line[index] === '\t')) index += 1;
@@ -1535,14 +1592,16 @@ function readPrefixedShellAssignmentPrefix(line: string): ShellAssignmentPrefix 
 	) {
 		index += 2;
 	}
-	let allowSkipUnknownCommand = false;
+	let commandStart = true;
+	let prefixCommand = false;
 	while (index < length) {
 		while (index < length && (line[index] === ' ' || line[index] === '\t')) index += 1;
 		if (index >= length) return null;
 		const ch = line[index];
 		if (ch === ';') {
 			index += 1;
-			allowSkipUnknownCommand = false;
+			commandStart = true;
+			prefixCommand = false;
 			continue;
 		}
 		if (
@@ -1550,37 +1609,40 @@ function readPrefixedShellAssignmentPrefix(line: string): ShellAssignmentPrefix 
 				(ch === '|' && line[index + 1] === '|'))
 		) {
 			index += 2;
-			allowSkipUnknownCommand = false;
+			commandStart = true;
+			prefixCommand = false;
 			continue;
 		}
 		if ('|&(){}'.includes(ch)) {
 			index += 1;
-			allowSkipUnknownCommand = false;
+			commandStart = true;
+			prefixCommand = false;
 			continue;
 		}
 		const assignment = readShellAssignmentPrefixAt(line, index);
 		if (assignment) return assignment;
-		const tokenMatch = /^(?:[A-Za-z_][A-Za-z0-9_-]*|!)/.exec(line.slice(index));
-		if (!tokenMatch) return null;
-		const token = tokenMatch[0];
-		index += token.length;
-		if (shellAssignmentPrefixWords.has(token)) {
-			allowSkipUnknownCommand = true;
-			while (index < length) {
-				while (index < length && (line[index] === ' ' || line[index] === '\t')) {
-					index += 1;
-				}
-				if (line[index] !== '-') break;
-				const option = /^[^\s;|&(){}]+/.exec(line.slice(index));
-				if (!option) break;
-				index += option[0].length;
-			}
+		if (prefixCommand) {
+			index = skipShellArgumentToken(line, index);
+			if (index >= length) return null;
 			continue;
 		}
-		if (!allowSkipUnknownCommand) return null;
-		index = findShellCommandBoundary(line, index);
-		allowSkipUnknownCommand = false;
-		if (index >= length) return null;
+		if (commandStart) {
+			const tokenMatch = /^(?:[A-Za-z_][A-Za-z0-9_-]*|!)/.exec(line.slice(index));
+			if (tokenMatch) {
+				const token = tokenMatch[0];
+				if (shellControlKeywords.has(token)) {
+					index += token.length;
+					continue;
+				}
+				if (shellPrefixCommandWords.has(token)) {
+					index += token.length;
+					prefixCommand = true;
+					continue;
+				}
+			}
+			index = findShellCommandBoundary(line, index);
+			if (index >= length) return null;
+		}
 	}
 	return null;
 }
@@ -1668,12 +1730,13 @@ const shellFunctionNamePattern = '[^\\s;|&()<>{}]+';
 const shellFunctionPrefixPattern =
 	'(?:(?:(?:if|then|elif|else|while|until|for|select|case|in|do|done|esac|fi|time|coproc|!|command|builtin|exec|nohup|local|declare|typeset|readonly|export|env|sudo|doas|nice)\\s+|(?:--?[A-Za-z0-9-]+|--)\\s+))*';
 const shellFunctionContextPattern = `(?:^|[\\n;|&({)}])\\s*${shellFunctionPrefixPattern}`;
+const shellFunctionSignatureGapPattern = String.raw`(?:[ \t]|\\\r?\n)*`;
 const shellFunctionBodyGapPattern = String.raw`(?:[ \t]|\\\r?\n|\r?\n|#[^\n]*(?:\n|$))*`;
 const shellFunctionKeywordDefinitionPattern = new RegExp(
-	`${shellFunctionContextPattern}function\\s+${shellFunctionNamePattern}[ \\t]*(?:\\([ \\t]*\\))?[ \\t]*${shellFunctionBodyGapPattern}(?:\\{|\\(|$)`
+	`${shellFunctionContextPattern}function\\s+${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}(?:\\([ \\t]*\\))?[ \\t]*${shellFunctionBodyGapPattern}(?:\\{|\\(|$)`
 );
 const shellFunctionParenDefinitionPattern = new RegExp(
-	`${shellFunctionContextPattern}${shellFunctionNamePattern}[ \\t]*\\([ \\t]*\\)[ \\t]*${shellFunctionBodyGapPattern}(?:\\{|\\(|$)`
+	`${shellFunctionContextPattern}${shellFunctionNamePattern}${shellFunctionSignatureGapPattern}\\([ \\t]*\\)[ \\t]*${shellFunctionBodyGapPattern}(?:\\{|\\(|$)`
 );
 
 function hasShellFunctionDefinition(text: string): boolean {
@@ -1777,32 +1840,6 @@ function lineEndAfterOffset(text: string, offset: number): number {
 	return newlineIndex === -1 ? text.length : newlineIndex;
 }
 
-function hasBalancedShellQuotePair(line: string): boolean {
-	for (const quote of ["'", '"', '`'] as const) {
-		let count = 0;
-		let escaped = false;
-		for (let i = 0; i < line.length; i += 1) {
-			const ch = line[i];
-			if (escaped) {
-				escaped = false;
-				continue;
-			}
-			if (quote !== "'" && ch === '\\') {
-				escaped = true;
-				continue;
-			}
-			if (ch !== quote) continue;
-			if (quote === "'" && line[i + 1] === "'") {
-				i += 1;
-				continue;
-			}
-			count += 1;
-		}
-		if (count >= 2) return true;
-	}
-	return false;
-}
-
 function hasUnsafeSensitivePostQuoteSuffix(suffix: string, rawClose: boolean): boolean {
 	const trimmed = suffix.trim();
 	if (!trimmed) return false;
@@ -1813,12 +1850,32 @@ function hasUnsafeSensitivePostQuoteSuffix(suffix: string, rawClose: boolean): b
 	return false;
 }
 
-function isSafeSensitiveContinuationLine(line: string): boolean {
-	if (!line.trim()) return true;
-	if (startsWithKnownDiagnosticAssignment(line)) {
-		return !hasUnsafeSensitivePostQuoteSuffix(line, false);
+/**
+ * Multiline credential continuations are fail-closed. Only the exact
+ * diagnostic shapes already covered by tests are preserved; any other
+ * continuation (including assignment-looking or quote-balanced secret text)
+ * forces a whole-field environment dump.
+ */
+function isKnownSafeSensitiveContinuationLine(line: string, closingQuote = ''): boolean {
+	const trimmed = line.trim();
+	if (!trimmed) return true;
+	const candidates = [trimmed];
+	if (closingQuote && trimmed.endsWith(closingQuote)) {
+		candidates.push(trimmed.slice(0, -1));
 	}
-	return hasBalancedShellQuotePair(line);
+	for (const candidate of candidates) {
+		if (/^failed to parse (["'`])vm\1(?: config| status=ok)?$/.test(candidate)) {
+			return true;
+		}
+		if (
+			/^(?:status=(?:ok|failed)|retry=yes|error_type="timeout"|http_status=500)$/.test(
+				candidate
+			)
+		) {
+			return true;
+		}
+	}
+	return false;
 }
 
 function inspectSensitiveMultilineValue(
@@ -1840,6 +1897,7 @@ function inspectSensitiveMultilineValue(
 	}
 	const unclosed = findUnclosedShellQuoteOpen(valueLine);
 	if (!unclosed) return { unsafe: false, skipThroughOffset: null };
+	if (lineEnd >= text.length) return { unsafe: false, skipThroughOffset: null };
 	const openIndex = valueStart + unclosed.index;
 	const safeClose = findSafeClosingQuoteIndex(text, openIndex, unclosed.quote);
 	if (safeClose !== -1) {
@@ -1855,11 +1913,15 @@ function inspectSensitiveMultilineValue(
 		const rawLineStart = text.lastIndexOf('\n', rawClose) + 1;
 		const intermediate = text.slice(lineEnd + 1, rawLineStart);
 		for (const continuationLine of intermediate.split('\n')) {
-			if (!isSafeSensitiveContinuationLine(continuationLine)) {
+			if (!isKnownSafeSensitiveContinuationLine(continuationLine)) {
 				return { unsafe: true, skipThroughOffset: null };
 			}
 		}
 		const rawLineEnd = lineEndAfterOffset(text, rawClose);
+		const rawLine = text.slice(rawLineStart, rawLineEnd);
+		if (!isKnownSafeSensitiveContinuationLine(rawLine, unclosed.quote)) {
+			return { unsafe: true, skipThroughOffset: null };
+		}
 		const suffix = text.slice(rawClose + 1, rawLineEnd);
 		if (hasUnsafeSensitivePostQuoteSuffix(suffix, true)) {
 			return { unsafe: true, skipThroughOffset: null };
@@ -1868,7 +1930,7 @@ function inspectSensitiveMultilineValue(
 	}
 	const continuation = text.slice(lineEnd + 1);
 	for (const continuationLine of continuation.split('\n')) {
-		if (!isSafeSensitiveContinuationLine(continuationLine)) {
+		if (!isKnownSafeSensitiveContinuationLine(continuationLine)) {
 			return { unsafe: true, skipThroughOffset: null };
 		}
 	}

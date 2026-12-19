@@ -3123,6 +3123,58 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('fails closed for diagnostic-looking and quote-balanced multiline credential continuations', () => {
+		const cases = [
+			'password="line1\nstatus=ok\ntop-secret-value"',
+			"password=\"line1\ntop-secret 'x'\nstatus=ok",
+			"password=\"line1\ndon't tell anyone's secret",
+			"token='line1\nstatus=ok\ntop-secret-value'",
+			'password="line1\nstatus=ok\ntop-secret-value\nend"',
+			'echo ok; password="line1\nsecret"; echo top-secret-value'
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secret');
+		}
+	});
+
+	it('detects prefixed assignments after control flow, conditionals, and prefix commands', () => {
+		const cases = [
+			'if [ -f /etc/hosts ]; then MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"; fi',
+			'if /bin/true; then MY_VAR="line1\ntop-secret-value"; fi',
+			'if ! [ -f /etc/hosts ]; then MY_VAR="line1\ntop-secret-value"; fi',
+			'while [[ -n x ]]; do MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"; break; done',
+			'if "true"; then MY_VAR="line1\ntop-secret-value"; fi',
+			'if $cmd; then MY_VAR="line1\ntop-secret-value"; fi',
+			'echo ok; MY_VAR="line1\ntop-secret-value"; echo "$MY_VAR"',
+			'true && MY_VAR="line1\ntop-secret-value"',
+			'false || MY_VAR="line1\ntop-secret-value"',
+			'sudo -u root MY_VAR="line1\ntop-secret-value"',
+			'exec -a name MY_VAR="line1\ntop-secret-value"'
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
+	it('detects paren-style function definitions with escaped-newline gaps before parentheses', () => {
+		const cases = [
+			'foo \\\n() { echo top-secret-value; }; foo',
+			'foo \\\n()\n{ echo top-secret-value; }; foo',
+			'if true; then foo \\\n() { echo top-secret-value; }; fi',
+			'foo\t\\\n() { echo top-secret-value; }; foo'
+		];
+		for (const input of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
 	it('preserves ordinary diagnostics after broadening raw shell detection', () => {
 		for (const preserved of [
 			'request failed status=404',
