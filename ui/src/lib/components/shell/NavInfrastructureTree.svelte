@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import {
 		ChevronDown,
@@ -163,26 +162,29 @@
 																	{#each hostVms as vm}
 																		{@const inst = vmToTreeItem(vm)}
 																		{@const isVmActive = isActive(`/vms/${vm.id}`, page.url.pathname)}
+																		<!-- svelte-ignore a11y_no_static_element_interactions -->
 																		<div
-																			class="app-nav__instance-row group
-																			{isVmActive ? 'app-nav__tree-link--active' : 'hover:bg-(--sidebar-hover) hover:text-(--sidebar-text-strong) text-(--sidebar-text)'}"
-																			role="button"
-																			tabindex="0"
-																			onclick={() => onSelectVm(vm.id, vm.name)}
-																			onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectVm(vm.id, vm.name); } }}
+																			class="app-nav__instance-row group {isVmActive ? 'app-nav__tree-link--active' : 'hover:bg-(--sidebar-hover) hover:text-(--sidebar-text-strong) text-(--sidebar-text)'}"
 																			oncontextmenu={(e) => onContextMenu(e, inst)}
 																		>
-																			<InstanceStatusBadge status={inst.status} showText={false} />
-																			<span class="truncate flex-1 min-w-0">{vm.name}</span>
+																			<a
+																				href={`/vms/${vm.id}`}
+																				class="app-nav__instance-link"
+																				aria-current={isVmActive ? 'page' : undefined}
+																				onclick={() => onSelectVm(vm.id, vm.name)}
+																			>
+																				<InstanceStatusBadge status={inst.status} showText={false} />
+																				<span class="truncate flex-1 min-w-0">{vm.name}</span>
+																			</a>
 																			<button
-																					type="button"
-																					class="app-nav__instance-action"
-																					aria-label="Actions for instance {vm.name}"
-																					onclick={(e) => onKebabClick(e, inst)}
-																				>
-																					<MoreVertical size={12} />
-																				</button>
-																			</div>
+																				type="button"
+																				class="app-nav__instance-action"
+																				aria-label="Actions for instance {vm.name}"
+																				onclick={(e) => onKebabClick(e, inst)}
+																			>
+																				<MoreVertical size={12} />
+																			</button>
+																		</div>
 																	{/each}
 																{/if}
 															</div>
@@ -286,36 +288,27 @@
 	}
 
 	.app-nav__instance-row {
-		position: relative;
-		display: grid;
-		grid-template-columns: 0.875rem minmax(0, 1fr) 1.25rem;
-		align-items: center;
-		gap: 0.35rem;
-		min-height: 1.625rem;
-		padding: 0.25rem 0.35rem;
-		border-radius: var(--radius-xs);
-		font-size: var(--chv-text-xs);
-		transition:
-			background-color 120ms ease-in-out,
-			color 120ms ease-in-out;
+		position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 1.5rem;
+		align-items: center; gap: 0.2rem; min-height: 1.75rem; padding: 0.15rem 0.2rem;
+		border-radius: var(--radius-xs); font-size: var(--chv-text-xs);
+		transition: background-color 120ms ease-in-out, color 120ms ease-in-out;
 	}
+
+	.app-nav__instance-link { display: flex; align-items: center; gap: 0.35rem; min-width: 0; min-height: 1.5rem; color: inherit; text-decoration: none; }
 
 	.app-nav__instance-action {
 		display: grid;
 		place-items: center;
-		width: 1.25rem;
-		height: 1.25rem;
+		width: 1.5rem;
+		height: 1.5rem;
 		padding: 0;
 		border: 0;
 		border-radius: var(--radius-xs);
 		background: transparent;
 		color: var(--sidebar-text);
 		cursor: pointer;
-		opacity: 0;
-		transition:
-			opacity 120ms ease-in-out,
-			background-color 120ms ease-in-out,
-			color 120ms ease-in-out;
+		opacity: 0.65;
+		transition: opacity 120ms ease-in-out, background-color 120ms ease-in-out, color 120ms ease-in-out;
 	}
 
 	.group:hover .app-nav__instance-action,

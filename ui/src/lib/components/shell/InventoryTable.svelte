@@ -29,7 +29,13 @@
 	}
 </script>
 
-<div class="w-full overflow-x-auto border border-(--shell-line) rounded-[0.35rem] bg-(--shell-surface)">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<div
+	class="w-full overflow-x-auto border border-(--shell-line) rounded-[0.35rem] bg-(--shell-surface) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+	role="region"
+	aria-label="Inventory table"
+	tabindex="0"
+>
 	{#if rows.length === 0}
 		{#if emptySnippet}
 			{@render emptySnippet()}

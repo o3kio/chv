@@ -28,6 +28,7 @@
 	aria-label="Notifications"
 	aria-live="polite"
 	aria-atomic="false"
+	data-focus-trap-ignore
 >
 	{#each toast.toasts as t (t.id)}
 		<div

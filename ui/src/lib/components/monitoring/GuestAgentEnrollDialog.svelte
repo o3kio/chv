@@ -68,10 +68,10 @@
 </script>
 
 <Modal bind:open closeOnBackdrop={false} onClose={close}>
-	{#snippet header()}
+	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			<KeyRound class="h-5 w-5 text-(--color-info)" aria-hidden="true" />
-			<h2 id="modal-title" class="text-base font-semibold text-(--shell-text)">
+			<h2 id={titleId} class="text-base font-semibold text-(--shell-text)">
 				Enroll guest monitoring agent
 			</h2>
 		</div>

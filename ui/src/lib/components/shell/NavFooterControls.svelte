@@ -12,26 +12,26 @@
 <div class="flex gap-2">
 	<button
 		type="button"
-		class="sidebar-icon-button"
+		class="sidebar-icon-button min-w-8 min-h-8"
 		onclick={() => theme.toggle()}
 		aria-label="Toggle theme"
 		title={theme.value === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
 	>
-		{#if theme.value === 'dark'}<Sun size={12} />{:else}<Moon size={12} />{/if}
+		{#if theme.value === 'dark'}<Sun size={14} />{:else}<Moon size={14} />{/if}
 	</button>
 	<a
 		href="/settings"
-		class="sidebar-icon-button"
+		class="sidebar-icon-button min-w-8 min-h-8"
 		aria-label="Settings"
 	>
-		<Settings size={12} />
+		<Settings size={14} />
 	</a>
 	<button
 		type="button"
-		class="sidebar-icon-button"
+		class="sidebar-icon-button min-w-8 min-h-8"
 		onclick={onLogout}
 		aria-label="Sign out"
 	>
-		<LogOut size={12} />
+		<LogOut size={14} />
 	</button>
 </div>

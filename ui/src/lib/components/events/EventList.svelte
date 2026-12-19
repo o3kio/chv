@@ -280,7 +280,7 @@
                   {#if event.details}
                     <div class="col-span-2">
                       <span class="text-(--content-subtle)">Details:</span>
-                      <pre class="mt-1 p-2 bg-(--content-surface-muted) rounded-sm text-(--content-muted) overflow-x-auto">{JSON.stringify(event.details, null, 2)}</pre>
+                      <!-- svelte-ignore a11y_no_noninteractive_tabindex --><pre class="mt-1 p-2 bg-(--content-surface-muted) rounded-sm text-(--content-muted) overflow-x-auto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--content-focus)" role="region" aria-label="Event details" tabindex="0">{JSON.stringify(event.details, null, 2)}</pre>
                     </div>
                   {/if}
                 </div>

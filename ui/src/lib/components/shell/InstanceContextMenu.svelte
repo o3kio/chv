@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { tick } from 'svelte';
+	import { isInteractiveEventTarget, restoreFocusIfConnected } from '#lib/components/shared/context-menu-focus.ts';
 	import type { InstanceActionDefinition } from '#lib/api/types.ts';
 	import {
 		ExternalLink,
@@ -23,6 +25,21 @@
 	let menuOpen = $state(false);
 	let menuPos = $state({ x: 0, y: 0 });
 	let menuElement = $state<HTMLDivElement | null>(null);
+	let previouslyFocused: HTMLElement | null = null;
+
+	function focusableItems(): HTMLButtonElement[] {
+		if (!menuElement) return [];
+		return Array.from(
+			menuElement.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+		);
+	}
+
+	function focusItem(index: number) {
+		const items = focusableItems();
+		if (items.length === 0) return;
+		const clamped = ((index % items.length) + items.length) % items.length;
+		items[clamped]?.focus({ preventScroll: true });
+	}
 
 	const iconMap: Record<string, typeof ExternalLink> = {
 		open: ExternalLink,
@@ -36,12 +53,18 @@
 	};
 
 	export function openAt(x: number, y: number) {
+		previouslyFocused =
+			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		menuPos = { x, y };
 		menuOpen = true;
 	}
 
-	export function close() {
+	export function close(options: { restoreFocus?: boolean } = {}) {
+		if (!menuOpen) return;
 		menuOpen = false;
+		const target = previouslyFocused;
+		previouslyFocused = null;
+		if (options.restoreFocus) restoreFocusIfConnected(target);
 	}
 
 	export function toggleAt(x: number, y: number) {
@@ -53,19 +76,49 @@
 	}
 
 	function handleActionClick(actionId: string) {
-		close();
+		close({ restoreFocus: true });
 		onAction(actionId);
 	}
 
 	function handleKeyDown(event: KeyboardEvent) {
-		if (event.key === 'Escape') {
-			close();
+		if (!menuOpen) return;
+		switch (event.key) {
+			case 'Escape':
+				event.preventDefault();
+				event.stopPropagation();
+				close({ restoreFocus: true });
+				break;
+			case 'ArrowDown': {
+				event.preventDefault();
+				const items = focusableItems();
+				const current = items.indexOf(document.activeElement as HTMLButtonElement);
+				focusItem(current + 1);
+				break;
+			}
+			case 'ArrowUp': {
+				event.preventDefault();
+				const items = focusableItems();
+				const current = items.indexOf(document.activeElement as HTMLButtonElement);
+				focusItem(current <= 0 ? items.length - 1 : current - 1);
+				break;
+			}
+			case 'Home':
+				event.preventDefault();
+				focusItem(0);
+				break;
+			case 'End':
+				event.preventDefault();
+				focusItem(focusableItems().length - 1);
+				break;
+			case 'Tab':
+				close({ restoreFocus: true });
+				break;
 		}
 	}
 
 	function handleClickOutside(event: MouseEvent) {
 		if (menuElement && !menuElement.contains(event.target as Node)) {
-			close();
+			close({ restoreFocus: !isInteractiveEventTarget(event.target) });
 		}
 	}
 
@@ -73,6 +126,7 @@
 		if (menuOpen) {
 			document.addEventListener('click', handleClickOutside, { capture: true });
 			document.addEventListener('keydown', handleKeyDown, { capture: true });
+			tick().then(() => focusItem(0));
 			// Adjust position if menu would overflow viewport
 			requestAnimationFrame(() => {
 				if (!menuElement) return;
@@ -116,8 +170,9 @@
 			<button
 				type="button"
 				role="menuitem"
+				tabindex="-1"
 				disabled={!action.enabled}
-				class="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-(length:--chv-text-sm) transition-colors
+				class="w-full min-h-8 flex items-center gap-2.5 px-3 py-1.5 text-left text-(length:--chv-text-sm) transition-colors
 					{action.enabled
 						? action.dangerous
 							? 'text-(--sidebar-danger-text) hover:bg-(--sidebar-hover)'

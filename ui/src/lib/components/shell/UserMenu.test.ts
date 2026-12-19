@@ -1,6 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import UserMenu from './UserMenu.svelte';
+import { theme } from '#lib/stores/theme.svelte.ts';
+import { goto } from '$app/navigation';
+
+vi.mock('$app/navigation', () => ({
+	goto: vi.fn()
+}));
 
 vi.mock('#lib/api/client.ts', () => ({
 	createAPIClient: vi.fn(() => ({ logout: vi.fn(async () => {}) })),
@@ -47,6 +53,36 @@ describe('UserMenu menu states', () => {
 		expect(themeToggleTokens).toContain('bg-(--sidebar-selected-bg)');
 		expect(themeToggleTokens).toContain('text-(--sidebar-selected-text)');
 		expect(themeToggleTokens).not.toContain('text-(--sidebar-text)');
+	});
+
+	it('activates the pointer-focused item when Enter is pressed', async () => {
+		render(UserMenu);
+		const trigger = screen.getByRole('button', { name: /Administrator/ });
+		await fireEvent.click(trigger);
+		const themeToggle = screen.getByRole('menuitem', { name: /(Dark|Light) Mode/ });
+		const before = theme.value;
+		themeToggle.focus();
+		await fireEvent.keyDown(themeToggle, { key: 'Enter' });
+		expect(theme.value).not.toBe(before);
+		theme.toggle();
+	});
+
+	it('allows native trigger Enter and Space activation while the menu is open', async () => {
+		vi.mocked(goto).mockClear();
+		render(UserMenu);
+		const trigger = screen.getByRole('button', { name: /Administrator/ });
+		await fireEvent.click(trigger);
+		const firstItem = screen.getAllByRole('menuitem')[0];
+		firstItem.focus();
+		trigger.focus();
+
+		for (const key of ['Enter', ' ']) {
+			const event = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+			trigger.dispatchEvent(event);
+			expect(event.defaultPrevented).toBe(false);
+			expect(goto).not.toHaveBeenCalled();
+		}
+		expect(screen.getByRole('menu')).toBeTruthy();
 	});
 
 	it('selected logout item uses danger text without the base sidebar text utility', async () => {

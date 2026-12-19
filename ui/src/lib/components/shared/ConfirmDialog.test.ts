@@ -46,4 +46,37 @@ describe('ConfirmDialog.svelte', () => {
         await fireEvent.click(screen.getByText("Yes, Confirm"));
         expect(handleConfirm).toHaveBeenCalled();
     });
+
+    it('uses unique labelled heading IDs when two dialogs are mounted', () => {
+        render(ConfirmDialog, {
+            props: {
+                open: true,
+                title: 'First Title',
+                description: 'First description',
+                onConfirm: vi.fn()
+            }
+        });
+        render(ConfirmDialog, {
+            props: {
+                open: true,
+                title: 'Second Title',
+                description: 'Second description',
+                onConfirm: vi.fn()
+            }
+        });
+
+        // The topmost FocusTrap marks lower dialogs inert, so inspect DOM
+        // directly rather than the accessible tree to compare both IDs.
+        const dialogs = Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"]'));
+        expect(dialogs).toHaveLength(2);
+        const labelIds = dialogs.map((dialog) => dialog.getAttribute('aria-labelledby'));
+        expect(labelIds.every(Boolean)).toBe(true);
+        expect(new Set(labelIds).size).toBe(2);
+        expect(labelIds).not.toContain('modal-title');
+        expect(document.getElementById(labelIds[0]!)?.textContent).toBe('First Title');
+        expect(document.getElementById(labelIds[1]!)?.textContent).toBe('Second Title');
+
+        const ids = Array.from(document.querySelectorAll('[id]')).map((el) => el.id);
+        expect(new Set(ids).size).toBe(ids.length);
+    });
 });

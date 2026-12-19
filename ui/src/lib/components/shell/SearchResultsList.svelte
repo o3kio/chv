@@ -84,7 +84,7 @@
 						data-index={globalIndex}
 						role="option"
 						aria-selected={selectedIndex === globalIndex}
-						class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
+						class="w-full min-h-11 px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
 						class:bg-[var(--content-selected)]={selectedIndex === globalIndex}
 						onclick={() => onSelect(result.item)}
 					>
@@ -129,7 +129,7 @@
 				data-index={i}
 				role="option"
 				aria-selected={selectedIndex === i}
-				class="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
+				class="w-full min-h-11 px-4 py-2.5 flex items-center gap-3 text-left hover:bg-(--content-hover) transition-colors"
 				class:bg-[var(--content-selected)]={selectedIndex === i}
 				onclick={() => onSelect(item)}
 			>

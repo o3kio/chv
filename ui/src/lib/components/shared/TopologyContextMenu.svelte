@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { fade } from 'svelte/transition';
+	import { isInteractiveEventTarget, restoreFocusIfConnected } from './context-menu-focus.ts';
 
 	interface MenuAction {
 		label: string;
@@ -25,9 +26,87 @@
 	let menuElement = $state<HTMLDivElement | null>(null);
 	let clampedX = $state(0);
 	let clampedY = $state(0);
+	let previouslyFocused: HTMLElement | null = null;
+	let menuWasOpen = false;
+	let closeHandledForOpen = false;
+
+	function menuItems(): HTMLButtonElement[] {
+		if (!menuElement) return [];
+		return Array.from(
+			menuElement.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])')
+		);
+	}
+
+	function focusMenuItem(index: number) {
+		const items = menuItems();
+		if (items.length === 0) {
+			menuElement?.focus({ preventScroll: true });
+			return;
+		}
+		const clamped = ((index % items.length) + items.length) % items.length;
+		items[clamped]?.focus({ preventScroll: true });
+	}
+
+	function closeMenu(options: { restoreFocus?: boolean } = {}) {
+		if (closeHandledForOpen) return;
+		closeHandledForOpen = true;
+		menuWasOpen = false;
+		const target = previouslyFocused;
+		if (options.restoreFocus !== false) restoreFocusIfConnected(target);
+		onClose();
+	}
+
+	function closeWithRestore() {
+		closeMenu({ restoreFocus: true });
+	}
+
+	function handleMenuKeydown(event: KeyboardEvent) {
+		switch (event.key) {
+			case 'Escape':
+				event.preventDefault();
+				event.stopPropagation();
+				closeWithRestore();
+				break;
+			case 'ArrowDown': {
+				event.preventDefault();
+				const items = menuItems();
+				const current = items.indexOf(document.activeElement as HTMLButtonElement);
+				focusMenuItem(current + 1);
+				break;
+			}
+			case 'ArrowUp': {
+				event.preventDefault();
+				const items = menuItems();
+				const current = items.indexOf(document.activeElement as HTMLButtonElement);
+				focusMenuItem(current <= 0 ? items.length - 1 : current - 1);
+				break;
+			}
+			case 'Home':
+				event.preventDefault();
+				focusMenuItem(0);
+				break;
+			case 'End':
+				event.preventDefault();
+				focusMenuItem(menuItems().length - 1);
+				break;
+			case 'Tab':
+				closeWithRestore();
+				break;
+		}
+	}
 
 	$effect(() => {
-		if (!contextMenu) return;
+		if (!contextMenu) {
+			menuWasOpen = false;
+			closeHandledForOpen = false;
+			return;
+		}
+		if (!menuWasOpen) {
+			menuWasOpen = true;
+			closeHandledForOpen = false;
+			previouslyFocused =
+				document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		}
 		clampedX = contextMenu.x;
 		clampedY = contextMenu.y;
 		requestAnimationFrame(() => {
@@ -35,6 +114,7 @@
 			const rect = menuElement.getBoundingClientRect();
 			clampedX = Math.min(Math.max(contextMenu.x, 8), window.innerWidth - rect.width - 8);
 			clampedY = Math.min(Math.max(contextMenu.y, 8), window.innerHeight - rect.height - 8);
+			focusMenuItem(0);
 		});
 	});
 
@@ -43,11 +123,15 @@
 
 		function handleDocumentClick(event: MouseEvent) {
 			if (menuElement?.contains(event.target as Node)) return;
-			onClose();
+			closeMenu({ restoreFocus: !isInteractiveEventTarget(event.target) });
 		}
 
 		function handleDocumentKeydown(event: KeyboardEvent) {
-			if (event.key === 'Escape') onClose();
+			if (event.key === 'Escape') {
+				event.preventDefault();
+				event.stopPropagation();
+				closeWithRestore();
+			}
 		}
 
 		document.addEventListener('click', handleDocumentClick, { capture: true });
@@ -60,7 +144,7 @@
 
 	function runAction(action: MenuAction) {
 		if (action.disabled) return;
-		onClose();
+		closeWithRestore();
 		action.run();
 	}
 </script>
@@ -73,7 +157,9 @@
 		style:left={`${clampedX}px`}
 		style:top={`${clampedY}px`}
 		role="menu"
+		tabindex="-1"
 		aria-label="Topology actions for {contextMenu.title}"
+		onkeydown={handleMenuKeydown}
 		transition:fade={{ duration: 80 }}
 	>
 		<div class="topology-menu__header">
@@ -85,6 +171,7 @@
 				<button
 					type="button"
 					role="menuitem"
+					tabindex="-1"
 					disabled={action.disabled}
 					class:topology-menu__item--danger={action.dangerous}
 					onclick={() => runAction(action)}
@@ -134,6 +221,7 @@
 
 	.topology-menu__items button {
 		display: grid;
+		min-height: 2rem;
 		grid-template-columns: minmax(0, 1fr) auto;
 		align-items: center;
 		width: 100%;
@@ -147,10 +235,14 @@
 		text-align: left;
 	}
 
-	.topology-menu__items button:hover:not(:disabled),
+	.topology-menu__items button:hover:not(:disabled) {
+		background: var(--shell-surface-muted);
+	}
+
 	.topology-menu__items button:focus-visible {
 		background: var(--shell-surface-muted);
-		outline: none;
+		outline: 2px solid var(--color-primary);
+		outline-offset: -2px;
 	}
 
 	.topology-menu__items button:disabled {

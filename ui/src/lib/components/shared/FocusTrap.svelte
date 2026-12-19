@@ -1,110 +1,73 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
+	import {
+		focusTrapInitialByContainer,
+		registerFocusTrap,
+		unregisterFocusTrap,
+		type FocusTrapEntry
+	} from './focus-trap-manager.ts';
 
 	interface Props {
 		children: Snippet;
 		active?: boolean;
 		onEscape?: () => void;
 		restoreFocus?: boolean;
+		initialFocus?: string;
 	}
 
-	let { 
-		children, 
-		active = true, 
+	let {
+		children,
+		active = true,
 		onEscape,
-		restoreFocus = true 
+		restoreFocus = true,
+		initialFocus
 	}: Props = $props();
 
 	let containerRef = $state<HTMLDivElement | null>(null);
-	let previouslyFocusedElement = $state<HTMLElement | null>(null);
-	let isInitialized = $state(false);
 
-	// Selectors for focusable elements
-	const FOCUSABLE_SELECTORS = [
-		'button:not([disabled]):not([aria-hidden="true"])',
-		'a[href]:not([aria-hidden="true"])',
-		'input:not([disabled]):not([type="hidden"]):not([aria-hidden="true"])',
-		'select:not([disabled]):not([aria-hidden="true"])',
-		'textarea:not([disabled]):not([aria-hidden="true"])',
-		'[tabindex]:not([tabindex="-1"]):not([aria-hidden="true"])',
-		'[contenteditable]:not([contenteditable="false"])'
-	].join(', ');
-
-	function getFocusableElements(): HTMLElement[] {
-		if (!containerRef) return [];
-		return Array.from(containerRef.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTORS))
-			.filter(el => {
-				// Check if element is actually visible
-				const style = window.getComputedStyle(el);
-				return style.display !== 'none' && style.visibility !== 'hidden';
-			});
-	}
-
-	function handleKeyDown(event: KeyboardEvent) {
-		if (!active) return;
-
-		if (event.key === 'Escape' && onEscape) {
-			event.preventDefault();
-			onEscape();
-			return;
-		}
-
-		if (event.key !== 'Tab') return;
-
-		const focusableElements = getFocusableElements();
-		if (focusableElements.length === 0) {
-			event.preventDefault();
-			return;
-		}
-
-		const firstElement = focusableElements[0];
-		const lastElement = focusableElements[focusableElements.length - 1];
-
-		if (event.shiftKey) {
-			// Shift+Tab - move backwards
-			if (document.activeElement === firstElement || !containerRef?.contains(document.activeElement)) {
-				event.preventDefault();
-				lastElement.focus();
-			}
-		} else {
-			// Tab - move forwards
-			if (document.activeElement === lastElement || !containerRef?.contains(document.activeElement)) {
-				event.preventDefault();
-				firstElement.focus();
-			}
-		}
-	}
-
-	// Initialize focus trap
 	$effect(() => {
-		if (active && containerRef && !isInitialized) {
-			previouslyFocusedElement = document.activeElement as HTMLElement;
-			
-			// Focus the first focusable element
-			const focusableElements = getFocusableElements();
-			if (focusableElements.length > 0) {
-				// Small delay to allow the DOM to settle
-				setTimeout(() => {
-					focusableElements[0].focus();
-				}, 0);
-			}
-			isInitialized = true;
-		}
+		const isActive = active;
+		const container = containerRef;
+		if (!isActive || !container) return;
+
+		const entry: FocusTrapEntry = {
+			container,
+			getOnEscape: () => onEscape,
+			getRestoreFocus: () => restoreFocus,
+			getInitialFocus: () => initialFocus,
+			previouslyFocused: null,
+			focusTimer: null
+		};
+		registerFocusTrap(entry);
+		return () => unregisterFocusTrap(entry);
 	});
 
-	// Cleanup - restore focus
+	let lastInitialSelector: string | undefined;
+
 	$effect(() => {
-		return () => {
-			if (restoreFocus && previouslyFocusedElement && document.contains(previouslyFocusedElement)) {
-				previouslyFocusedElement.focus();
-			}
-		};
+		const selector = initialFocus;
+		const container = containerRef;
+		const isActive = active;
+		if (!isActive || !container) {
+			lastInitialSelector = undefined;
+			return;
+		}
+		const key = selector ?? '';
+		if (lastInitialSelector === undefined) {
+			lastInitialSelector = key;
+			return;
+		}
+		if (key === lastInitialSelector) return;
+		lastInitialSelector = key;
+
+		const timer = window.setTimeout(() => {
+			focusTrapInitialByContainer(container);
+		}, 0);
+		return () => window.clearTimeout(timer);
 	});
 </script>
 
-<svelte:window onkeydown={handleKeyDown} />
-
-<div bind:this={containerRef} class="focus-trap-container">
+<div bind:this={containerRef} class="focus-trap-container" data-focus-trap={active ? 'true' : undefined}>
 	{@render children()}
 </div>
 

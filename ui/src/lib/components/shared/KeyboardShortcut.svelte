@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getModifierKey } from '#lib/stores/keyboard.svelte.ts';
+  import { getModifierKey, isMacPlatform } from '#lib/stores/keyboard.svelte.ts';
   
   interface Props {
     keys: string[];
@@ -11,13 +11,14 @@
   
   // Format key names for display
   function formatKey(key: string): string {
+    const mac = isMacPlatform();
     const keyMap: Record<string, string> = {
       'ctrl': getModifierKey(),
       'cmd': '⌘',
       'command': '⌘',
-      'meta': '⌘',
-      'alt': '⌥',
-      'shift': '⇧',
+      'meta': mac ? '⌘' : 'Win',
+      'alt': mac ? '⌥' : 'Alt',
+      'shift': mac ? '⇧' : 'Shift',
       'enter': '↵',
       'return': '↵',
       'delete': '⌦',

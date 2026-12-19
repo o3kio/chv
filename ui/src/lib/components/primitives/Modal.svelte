@@ -10,7 +10,9 @@
 		closeOnEscape?: boolean;
 		onClose?: () => void;
 		description?: string;
-		header?: Snippet;
+		ariaLabel?: string;
+		initialFocus?: string;
+		header?: Snippet<[{ titleId: string }]>;
 		children?: Snippet;
 		footer?: Snippet;
 	}
@@ -23,123 +25,72 @@
 		closeOnEscape = true,
 		onClose,
 		description,
+		ariaLabel,
+		initialFocus,
 		header,
 		children,
 		footer
 	}: Props = $props();
 
 	const widthClasses: Record<string, string> = {
-		default: 'w-[480px]',
-		wide: 'w-[640px]'
+		default: 'w-full max-w-[480px]',
+		wide: 'w-full max-w-[640px]'
 	};
 
-	let modalRef = $state<HTMLDivElement | null>(null);
-	let closeButtonRef = $state<HTMLButtonElement | null>(null);
-	let previouslyFocusedElement = $state<HTMLElement | null>(null);
-	let isVisible = $state(false);
-	let isClosing = $state(false);
-	let modalId = $state(`modal-${Math.random().toString(36).slice(2, 9)}`);
-	let titleId = $derived(title ? `${modalId}-title` : undefined);
+	const modalId = $props.id();
+	const titleId = `${modalId}-title`;
 	let descId = $derived(description ? `${modalId}-description` : undefined);
-
-	function handleKeydown(event: KeyboardEvent) {
-		if (!open) return;
-		if (event.key === 'Escape' && closeOnEscape) {
-			event.preventDefault();
-			handleClose();
-			return;
-		}
-	}
-
-	function handleBackdropClick(event: MouseEvent) {
-		if (closeOnBackdrop && event.target === event.currentTarget) {
-			handleClose();
-		}
-	}
+	let fallbackLabel = $derived(ariaLabel ?? title ?? 'Dialog');
 
 	function handleClose() {
-		if (isClosing) return;
-		isClosing = true;
-		setTimeout(() => {
-			open = false;
-			isClosing = false;
-			isVisible = false;
-			onClose?.();
-		}, 200);
+		if (!open) return;
+		open = false;
+		onClose?.();
 	}
 
-	$effect(() => {
-		if (open) {
-			previouslyFocusedElement = document.activeElement as HTMLElement;
-			// Use setTimeout instead of requestAnimationFrame to avoid race conditions
-			const focusTimeout = setTimeout(() => {
-				isVisible = true;
-				if (closeButtonRef && document.contains(closeButtonRef)) {
-					closeButtonRef.focus();
-				}
-			}, 10);
-			document.body.style.overflow = 'hidden';
-			return () => {
-				clearTimeout(focusTimeout);
-			};
-		} else {
-			document.body.style.overflow = '';
-			if (previouslyFocusedElement && !isClosing && document.contains(previouslyFocusedElement)) {
-				previouslyFocusedElement.focus();
-			}
-		}
-		return () => {
-			document.body.style.overflow = '';
-		};
-	});
+	function handleBackdropClick() {
+		if (closeOnBackdrop) handleClose();
+	}
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
-
 {#if open}
-	<!-- Backdrop -->
-	<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 transition-opacity duration-200 ease-out"
-		class:opacity-0={!isVisible || isClosing}
-		class:opacity-100={isVisible && !isClosing}
-		onclick={handleBackdropClick}
-		role="presentation"
-	>
-		<!-- Modal Container with Focus Trap -->
-		<FocusTrap active={isVisible && !isClosing} onEscape={closeOnEscape ? handleClose : undefined}>
+	<FocusTrap active={open} onEscape={closeOnEscape ? handleClose : undefined} {initialFocus}>
+		<div class="fixed inset-0 z-50 flex items-center justify-center p-4">
+			<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
+			<div
+				class="absolute inset-0 bg-black/50 transition-opacity duration-200 ease-out"
+				aria-hidden="true"
+				onclick={handleBackdropClick}
+			></div>
+
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
-				bind:this={modalRef}
 				role="dialog"
 				aria-modal="true"
-				aria-labelledby={titleId}
+				aria-labelledby={header || title ? titleId : undefined}
+				aria-label={header || title ? undefined : fallbackLabel}
 				aria-describedby={descId}
 				tabindex="-1"
-				class="{widthClasses[width]} max-h-[80vh] overflow-hidden rounded-lg bg-(--content-surface) shadow-[0_4px_16px_rgba(0,0,0,0.15)] transition-all duration-200 ease-out mx-4"
-				class:scale-95={!isVisible || isClosing}
-				class:scale-100={isVisible && !isClosing}
-				class:opacity-0={!isVisible || isClosing}
-				class:opacity-100={isVisible && !isClosing}
-				onclick={(e) => e.stopPropagation()}
+				class="relative flex max-h-[calc(100dvh-2rem)] {widthClasses[width]} flex-col overflow-hidden rounded-lg bg-(--content-surface) shadow-[0_4px_16px_rgba(0,0,0,0.15)] transition-all duration-200 ease-out"
 			>
-				<div class="flex h-14 items-center justify-between border-b border-line px-6">
+				<div class="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-line px-6 py-2 max-[480px]:px-4">
 					{#if header}
-						{@render header()}
+						<div class="min-w-0 flex-1">
+							{@render header({ titleId })}
+						</div>
 					{:else if title}
-						<div>
+						<div class="min-w-0 flex-1">
 							<h2 id={titleId} class="text-base font-semibold text-ink">{title}</h2>
 							{#if description}
 								<p id={descId} class="text-sm text-muted mt-0.5">{description}</p>
 							{/if}
 						</div>
 					{:else}
-						<div></div>
+						<div class="min-w-0 flex-1"></div>
 					{/if}
 					<button
-						bind:this={closeButtonRef}
 						onclick={handleClose}
-						class="flex h-8 w-8 shrink-0 items-center justify-center rounded-sm text-muted transition-colors hover:bg-(--content-hover) hover:text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--content-focus) focus-visible:ring-offset-2"
+						class="flex h-10 w-10 shrink-0 items-center justify-center rounded-sm text-muted transition-colors hover:bg-(--content-hover) hover:text-ink focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-(--content-focus) focus-visible:ring-offset-2"
 						aria-label="Close modal"
 						type="button"
 					>
@@ -150,16 +101,16 @@
 					</button>
 				</div>
 				{#if children}
-					<div class="max-h-[calc(80vh-3.5rem-4.5rem)] overflow-y-auto p-6">
+					<div class="min-h-0 flex-1 overflow-y-auto p-6 max-[480px]:p-4">
 						{@render children()}
 					</div>
 				{/if}
 				{#if footer}
-					<div class="flex justify-end gap-2 border-t border-line px-6 py-4">
+					<div class="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line px-6 py-4 max-[480px]:px-4">
 						{@render footer()}
 					</div>
 				{/if}
 			</div>
-		</FocusTrap>
-	</div>
+		</div>
+	</FocusTrap>
 {/if}

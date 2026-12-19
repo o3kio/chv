@@ -2,27 +2,15 @@
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import { Search } from 'lucide-svelte';
 	import CommandPalette from './CommandPalette.svelte';
+	import { openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
+	import { getCommandPaletteShortcutLabel } from '#lib/stores/keyboard.svelte.ts';
 
 	interface Props {
 		page: PageDefinition;
 	}
 
 	let { page }: Props = $props();
-	let paletteOpen = $state(false);
-
-	function openCommandPalette() {
-		paletteOpen = true;
-	}
 </script>
-
-<svelte:window
-	onkeydown={(e) => {
-		if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-			e.preventDefault();
-			openCommandPalette();
-		}
-	}}
-/>
 
 <div class="flex items-center justify-between gap-6 border border-(--content-border) rounded-sm bg-(--content-surface) px-4 py-2 min-h-[48px] max-[960px]:flex-col max-[960px]:items-stretch max-[960px]:gap-3">
 	<div class="flex flex-col gap-0.5">
@@ -40,8 +28,8 @@
 			<Search size={14} />
 		</span>
 		<span class="flex-1 border-0 bg-transparent p-0 text-(length:--chv-text-sm) font-medium text-(--shell-text-secondary) text-left">Search commands or jump to a resource</span>
-		<div class="shrink-0 text-(length:--chv-text-xs) font-bold text-(--shell-text-muted) bg-(--content-surface) min-w-10 h-6 px-[0.45rem] grid place-items-center rounded-xs border border-(--content-border)">⌘K</div>
+		<kbd class="shrink-0 text-(length:--chv-text-xs) font-bold text-(--shell-text-muted) bg-(--content-surface) min-w-10 h-6 px-[0.45rem] grid place-items-center rounded-xs border border-(--content-border) font-mono">{getCommandPaletteShortcutLabel()}</kbd>
 	</button>
 </div>
 
-<CommandPalette bind:open={paletteOpen} />
+<CommandPalette />

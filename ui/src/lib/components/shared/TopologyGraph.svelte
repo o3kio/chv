@@ -50,7 +50,7 @@
 			class:node-group--highlighted={highlightedIds.has(node.id)}
 			role="button"
 			tabindex="0"
-			aria-label="Host {node.name}, {node.vmCount} workloads"
+			aria-label="Host {node.name} {node.vmCount} workloads"
 			onclick={() => selection.select('node', node.id, node.name)}
 			onkeydown={(e) => handleKeydown(e, 'node', node)}
 			oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); onContextMenuNode?.(e, node); }}
@@ -64,7 +64,7 @@
 			/>
 			<Server x={node.x - 58} y={node.y - 11} size={18} color={getStatusColor(node.status)} />
 			<text x={node.x - 28} y={node.y - 5} class="node-label">
-				{node.name}
+				{node.name}{' '}
 			</text>
 			<text x={node.x - 28} y={node.y + 14} class="node-meta">
 				{node.vmCount} workloads
@@ -82,7 +82,7 @@
 			class:vm-group--highlighted={highlightedIds.has(vm.id)}
 			role="button"
 			tabindex="0"
-			aria-label="Instance {vm.name}, {vm.stateLabel}"
+			aria-label="Instance {vm.name} {vm.stateLabel}"
 			onclick={() => selection.select('vm', vm.id, vm.name)}
 			onkeydown={(e) => handleKeydown(e, 'vm', vm)}
 			oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); onContextMenuVm?.(e, vm); }}
@@ -96,7 +96,7 @@
 			/>
 			<Box x={vm.x - 45} y={vm.y - 9} size={15} color={getStatusColor(vm.status)} />
 			<text x={vm.x - 22} y={vm.y - 2} class="vm-label">
-				{vm.name}
+				{vm.name}{' '}
 			</text>
 			<text x={vm.x - 22} y={vm.y + 14} class="vm-meta">
 				{vm.stateLabel}

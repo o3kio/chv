@@ -42,7 +42,6 @@
   }: Props = $props();
 
   let typedConfirmation = $state('');
-  let confirmButtonRef = $state<HTMLButtonElement | null>(null);
 
   const actionConfig = {
     start: {
@@ -112,19 +111,10 @@
       default: return 'default';
     }
   }
-
-  // Focus the confirm button when modal opens
-  $effect(() => {
-    if (open) {
-      requestAnimationFrame(() => {
-        confirmButtonRef?.focus();
-      });
-    }
-  });
 </script>
 
-<Modal bind:open closeOnBackdrop={true} onClose={handleCancel}>
-  {#snippet header()}
+<Modal bind:open title={title} closeOnBackdrop={true} onClose={handleCancel}>
+  {#snippet header({ titleId })}
     <div class="flex items-center gap-3">
       {#if actionType === 'delete'}
         <AlertTriangle class="h-5 w-5 text-danger" aria-hidden="true" />
@@ -133,7 +123,7 @@
       {:else}
         <config.icon class="h-5 w-5 text-primary" aria-hidden="true" />
       {/if}
-      <h2 id="modal-title" class="text-base font-semibold text-ink">{title}</h2>
+      <h2 id={titleId} class="text-base font-semibold text-ink">{title}</h2>
     </div>
   {/snippet}
 
@@ -184,6 +174,7 @@
           type="text"
           bind:value={typedConfirmation}
           placeholder={`Type "${typeConfirmationText}" to confirm`}
+          aria-label={`Type ${typeConfirmationText} to confirm`}
           class="w-full px-3 py-2 text-sm border border-(--content-control-border) rounded-sm bg-(--content-surface) text-(--content-text) focus:outline-hidden focus:ring-2 focus:ring-(--content-focus) focus:border-(--content-focus)"
         />
       </div>
@@ -199,7 +190,6 @@
       {cancelText}
     </button>
     <button
-      bind:this={confirmButtonRef}
       type="button"
       onclick={handleConfirm}
       disabled={!canConfirm}
