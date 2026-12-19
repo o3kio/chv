@@ -113,8 +113,8 @@
 		padding: 0.5rem 0.75rem;
 		font-size: var(--chv-text-sm);
 		color: var(--shell-text);
-		background: white;
-		border: 1px solid var(--shell-line);
+		background: var(--content-surface);
+		border: 1px solid var(--content-control-border);
 		border-radius: 0.35rem;
 		outline: none;
 		transition:

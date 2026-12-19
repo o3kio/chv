@@ -46,8 +46,8 @@
 	});
 
 	const confirmButtonClasses = {
-		danger: 'border border-danger text-danger hover:bg-danger/5 focus:ring-danger/30',
-		primary: 'bg-primary text-white hover:bg-primary/90 focus:ring-primary/30'
+		danger: 'border border-(--action-danger-bg) text-(--color-danger) hover:bg-(--content-hover) focus:ring-(--color-danger)/30',
+		primary: 'bg-(--action-primary-bg) text-(--action-primary-text) hover:bg-(--action-primary-bg-hover) focus:ring-(--color-primary)/30'
 	};
 </script>
 
@@ -67,7 +67,7 @@
 		<button
 			type="button"
 			onclick={handleCancel}
-			class="px-4 py-2 rounded-sm border border-line text-ink bg-white hover:bg-chrome transition-colors"
+			class="px-4 py-2 rounded-sm border border-(--content-control-border) text-(--content-text) bg-(--content-surface) hover:bg-(--content-hover) transition-colors"
 		>
 			{cancelText}
 		</button>

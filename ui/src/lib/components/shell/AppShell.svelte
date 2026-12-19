@@ -14,14 +14,14 @@
 	const showInspector = $derived(Boolean(selection.active.id));
 </script>
 
-<a class="absolute -top-16 left-4 z-20 px-[0.9rem] py-[0.65rem] rounded-xl bg-(--shell-accent) text-[#fffaf3] no-underline focus:top-4" href="#shell-main">Skip to content</a>
+<a class="absolute -top-16 left-4 z-20 px-[0.9rem] py-[0.65rem] rounded-xl bg-(--action-primary-bg) text-(--action-primary-text) no-underline focus:top-4" href="#shell-main">Skip to content</a>
 
 <div class="grid min-h-screen bg-(--shell-bg) text-(--shell-text) dot-grid max-[960px]:grid-cols-1!" style="grid-template-columns: var(--sidebar-width) 1fr;">
-	<div class="hidden max-[960px]:block">
+	<div class="shell-sidebar hidden max-[960px]:block">
 		<MobileNav />
 	</div>
 
-	<aside class="sticky top-0 h-screen p-4 border-r border-(--shell-line) bg-(--bg-sidebar) text-white z-10 max-[960px]:hidden">
+	<aside class="shell-sidebar sticky top-0 h-screen p-4 border-r border-(--sidebar-border) bg-(--sidebar-bg) text-(--sidebar-text) z-10 max-[960px]:hidden">
 		<SidebarNav />
 	</aside>
 

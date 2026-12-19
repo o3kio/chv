@@ -46,8 +46,8 @@
 		right: 0;
 		z-index: 50;
 		height: 56px;
-		background: var(--bg-sidebar);
-		border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+		background: var(--sidebar-bg);
+		border-bottom: 1px solid var(--sidebar-border);
 	}
 
 	.header-content {
@@ -68,17 +68,17 @@
 		width: 32px;
 		height: 32px;
 		border-radius: 8px;
-		background: var(--color-primary);
+		background: var(--action-primary-bg);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		color: white;
+		color: var(--action-primary-text);
 	}
 
 	.logo-text {
 		font-size: 1.125rem;
 		font-weight: 600;
-		color: white;
+		color: var(--sidebar-text-strong);
 	}
 
 	.menu-button {
@@ -88,20 +88,21 @@
 		align-items: center;
 		justify-content: center;
 		border-radius: 8px;
-		color: var(--chv-color-neutral-400);
+		color: var(--sidebar-text);
 		background: transparent;
-		border: none;
+		border: 1px solid transparent;
 		cursor: pointer;
 		transition: all 0.15s ease;
 	}
 
 	.menu-button:hover {
-		background: rgba(255, 255, 255, 0.1);
-		color: var(--chv-color-neutral-50);
+		background: var(--sidebar-hover);
+		border-color: var(--sidebar-control-border);
+		color: var(--sidebar-text-strong);
 	}
 
 	.menu-button:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--sidebar-focus);
 		outline-offset: -2px;
 	}
 

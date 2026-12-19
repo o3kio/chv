@@ -43,9 +43,9 @@
     align-items: flex-start;
     max-width: 52rem;
     padding: 1.25rem;
-    border: 1px solid var(--chv-color-neutral-200);
+    border: 1px solid var(--content-border);
     border-radius: 0.5rem;
-    background: var(--chv-color-neutral-0, #fff);
+    background: var(--content-surface);
   }
 
   .fence-icon {
@@ -56,8 +56,8 @@
     width: 2.5rem;
     height: 2.5rem;
     border-radius: 9999px;
-    color: var(--color-warning-600, #b45309);
-    background: var(--color-warning-50, #fffbeb);
+    color: var(--status-warning-text);
+    background: var(--status-warning-bg);
   }
 
   .fence-copy {

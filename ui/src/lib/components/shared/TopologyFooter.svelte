@@ -9,8 +9,8 @@
 <style>
 	.canvas-footer {
 		padding: 0.5rem 0.75rem;
-		border-top: 1px solid var(--border-subtle);
-		background: var(--bg-surface-muted);
+		border-top: 1px solid var(--content-border);
+		background: var(--content-surface-muted);
 	}
 
 	.legend {
@@ -23,7 +23,7 @@
 		align-items: center;
 		gap: 0.35rem;
 		font-size: 10px;
-		color: var(--chv-color-neutral-500);
+		color: var(--content-muted);
 	}
 
 	.dot {
@@ -32,7 +32,7 @@
 		border-radius: 50%;
 	}
 
-	.dot.dc { background: var(--color-info); }
-	.dot.node { background: var(--color-primary); }
-	.dot.vm { background: var(--color-accent); }
+	.dot.dc { background: var(--chart-series-secondary); }
+	.dot.node { background: var(--chart-series-primary); }
+	.dot.vm { background: var(--chart-series-warning); }
 </style>

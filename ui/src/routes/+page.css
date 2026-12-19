@@ -220,13 +220,13 @@
 	justify-content: space-between;
 	font-size: 9px;
 	font-weight: 600;
-	color: var(--chv-color-neutral-500);
+	color: var(--content-muted);
 	text-transform: uppercase;
 }
 
 .cap-bar {
 	height: 4px;
-	background: var(--chv-color-neutral-100);
+	background: var(--content-border);
 	border-radius: 999px;
 	overflow: hidden;
 }

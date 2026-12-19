@@ -90,8 +90,8 @@
 	.artifact-tag {
 		font-size: 8px;
 		font-weight: 800;
-		color: #ffffff;
-		background: var(--chv-color-neutral-400);
+		color: var(--action-primary-text);
+		background: var(--action-primary-bg);
 		padding: 1px 3px;
 		border-radius: 2px;
 	}

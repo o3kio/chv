@@ -180,7 +180,7 @@
     min-height: 100vh;
     display: grid;
     place-items: center;
-    background-color: var(--bg-base);
+    background-color: var(--content-bg);
     background-image: 
       radial-gradient(var(--dot-grid) 1px, transparent 0),
       radial-gradient(var(--dot-grid) 1px, transparent 0);
@@ -192,8 +192,8 @@
   .login-card {
     width: 100%;
     max-width: 400px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
+    background: var(--content-surface);
+    border: 1px solid var(--content-control-border);
     border-radius: var(--radius-sm);
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.3);
     overflow: hidden;
@@ -201,8 +201,8 @@
 
   .login-header {
     padding: 2rem;
-    background: var(--bg-surface-muted);
-    border-bottom: 1px solid var(--border-subtle);
+    background: var(--content-surface-muted);
+    border-bottom: 1px solid var(--content-border);
   }
 
   .brand {
@@ -217,8 +217,8 @@
     height: 3rem;
     display: grid;
     place-items: center;
-    background: var(--color-primary);
-    color: #ffffff;
+    background: var(--action-primary-bg);
+    color: var(--action-primary-text);
     font-size: 1rem;
     font-weight: 800;
     border-radius: var(--radius-sm);
@@ -233,14 +233,14 @@
   .brand-text .title {
     font-size: 1.1rem;
     font-weight: 700;
-    color: var(--chv-color-neutral-900);
+    color: var(--content-text);
   }
 
   .brand-text .subtitle {
     font-size: 0.65rem;
     text-transform: uppercase;
     font-weight: 600;
-    color: var(--chv-color-neutral-400);
+    color: var(--content-subtle);
     letter-spacing: 0.05em;
   }
 
@@ -248,7 +248,7 @@
     font-size: 0.75rem;
     text-transform: uppercase;
     font-weight: 700;
-    color: var(--chv-color-neutral-500);
+    color: var(--content-muted);
     letter-spacing: 0.1em;
     margin: 0;
   }
@@ -270,26 +270,26 @@
     font-size: 10px;
     text-transform: uppercase;
     font-weight: 700;
-    color: var(--chv-color-neutral-500);
+    color: var(--content-muted);
     letter-spacing: 0.05em;
   }
 
   .input-wrapper input {
     width: 100%;
-    background: var(--bg-surface-muted);
-    border: 1px solid var(--border-subtle);
+    background: var(--content-surface);
+    border: 1px solid var(--content-control-border);
     border-radius: var(--radius-xs);
     padding: 0.75rem 1rem;
     font-size: var(--chv-text-sm);
-    color: var(--chv-color-neutral-900);
+    color: var(--content-text);
     transition: all 0.2s ease;
   }
 
   .input-wrapper input:focus {
     outline: none;
-    border-color: var(--color-primary);
-    background: var(--bg-surface);
-    box-shadow: 0 0 0 3px var(--color-primary-light);
+    border-color: var(--content-focus);
+    background: var(--content-surface);
+    box-shadow: 0 0 0 3px var(--color-primary-glow);
   }
 
   .login-error {
@@ -297,8 +297,8 @@
     align-items: center;
     gap: 0.75rem;
     padding: 0.75rem;
-    background: var(--color-danger-light);
-    border: 1px solid var(--color-danger);
+    background: var(--status-failed-bg);
+    border: 1px solid var(--status-failed-text);
     border-radius: var(--radius-xs);
   }
 
@@ -307,8 +307,8 @@
     height: 1rem;
     display: grid;
     place-items: center;
-    background: var(--color-danger);
-    color: #ffffff;
+    background: var(--action-danger-bg);
+    color: var(--action-danger-text);
     font-weight: 800;
     font-size: 10px;
     border-radius: 50%;
@@ -317,13 +317,13 @@
   .error-msg {
     font-size: 11px;
     font-weight: 600;
-    color: var(--color-danger);
+    color: var(--status-failed-text);
   }
 
   .btn-login {
     width: 100%;
-    background: var(--color-primary);
-    color: #ffffff;
+    background: var(--action-primary-bg);
+    color: var(--action-primary-text);
     border: none;
     padding: 0.9rem;
     font-size: 0.8rem;
@@ -338,9 +338,9 @@
   }
 
   .btn-login:hover:not(:disabled) {
-    background: var(--color-primary-dark);
+    background: var(--action-primary-bg-hover);
     transform: translateY(-1px);
-    box-shadow: 0 4px 12px var(--color-primary-light);
+    box-shadow: 0 4px 12px var(--color-primary-glow);
   }
 
   .btn-login:disabled {
@@ -349,14 +349,14 @@
   }
 
   .login-footer {
-    border-top: 1px solid var(--border-subtle);
+    border-top: 1px solid var(--content-border);
     padding-top: 1.5rem;
     text-align: center;
   }
 
   .login-footer p {
     font-size: 10px;
-    color: var(--chv-color-neutral-400);
+    color: var(--content-subtle);
     line-height: 1.5;
     margin: 0;
   }
@@ -370,7 +370,7 @@
   .loading-dots span {
     width: 5px;
     height: 5px;
-    background: #ffffff;
+    background: var(--action-primary-text);
     border-radius: 50%;
     animation: bounce 1.4s infinite ease-in-out both;
   }

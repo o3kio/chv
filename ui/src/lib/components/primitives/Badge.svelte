@@ -13,11 +13,11 @@
 	}: Props & { children?: import('svelte').Snippet } = $props();
 
 	const variantClasses = {
-		default: 'bg-(--chv-color-neutral-100) text-(--chv-color-neutral-600) border-(--chv-color-neutral-200)',
-		success: 'bg-success/15 text-(--color-success-dark) border-success/20',
-		warning: 'bg-warning/15 text-(--color-warning-dark) border-warning/20',
-		danger: 'bg-danger/15 text-(--color-danger-dark) border-danger/20',
-		info: 'bg-(--color-info)/15 text-(--color-info-dark) border-(--color-info)/20'
+		default: 'bg-(--status-unknown-bg) text-(--status-unknown-text) border-(--status-unknown-border)',
+		success: 'bg-(--status-healthy-bg) text-(--status-healthy-text) border-(--status-healthy-border)',
+		warning: 'bg-(--status-warning-bg) text-(--status-warning-text) border-(--status-warning-border)',
+		danger: 'bg-(--status-failed-bg) text-(--status-failed-text) border-(--status-failed-border)',
+		info: 'bg-(--status-degraded-bg) text-(--status-degraded-text) border-(--status-degraded-border)'
 	};
 
 	const dotClasses = {

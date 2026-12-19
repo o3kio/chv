@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { 
-    Activity, 
-    Server, 
-    Image as ImageIcon, 
-    Network, 
-    HardDrive, 
-    ChevronDown, 
-    ChevronUp, 
+  import {
+    Activity,
+    Server,
+    Image as ImageIcon,
+    Network,
+    HardDrive,
+    ChevronDown,
+    ChevronUp,
     Trash2,
     CheckCheck,
     Loader2,
@@ -24,12 +24,12 @@
     onMarkAllRead?: () => void;
   }
 
-  let { 
-    events, 
-    loading = false, 
-    onFilter, 
-    onClear, 
-    onMarkAllRead 
+  let {
+    events,
+    loading = false,
+    onFilter,
+    onClear,
+    onMarkAllRead
   }: Props = $props();
 
   let expandedEvents = $state<Set<string>>(new Set());
@@ -55,8 +55,8 @@
   // Functions instead of derived to avoid array creation
   function getFilteredEvents() {
     const filter = currentFilter;
-    return filter 
-      ? events.filter(e => e.resource.toLowerCase().includes(filter.toLowerCase())) 
+    return filter
+      ? events.filter(e => e.resource.toLowerCase().includes(filter.toLowerCase()))
       : events;
   }
 
@@ -120,29 +120,29 @@
 
 <div class="event-list card" role="region" aria-label="Events List">
   <!-- Header -->
-  <div class="px-5 py-4 border-b border-slate-100 bg-slate-50/50">
+  <div class="px-5 py-4 border-b border-(--content-border) bg-(--content-surface-muted)">
     <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
       <div>
-        <h3 class="font-semibold text-slate-900">Recent Events</h3>
-        <p class="text-sm text-slate-500 mt-0.5">
+        <h3 class="font-semibold text-(--content-text)">Recent Events</h3>
+        <p class="text-sm text-(--content-muted) mt-0.5">
           {#if loading}
             Loading events...
           {:else}
             {getFilteredEvents().length} events
             {#if currentFilter}
-              <span class="text-slate-400">(filtered)</span>
+              <span class="text-(--content-subtle)">(filtered)</span>
             {/if}
           {/if}
         </p>
       </div>
-      
+
       <div class="flex items-center gap-2">
         <!-- Filter Dropdown -->
         <div class="relative">
           <select
             value={currentFilter || ''}
             onchange={(e) => setFilter((e.target as HTMLSelectElement).value || null)}
-            class="appearance-none bg-white border border-slate-200 text-slate-700 text-sm rounded-lg px-3 py-2 pr-8 focus:outline-hidden focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500"
+            class="appearance-none bg-(--content-surface) border border-(--content-control-border) text-(--content-text) text-sm rounded-lg px-3 py-2 pr-8 focus:outline-hidden focus:ring-2 focus:ring-(--content-focus)/20 focus:border-(--content-focus)"
             aria-label="Filter by resource type"
           >
             <option value="">All Types</option>
@@ -150,7 +150,7 @@
               <option value={filter.id}>{filter.label}</option>
             {/each}
           </select>
-          <Filter size={14} class="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+          <Filter size={14} class="absolute right-2.5 top-1/2 -translate-y-1/2 text-(--content-subtle) pointer-events-none" />
         </div>
 
         <!-- Actions -->
@@ -158,19 +158,19 @@
           <button
             type="button"
             onclick={onMarkAllRead}
-            class="p-2 text-slate-500 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors"
+            class="p-2 text-(--content-muted) hover:text-(--content-text) hover:bg-(--content-surface-muted) rounded-lg transition-colors"
             title="Mark all as read"
             aria-label="Mark all as read"
           >
             <CheckCheck size={16} />
           </button>
         {/if}
-        
+
         {#if onClear && events.length > 0}
           <button
             type="button"
             onclick={onClear}
-            class="p-2 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors"
+            class="p-2 text-(--content-muted) hover:text-(--status-failed-text) hover:bg-(--content-hover) rounded-lg transition-colors"
             title="Clear all"
             aria-label="Clear all events"
           >
@@ -183,12 +183,12 @@
     <!-- Active Filter Tag -->
     {#if currentFilter}
       <div class="flex items-center gap-2 mt-3">
-        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-orange-50 text-orange-700 text-xs font-medium rounded-full border border-orange-200">
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 bg-(--status-warning-bg) text-(--status-warning-text) text-xs font-medium rounded-full border border-(--status-warning-border)">
           {resourceFilters.find(f => f.id === currentFilter)?.label || currentFilter}
           <button
             type="button"
             onclick={() => setFilter(null)}
-            class="hover:text-orange-900"
+            class="hover:text-(--content-text)"
             aria-label="Clear filter"
           >
             <X size={12} />
@@ -202,13 +202,13 @@
   <div class="divide-y divide-slate-100">
     {#if loading}
       <div class="p-8 text-center">
-        <Loader2 size={24} class="mx-auto mb-2 text-slate-400 animate-spin" />
-        <p class="text-sm text-slate-500">Loading events...</p>
+        <Loader2 size={24} class="mx-auto mb-2 text-(--content-subtle) animate-spin" />
+        <p class="text-sm text-(--content-muted)">Loading events...</p>
       </div>
     {:else if getPaginatedEvents().length === 0}
       <div class="p-8 text-center">
-        <Activity size={32} class="mx-auto mb-3 opacity-40 text-slate-400" />
-        <p class="text-sm text-slate-500">
+        <Activity size={32} class="mx-auto mb-3 opacity-40 text-(--content-subtle)" />
+        <p class="text-sm text-(--content-muted)">
           {currentFilter ? 'No events match the filter' : 'No recent events'}
         </p>
       </div>
@@ -220,20 +220,20 @@
           <button
             id="event-trigger-{event.id}"
             type="button"
-            class="w-full px-5 py-3 flex items-center justify-between hover:bg-slate-50 transition-colors text-left"
+            class="w-full px-5 py-3 flex items-center justify-between hover:bg-(--content-hover) transition-colors text-left"
             onclick={() => toggleExpand(event.id)}
             aria-expanded={isExpanded}
             aria-controls="event-content-{event.id}"
           >
             <div class="flex items-center gap-3 min-w-0 flex-1">
-              <div class="p-1.5 bg-slate-100 rounded-md shrink-0">
-                <ResourceIcon size={14} class="text-slate-500" />
+              <div class="p-1.5 bg-(--content-surface-muted) rounded-md shrink-0">
+                <ResourceIcon size={14} class="text-(--content-muted)" />
               </div>
               <StateBadge label={event.status} />
-              <span class="text-sm font-medium text-slate-700 capitalize truncate">
+              <span class="text-sm font-medium text-(--content-text) capitalize truncate">
                 {event.operation}
               </span>
-              <span class="text-xs text-slate-400 hidden sm:inline">
+              <span class="text-xs text-(--content-subtle) hidden sm:inline">
                 {event.resource}
                 {#if event.resource_id}
                   <span class="font-mono">({event.resource_id.slice(0, 8)}...)</span>
@@ -241,46 +241,46 @@
               </span>
             </div>
             <div class="flex items-center gap-2 shrink-0">
-              <span class="text-xs text-slate-500 whitespace-nowrap" title={formatFullTime(event.timestamp)}>
+              <span class="text-xs text-(--content-muted) whitespace-nowrap" title={formatFullTime(event.timestamp)}>
                 {formatRelativeTime(event.timestamp)}
               </span>
-              <ChevronDown 
-                size={14} 
-                class="text-slate-400 transition-transform {isExpanded ? 'rotate-180' : ''}" 
+              <ChevronDown
+                size={14}
+                class="text-(--content-subtle) transition-transform {isExpanded ? 'rotate-180' : ''}"
               />
             </div>
           </button>
-          
+
           {#if isExpanded}
             <div
               id="event-content-{event.id}"
-              class="px-5 pb-3 pl-14 bg-slate-50/50"
+              class="px-5 pb-3 pl-14 bg-(--content-surface-muted)"
               role="region"
               aria-labelledby="event-trigger-{event.id}"
             >
               <div class="space-y-2">
                 {#if event.message}
-                  <p class="text-sm text-slate-600">{event.message}</p>
+                  <p class="text-sm text-(--content-muted)">{event.message}</p>
                 {/if}
                 <div class="grid grid-cols-2 gap-4 text-xs">
                   <div>
-                    <span class="text-slate-400">Resource:</span>
-                    <span class="text-slate-600 ml-1 capitalize">{event.resource}</span>
+                    <span class="text-(--content-subtle)">Resource:</span>
+                    <span class="text-(--content-muted) ml-1 capitalize">{event.resource}</span>
                   </div>
                   {#if event.resource_id}
                     <div>
-                      <span class="text-slate-400">ID:</span>
-                      <span class="text-slate-600 ml-1 font-mono">{event.resource_id}</span>
+                      <span class="text-(--content-subtle)">ID:</span>
+                      <span class="text-(--content-muted) ml-1 font-mono">{event.resource_id}</span>
                     </div>
                   {/if}
                   <div>
-                    <span class="text-slate-400">Time:</span>
-                    <span class="text-slate-600 ml-1">{formatFullTime(event.timestamp)}</span>
+                    <span class="text-(--content-subtle)">Time:</span>
+                    <span class="text-(--content-muted) ml-1">{formatFullTime(event.timestamp)}</span>
                   </div>
                   {#if event.details}
                     <div class="col-span-2">
-                      <span class="text-slate-400">Details:</span>
-                      <pre class="mt-1 p-2 bg-slate-100 rounded-sm text-slate-600 overflow-x-auto">{JSON.stringify(event.details, null, 2)}</pre>
+                      <span class="text-(--content-subtle)">Details:</span>
+                      <pre class="mt-1 p-2 bg-(--content-surface-muted) rounded-sm text-(--content-muted) overflow-x-auto">{JSON.stringify(event.details, null, 2)}</pre>
                     </div>
                   {/if}
                 </div>
@@ -294,17 +294,17 @@
 
   <!-- Pagination -->
   {#if getTotalPages() > 1}
-    <div class="px-5 py-3 border-t border-slate-100 flex items-center justify-between">
+    <div class="px-5 py-3 border-t border-(--content-border) flex items-center justify-between">
       <button
         type="button"
         onclick={() => goToPage(currentPage - 1)}
         disabled={currentPage === 1}
         aria-label="Previous page"
-        class="text-sm text-slate-600 hover:text-slate-900 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+        class="text-sm text-(--content-muted) hover:text-(--content-text) disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       >
         Previous
       </button>
-      <span class="text-sm text-slate-500">
+      <span class="text-sm text-(--content-muted)">
         Page {currentPage} of {getTotalPages()}
       </span>
       <button
@@ -312,7 +312,7 @@
         onclick={() => goToPage(currentPage + 1)}
         disabled={currentPage === getTotalPages()}
         aria-label="Next page"
-        class="text-sm text-slate-600 hover:text-slate-900 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+        class="text-sm text-(--content-muted) hover:text-(--content-text) disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       >
         Next
       </button>

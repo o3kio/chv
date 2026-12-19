@@ -146,17 +146,17 @@
 		bottom: 0;
 		width: 280px;
 		max-width: 80vw;
-		background: var(--bg-sidebar);
+		background: var(--sidebar-bg);
 		z-index: 41;
 		display: flex;
 		flex-direction: column;
-		border-right: 1px solid rgba(255, 255, 255, 0.08);
+		border-right: 1px solid var(--sidebar-border);
 	}
 
 	.menu-header {
 		padding: 1rem;
-		border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-		background: rgba(0, 0, 0, 0.14);
+		border-bottom: 1px solid var(--sidebar-border);
+		background: var(--sidebar-surface);
 	}
 
 	.logo {
@@ -169,21 +169,21 @@
 		width: 32px;
 		height: 32px;
 		border-radius: 8px;
-		background: var(--color-primary);
+		background: var(--action-primary-bg);
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		color: white;
+		color: var(--action-primary-text);
 	}
 
 	.logo-text {
 		font-size: 1.125rem;
 		font-weight: 600;
-		color: white;
+		color: var(--sidebar-text-strong);
 	}
 
 	.logo-subtitle {
 		font-size: 0.625rem;
-		color: var(--chv-color-neutral-400);
+		color: var(--sidebar-text-muted);
 	}
 </style>

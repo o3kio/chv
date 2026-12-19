@@ -6,6 +6,7 @@
   import { goto } from '$app/navigation';
   import { createAPIClient, clearToken } from '#lib/api/client.ts';
   import { toast } from '#lib/stores/toast.svelte.ts';
+  import { menuItemClasses } from './user-menu.ts';
   
   interface Props {
     userName?: string;
@@ -44,7 +45,7 @@
     closeMenu();
     goto(href);
   }
-  
+
   async function handleLogout() {
     closeMenu();
     
@@ -131,19 +132,19 @@
   <button
     bind:this={triggerElement}
     type="button"
-    class="w-full flex items-center gap-3 px-2 py-2 rounded-sm hover:bg-(--chv-color-neutral-800)/50 cursor-pointer transition-colors duration-150 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-2"
+    class="w-full flex items-center gap-3 px-2 py-2 rounded-sm hover:bg-(--sidebar-hover) cursor-pointer transition-colors duration-150 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-2"
     onclick={toggleMenu}
     onkeydown={handleKeyDown}
     aria-haspopup="true"
     aria-expanded={isOpen}
     aria-controls="user-menu"
   >
-    <div class="w-8 h-8 rounded-full bg-linear-to-br from-primary to-(--color-primary-dark) flex items-center justify-center text-white text-xs font-semibold shrink-0">
+    <div class="w-8 h-8 rounded-full bg-(--action-primary-bg) flex items-center justify-center text-(--action-primary-text) text-xs font-semibold shrink-0">
       {userName.charAt(0).toUpperCase()}
     </div>
     <div class="flex-1 min-w-0 text-left">
-      <div class="text-sm font-medium text-white truncate">{userName}</div>
-      <div class="text-[10px] text-(--chv-color-neutral-500) truncate">{userEmail}</div>
+      <div class="text-sm font-medium text-(--sidebar-text-strong) truncate">{userName}</div>
+      <div class="text-[10px] text-(--sidebar-text-muted) truncate">{userEmail}</div>
     </div>
   </button>
   
@@ -152,7 +153,7 @@
     <div
       bind:this={menuElement}
       id="user-menu"
-      class="absolute left-0 right-0 bottom-full mb-2 bg-(--chv-color-neutral-800) border border-(--chv-color-neutral-700) rounded-lg shadow-xl overflow-hidden z-50"
+      class="absolute left-0 right-0 bottom-full mb-2 bg-(--sidebar-surface) border border-(--sidebar-border) rounded-lg shadow-xl overflow-hidden z-50"
       role="menu"
       aria-orientation="vertical"
       aria-labelledby="user-menu-trigger"
@@ -164,7 +165,7 @@
         {@const Icon = item.icon}
         <button
           type="button"
-          class="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-(--chv-color-neutral-300) hover:bg-primary/15 hover:text-(--color-primary-light) transition-colors duration-150 focus-visible:outline-hidden focus-visible:bg-primary/15 focus-visible:text-(--color-primary-light) {focusIndex === index ? 'bg-primary/15 text-(--color-primary-light)' : ''}"
+          class={menuItemClasses(focusIndex === index)}
           role="menuitem"
           onclick={() => handleItemClick(item.href)}
           tabindex="-1"
@@ -177,7 +178,7 @@
       <!-- Theme Toggle -->
       <button
         type="button"
-        class="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-(--chv-color-neutral-300) hover:bg-primary/15 hover:text-(--color-primary-light) transition-colors duration-150 focus-visible:outline-hidden focus-visible:bg-primary/15 focus-visible:text-(--color-primary-light) {focusIndex === menuItems.length ? 'bg-primary/15 text-(--color-primary-light)' : ''}"
+        class={menuItemClasses(focusIndex === menuItems.length)}
         role="menuitem"
         onclick={handleThemeToggle}
         tabindex="-1"
@@ -187,12 +188,12 @@
       </button>
       
       <!-- Divider -->
-      <div class="h-px bg-(--chv-color-neutral-700) my-1"></div>
+      <div class="h-px bg-(--sidebar-border) my-1"></div>
       
       <!-- Logout -->
       <button
         type="button"
-        class="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-(--chv-color-neutral-300) hover:bg-red-500/15 hover:text-red-400 transition-colors duration-150 focus-visible:outline-hidden focus-visible:bg-red-500/15 focus-visible:text-red-400 {focusIndex === menuItems.length + 1 ? 'bg-red-500/15 text-red-400' : ''}"
+        class={menuItemClasses(focusIndex === menuItems.length + 1, true)}
         role="menuitem"
         onclick={handleLogout}
         tabindex="-1"

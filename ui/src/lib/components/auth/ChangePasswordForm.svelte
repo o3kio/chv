@@ -145,8 +145,8 @@
 		height: 1rem;
 		display: grid;
 		place-items: center;
-		background: var(--color-danger);
-		color: #ffffff;
+		background: var(--action-danger-bg);
+		color: var(--action-danger-text);
 		font-weight: 800;
 		font-size: 10px;
 		border-radius: 50%;
@@ -160,8 +160,8 @@
 
 	.btn-login {
 		width: 100%;
-		background: var(--color-primary);
-		color: #ffffff;
+		background: var(--action-primary-bg);
+		color: var(--action-primary-text);
 		border: none;
 		padding: 0.9rem;
 		font-size: 0.8rem;
@@ -176,7 +176,7 @@
 	}
 
 	.btn-login:hover:not(:disabled) {
-		background: var(--color-primary-dark);
+		background: var(--action-primary-bg-hover);
 		transform: translateY(-1px);
 		box-shadow: 0 4px 12px var(--color-primary-light);
 	}
@@ -208,7 +208,7 @@
 	.loading-dots span {
 		width: 5px;
 		height: 5px;
-		background: #ffffff;
+		background: currentColor;
 		border-radius: 50%;
 		animation: bounce 1.4s infinite ease-in-out both;
 	}

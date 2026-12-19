@@ -261,7 +261,7 @@
         <textarea
           id="cloudinit-content"
           bind:value={content}
-          class="w-full rounded-sm border border-[#CCCCCC] bg-white px-3 py-2 font-mono text-sm focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
+          class="w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 font-mono text-sm focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
           rows={20}
           disabled={submitting}
           spellcheck={false}
@@ -290,7 +290,7 @@
       type="button"
       onclick={() => open = false}
       disabled={submitting}
-      class="px-4 py-2 rounded-sm border border-line text-ink bg-white hover:bg-chrome transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+      class="px-4 py-2 rounded-sm border border-line text-ink bg-(--content-surface) hover:bg-chrome transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
     >
       Cancel
     </button>
@@ -298,7 +298,7 @@
       type="button"
       onclick={handleSubmit}
       disabled={submitting || !name.trim() || !content.trim()}
-      class="px-4 py-2 rounded-sm bg-primary text-white font-medium hover:bg-primary/90 transition-colors disabled:bg-primary/30 disabled:cursor-not-allowed flex items-center gap-2"
+      class="px-4 py-2 rounded-sm bg-(--action-primary-bg) text-(--action-primary-text) font-medium hover:bg-(--action-primary-bg-hover) transition-colors disabled:bg-(--content-disabled-bg) disabled:text-(--content-disabled-text) disabled:cursor-not-allowed flex items-center gap-2"
     >
       {#if submitting}
         <svg class="animate-spin h-4 w-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" aria-hidden="true">

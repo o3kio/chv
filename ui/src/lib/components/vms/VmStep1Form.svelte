@@ -99,7 +99,7 @@
 			<select
 				id="vm-image"
 				bind:value={imageId}
-				class="h-9 w-full rounded-sm border border-[#CCCCCC] bg-white px-3 py-2 text-sm"
+				class="h-9 w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 text-sm"
 				disabled={submitting}
 			>
 				<option value="">Select an image...</option>
@@ -117,7 +117,7 @@
 			<select
 				id="vm-network"
 				bind:value={networkId}
-				class="h-9 w-full rounded-sm border border-[#CCCCCC] bg-white px-3 py-2 text-sm"
+				class="h-9 w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 text-sm"
 				disabled={submitting}
 			>
 				<option value="default">default (auto-create)</option>
@@ -127,7 +127,7 @@
 			<select
 				id="vm-network"
 				bind:value={networkId}
-				class="h-9 w-full rounded-sm border border-[#CCCCCC] bg-white px-3 py-2 text-sm"
+				class="h-9 w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 text-sm"
 				disabled={submitting}
 			>
 				<option value="">Select a network...</option>
@@ -142,7 +142,7 @@
 		<select
 			id="vm-placement"
 			bind:value={placementTarget}
-			class="h-9 w-full rounded-sm border border-[#CCCCCC] bg-white px-3 py-2 text-sm"
+			class="h-9 w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 text-sm"
 			disabled={submitting}
 		>
 			<option value="auto">Automatic — least allocated</option>
@@ -247,7 +247,7 @@
 									[item.key]: val === '' ? undefined : val === 'true'
 								};
 							}}
-							class="h-8 rounded-sm border border-[#CCCCCC] bg-white px-2 py-1 text-sm"
+							class="h-8 rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 text-sm"
 							disabled={submitting}
 						>
 							<option value="">Inherit global</option>
@@ -272,7 +272,7 @@
 									};
 								}}
 								placeholder="Inherit global"
-								class="h-8 rounded-sm border border-[#CCCCCC] bg-white px-2 py-1 text-sm w-48"
+								class="h-8 rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 text-sm w-48"
 								disabled={submitting}
 							/>
 						</div>

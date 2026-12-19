@@ -12,11 +12,11 @@
 	let { title, icon: Icon, children, actions, badgeLabel, badgeTone = 'neutral', collapsed = false }: Props = $props();
 
 	const badgeToneClasses: Record<string, string> = {
-		healthy: 'bg-(--color-success-light) text-(--color-success-dark)',
-		warning: 'bg-(--color-warning-light) text-(--color-warning-dark)',
-		degraded: 'bg-(--color-danger-light) text-(--color-danger-dark)',
-		failed: 'bg-(--color-danger-light) text-(--color-danger-dark)',
-		neutral: 'bg-(--shell-line) text-(--shell-text-muted)'
+		healthy: 'bg-(--status-healthy-bg) text-(--status-healthy-text) border border-(--status-healthy-border)',
+		warning: 'bg-(--status-warning-bg) text-(--status-warning-text) border border-(--status-warning-border)',
+		degraded: 'bg-(--status-degraded-bg) text-(--status-degraded-text) border border-(--status-degraded-border)',
+		failed: 'bg-(--status-failed-bg) text-(--status-failed-text) border border-(--status-failed-border)',
+		neutral: 'bg-(--status-unknown-bg) text-(--status-unknown-text) border border-(--status-unknown-border)'
 	};
 </script>
 

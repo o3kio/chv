@@ -111,8 +111,8 @@
 		width: 1.75rem;
 		height: 1.75rem;
 		border-radius: 0.3rem;
-		border: 1px solid var(--shell-line);
-		background: white;
+		border: 1px solid var(--content-control-border);
+		background: var(--content-surface);
 		color: var(--shell-text-secondary);
 		cursor: pointer;
 		transition: all 0.15s;

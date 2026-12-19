@@ -264,8 +264,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	.fabric-tag {
 		font-size: 8px;
 		font-weight: 800;
-		color: #ffffff;
-		background: var(--color-primary);
+		color: var(--action-primary-text);
+		background: var(--action-primary-bg);
 		padding: 1px 3px;
 		border-radius: 2px;
 	}

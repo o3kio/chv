@@ -38,13 +38,13 @@ export function highlightYAML(content: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     // Comments
-    .replace(/(#.*$)/gm, '<span class="text-neutral-500">$1</span>')
+    .replace(/(#.*$)/gm, '<span class="yaml-comment text-(--sidebar-text-muted)">$1</span>')
     // Keys
-    .replace(/^(\s*)([a-zA-Z_][a-zA-Z0-9_]*)(:)/gm, '$1<span class="text-sky-400">$2</span>$3')
+    .replace(/^(\s*)([a-zA-Z_][a-zA-Z0-9_]*)(:)/gm, '$1<span class="yaml-key text-(--sidebar-info-text)">$2</span>$3')
     // String values (basic)
-    .replace(/(:\s*)'(.*?)'/g, '$1<span class="text-emerald-400">\'$2\'</span>')
+    .replace(/(:\s*)'(.*?)'/g, '$1<span class="yaml-string text-(--sidebar-success-text)">\'$2\'</span>')
     // Numbers
-    .replace(/(:\s*)(\d+)/g, '$1<span class="text-amber-400">$2</span>')
+    .replace(/(:\s*)(\d+)/g, '$1<span class="yaml-number text-(--sidebar-warning-text)">$2</span>')
     // Template variables
-    .replace(/(\{\{.*?\}\})/g, '<span class="text-pink-400">$1</span>');
+    .replace(/(\{\{.*?\}\})/g, '<span class="yaml-variable text-(--sidebar-danger-text)">$1</span>');
 }

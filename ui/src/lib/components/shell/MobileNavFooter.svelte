@@ -34,8 +34,8 @@
 <style>
 	.menu-footer {
 		padding: 1rem;
-		border-top: 1px solid rgba(255, 255, 255, 0.08);
-		background: rgba(0, 0, 0, 0.14);
+		border-top: 1px solid var(--sidebar-border);
+		background: var(--sidebar-surface);
 		display: flex;
 		align-items: center;
 		justify-content: space-between;
@@ -51,13 +51,14 @@
 		width: 36px;
 		height: 36px;
 		border-radius: 50%;
-		background: rgba(255, 255, 255, 0.12);
+		background: var(--sidebar-hover);
+		border: 1px solid var(--sidebar-control-border);
 		display: flex;
 		align-items: center;
 		justify-content: center;
 		font-size: 0.75rem;
 		font-weight: 600;
-		color: white;
+		color: var(--sidebar-text-strong);
 	}
 
 	.user-details {
@@ -67,7 +68,7 @@
 	.user-name {
 		font-size: 0.875rem;
 		font-weight: 500;
-		color: white;
+		color: var(--sidebar-text-strong);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -75,7 +76,7 @@
 
 	.user-email {
 		font-size: 0.75rem;
-		color: var(--chv-color-neutral-400);
+		color: var(--sidebar-text-muted);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -88,20 +89,21 @@
 		display: flex;
 		align-items: center;
 		justify-content: center;
-		color: var(--chv-color-neutral-400);
+		color: var(--sidebar-text-muted);
 		background: transparent;
-		border: none;
+		border: 1px solid transparent;
 		cursor: pointer;
 		transition: all 0.15s ease;
 	}
 
 	.logout-button:hover {
-		background: rgba(var(--color-danger-rgb), 0.12);
-		color: var(--color-danger);
+		background: var(--sidebar-hover);
+		border-color: var(--sidebar-control-border-hover);
+		color: var(--sidebar-danger-text);
 	}
 
 	.logout-button:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--sidebar-focus);
 		outline-offset: -2px;
 	}
 </style>

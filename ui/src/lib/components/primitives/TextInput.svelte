@@ -31,20 +31,22 @@
 		inputRef?.focus();
 	}
 
+	// Foreground/background live in the state branches below so disabled controls
+	// never emit enabled surface/text utilities with the same specificity.
 	const baseClasses =
 		'h-9 w-full rounded-sm border px-3 py-2 text-sm font-sans transition-colors duration-150';
 
 	const stateClasses = $derived(() => {
 		if (disabled) {
-			return 'border-(--border-subtle) bg-(--bg-surface-muted) text-muted cursor-not-allowed';
+			return 'border-(--content-border) bg-(--content-disabled-bg) text-(--content-disabled-text) cursor-not-allowed';
 		}
 		if (error) {
-			return 'border-danger bg-(--bg-surface) text-ink focus:border-danger focus:outline-hidden focus:ring-2 focus:ring-danger/20';
+			return 'border-danger bg-(--content-surface) text-(--content-text) focus:border-danger focus:outline-hidden focus:ring-2 focus:ring-danger/20';
 		}
 		if (isFocused) {
-			return 'border-primary bg-(--bg-surface) text-ink focus:outline-hidden focus:ring-2 focus:ring-primary/20';
+			return 'border-(--content-focus) bg-(--content-surface) text-(--content-text) focus:outline-hidden focus:ring-2 focus:ring-(--content-focus) focus:ring-offset-1';
 		}
-		return 'border-(--border-subtle) bg-(--bg-surface) text-ink hover:border-muted focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20';
+		return 'border-(--content-control-border) bg-(--content-surface) text-(--content-text) hover:border-(--content-control-border-hover) focus:border-(--content-focus) focus:outline-hidden focus:ring-2 focus:ring-(--content-focus) focus:ring-offset-1';
 	});
 </script>
 

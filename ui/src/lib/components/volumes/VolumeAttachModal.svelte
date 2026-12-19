@@ -117,9 +117,10 @@
 		height: 2.25rem;
 		width: 100%;
 		border-radius: 0.375rem;
-		border: 1px solid var(--color-border, #ccc);
+		border: 1px solid var(--content-control-border);
 		padding: 0 0.75rem;
 		font-size: 0.875rem;
-		background: white;
+		background: var(--content-surface);
+		color: var(--content-text);
 	}
 </style>
