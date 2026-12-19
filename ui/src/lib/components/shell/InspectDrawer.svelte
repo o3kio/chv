@@ -1,6 +1,7 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
-	import { getStoredToken } from '#lib/api/client.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getVm } from '#lib/bff/vms.ts';
 	import { getNode } from '#lib/bff/nodes.ts';
 	import { fade } from 'svelte/transition';
@@ -11,6 +12,11 @@
 	import PropertyMesh from './PropertyMesh.svelte';
 	import MutationControls from './MutationControls.svelte';
 	import InspectorEmptyState from './InspectorEmptyState.svelte';
+	import {
+		nodeObservationFromPlacement,
+		nodeStatusFromResource,
+		normalizeNodeStatus
+	} from '#lib/webui/node-state.ts';
 
 	interface Props {
 		onClose?: () => void;
@@ -21,45 +27,121 @@
 	const active = $derived(selection.active);
 	let details = $state<any>(null);
 	let isLoading = $state(false);
+	let nowMs = $state(Date.now());
+	let detailRequestSeq = 0;
 
-	$effect(() => {
-		if (active.id) {
-			fetchDetails(active.type, active.id);
-		} else {
-			details = null;
-		}
+	onMount(() => {
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
 	});
 
-	function normalizeNodeStatus(state: string): string {
-		const s = state.toLowerCase();
-		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
-		if (s.includes('error') || s.includes('fail')) return 'error';
-		if (s.includes('maint')) return 'maintenance';
-		return 'offline';
-	}
+	const liveNode = $derived(
+		active.type === 'node' && active.id
+			? (liveState.nodes.find((node) => node.id === active.id) ?? null)
+			: null
+	);
+
+	// Node status is recomputed from raw evidence + receipt time on every tick
+	// and from live inventory updates, rather than frozen at fetch time.
+	const displayedStatus = $derived.by(() => {
+		if (!details) return '';
+		if (active.type !== 'node') return details.status;
+		const detailReceivedAt = details.metadata_received_at_ms ?? null;
+		if (liveNode) {
+			const liveReceivedAt = liveNode.metadata_received_at_ms ?? null;
+			if (
+				detailReceivedAt === null ||
+				(liveReceivedAt !== null && liveReceivedAt >= detailReceivedAt)
+			) {
+				return nodeStatusFromResource(liveNode, nowMs);
+			}
+		}
+		return normalizeNodeStatus(
+			details.state,
+			details.health,
+			details.placement,
+			details.maintenance,
+			nowMs,
+			detailReceivedAt
+		);
+	});
+
+	const displayedObservation = $derived.by(() => {
+		if (!details || active.type !== 'node') return null;
+		const detailReceivedAt = details.metadata_received_at_ms ?? null;
+		if (liveNode) {
+			const liveReceivedAt = liveNode.metadata_received_at_ms ?? null;
+			if (
+				detailReceivedAt === null ||
+				(liveReceivedAt !== null && liveReceivedAt >= detailReceivedAt)
+			) {
+				const placement =
+					liveNode.placement ??
+					(liveNode.observation_age_seconds !== undefined ||
+					liveNode.inventory_age_seconds !== undefined
+						? {
+								evidence_age_seconds: liveNode.observation_age_seconds ?? null,
+								inventory_age_seconds: liveNode.inventory_age_seconds ?? null
+							}
+						: null);
+				return nodeObservationFromPlacement(placement, nowMs, liveReceivedAt);
+			}
+		}
+		const placement =
+			details.placement ??
+			(details.observation_age_seconds !== undefined ||
+			details.inventory_age_seconds !== undefined
+				? {
+						evidence_age_seconds: details.observation_age_seconds ?? null,
+						inventory_age_seconds: details.inventory_age_seconds ?? null
+					}
+				: null);
+		return nodeObservationFromPlacement(placement, nowMs, detailReceivedAt);
+	});
+
+	$effect(() => {
+		const type = active.type;
+		const id = active.id;
+		const requestId = ++detailRequestSeq;
+		details = null;
+		if (!id) {
+			isLoading = false;
+			return;
+		}
+		isLoading = true;
+		void fetchDetails(type, id, requestId);
+		return () => {
+			// Invalidate this request when the selection changes or the drawer
+			// unmounts so late responses/finally blocks cannot mutate new state.
+			if (detailRequestSeq === requestId) detailRequestSeq += 1;
+		};
+	});
 
 	function normalizeVmState(state: string): string {
 		return state.toLowerCase();
 	}
 
-	async function fetchDetails(type: string, id: string) {
-		const token = getStoredToken();
-		if (!token) return;
-
-		isLoading = true;
-
+	async function fetchDetails(type: string, id: string, requestId: number) {
+		// Browser sessions use HttpOnly cookies; getStoredToken() is always
+		// null there, so never gate detail loads on a bearer token.
 		try {
+			let nextDetails: any = null;
 			if (type === 'node') {
-				const res = await getNode({ node_id: id }, token);
+				const res = await getNode({ node_id: id });
+				if (requestId !== detailRequestSeq) return;
 				const summary = res.summary;
-				details = {
+				const receivedAtMs = Date.now();
+				nextDetails = {
 					...summary,
 					id: summary.node_id,
-					status: normalizeNodeStatus(summary.state),
+					metadata_received_at_ms: receivedAtMs,
 					version: summary.version
 				};
 			} else if (type === 'vm') {
-				const res = await getVm({ vm_id: id }, token);
+				const res = await getVm({ vm_id: id });
+				if (requestId !== detailRequestSeq) return;
 				const summary = res.summary;
 				// #799: never present the CP desired projection as an
 				// observation. `observed_power_state` is null when the agent
@@ -67,20 +149,23 @@
 				const observed = summary.observed_power_state
 					? normalizeVmState(summary.observed_power_state)
 					: 'unknown';
-				details = {
+				nextDetails = {
 					...summary,
 					id: summary.vm_id,
 					actual_state: observed,
 					status: observed
 				};
 			}
+			if (requestId !== detailRequestSeq) return;
+			details = nextDetails;
 		} catch (err) {
+			if (requestId !== detailRequestSeq) return;
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to fetch inspector details:', err);
 			details = null;
 		} finally {
-			isLoading = false;
+			if (requestId === detailRequestSeq) isLoading = false;
 		}
 	}
 </script>
@@ -101,7 +186,11 @@
 				<div class="flex flex-col gap-6">
 					<div class="flex flex-col gap-2.5">
 						<div class="text-[9px] font-extrabold text-(--chv-color-neutral-500) uppercase tracking-widest">Status</div>
-						<PostureCard status={details.status} actual_state={details.actual_state} />
+						<PostureCard
+							status={displayedStatus}
+							actual_state={details.actual_state}
+							observation={displayedObservation}
+						/>
 					</div>
 
 					{#if details.version}

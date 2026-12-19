@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { browser } from '$app/env';
-	import type { PageData } from './$types';
 	import './+page.css';
 	import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
@@ -23,6 +22,7 @@
 		X
 	} from 'lucide-svelte';
 	import { inventory } from '#lib/stores/inventory.svelte.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
 	import {
@@ -35,12 +35,6 @@
 		type PanelId
 	} from '#lib/helpers/dashboard.ts';
 
-	let { data }: { data: PageData } = $props();
-
-	$effect(() => {
-		dashboard.overview = data.overview;
-	});
-
 	let panelVisible = $state<Record<PanelId, boolean>>({ ...defaultPanelState });
 	let panelCollapsed = $state<Record<PanelId, boolean>>({
 		briefing: false,
@@ -49,10 +43,20 @@
 	});
 	let panelPrefsLoaded = $state(false);
 
+	let nowMs = $state(Date.now());
 	const overview = $derived(dashboard.overview);
 	const recentTasks = $derived(formatRecentTasks(overview.recent_tasks));
 	const activeTopologyResourceIds = $derived(getActiveTopologyResourceIds(recentTasks));
-	const fleetBriefing = $derived(buildFleetBriefing(overview, inventory.nodes, inventory.vms));
+	const acquisitionStale = $derived(
+		dashboard.stale ||
+			liveState.hasStaleData ||
+			liveState.hasCacheFallback ||
+			(liveState.authExpired &&
+				(liveState.inventoryLoaded || liveState.lastSuccessfulFetchAt !== null))
+	);
+	const fleetBriefing = $derived(
+		buildFleetBriefing(overview, inventory.nodes, inventory.vms, nowMs, acquisitionStale)
+	);
 	const overviewPage = getPageDefinition('/');
 
 	const hasBriefingRow = $derived(panelVisible.briefing || panelVisible.attention);
@@ -60,7 +64,13 @@
 	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
 
 	onMount(() => {
+		// Route-entry revalidation happens after navigation/mount, never during
+		// SvelteKit hover preloading of the universal loader.
+		dashboard.setRouteActive(true);
 		dashboard.startPolling();
+		const clock = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
 
 		try {
 			const stored = localStorage.getItem(dashboardPanelStorageKey);
@@ -79,7 +89,9 @@
 		}
 
 		return () => {
+			clearInterval(clock);
 			dashboard.stopPolling();
+			dashboard.setRouteActive(false);
 		};
 	});
 
@@ -108,6 +120,16 @@
 
 <div class="cockpit-dashboard">
 	<PageHeaderWithAction page={overviewPage} />
+
+	{#if acquisitionStale && overview.state !== 'error' && overview.state !== 'loading' && !inventory.isLoading}
+		<div
+			class="mb-3 flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
+			role="status"
+			data-testid="dashboard-stale-notice"
+		>
+			Data may be stale — showing last known fleet overview while refresh is unavailable.
+		</div>
+	{/if}
 
 	{#if overview.state === 'error'}
 		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />

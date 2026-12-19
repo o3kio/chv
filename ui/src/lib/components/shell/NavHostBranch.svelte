@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { page } from '$app/state';
+	import { onMount } from 'svelte';
 	import { ChevronDown } from 'lucide-svelte';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import NavInstanceRow from './NavInstanceRow.svelte';
 	import type { InstanceTreeItem, NodeWithResources } from '#lib/api/types.ts';
+	import { nodeStatusFromResource } from '#lib/webui/node-state.ts';
 
 	interface Props {
 		host: NodeWithResources;
@@ -34,6 +36,14 @@
 			page.url.pathname.startsWith(`/nodes/${host.id}/`)
 	);
 	const groupId = $derived(`group-host-${host.id}`);
+	let nowMs = $state(Date.now());
+	onMount(() => {
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
+	});
+	const hostStatus = $derived(nodeStatusFromResource(host, nowMs));
 </script>
 
 <div class="flex flex-col" data-testid="nav-host-branch" data-host-id={host.id}>
@@ -56,11 +66,12 @@
 			onclick={() => selection.select('node', host.id, host.name)}
 		>
 			<span
-				class="app-nav__host-dot {host.status === 'online'
+				class="app-nav__host-dot {hostStatus === 'online'
 					? 'app-nav__host-dot--online'
-					: host.status === 'error'
+					: hostStatus === 'error'
 						? 'app-nav__host-dot--error'
 						: ''}"
+				data-status={hostStatus}
 				aria-hidden="true"
 			></span>
 			<span class="truncate">{host.name}</span>

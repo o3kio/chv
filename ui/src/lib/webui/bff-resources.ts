@@ -11,12 +11,14 @@ import type {
 	VmListItem
 } from '#lib/bff/types.ts';
 import type { Event, Image, Network, NodeWithResources, Operation, VM } from '#lib/api/types.ts';
+import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
 
 const DEFAULT_PAGE = { page: 1, page_size: 200, filters: {} };
 
 export async function loadNodesFromBff(token?: string): Promise<NodeWithResources[]> {
 	const response = await listNodes(DEFAULT_PAGE, token);
-	return response.items.map(mapNode);
+	const receivedAtMs = Date.now();
+	return response.items.map((node) => mapNode(node, receivedAtMs));
 }
 
 export async function loadVmsFromBff(token?: string): Promise<VM[]> {
@@ -49,13 +51,20 @@ export async function loadEventsFromBff(token?: string): Promise<Event[]> {
 	return response.items.map(mapEvent);
 }
 
-function mapNode(node: NodeListItem): NodeWithResources {
+function mapNode(node: NodeListItem, receivedAtMs: number): NodeWithResources {
 	return {
 		id: node.node_id,
 		name: node.name,
 		hostname: node.name,
 		ip_address: '',
-		status: mapNodeStatus(node.state, node.health, node.maintenance),
+		status: normalizeNodeStatus(
+			node.state,
+			node.health,
+			node.placement,
+			node.maintenance,
+			receivedAtMs,
+			receivedAtMs
+		),
 		is_local: false,
 		capabilities: node.hypervisor_capabilities?.join(','),
 		resources: {
@@ -63,7 +72,14 @@ function mapNode(node: NodeListItem): NodeWithResources {
 			images: 0,
 			storage_pools: 0,
 			networks: 0
-		}
+		},
+		state: node.state,
+		health: node.health,
+		observation_age_seconds: node.placement ? node.placement.evidence_age_seconds : undefined,
+		inventory_age_seconds: node.placement ? node.placement.inventory_age_seconds : undefined,
+		metadata_received_at_ms: receivedAtMs,
+		maintenance: node.maintenance,
+		placement: node.placement
 	};
 }
 
@@ -186,15 +202,6 @@ function mapEvent(event: InfrastructureEvent): Event {
 		resource_id: event.resource_id,
 		message: event.summary
 	};
-}
-
-function mapNodeStatus(state: string, health: string, maintenance: boolean): NodeWithResources['status'] {
-	const normalizedState = state.trim().toLowerCase();
-	const normalizedHealth = health.trim().toLowerCase();
-	if (maintenance || normalizedState === 'maintenance') return 'maintenance';
-	if (normalizedHealth === 'failed' || normalizedHealth === 'error' || normalizedState === 'failed') return 'error';
-	if (normalizedState === 'unknown' || normalizedState === 'disconnected') return 'offline';
-	return 'online';
 }
 
 function parsePositiveInt(value: string): number {

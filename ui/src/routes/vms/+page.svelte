@@ -90,6 +90,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	// value was actually observed. Only observed states get a real tone; a
 	// `Failed` authority signal keeps its failure tone.
 	function stateTone(item: VmListItem): string {
+		if (item.power_state_source === 'unknown' || !item.power_state?.trim()) return 'neutral';
+		if (item.power_state_source === 'observed' && !item.observed_power_state) return 'neutral';
 		if (item.power_state_source && item.power_state_source !== 'observed') {
 			return item.power_state_source === 'authority' ? mapPowerTone(item.power_state) : 'neutral';
 		}
@@ -101,6 +103,12 @@ import Button from '#lib/components/primitives/Button.svelte';
 	// never presents the projection as an observation.
 	function stateLabel(item: VmListItem): string {
 		const source = item.power_state_source;
+		if (source === 'unknown' || !item.power_state?.trim()) {
+			return 'Not observed';
+		}
+		if (source === 'observed' && !item.observed_power_state) {
+			return 'Not observed';
+		}
 		if (source && source !== 'observed') {
 			return `${item.power_state} (${source})`;
 		}
@@ -144,6 +152,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	onFilterChange={handleFilterChange}
 	onClearFilters={handleClearFilters}
 	state={model.state}
+	stale={model.stale ?? false}
 	emptyTitle="No instances match these filters"
 	emptyDescription="No instances match the current filters."
 	emptyHint="Adjust the filters, or create an instance to get started."

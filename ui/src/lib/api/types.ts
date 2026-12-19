@@ -171,7 +171,7 @@ export interface Node {
   name: string;
   hostname: string;
   ip_address: string;
-  status: 'online' | 'offline' | 'maintenance' | 'error';
+  status: 'online' | 'offline' | 'maintenance' | 'error' | 'unknown';
   is_local: boolean;
   agent_url?: string;
   capabilities?: string;
@@ -187,6 +187,24 @@ export interface NodeWithResources extends Node {
     storage_pools: number;
     networks: number;
   };
+  /** Raw observed state supplied by the BFF (e.g. TenantReady / Unknown). */
+  state?: string;
+  /** Health projection supplied by the BFF (healthy/degraded/unreachable/unknown). */
+  health?: string;
+  /** Agent evidence age in seconds as supplied by the control plane. */
+  observation_age_seconds?: number | null;
+  /** Capacity/inventory report age in seconds as supplied by the control plane. */
+  inventory_age_seconds?: number | null;
+  /** Client receive time of the supplied age metadata (used only to age it). */
+  metadata_received_at_ms?: number | null;
+  /** Maintenance flag supplied by the BFF. */
+  maintenance?: boolean;
+  /** Placement projection supplied by the BFF (derived health + observation ages). */
+  placement?: {
+    derived_health?: string | null;
+    evidence_age_seconds?: number | null;
+    inventory_age_seconds?: number | null;
+  } | null;
 }
 
 export interface CreateNodeInput {

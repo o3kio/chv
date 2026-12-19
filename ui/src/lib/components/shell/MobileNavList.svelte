@@ -1,6 +1,9 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { Server } from 'lucide-svelte';
 	import type { ComponentType } from 'svelte';
+	import type { NodeWithResources } from '#lib/api/types.ts';
+	import { nodeStatusFromResource } from '#lib/webui/node-state.ts';
 
 	interface NavItem {
 		id: string;
@@ -9,20 +12,29 @@
 		href: string;
 	}
 
-	interface NodeItem {
-		id: string;
-		name: string;
-		status?: string;
-	}
-
 	interface Props {
 		navItems: NavItem[];
-		nodes: NodeItem[];
+		nodes: NodeWithResources[];
 		isActive: (href: string) => boolean;
 		handleNavClick: (href: string) => void;
 	}
 
 	let { navItems, nodes, isActive, handleNavClick }: Props = $props();
+
+	let nowMs = $state(Date.now());
+	onMount(() => {
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
+	});
+
+	const nodeItems = $derived(
+		nodes.map((node) => ({
+			node,
+			status: nodeStatusFromResource(node, nowMs)
+		}))
+	);
 </script>
 
 <div class="menu-content">
@@ -45,13 +57,13 @@
 	</ul>
 
 	<!-- Hosts section -->
-	{#if nodes.length > 0}
+	{#if nodeItems.length > 0}
 		<hr class="section-divider" />
 
 		<h2 class="section-title">Hosts</h2>
 
 		<ul class="nav-list">
-			{#each nodes as node}
+			{#each nodeItems as { node, status }}
 				<li>
 					<a
 						href={`/nodes/${node.id}`}
@@ -62,8 +74,23 @@
 					>
 						<Server size={20} aria-hidden="true" />
 						<span>{node.name}</span>
-						<span class="status-indicator" class:online={node.status === 'online'} aria-hidden="true"></span>
-						<span class="sr-only">{node.status === 'online' ? 'Online' : 'Offline'}</span>
+						<span
+							class="status-indicator"
+							class:online={status === 'online'}
+							data-status={status}
+							aria-hidden="true"
+						></span>
+						<span class="sr-only">
+							{status === 'online'
+								? 'Online'
+								: status === 'unknown' || !status
+									? 'Unknown'
+									: status === 'maintenance'
+										? 'Maintenance'
+										: status === 'error'
+											? 'Error'
+											: 'Offline'}
+						</span>
 					</a>
 				</li>
 			{/each}

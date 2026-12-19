@@ -26,7 +26,9 @@ describe('vm-detail-power', () => {
 
 	it('qualifies projected power labels without relabeling observations', () => {
 		expect(reportedPowerLabel(summary())).toBe('Running');
-		expect(reportedPowerLabel(summary({ power_state_source: 'observed' }))).toBe('Running');
+		expect(
+			reportedPowerLabel(summary({ power_state_source: 'observed', observed_power_state: 'Running' }))
+		).toBe('Running');
 		expect(reportedPowerLabel(summary({ power_state_source: 'desired' }))).toBe(
 			'Running (desired)'
 		);
@@ -34,6 +36,7 @@ describe('vm-detail-power', () => {
 			'Running (authority)'
 		);
 		expect(reportedPowerLabel(summary({ power_state: '' }))).toBe('Unknown');
+		expect(reportedPowerLabel(summary({ power_state_source: 'observed' }))).toBe('Not observed');
 	});
 
 	it('never gives a desired projection a healthy or failed tone', () => {
@@ -41,7 +44,10 @@ describe('vm-detail-power', () => {
 		expect(
 			statusTone(summary({ power_state: 'Failed', power_state_source: 'desired' }))
 		).toBe('unknown');
-		expect(statusTone(summary({ power_state_source: 'observed' }))).toBe('healthy');
+		expect(statusTone(summary({ power_state_source: 'observed' }))).toBe('unknown');
+		expect(
+			statusTone(summary({ power_state_source: 'observed', observed_power_state: 'Running' }))
+		).toBe('healthy');
 		expect(statusTone(summary({ power_state: 'Failed', power_state_source: 'authority' }))).toBe(
 			'failed'
 		);

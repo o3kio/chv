@@ -145,6 +145,10 @@ export type NodeSummary = {
 	last_checkin?: string;
 	recent_tasks: RelatedTask[];
 	hypervisor_capabilities?: string[];
+	/** Host maintenance state reported by the node detail handler. */
+	maintenance?: boolean;
+	/** Host scheduling pause flag reported by the node detail handler. */
+	scheduling?: boolean;
 	/** cluster-1.0 E05 placement projection: schedulable + capacity. */
 	schedulable?: boolean;
 	placement?: NodePlacementProjection;

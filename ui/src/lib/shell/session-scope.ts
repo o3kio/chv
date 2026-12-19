@@ -13,7 +13,11 @@ export async function clearSessionScopedState(): Promise<void> {
 	resetSearchSession();
 	selection.clear();
 	try {
-		const { liveState } = await import('#lib/stores/live-state.svelte.ts');
+		const [{ dashboard }, { liveState }] = await Promise.all([
+			import('#lib/stores/dashboard.svelte.ts'),
+			import('#lib/stores/live-state.svelte.ts')
+		]);
+		dashboard.reset();
 		liveState.resetInventory();
 	} catch {
 		// Best-effort: callers still clear the session hint and redirect.

@@ -1,6 +1,6 @@
 import { browser } from '$app/env';
 import { refreshAll } from '$app/navigation';
-import { isLoggedIn } from '#lib/api/client.ts';
+import { clearToken, isLoggedIn } from '#lib/api/client.ts';
 import type { NodeWithResources, VM } from '#lib/api/types.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
@@ -8,6 +8,32 @@ import type { NodeListItem, VmListItem } from '#lib/bff/types.ts';
 import { taskStream, type TaskUpdate } from './task-stream.svelte';
 import { operationOutcomes } from './operation-outcome.svelte';
 import { toast } from './toast.svelte';
+import {
+	FRESHNESS_POLICY,
+	isAuthExpiryError
+} from '#lib/webui/freshness.ts';
+import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
+import { dashboard } from './dashboard.svelte.ts';
+
+export interface CacheFetchState {
+	lastSuccessAt: number | null;
+	lastAttemptAt: number | null;
+	lastErrorAt: number | null;
+	lastError: string | null;
+	stale: boolean;
+	fallback: boolean;
+	failed: boolean;
+	inFlightCount: number;
+}
+
+export class StaleSessionError extends Error {
+	readonly code = 'STALE_SESSION';
+
+	constructor() {
+		super('Request completed after the session changed; response discarded.');
+		this.name = 'StaleSessionError';
+	}
+}
 
 export interface InvalidateOpts {
 	patterns?: string[];
@@ -118,6 +144,7 @@ class LiveState {
 	constructor() {
 		if (browser) {
 			taskStream.onTaskCompleted = (task) => this.handleTaskCompleted(task);
+			taskStream.onAuthExpired = () => this.markAuthExpired();
 		}
 	}
 
@@ -127,6 +154,23 @@ class LiveState {
 	inventoryLoading = $state(true);
 	inventoryLoaded = $state(false);
 	inventoryError = $state<string | null>(null);
+	/** Last successful inventory acquisition timestamp (acquisition clock). */
+	inventoryLastSuccessAt = $state<number | null>(null);
+	/** Last inventory attempt timestamp, success or failure. */
+	inventoryLastAttemptAt = $state<number | null>(null);
+	/** True while an inventory request (initial or refresh) is in flight. */
+	inventoryUpdating = $state(false);
+	/** True after a 401; polling stops and the shell offers re-login. */
+	authExpired = $state(false);
+	private inventoryInFlightCount = 0;
+	private inventoryGeneration = 0;
+	/** Bumped on every auth gate transition so late responses from an old session are ignored. */
+	private authEpochValue = 0;
+
+	/** Current auth-gate generation; async surfaces capture this before awaiting. */
+	get authEpoch(): number {
+		return this.authEpochValue;
+	}
 
 	// Derived
 	pinnedVms = $derived(
@@ -135,31 +179,37 @@ class LiveState {
 			.slice(0, 3)
 	);
 
-	private normalizeNodeStatus(state: string): NodeWithResources['status'] {
-		const s = state.toLowerCase();
-		if (s.includes('ready') || s.includes('online') || s.includes('active')) return 'online';
-		if (s.includes('error') || s.includes('fail')) return 'error';
-		if (s.includes('maint')) return 'maintenance';
-		return 'offline';
-	}
-
 	private normalizeVmState(state: string): string {
 		return state.toLowerCase();
 	}
 
-	private mapNode(item: NodeListItem): NodeWithResources {
+	private mapNode(item: NodeListItem, receivedAtMs: number): NodeWithResources {
 		return {
 			id: item.node_id,
 			name: item.name,
 			hostname: item.name,
 			ip_address: '',
-			status: this.normalizeNodeStatus(item.state),
+			status: normalizeNodeStatus(
+				item.state,
+				item.health,
+				item.placement,
+				item.maintenance,
+				receivedAtMs,
+				receivedAtMs
+			),
 			is_local: false,
 			resources: { vms: 0, images: 0, storage_pools: 0, networks: 0 },
 			capabilities: '',
 			last_seen_at: '',
 			created_at: '',
 			updated_at: '',
+			state: item.state,
+			health: item.health,
+			observation_age_seconds: item.placement ? item.placement.evidence_age_seconds : undefined,
+			inventory_age_seconds: item.placement ? item.placement.inventory_age_seconds : undefined,
+			metadata_received_at_ms: receivedAtMs,
+			maintenance: item.maintenance,
+			placement: item.placement,
 		};
 	}
 
@@ -194,14 +244,34 @@ class LiveState {
 		};
 	}
 
-	private inventoryGeneration = 0;
+	/** Clear local auth-expiry gating after a successful re-login. */
+	clearAuthExpired() {
+		if (this.authExpired) this.authEpochValue += 1;
+		this.authExpired = false;
+	}
+
+	/** Stop all authorized live acquisition after a 401 and offer re-login. */
+	markAuthExpired() {
+		if (this.authExpired) return;
+		this.authExpired = true;
+		this.authEpochValue += 1;
+		this.stopInventoryPolling();
+		taskStream.markAuthExpired();
+		clearToken();
+	}
 
 	async fetchInventory() {
-		if (!isLoggedIn()) {
+		if (!isLoggedIn() || this.authExpired) {
 			this.inventoryLoading = false;
+			this.inventoryUpdating = false;
 			return;
 		}
 		const generation = this.inventoryGeneration;
+		const authEpoch = this.authEpochValue;
+		const attemptAt = Date.now();
+		this.inventoryLastAttemptAt = attemptAt;
+		this.inventoryInFlightCount += 1;
+		this.inventoryUpdating = true;
 		if (!this.inventoryLoaded) {
 			this.inventoryLoading = true;
 		}
@@ -214,10 +284,18 @@ class LiveState {
 			// invalidates any request that was already in flight. Never write
 			// stale account data back into state after the reset.
 			if (generation !== this.inventoryGeneration) return;
-			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item));
+			// Do not apply an unauthorized update that settled after another
+			// request already established a 401/session expiry or after re-login.
+			if (this.authExpired || authEpoch !== this.authEpochValue) return;
+			const receivedAt = Date.now();
+			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item, receivedAt));
 			this.vms = (vmsRes.items || []).map((item) => this.mapVm(item));
 			this.inventoryLoaded = true;
 			this.inventoryError = null;
+			this.inventoryLastSuccessAt = receivedAt;
+			// A successful acquisition makes any failed keys that never retained
+			// cached data obsolete; active cached fallbacks remain visible.
+			this.pruneObsoleteCacheStates();
 		} catch (err) {
 			if (generation !== this.inventoryGeneration) return;
 			// Preserve the last known inventory rather than pretending it is
@@ -226,12 +304,29 @@ class LiveState {
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to load inventory:', err);
+			if (this.authExpired || authEpoch !== this.authEpochValue) {
+				// A failure that settled after session expiry or re-login must not
+				// leave an error/stale state (or re-expire the new session).
+				// Auth failures still reject so callers never record refresh success.
+				if (isAuthExpiryError(err)) throw err;
+				return;
+			}
+			if (isAuthExpiryError(err)) {
+				this.markAuthExpired();
+				// Preserve the rejection contract: callers must record refresh-unknown
+				// rather than success when the session expired mid-refresh.
+				throw err;
+			}
 			// Keep the last successfully loaded inventory visible during a
 			// failed refresh (#1120); surface the error separately.
 			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
 			throw err;
 		} finally {
+			// Requests from a previous session generation must not decrement or
+			// toggle the new session's in-flight/loading/freshness state.
 			if (generation === this.inventoryGeneration) {
+				this.inventoryInFlightCount = Math.max(0, this.inventoryInFlightCount - 1);
+				this.inventoryUpdating = this.inventoryInFlightCount > 0;
 				this.inventoryLoading = false;
 			}
 		}
@@ -240,73 +335,450 @@ class LiveState {
 	/** Drop account-scoped inventory and cached API data on session changes. */
 	resetInventory() {
 		this.inventoryGeneration += 1;
+		this.authEpochValue += 1;
 		this.stopInventoryPolling();
 		this.clearCache();
+		this.activeRoutePath = null;
+		this.activeRouteKey = null;
 		this.nodes = [];
 		this.vms = [];
 		this.inventoryLoaded = false;
 		this.inventoryError = null;
 		this.inventoryLoading = false;
+		this.inventoryLastSuccessAt = null;
+		this.inventoryLastAttemptAt = null;
+		this.inventoryUpdating = false;
+		this.inventoryInFlightCount = 0;
 	}
 
 	// Cache
 	private cache = new Map<string, { data: unknown; timestamp: number; ttl: number }>();
 	private cacheEpoch = 0;
-	private readonly LIST_TTL = 30_000;
+	private forcedRefreshKeys = new Set<string>();
+	private cacheRequestSeq = 0;
+	private cacheRequestIds = new Map<string, Set<number>>();
+	private activeRoutePath: string | null = null;
+	/**
+	 * Exact cache key currently loaded by the active route. List keys include
+	 * query/page/filter state, so only this key may retain a dead failure record.
+	 */
+	private activeRouteKey: string | null = null;
+	/** In-flight keys that ceased to be active after a route/query change. */
+	private obsoleteInFlightKeys = new Set<string>();
+	cacheStates = $state<Record<string, CacheFetchState>>({});
+	private readonly LIST_TTL = FRESHNESS_POLICY.poll.listCacheTtlMs;
+
+	/** Latest successful acquisition across inventory and cached page fetches. */
+	get lastSuccessfulFetchAt(): number | null {
+		let latest = this.inventoryLastSuccessAt;
+		for (const state of Object.values(this.cacheStates)) {
+			if (
+				state.lastSuccessAt !== null &&
+				(latest === null || state.lastSuccessAt > latest)
+			) {
+				latest = state.lastSuccessAt;
+			}
+		}
+		return latest;
+	}
+
+	/** True when any cached fetch is currently being attempted. */
+	get isUpdating(): boolean {
+		return (
+			this.inventoryUpdating ||
+			Object.values(this.cacheStates).some((state) => state.inFlightCount > 0)
+		);
+	}
+
+	/** True when a cached fetch failed and has not recovered for that key. */
+	get hasCacheFailure(): boolean {
+		return Object.values(this.cacheStates).some((state) => state.failed);
+	}
+
+	/** True when a cached entry was served stale after a failed refresh. */
+	get hasCacheFallback(): boolean {
+		return Object.values(this.cacheStates).some(
+			(state) => state.fallback && state.stale
+		);
+	}
+
+	/** True when a failed refresh or cached fallback has left stale data visible. */
+	get hasStaleData(): boolean {
+		return (
+			(this.inventoryError !== null && this.inventoryLoaded) ||
+			this.hasCacheFallback
+		);
+	}
 
 	private isCacheFresh(entry: { timestamp: number; ttl: number }) {
 		return Date.now() - entry.timestamp < entry.ttl;
 	}
 
-	async cachedFetch<T>(key: string, fetcher: () => Promise<T>, ttlMs?: number): Promise<T> {
-		if (!browser) return fetcher();
-		const epoch = this.cacheEpoch;
-		const entry = this.cache.get(key) as { data: T; timestamp: number; ttl: number } | undefined;
-		if (entry && this.isCacheFresh(entry)) return entry.data;
+	private updateCacheState(key: string, patch: Partial<CacheFetchState>) {
+		const previous: CacheFetchState = this.cacheStates[key] ?? {
+			lastSuccessAt: null,
+			lastAttemptAt: null,
+			lastErrorAt: null,
+			lastError: null,
+			stale: false,
+			fallback: false,
+			failed: false,
+			inFlightCount: 0
+		};
+		this.cacheStates = {
+			...this.cacheStates,
+			[key]: { ...previous, ...patch }
+		};
+	}
 
+	private beginCacheRequest(key: string): number {
+		const requestId = ++this.cacheRequestSeq;
+		let requests = this.cacheRequestIds.get(key);
+		if (!requests) {
+			requests = new Set<number>();
+			this.cacheRequestIds.set(key, requests);
+		}
+		requests.add(requestId);
+		this.updateCacheState(key, {
+			lastAttemptAt: Date.now(),
+			inFlightCount: requests.size
+		});
+		return requestId;
+	}
+
+	private endCacheRequest(key: string, requestId: number) {
+		const requests = this.cacheRequestIds.get(key);
+		// clearCache() discarded all request ids from the previous session, so a
+		// late settlement from that request is a no-op for the new cache.
+		if (!requests || !requests.delete(requestId)) return;
+		if (requests.size === 0) this.cacheRequestIds.delete(key);
+		if (requests.size > 0 || this.cacheStates[key]) {
+			this.updateCacheState(key, { inFlightCount: requests.size });
+		}
+	}
+
+	private normalizeRoutePath(pathname: string | null): string | null {
+		return pathname && pathname !== '/'
+			? pathname.replace(/\/+$/, '')
+			: pathname === '/'
+				? '/'
+				: null;
+	}
+
+	private markObsoleteInFlightKey(previousKey: string | null, nextKey: string | null) {
+		if (!previousKey || previousKey === nextKey) return;
+		if ((this.cacheStates[previousKey]?.inFlightCount ?? 0) > 0) {
+			this.obsoleteInFlightKeys.add(previousKey);
+		}
+	}
+
+	/** Record the current browser pathname so route-scoped failures can be pruned. */
+	setActiveRoutePath(pathname: string | null) {
+		const normalized = this.normalizeRoutePath(pathname);
+		if (this.activeRoutePath === normalized) {
+			// A cleared route pathname must not leave a previously loaded key
+			// active when resetting between routes/tests.
+			if (normalized === null && this.activeRouteKey !== null) {
+				this.markObsoleteInFlightKey(this.activeRouteKey, null);
+				this.activeRouteKey = null;
+				this.pruneObsoleteCacheStates();
+			}
+			return;
+		}
+		// Route loader and layout synchronization may run in either order; a
+		// pathname change invalidates any previously loaded route query key.
+		this.markObsoleteInFlightKey(this.activeRouteKey, null);
+		this.activeRoutePath = normalized;
+		this.activeRouteKey = null;
+		this.pruneObsoleteCacheStates();
+	}
+
+	/**
+	 * Record the exact cache key loaded by the current route. Query/page/filter
+	 * changes on list routes produce a new key, pruning the obsolete failed key.
+	 */
+	setActiveRouteKey(key: string | null, pathname: string | null = null) {
+		const normalizedPath =
+			pathname === null ? this.activeRoutePath : this.normalizeRoutePath(pathname);
+		let changed = false;
+		if (pathname !== null && this.activeRoutePath !== normalizedPath) {
+			this.activeRoutePath = normalizedPath;
+			changed = true;
+		}
+		if (this.activeRouteKey !== key) {
+			this.markObsoleteInFlightKey(this.activeRouteKey, key);
+			this.activeRouteKey = key;
+			changed = true;
+		}
+		if (changed) this.pruneObsoleteCacheStates();
+	}
+
+	private isActiveRouteKey(key: string): boolean {
+		return this.activeRouteKey !== null && key === this.activeRouteKey;
+	}
+
+	/**
+	 * Remove failure records for keys that never retained cached data. An
+	 * unrelated successful fetch must not leave an off-route dead key pinning
+	 * the global stale indicator forever; the current route's own failed key is
+	 * retained until it recovers/retries, and cached fallbacks are preserved
+	 * until their own key recovers.
+	 */
+	private pruneObsoleteCacheStates() {
+		let changed = false;
+		const next = { ...this.cacheStates };
+		for (const [key, state] of Object.entries(next)) {
+			const activeRouteFailure = state.failed && this.isActiveRouteKey(key);
+			if (!this.cache.has(key) && state.inFlightCount === 0 && !activeRouteFailure) {
+				delete next[key];
+				changed = true;
+			}
+		}
+		if (changed) this.cacheStates = next;
+	}
+
+	/**
+	 * Mirror a failed out-of-band refresh (e.g. dashboard) onto an existing
+	 * cached entry so off-route global stale indicators remain honest until
+	 * that key recovers. A first-ever failure with no cached data does not
+	 * fabricate a fallback/stale entry.
+	 */
+	recordCacheFallback(key: string, error: string, timestamp = Date.now()) {
+		const entry = this.cache.get(key);
+		if (!entry) return;
+		this.updateCacheState(key, {
+			lastSuccessAt: entry.timestamp,
+			lastAttemptAt: timestamp,
+			lastErrorAt: timestamp,
+			lastError: error,
+			stale: true,
+			fallback: true,
+			failed: true
+		});
+	}
+
+	/** Synchronize a cache key that was refreshed outside cachedFetch (e.g. dashboard). */
+	recordCacheSuccess(key: string, data: unknown, timestamp = Date.now(), ttlMs?: number) {
+		const previousEntry = this.cache.get(key);
+		this.cache.set(key, {
+			data,
+			timestamp,
+			ttl: ttlMs ?? previousEntry?.ttl ?? this.LIST_TTL
+		});
+		this.updateCacheState(key, {
+			lastSuccessAt: timestamp,
+			lastAttemptAt: timestamp,
+			lastErrorAt: null,
+			lastError: null,
+			stale: false,
+			fallback: false,
+			failed: false
+		});
+		this.pruneObsoleteCacheStates();
+	}
+
+	private authExpiredError(): Error {
+		return Object.assign(new Error('Session expired. Please log in again.'), {
+			status: 401
+		});
+	}
+
+	private staleSessionError(): Error {
+		return new StaleSessionError();
+	}
+
+	private isStaleSessionError(error: unknown): boolean {
+		return error instanceof StaleSessionError;
+	}
+
+	async cachedFetch<T>(
+		key: string,
+		fetcher: () => Promise<T>,
+		ttlMs?: number,
+		options?: { force?: boolean }
+	): Promise<T> {
+		if (!browser) return fetcher();
+		const cacheEpoch = this.cacheEpoch;
+		const authEpoch = this.authEpochValue;
+		if (this.authExpired) throw this.authExpiredError();
+		const entry = this.cache.get(key) as { data: T; timestamp: number; ttl: number } | undefined;
+		const forcedRefresh = this.forcedRefreshKeys.has(key);
+		if (forcedRefresh) this.forcedRefreshKeys.delete(key);
+		const forced = forcedRefresh || options?.force === true;
+		const priorState = this.cacheStates[key];
+		const degraded = Boolean(priorState?.failed || priorState?.fallback || priorState?.stale);
+		if (entry && this.isCacheFresh(entry) && !forced && !degraded) return entry.data;
+
+		const requestId = this.beginCacheRequest(key);
 		try {
 			const data = await fetcher();
-			// Do not re-populate an account-scoped cache with a response that
-			// belonged to a session cleared while the request was in flight.
-			if (epoch === this.cacheEpoch) {
-				this.cache.set(key, { data, timestamp: Date.now(), ttl: ttlMs ?? this.LIST_TTL });
+			// Check session epoch before auth-expired handling: a request that
+			// began in an old session must reject as stale without entering the
+			// auth-expired failure path or mutating cache state.
+			if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
+				throw this.staleSessionError();
 			}
+			if (this.authExpired) throw this.authExpiredError();
+			const now = Date.now();
+			this.cache.set(key, { data, timestamp: now, ttl: ttlMs ?? this.LIST_TTL });
+			// Recovery is per key: a success clears only this key's failure/fallback
+			// state and never prunes unrelated active or stale cache entries.
+			this.updateCacheState(key, {
+				lastSuccessAt: now,
+				lastAttemptAt: now,
+				lastErrorAt: null,
+				lastError: null,
+				stale: false,
+				fallback: false,
+				failed: false
+			});
+			this.pruneObsoleteCacheStates();
 			return data;
 		} catch (err) {
-			if (epoch !== this.cacheEpoch) throw err;
+			if (this.isStaleSessionError(err)) throw err;
+			// Session epoch changes take precedence over auth-expired handling:
+			// an old-session settlement must reject as stale before any cache-state
+			// mutation, including stale/fallback/failed failure records.
+			if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
+				throw this.staleSessionError();
+			}
+			const now = Date.now();
+			const message = err instanceof Error ? err.message : 'Request failed';
+			if (this.authExpired) {
+				// Never serve cached protected data after session expiry, even if
+				// the request failed while another surface established the 401.
+				const authErr = isAuthExpiryError(err) ? err : this.authExpiredError();
+				this.updateCacheState(key, {
+					lastAttemptAt: now,
+					lastErrorAt: now,
+					lastError: message,
+					stale: true,
+					fallback: false,
+					failed: true
+				});
+				throw authErr;
+			}
+			if (isAuthExpiryError(err)) {
+				this.markAuthExpired();
+			}
+			if (this.authExpired) {
+				const authErr = isAuthExpiryError(err) ? err : this.authExpiredError();
+				this.updateCacheState(key, {
+					lastAttemptAt: now,
+					lastErrorAt: now,
+					lastError: message,
+					stale: true,
+					fallback: false,
+					failed: true
+				});
+				throw authErr;
+			}
 			if (entry) {
 				// TODO: integrate structured logger instead of console
 				// eslint-disable-next-line no-console
 				console.warn(`[liveState] fetch error for key "${key}", returning stale data`, err);
+				this.updateCacheState(key, {
+					lastSuccessAt: entry.timestamp,
+					lastAttemptAt: now,
+					lastErrorAt: now,
+					lastError: message,
+					stale: true,
+					fallback: true,
+					failed: true
+				});
 				return entry.data;
 			}
+			this.updateCacheState(key, {
+				lastAttemptAt: now,
+				lastErrorAt: now,
+				lastError: message,
+				stale: true,
+				fallback: false,
+				failed: true
+			});
 			throw err;
+		} finally {
+			this.endCacheRequest(key, requestId);
+			if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
+				// A request from an old session must not leave behind an empty
+				// placeholder cache state that external reader surfaces treat as
+				// current-session state. Only remove a neutral placeholder so a
+				// new-session request/failure for the same key is preserved.
+				const state = this.cacheStates[key];
+				if (
+					!this.cache.has(key) &&
+					state &&
+					state.inFlightCount === 0 &&
+					!state.failed &&
+					!state.fallback &&
+					!state.stale &&
+					state.lastSuccessAt === null
+				) {
+					const next = { ...this.cacheStates };
+					delete next[key];
+					this.cacheStates = next;
+				}
+			}
+			// An obsolete key whose request just settled must not keep its dead
+			// failure record pinning the global stale indicator until some
+			// unrelated fetch happens to prune it.
+			if (this.obsoleteInFlightKeys.has(key)) {
+				if ((this.cacheStates[key]?.inFlightCount ?? 0) === 0) {
+					this.obsoleteInFlightKeys.delete(key);
+				}
+				this.pruneObsoleteCacheStates();
+			}
 		}
 	}
 
 	invalidateCache(key: string) {
 		if (!browser) return;
 		this.cache.delete(key);
+		this.forcedRefreshKeys.delete(key);
+		this.obsoleteInFlightKeys.delete(key);
+		if (key in this.cacheStates) {
+			const next = { ...this.cacheStates };
+			delete next[key];
+			this.cacheStates = next;
+		}
 	}
 
 	invalidateCachePattern(prefix: string) {
 		if (!browser) return;
-		for (const k of this.cache.keys()) {
+		for (const k of [...this.cache.keys()]) {
 			if (k.startsWith(prefix)) this.cache.delete(k);
 		}
+		for (const k of [...this.obsoleteInFlightKeys]) {
+			if (k.startsWith(prefix)) this.obsoleteInFlightKeys.delete(k);
+		}
+		let changed = false;
+		const next = { ...this.cacheStates };
+		for (const k of Object.keys(next)) {
+			if (k.startsWith(prefix)) {
+				delete next[k];
+				changed = true;
+			}
+		}
+		if (changed) this.cacheStates = next;
 	}
 
 	clearCache() {
 		this.cacheEpoch += 1;
 		this.cache.clear();
+		this.forcedRefreshKeys.clear();
+		this.cacheRequestIds.clear();
+		this.obsoleteInFlightKeys.clear();
+		this.cacheStates = {};
 	}
 
 	// Polling
 	private inventoryPollId: ReturnType<typeof setInterval> | null = null;
 
-	startInventoryPolling(intervalMs = 10_000) {
-		this.stopInventoryPolling();
+	startInventoryPolling(intervalMs = FRESHNESS_POLICY.poll.inventoryMs) {
+		// Idempotent: repeated mounts/recoveries must not stack pollers.
+		if (this.inventoryPollId) return;
 		this.inventoryPollId = setInterval(() => {
+			if (this.authExpired || !isLoggedIn()) return;
 			this.fetchInventory().catch(() => {
 				// Polling failures are logged by fetchInventory; the next tick retries.
 			});
@@ -317,6 +789,39 @@ class LiveState {
 		if (this.inventoryPollId) {
 			clearInterval(this.inventoryPollId);
 			this.inventoryPollId = null;
+		}
+	}
+
+	/** Accessible shell refresh: drop cached page data, refetch inventory and current route. */
+	async refreshNow(): Promise<void> {
+		if (!browser || this.authExpired) return;
+		// Dead off-route failed keys without cached data cannot be revalidated and
+		// must not pin the global stale indicator; the active route's failed key
+		// is retained until the refresh retry settles, and cached fallbacks are
+		// forced below.
+		this.pruneObsoleteCacheStates();
+		// Force route data reloads while keeping the existing entries available
+		// as stale fallbacks if the refresh cannot reach the control plane.
+		for (const key of this.cache.keys()) this.forcedRefreshKeys.add(key);
+		const tasks: Promise<unknown>[] = [];
+		if (isLoggedIn()) {
+			tasks.push(this.fetchInventory());
+		} else {
+			this.inventoryLoading = false;
+		}
+		try {
+			tasks.push(Promise.resolve(refreshAll()));
+		} catch (err) {
+			tasks.push(Promise.reject(err));
+		}
+		// The root universal loader is side-effect-free so hover preloading
+		// cannot fetch; the dashboard store owns route-entry and refresh-now
+		// overview acquisition.
+		tasks.push(dashboard.refresh());
+		try {
+			await Promise.allSettled(tasks);
+		} finally {
+			this.forcedRefreshKeys.clear();
 		}
 	}
 

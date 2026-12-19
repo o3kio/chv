@@ -2,7 +2,8 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { getNode } from '#lib/bff/nodes.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
-import type { GetNodeResponse } from '#lib/bff/types.ts';
+import { liveState } from '#lib/stores/live-state.svelte.ts';
+import type { GetNodeResponse, NodePlacementProjection } from '#lib/bff/types.ts';
 
 export type NodeDetailModel = {
 	state: 'ready' | 'empty' | 'error';
@@ -23,6 +24,10 @@ export type NodeDetailModel = {
 		uptime?: string;
 		last_checkin?: string;
 		hypervisor_capabilities?: string[];
+		/** Supplied observation metadata; kept separate from fetch time. */
+		placement?: NodePlacementProjection;
+		/** Client receive time of the supplied observation metadata. */
+		metadata_received_at_ms: number | null;
 	};
 	sections: { id: string; label: string; count?: number }[];
 	hosted_vms: {
@@ -51,7 +56,12 @@ export type NodeDetailModel = {
 	configuration: Array<{ label: string; value: string }>;
 };
 
-function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: string): NodeDetailModel {
+function mapDetail(
+	res: GetNodeResponse | null,
+	currentTab: string,
+	fallbackId: string,
+	receivedAtMs: number | null
+): NodeDetailModel {
 	if (!res || !res.summary) {
 		return {
 			state: 'error',
@@ -68,7 +78,8 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 				storage: '',
 				network: '',
 				maintenance: false,
-				scheduling: false
+				scheduling: false,
+				metadata_received_at_ms: null
 			},
 			sections: [
 				{ id: 'summary', label: 'Summary' },
@@ -97,11 +108,13 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 			memory: summary.memory,
 			storage: summary.storage,
 			network: summary.network,
-			maintenance: (summary as unknown as { maintenance?: boolean }).maintenance ?? false,
-			scheduling: (summary as unknown as { scheduling?: boolean }).scheduling ?? false,
+			maintenance: summary.maintenance ?? false,
+			scheduling: summary.scheduling ?? false,
 			uptime: summary.uptime,
 			last_checkin: summary.last_checkin,
-			hypervisor_capabilities: summary.hypervisor_capabilities
+			hypervisor_capabilities: summary.hypervisor_capabilities,
+			placement: summary.placement,
+			metadata_received_at_ms: receivedAtMs
 		},
 		sections: res.sections ?? [
 			{ id: 'summary', label: 'Summary' },
@@ -124,16 +137,18 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 export const load: PageLoad = async ({ params, url }) => {
 	const token = getStoredToken() ?? undefined;
 	const currentTab = url.searchParams.get('tab') ?? 'summary';
+	const cacheKey = `nodes:detail:${params.id}`;
 	try {
 		const res = await cachedFetch(
-			`nodes:detail:${params.id}`,
+			cacheKey,
 			() => getNode({ node_id: params.id }, token),
 			DETAIL_TTL
 		);
-		const detail = mapDetail(res, currentTab, params.id);
+		const receivedAtMs = liveState.cacheStates[cacheKey]?.lastSuccessAt ?? Date.now();
+		const detail = mapDetail(res, currentTab, params.id, receivedAtMs);
 		return { detail, requestedNodeId: params.id };
 	} catch {
-		const detail = mapDetail(null, currentTab, params.id);
+		const detail = mapDetail(null, currentTab, params.id, null);
 		return { detail, requestedNodeId: params.id };
 	}
 };

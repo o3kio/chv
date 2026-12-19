@@ -283,4 +283,239 @@ describe('TaskStreamStore', () => {
 		expect(reconnectSpy).toHaveBeenCalled();
 		store.disconnect();
 	});
+	it('falls back to polling after an SSE failure, records poll success and recovers without duplicate polling', async () => {
+		mockFetchWithStream([], 500);
+		const store = new TaskStreamStore();
+		const handler = vi.fn();
+		store.onTaskCompleted = handler;
+		store.connect();
+		await new Promise((r) => setTimeout(r, 10));
+
+		expect(store.status).toBe('error');
+		expect(store.transport).toBe('polling');
+		expect((store as any).pollTimer).not.toBeNull();
+
+		globalThis.fetch = vi.fn(() =>
+			Promise.resolve({
+				ok: true,
+				status: 200,
+				json: () =>
+					Promise.resolve({
+						items: [
+							{
+								task_id: 'op-poll-ok',
+								status: 'Succeeded',
+								operation: 'CreateVm',
+								resource_kind: 'vm',
+								resource_id: 'vm-1',
+								finished_unix_ms: 123,
+								error_code: null,
+								error_message: null
+							}
+						]
+					})
+			} as unknown as Response)
+		);
+		await store.pollOnce();
+		expect(store.lastPollSuccessAt).not.toBeNull();
+		expect(store.pollError).toBeNull();
+		expect(handler).toHaveBeenCalledTimes(1);
+		await store.pollOnce();
+		expect(handler).toHaveBeenCalledTimes(1);
+
+		// Recovery over SSE clears the polling fallback and does not keep a second stream.
+		mockFetchWithStream([], 200, true);
+		void store.connect();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(store.status).toBe('open');
+		expect(store.transport).toBe('sse');
+		expect((store as any).pollTimer).toBeNull();
+		expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+		store.disconnect();
+	});
+
+	it('keeps a single polling timer when fallback starts repeatedly with the same cadence', async () => {
+		vi.useFakeTimers();
+		try {
+			setLoggedIn(true);
+			globalThis.fetch = vi.fn(() =>
+				Promise.resolve({
+					ok: true,
+					status: 200,
+					json: () => Promise.resolve({ items: [] })
+				} as unknown as Response)
+			);
+			const store = new TaskStreamStore();
+			store.startPollingFallback(1_000);
+			store.startPollingFallback(1_000);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+			store.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps the fallback polling cadence while SSE reconnect attempts fail', async () => {
+		vi.useFakeTimers();
+		try {
+			const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 503 });
+			globalThis.fetch = fetchMock;
+			const store = new TaskStreamStore();
+			void store.connect();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(store.transport).toBe('polling');
+
+			// Reconnect attempt at 1 s fails, but must not cancel/reset the 10 s poll timer.
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			expect(store.transport).toBe('polling');
+
+			await vi.advanceTimersByTimeAsync(9_000);
+			const taskPollCalls = fetchMock.mock.calls.filter(
+				([url]) => String(url).endsWith('/v1/tasks')
+			);
+			expect(taskPollCalls).toHaveLength(1);
+			store.disconnect();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('stops polling and notifies auth expiry on polling 401', async () => {
+		vi.useFakeTimers();
+		try {
+			setLoggedIn(true);
+			globalThis.fetch = vi.fn(() =>
+				Promise.resolve({ ok: false, status: 401 } as unknown as Response)
+			);
+			const store = new TaskStreamStore();
+			const expired = vi.fn();
+			store.onAuthExpired = expired;
+			store.startPollingFallback(100);
+			await vi.advanceTimersByTimeAsync(100);
+			expect(store.authExpired).toBe(true);
+			expect(store.status).toBe('error');
+			expect(store.transport).toBe('none');
+			expect(expired).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(500);
+			expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+			expect((store as any).pollTimer).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('ignores a poll response that settles after auth expiry', async () => {
+		const store = new TaskStreamStore();
+		const handler = vi.fn();
+		store.onTaskCompleted = handler;
+		let resolveFetch: (value: Response) => void = () => {};
+		globalThis.fetch = vi.fn(
+			() =>
+				new Promise<Response>((resolve) => {
+					resolveFetch = resolve;
+				})
+		);
+		const pollPromise = store.pollOnce();
+		await Promise.resolve();
+		store.markAuthExpired();
+		resolveFetch({
+			ok: true,
+			status: 200,
+			json: () =>
+				Promise.resolve({
+					items: [
+						{
+							task_id: 'op-late-fetch',
+							status: 'Succeeded',
+							operation: 'CreateVm',
+							resource_kind: 'vm',
+							resource_id: 'vm-1',
+							finished_unix_ms: 1
+						}
+					]
+				})
+		} as unknown as Response);
+		await pollPromise;
+		expect(handler).not.toHaveBeenCalled();
+		expect(store.lastPollSuccessAt).toBeNull();
+		expect(store.lastPollFailureAt).toBeNull();
+		expect(store.pollError).toBeNull();
+	});
+
+	it('ignores a poll body that resolves after auth expiry', async () => {
+		const store = new TaskStreamStore();
+		const handler = vi.fn();
+		store.onTaskCompleted = handler;
+		let resolveJson: (value: unknown) => void = () => {};
+		let jsonRequested = false;
+		globalThis.fetch = vi.fn(() =>
+			Promise.resolve({
+				ok: true,
+				status: 200,
+				json: () => {
+					jsonRequested = true;
+					return new Promise((resolve) => {
+						resolveJson = resolve;
+					});
+				}
+			} as unknown as Response)
+		);
+		const pollPromise = store.pollOnce();
+		while (!jsonRequested) await Promise.resolve();
+		store.markAuthExpired();
+		resolveJson({
+			items: [
+				{
+					task_id: 'op-late-json',
+					status: 'Succeeded',
+					operation: 'CreateVm',
+					resource_kind: 'vm',
+					resource_id: 'vm-1',
+					finished_unix_ms: 1
+				}
+			]
+		});
+		await pollPromise;
+		expect(handler).not.toHaveBeenCalled();
+		expect(store.lastPollSuccessAt).toBeNull();
+		expect(store.pollError).toBeNull();
+	});
+
+	it('ignores a poll rejection that settles after auth expiry', async () => {
+		const store = new TaskStreamStore();
+		let rejectFetch: (reason: unknown) => void = () => {};
+		globalThis.fetch = vi.fn(
+			() =>
+				new Promise<Response>((_resolve, reject) => {
+					rejectFetch = reject;
+				})
+		);
+		const pollPromise = store.pollOnce();
+		await Promise.resolve();
+		store.markAuthExpired();
+		rejectFetch(new Error('network down'));
+		await pollPromise;
+		expect(store.lastPollFailureAt).toBeNull();
+		expect(store.pollError).toBeNull();
+	});
+
+	it('does not stack duplicate stream connections while already open', async () => {
+		const fetchMock = mockFetchWithStream([], 200, true);
+		const store = new TaskStreamStore();
+		void store.connect();
+		await new Promise((r) => setTimeout(r, 10));
+		expect(store.status).toBe('open');
+		expect(store.transport).toBe('sse');
+		await store.connect();
+		expect(fetchMock.read).toHaveBeenCalledTimes(1);
+		expect(fetchMock.read).toHaveBeenCalled();
+		expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+		store.disconnect();
+	});
+
 });

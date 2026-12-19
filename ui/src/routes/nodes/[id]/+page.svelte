@@ -22,11 +22,14 @@
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
 	import { Activity, Box, Info, AlertTriangle, ShieldCheck } from 'lucide-svelte';
 	import TargetMonitoringPanel from '#lib/components/monitoring/TargetMonitoringPanel.svelte';
-	import type { ShellTone } from '#lib/shell/app-shell.ts';
+	import { nodeDetailTone, nodeVmColumns } from '#lib/webui/node-detail-view.ts';
+	import { nodeObservationFromPlacement, nodeObservationLabel, nodeObservationStateLabel, nodeStateLabel, nodeStateTone } from '#lib/webui/node-state.ts';
 
 	let { data }: { data: PageData } = $props();
 
 	const detail = $derived(data.detail);
+	const receivedAtMs = $derived(detail.summary.metadata_received_at_ms ?? null);
+	let nowMs = $state(Date.now());
 	let pendingAction = $state<string | null>(null);
 	let lifecycleAction = $state<NodeLifecycleAction | null>(null);
 	let lifecycleOpen = $state(false);
@@ -38,20 +41,16 @@
 	onMount(() => {
 		role = getStoredRole();
 		roleResolved = true;
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
 	});
 
 	function openLifecycle(action: NodeLifecycleAction) {
 		if (pendingAction) return;
 		lifecycleAction = action;
 		lifecycleOpen = true;
-	}
-
-	function normalizeTone(status: string): ShellTone {
-		const s = status.toLowerCase();
-		if (['healthy', 'ready', 'active', 'online'].includes(s)) return 'healthy';
-		if (['warning', 'maintenance', 'draining', 'starting', 'paused'].includes(s)) return 'warning';
-		if (['degraded', 'offline', 'failed', 'error'].includes(s)) return 'failed';
-		return 'unknown';
 	}
 
 	async function executeAction(
@@ -106,9 +105,14 @@
 		return succeeded;
 	}
 
+	const observation = $derived(nodeObservationFromPlacement(detail.summary.placement, nowMs, receivedAtMs));
+	const stateTone = $derived(nodeStateTone(detail.summary.state, detail.summary.health, detail.summary.placement, nowMs, receivedAtMs, detail.summary.maintenance));
+	const healthConfirmedHealthy = $derived(stateTone === 'healthy');
 	const postureProps = $derived([
-		{ label: 'Lifecycle state', value: detail.summary.state },
-		{ label: 'Health', value: detail.summary.health },
+		{ label: 'Lifecycle state', value: detail.summary.state || 'Unknown' },
+		{ label: 'Health', value: detail.summary.health || 'unknown' },
+		{ label: 'Last observed', value: nodeObservationLabel(detail.summary.placement, nowMs, receivedAtMs) },
+		{ label: 'Observation state', value: nodeObservationStateLabel(detail.summary.placement, nowMs, receivedAtMs) },
 		{ label: 'Storage capacity', value: detail.summary.storage },
 		{ label: 'Network', value: detail.summary.network },
 		{ label: 'KVM', value: detail.summary.hypervisor_capabilities?.includes('kvm') ? 'Enabled' : 'Unavailable' }
@@ -116,34 +120,15 @@
 
 	const configProps = $derived(detail.configuration.map(c => ({ label: c.label, value: c.value })));
 
-	const vmColumns = [
-		{ key: 'name', label: 'Instance' },
-		{ key: 'power_state', label: 'Power state', align: 'center' as const },
-		{ key: 'health', label: 'Health', align: 'center' as const },
-		{ key: 'cpu', label: 'Allocated vCPUs', align: 'right' as const },
-		{ key: 'memory', label: 'Allocated memory', align: 'right' as const }
-	];
-
 	const vmRows = $derived(detail.hosted_vms.map(v => {
-		// #799: qualify a non-observed state so the projection is never
-		// presented as an observation on the node's hosted-VM table.
+		// #799: qualify a non-observed state so the projection is never presented as an observation.
 		const source = v.power_state_source;
 		const label = source && source !== 'observed' ? `${v.power_state} (${source})` : v.power_state;
-		const tone =
-			source && source !== 'observed' && source !== 'authority'
-				? 'unknown'
-				: normalizeTone(v.power_state);
-		return {
-			...v,
-			power_state: { label, tone },
-			health: { label: v.health, tone: normalizeTone(v.health) }
-		};
+		const tone = source && source !== 'observed' && source !== 'authority' ? 'unknown' : nodeDetailTone(v.power_state);
+		return { ...v, power_state: { label, tone }, health: { label: v.health, tone: nodeDetailTone(v.health) } };
 	}));
 
-	const timelineTasks = $derived(detail.recent_tasks.map(t => ({
-		...t,
-		tone: normalizeTone(t.status)
-	})));
+	const timelineTasks = $derived(detail.recent_tasks.map(t => ({ ...t, tone: nodeDetailTone(t.status) })));
 </script>
 
 <div class="inventory-page">
@@ -155,8 +140,8 @@
 		<ResourceDetailHeader 
 			title={detail.summary.name} 
 			eyebrow="Host ID {detail.summary.node_id}"
-			statusLabel={detail.summary.state}
-			tone={normalizeTone(detail.summary.state)}
+			statusLabel={nodeStateLabel(detail.summary.state, detail.summary.placement, nowMs, receivedAtMs)}
+			tone={stateTone}
 			parentLabel="Hosts"
 			parentHref="/nodes"
 		>
@@ -212,7 +197,7 @@
 						<p class="empty-hint">No instances are placed on this host.</p>
 					{:else}
 						<InventoryTable 
-							columns={vmColumns} 
+							columns={nodeVmColumns}
 							rows={vmRows} 
 							rowHref={(row) => `/vms/${row.vm_id}`} 
 						>
@@ -236,7 +221,7 @@
 
 			<aside class="support-area">
 				<SectionCard title="Health" icon={ShieldCheck}>
-					{#if detail.summary.health === 'healthy'}
+					{#if healthConfirmedHealthy}
 						<div class="safety-sign">
 							<ShieldCheck size={16} />
 							<span>Health reported healthy</span>
@@ -244,8 +229,20 @@
 					{:else}
 						<div class="safety-sign alert">
 							<AlertTriangle size={16} />
-							<span>Health reported {detail.summary.health || 'unknown'}</span>
+							<span>
+								{#if detail.summary.health.trim().toLowerCase() === 'healthy'}
+									Healthy health signal not confirmed by fresh observation
+								{:else}
+									Health reported {detail.summary.health || 'unknown'}
+								{/if}
+							</span>
 						</div>
+					{/if}
+					{#if observation.stale}
+						<p class="mt-2 text-(length:--chv-text-xs) text-(--shell-text-muted)">
+							Agent observation is stale ({nodeObservationLabel(detail.summary.placement, nowMs, receivedAtMs)}).
+							Lifecycle authority is unchanged; revalidate before depending on this state.
+						</p>
 					{/if}
 				</SectionCard>
 
@@ -255,7 +252,9 @@
 						properties={[
 							{ label: 'Version', value: detail.summary.version },
 							{ label: 'Uptime', value: detail.summary.uptime || '—' },
-							{ label: 'Last check-in', value: detail.summary.last_checkin || '—' }
+							{ label: 'Last check-in', value: detail.summary.last_checkin || '—' },
+							{ label: 'Last observed', value: nodeObservationLabel(detail.summary.placement, nowMs, receivedAtMs) },
+							{ label: 'Observation source', value: observation.source ?? 'Not supplied' }
 						]} 
 					/>
 				</SectionCard>

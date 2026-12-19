@@ -16,8 +16,9 @@ export function normalizeTone(status: string): ShellTone {
 // #799: the reported power string everywhere it is displayed — the CP
 // projection is qualified so it is never mistaken for an observation.
 export function reportedPowerLabel(summary: VmSummary): string {
-	if (!summary.power_state) return 'Unknown';
 	const source = summary.power_state_source;
+	if (source === 'observed' && !summary.observed_power_state) return 'Not observed';
+	if (!summary.power_state) return 'Unknown';
 	if (source && source !== 'observed') {
 		return `${summary.power_state} (${source})`;
 	}
@@ -28,6 +29,7 @@ export function reportedPowerLabel(summary: VmSummary): string {
 // get a healthy/failed tone. A desired projection must not look green.
 export function statusTone(summary: VmSummary): ShellTone {
 	const source = summary.power_state_source;
+	if (source === 'observed' && !summary.observed_power_state) return 'unknown';
 	if (source && source !== 'observed' && source !== 'authority') {
 		return 'unknown';
 	}

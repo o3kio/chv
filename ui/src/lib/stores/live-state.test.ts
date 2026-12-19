@@ -9,7 +9,8 @@ vi.mock('$app/navigation', () => ({
 }));
 
 vi.mock('#lib/api/client.ts', () => ({
-	isLoggedIn: () => true
+	isLoggedIn: () => true,
+	clearToken: vi.fn()
 }));
 
 vi.mock('#lib/bff/vms.ts', () => ({
@@ -21,6 +22,7 @@ vi.mock('#lib/bff/nodes.ts', () => ({
 }));
 
 import { refreshAll } from '$app/navigation';
+import { clearToken } from '#lib/api/client.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
 import { liveState } from './live-state.svelte';
@@ -35,6 +37,14 @@ describe('liveState', () => {
 		liveState.inventoryLoaded = false;
 		liveState.inventoryError = null;
 		liveState.inventoryLoading = true;
+		liveState.inventoryLastSuccessAt = null;
+		liveState.inventoryLastAttemptAt = null;
+		liveState.inventoryUpdating = false;
+		liveState.authExpired = false;
+		liveState.setActiveRoutePath(null);
+		liveState.stopInventoryPolling();
+		vi.mocked(clearToken).mockClear();
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
@@ -285,6 +295,128 @@ describe('liveState', () => {
 		expect(next).toEqual({ items: ['new-account'] });
 	});
 
+	it('resetInventory clears freshness metadata and ignores old in-flight updating state', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(10_000_000);
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.inventoryLastSuccessAt).toBe(10_000_000);
+			expect(liveState.inventoryLastAttemptAt).toBe(10_000_000);
+
+			let resolveOldNodes!: (value: any) => void;
+			let resolveOldVms!: (value: any) => void;
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOldNodes = resolve;
+				}) as any
+			);
+			vi.mocked(listVms).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOldVms = resolve;
+				}) as any
+			);
+			const oldPending = liveState.fetchInventory();
+			expect(liveState.inventoryUpdating).toBe(true);
+
+			liveState.resetInventory();
+			expect(liveState.inventoryLastSuccessAt).toBeNull();
+			expect(liveState.inventoryLastAttemptAt).toBeNull();
+			expect(liveState.inventoryUpdating).toBe(false);
+			expect(liveState.inventoryLoaded).toBe(false);
+			expect(liveState.inventoryError).toBeNull();
+
+			let resolveNewNodes!: (value: any) => void;
+			let resolveNewVms!: (value: any) => void;
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveNewNodes = resolve;
+				}) as any
+			);
+			vi.mocked(listVms).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveNewVms = resolve;
+				}) as any
+			);
+			vi.setSystemTime(10_005_000);
+			const newPending = liveState.fetchInventory();
+			expect(liveState.inventoryUpdating).toBe(true);
+			expect(liveState.inventoryLastAttemptAt).toBe(10_005_000);
+
+			// The old generation settling must not write data or clear the new
+			// session's in-flight indicator.
+			resolveOldNodes({
+				items: [{ node_id: 'old-node', name: 'old-host', state: 'ready' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			});
+			resolveOldVms({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			});
+			await oldPending;
+			expect(liveState.nodes).toEqual([]);
+			expect(liveState.inventoryLastSuccessAt).toBeNull();
+			expect(liveState.inventoryUpdating).toBe(true);
+
+			resolveNewNodes({
+				items: [{ node_id: 'new-node', name: 'new-host', state: 'TenantReady', health: 'healthy' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			});
+			resolveNewVms({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			});
+			await newPending;
+			expect(liveState.nodes.map((node) => node.id)).toEqual(['new-node']);
+			expect(liveState.inventoryLastSuccessAt).toBe(10_005_000);
+			expect(liveState.inventoryUpdating).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not mark a first new-session inventory failure stale after resetInventory', async () => {
+		vi.useFakeTimers();
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			vi.setSystemTime(10_100_000);
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.inventoryLastSuccessAt).toBe(10_100_000);
+
+			liveState.resetInventory();
+			vi.setSystemTime(10_105_000);
+			vi.mocked(listNodes).mockRejectedValueOnce(new Error('new session offline'));
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await expect(liveState.fetchInventory()).rejects.toThrow('new session offline');
+			expect(liveState.inventoryLastSuccessAt).toBeNull();
+			expect(liveState.inventoryLastAttemptAt).toBe(10_105_000);
+			expect(liveState.inventoryError).toBe('new session offline');
+			expect(liveState.hasStaleData).toBe(false);
+			expect(liveState.lastSuccessfulFetchAt).toBeNull();
+		} finally {
+			consoleError.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	it('ignores an in-flight fetchInventory that resolves after resetInventory', async () => {
 		let resolveNodes!: (value: any) => void;
 		let resolveVms!: (value: any) => void;
@@ -354,7 +486,7 @@ describe('liveState', () => {
 		consoleError.mockRestore();
 	});
 
-	it('does not write an in-flight cachedFetch result after clearCache', async () => {
+	it('rejects an in-flight cachedFetch result after clearCache without leaking old data', async () => {
 		let resolveFetcher!: (value: any) => void;
 		const oldFetcher = vi.fn().mockReturnValue(
 			new Promise((resolve) => {
@@ -364,7 +496,7 @@ describe('liveState', () => {
 		const pending = liveState.cachedFetch('nodes:list', oldFetcher);
 		liveState.clearCache();
 		resolveFetcher({ items: ['old-account'] });
-		await pending;
+		await expect(pending).rejects.toThrow(/session changed/i);
 
 		const newFetcher = vi.fn().mockResolvedValue({ items: ['new-account'] });
 		expect(await liveState.cachedFetch('nodes:list', newFetcher)).toEqual({
@@ -389,7 +521,11 @@ describe('liveState', () => {
 			const pending = liveState.cachedFetch('key', staleFetcher);
 			liveState.clearCache();
 			rejectFetcher(new Error('network'));
-			await expect(pending).rejects.toThrow('network');
+			await expect(pending).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.cacheStates['key']).toBeUndefined();
 		} finally {
 			vi.useRealTimers();
 		}
@@ -516,6 +652,30 @@ describe('liveState', () => {
 			).rejects.toThrow('sidebar refresh failed');
 		});
 
+		it('propagates a 401 inventory refresh instead of completing refresh success', async () => {
+			const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+			try {
+				liveState.inventoryLoaded = true;
+				vi.mocked(listNodes).mockRejectedValueOnce(
+					Object.assign(new Error('unauthorized'), { status: 401 })
+				);
+				vi.mocked(listVms).mockResolvedValueOnce({
+					items: [],
+					page: { page: 1, page_size: 100, total_items: 0 }
+				} as any);
+
+				await expect(
+					liveState.invalidateAndRefresh({ patterns: ['vms:'], sidebar: true })
+				).rejects.toMatchObject({ status: 401 });
+				expect(liveState.authExpired).toBe(true);
+				expect(liveState.inventoryError).toBeNull();
+				expect(liveState.hasStaleData).toBe(false);
+				expect(refreshAll).not.toHaveBeenCalled();
+			} finally {
+				consoleError.mockRestore();
+			}
+		});
+
 		it('is a no-op under SSR (browser=false)', async () => {
 			// Re-import the module with $app/env.browser stubbed to false
 			// to exercise the SSR guard at the top of invalidateAndRefresh.
@@ -550,4 +710,958 @@ describe('liveState', () => {
 			}
 		});
 	});
+	it('tracks acquisition time separately and retains aged inventory across repeated failures then recovers', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(2_000_000);
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [
+					{
+						node_id: 'node-1',
+						name: 'hv-01',
+						state: 'Unknown',
+						health: 'unknown',
+						placement: {
+							schedulable: false,
+							derived_health: 'unknown',
+							evidence_age_seconds: null,
+							inventory_age_seconds: null,
+							cpu_threads: 0,
+							memory_bytes: 0,
+							cpu_committed: 0,
+							memory_committed: 0,
+							cpu_free: 0,
+							memory_free: 0,
+							storage_classes: [],
+							network_capabilities: [],
+							labels: {}
+						}
+					}
+				],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.nodes[0].status).toBe('unknown');
+			expect(liveState.nodes[0].observation_age_seconds).toBeNull();
+			expect(liveState.nodes[0].metadata_received_at_ms).toBe(2_000_000);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_000_000);
+			expect(liveState.inventoryUpdating).toBe(false);
+
+			const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+			vi.setSystemTime(2_060_000);
+			vi.mocked(listNodes).mockRejectedValueOnce(new Error('still offline'));
+			vi.mocked(listVms).mockRejectedValueOnce(new Error('still offline'));
+			await expect(liveState.fetchInventory()).rejects.toThrow('still offline');
+			expect(liveState.nodes).toHaveLength(1);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_000_000);
+			expect(liveState.inventoryLastAttemptAt).toBe(2_060_000);
+			expect(liveState.hasStaleData).toBe(true);
+
+			vi.setSystemTime(2_100_000);
+			vi.mocked(listNodes).mockRejectedValueOnce(new Error('offline again'));
+			vi.mocked(listVms).mockRejectedValueOnce(new Error('offline again'));
+			await expect(liveState.fetchInventory()).rejects.toThrow('offline again');
+			expect(liveState.nodes).toHaveLength(1);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_000_000);
+
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [
+					{
+						node_id: 'node-1',
+						name: 'hv-01',
+						state: 'TenantReady',
+						health: 'healthy',
+						placement: {
+							schedulable: true,
+							derived_health: 'healthy',
+							evidence_age_seconds: 5,
+							inventory_age_seconds: 20,
+							cpu_threads: 16,
+							memory_bytes: 1,
+							cpu_committed: 0,
+							memory_committed: 0,
+							cpu_free: 16,
+							memory_free: 1,
+							storage_classes: [],
+							network_capabilities: [],
+							labels: {}
+						}
+					}
+				],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			expect(liveState.nodes[0].status).toBe('online');
+			expect(liveState.nodes[0].observation_age_seconds).toBe(5);
+			expect(liveState.inventoryLastSuccessAt).toBe(2_100_000);
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+			consoleError.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('records cached fallback freshness metadata and clears it on recovery', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(3_000_000);
+			const fetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ data: 'fresh' })
+				.mockRejectedValueOnce(new Error('network'));
+			await liveState.cachedFetch('overview', fetcher);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				lastSuccessAt: 3_000_000,
+				stale: false,
+				fallback: false
+			});
+			vi.setSystemTime(3_040_000);
+			const stale = await liveState.cachedFetch('overview', fetcher);
+			expect(stale).toEqual({ data: 'fresh' });
+			expect(liveState.cacheStates.overview).toMatchObject({
+				lastSuccessAt: 3_000_000,
+				stale: true,
+				fallback: true,
+				failed: true,
+				lastError: 'network'
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.lastSuccessfulFetchAt).toBe(3_000_000);
+
+			vi.setSystemTime(3_050_000);
+			fetcher.mockResolvedValueOnce({ data: 'recovered' });
+			await liveState.cachedFetch('overview', fetcher);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				lastSuccessAt: 3_050_000,
+				stale: false,
+				fallback: false,
+				failed: false,
+				lastError: null
+			});
+			expect(liveState.hasCacheFallback).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps cached fallback data during a failed manual refresh and recovers on retry', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(4_000_000);
+			const fetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ nodes_total: 2 })
+				.mockRejectedValueOnce(new Error('offline'))
+				.mockResolvedValueOnce({ nodes_total: 3 });
+			await liveState.cachedFetch('overview', fetcher);
+			const fetchSpy = vi.spyOn(liveState, 'fetchInventory').mockResolvedValue(undefined);
+			const nav = (refreshAll as ReturnType<typeof vi.fn>);
+			let observedDuringRefresh: unknown = null;
+			nav.mockImplementationOnce(async () => {
+				observedDuringRefresh = await liveState.cachedFetch('overview', fetcher);
+			});
+			await liveState.refreshNow();
+			expect(observedDuringRefresh).toEqual({ nodes_total: 2 });
+			expect(liveState.cacheStates.overview.fallback).toBe(true);
+
+			vi.setSystemTime(4_020_000);
+			nav.mockImplementationOnce(async () => {
+				observedDuringRefresh = await liveState.cachedFetch('overview', fetcher);
+			});
+			await liveState.refreshNow();
+			expect(observedDuringRefresh).toEqual({ nodes_total: 3 });
+			expect(liveState.cacheStates.overview.fallback).toBe(false);
+			fetchSpy.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('starts only one inventory polling timer on repeated starts', async () => {
+		vi.useFakeTimers();
+		try {
+			const fetchSpy = vi.spyOn(liveState, 'fetchInventory').mockResolvedValue(undefined);
+			liveState.startInventoryPolling(10_000);
+			liveState.startInventoryPolling(10_000);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			liveState.stopInventoryPolling();
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			fetchSpy.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('stops polling and unauthorized updates on 401 auth expiry', async () => {
+		vi.useFakeTimers();
+		try {
+			liveState.inventoryLoaded = true;
+			liveState.nodes = [{ id: 'node-1', name: 'hv-01', status: 'online' } as any];
+			vi.mocked(listNodes).mockClear();
+			vi.mocked(listVms).mockClear();
+			vi.mocked(listNodes).mockRejectedValueOnce(
+				Object.assign(new Error('unauthorized'), { status: 401 })
+			);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+			const stopSpy = vi.spyOn(liveState, 'stopInventoryPolling');
+
+			await expect(liveState.fetchInventory()).rejects.toMatchObject({ status: 401 });
+			expect(liveState.authExpired).toBe(true);
+			expect(stopSpy).toHaveBeenCalled();
+			expect(clearToken).toHaveBeenCalled();
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+			expect(liveState.nodes).toHaveLength(1);
+
+			const callsAfterFailure = vi.mocked(listNodes).mock.calls.length;
+			liveState.startInventoryPolling(10_000);
+			await vi.advanceTimersByTimeAsync(20_000);
+			await liveState.fetchInventory();
+			await liveState.refreshNow();
+			expect(vi.mocked(listNodes).mock.calls.length).toBe(callsAfterFailure);
+			consoleError.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('returns stale cache on failure but throws on 401 instead of serving protected data', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(5_000_000);
+			const fetcher = vi.fn().mockResolvedValueOnce({ secret: true });
+			await liveState.cachedFetch('overview', fetcher);
+			vi.setSystemTime(5_040_000);
+			const authError = Object.assign(new Error('unauthorized'), { status: 401 });
+			fetcher.mockRejectedValueOnce(authError);
+			await expect(liveState.cachedFetch('overview', fetcher)).rejects.toThrow('unauthorized');
+			expect(liveState.authExpired).toBe(true);
+			expect(liveState.cacheStates.overview.fallback).toBe(false);
+			expect(liveState.cacheStates.overview.failed).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('maps node health, placement and maintenance fail-closed', async () => {
+		vi.mocked(listNodes).mockResolvedValueOnce({
+			items: [
+				{
+					node_id: 'node-unreachable',
+					name: 'hv-unreachable',
+					state: 'TenantReady',
+					health: 'healthy',
+					maintenance: false,
+					placement: {
+						schedulable: true,
+						derived_health: 'unreachable',
+						evidence_age_seconds: 0,
+						inventory_age_seconds: 0,
+						cpu_threads: 8,
+						memory_bytes: 1,
+						cpu_committed: 0,
+						memory_committed: 0,
+						cpu_free: 8,
+						memory_free: 1,
+						storage_classes: [],
+						network_capabilities: [],
+						labels: {}
+					}
+				},
+				{
+					node_id: 'node-unknown',
+					name: 'hv-unknown',
+					state: 'TenantReady',
+					health: 'unknown',
+					maintenance: false
+				},
+				{
+					node_id: 'node-maint',
+					name: 'hv-maint',
+					state: 'TenantReady',
+					health: 'healthy',
+					maintenance: true
+				}
+			],
+			page: { page: 1, page_size: 100, total_items: 3 }
+		} as any);
+		vi.mocked(listVms).mockResolvedValueOnce({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+
+		await liveState.fetchInventory();
+
+		expect(liveState.nodes.map((node) => node.status)).toEqual(['offline', 'unknown', 'maintenance']);
+		expect(liveState.nodes[0].placement?.derived_health).toBe('unreachable');
+		expect(liveState.nodes[2].maintenance).toBe(true);
+	});
+
+	it('rejects a fresh cache hit after auth expiry', async () => {
+		const fetcher = vi.fn().mockResolvedValue({ secret: true });
+		await liveState.cachedFetch('fresh-secret', fetcher);
+		liveState.markAuthExpired();
+		await expect(liveState.cachedFetch('fresh-secret', fetcher)).rejects.toThrow(/session expired/i);
+		expect(fetcher).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects old-session success and failure settlements as stale without mutating cache state', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(6_000_000);
+			const initial = vi.fn().mockResolvedValueOnce({ secret: 'cached' });
+			await liveState.cachedFetch('fallback-secret', initial);
+			vi.setSystemTime(6_031_000);
+
+			let rejectFetch: (reason: unknown) => void = () => {};
+			const pendingFailure = new Promise((_resolve, reject) => {
+				rejectFetch = reject;
+			});
+			const fallbackPromise = liveState.cachedFetch('fallback-secret', () => pendingFailure);
+			liveState.markAuthExpired();
+			rejectFetch(new Error('network failed'));
+			await expect(fallbackPromise).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.cacheStates['fallback-secret']).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
+
+			liveState.clearAuthExpired();
+			let resolveFetch: (value: unknown) => void = () => {};
+			const pendingSuccess = new Promise((resolve) => {
+				resolveFetch = resolve;
+			});
+			const lateSuccess = liveState.cachedFetch('late-secret', () => pendingSuccess);
+			liveState.markAuthExpired();
+			resolveFetch({ secret: 'late' });
+			await expect(lateSuccess).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.cacheStates['late-secret']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(false);
+			expect(liveState.hasStaleData).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('rejects old-session success settling after markAuthExpired or re-login without failed or stale state', async () => {
+		let resolveExpired: (value: unknown) => void = () => {};
+		const expiredSuccess = liveState.cachedFetch(
+			'old:expired:success',
+			() =>
+				new Promise((resolve) => {
+					resolveExpired = resolve;
+				})
+		);
+		liveState.markAuthExpired();
+		resolveExpired({ secret: 'old-expired-account' });
+		await expect(expiredSuccess).rejects.toMatchObject({
+			name: 'StaleSessionError',
+			code: 'STALE_SESSION'
+		});
+		expect(liveState.cacheStates['old:expired:success']).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+		expect(liveState.hasStaleData).toBe(false);
+
+		liveState.clearAuthExpired();
+		let resolveRelogin: (value: unknown) => void = () => {};
+		const reloginSuccess = liveState.cachedFetch(
+			'old:relogin:success',
+			() =>
+				new Promise((resolve) => {
+					resolveRelogin = resolve;
+				})
+		);
+		liveState.markAuthExpired();
+		liveState.clearAuthExpired();
+		resolveRelogin({ secret: 'old-relogin-account' });
+		await expect(reloginSuccess).rejects.toMatchObject({
+			name: 'StaleSessionError',
+			code: 'STALE_SESSION'
+		});
+		expect(liveState.cacheStates['old:relogin:success']).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+		expect(liveState.hasStaleData).toBe(false);
+	});
+
+	it('scopes cache recovery per key and preserves unrelated fallback/stale visibility', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(7_000_000);
+			const fallbackFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ data: 'old' })
+				.mockRejectedValueOnce(new Error('old offline'))
+				.mockResolvedValueOnce({ data: 'recovered' });
+			await liveState.cachedFetch('old:fallback', fallbackFetcher);
+			vi.setSystemTime(7_031_000);
+			await expect(liveState.cachedFetch('old:fallback', fallbackFetcher)).resolves.toEqual({
+				data: 'old'
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+
+			const failing = vi
+				.fn()
+				.mockRejectedValueOnce(new Error('old failed'))
+				.mockResolvedValueOnce({ data: 'ok' });
+			await expect(liveState.cachedFetch('old:failed', failing)).rejects.toThrow('old failed');
+			expect(liveState.hasCacheFailure).toBe(true);
+
+			// A success on another key must not hide or delete an active cached
+			// fallback, but it does prune failure records for keys that never
+			// retained cached data so they cannot pin global stale state forever.
+			const unrelated = vi.fn().mockResolvedValue({ data: 'new' });
+			await liveState.cachedFetch('new:key', unrelated);
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.cacheStates['old:fallback']).toMatchObject({
+				fallback: true,
+				stale: true,
+				failed: true
+			});
+			expect(liveState.cacheStates['old:failed']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(true);
+			expect(liveState.lastSuccessfulFetchAt).toBe(7_031_000);
+
+			// Same-key recovery clears only that key's failure/fallback state.
+			await liveState.cachedFetch('old:fallback', fallbackFetcher);
+			expect(liveState.cacheStates['old:fallback']).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
+			expect(liveState.hasCacheFallback).toBe(false);
+			expect(liveState.hasCacheFailure).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('inventory recovery preserves unrelated cached fallback entries and stale indicators', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(8_000_000);
+			const overviewFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ data: 'overview' })
+				.mockRejectedValueOnce(new Error('overview offline'))
+				.mockResolvedValueOnce({ data: 'overview fresh' });
+			await liveState.cachedFetch('overview', overviewFetcher);
+			vi.setSystemTime(8_031_000);
+			await expect(liveState.cachedFetch('overview', overviewFetcher)).resolves.toEqual({
+				data: 'overview'
+			});
+
+			const detailFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ node_id: 'node-1' })
+				.mockRejectedValueOnce(new Error('detail offline'));
+			await liveState.cachedFetch('nodes:detail:node-1', detailFetcher);
+			vi.setSystemTime(8_062_000);
+			await expect(liveState.cachedFetch('nodes:detail:node-1', detailFetcher)).resolves.toEqual({
+				node_id: 'node-1'
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasCacheFailure).toBe(true);
+
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.setSystemTime(8_070_000);
+			await liveState.fetchInventory();
+			expect(liveState.cacheStates.overview).toMatchObject({ fallback: true, stale: true });
+			expect(liveState.cacheStates['nodes:detail:node-1']).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasStaleData).toBe(true);
+			expect(liveState.lastSuccessfulFetchAt).toBe(8_070_000);
+
+			// Inventory success must not delete the unrelated cached payloads.
+			await expect(
+				liveState.cachedFetch('overview', () => Promise.reject(new Error('still offline')))
+			).resolves.toEqual({ data: 'overview' });
+			await expect(
+				liveState.cachedFetch('nodes:detail:node-1', () =>
+					Promise.reject(new Error('detail still offline'))
+				)
+			).resolves.toEqual({ node_id: 'node-1' });
+			expect(liveState.cacheStates.overview).toMatchObject({ fallback: true, stale: true });
+			expect(liveState.cacheStates['nodes:detail:node-1']).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+
+			// Recovering the overview key clears only that key; the active detail
+			// fallback remains visible until its own revalidation succeeds.
+			await liveState.cachedFetch('overview', overviewFetcher);
+			expect(liveState.cacheStates.overview).toMatchObject({
+				fallback: false,
+				stale: false,
+				failed: false
+			});
+			expect(liveState.cacheStates['nodes:detail:node-1']).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasStaleData).toBe(true);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('ignores in-flight success after auth expiry and keeps stale data gated', async () => {
+		vi.useFakeTimers();
+		try {
+			let resolveNodes: (value: unknown) => void = () => {};
+			const nodesPromise = new Promise((resolve) => {
+				resolveNodes = resolve;
+			});
+			vi.mocked(listNodes).mockReturnValueOnce(nodesPromise as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			const fetchPromise = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			resolveNodes({
+				items: [{ node_id: 'node-late', name: 'late', state: 'online' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			await fetchPromise;
+			expect(liveState.authExpired).toBe(true);
+			expect(liveState.inventoryLoaded).toBe(false);
+			expect(liveState.nodes).toHaveLength(0);
+
+			const fetcher = vi.fn().mockResolvedValueOnce({ secret: 'late' });
+			const cachePromise = liveState.cachedFetch('late-key', fetcher);
+			await expect(cachePromise).rejects.toThrow(/session expired/i);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('does not record stale inventory errors for late rejection or 401 after auth expiry and re-login', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			liveState.inventoryLoaded = true;
+			liveState.inventoryLastSuccessAt = 1_000;
+			liveState.nodes = [{ id: 'node-1', name: 'hv-01', status: 'online' } as any];
+			vi.mocked(listVms).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+
+			let rejectNodes: (reason: unknown) => void = () => {};
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((_resolve, reject) => {
+					rejectNodes = reject;
+				}) as any
+			);
+			const lateFailure = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			rejectNodes(new Error('late network failure'));
+			await expect(lateFailure).resolves.toBeUndefined();
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+
+			// A late 401 from the previous session must reject callers so they do
+			// not record refresh success, but must not re-expire a fresh login.
+			liveState.clearAuthExpired();
+			let rejectUnauthorized: (reason: unknown) => void = () => {};
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((_resolve, reject) => {
+					rejectUnauthorized = reject;
+				}) as any
+			);
+			const late401 = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+			rejectUnauthorized(Object.assign(new Error('unauthorized'), { status: 401 }));
+			await expect(late401).rejects.toMatchObject({ status: 401 });
+			expect(liveState.authExpired).toBe(false);
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.hasStaleData).toBe(false);
+		} finally {
+			consoleError.mockRestore();
+		}
+	});
+
+	it('keeps the active route failed key until recovery while pruning off-route failures', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(9_050_000);
+			const activeKey = 'vms:list:{"page":1,"page_size":50,"filters":{}}';
+			liveState.setActiveRouteKey(activeKey, '/vms');
+			await expect(
+				liveState.cachedFetch(activeKey, () => Promise.reject(new Error('vms offline')))
+			).rejects.toThrow('vms offline');
+			await expect(
+				liveState.cachedFetch('nodes:list:off-route', () =>
+					Promise.reject(new Error('nodes offline'))
+				)
+			).rejects.toThrow('nodes offline');
+			expect(liveState.hasCacheFailure).toBe(true);
+
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.setSystemTime(9_060_000);
+			await liveState.fetchInventory();
+
+			expect(liveState.cacheStates[activeKey]).toMatchObject({
+				failed: true,
+				stale: true
+			});
+			expect(liveState.cacheStates['nodes:list:off-route']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(true);
+
+			await expect(
+				liveState.cachedFetch(activeKey, () => Promise.resolve({ items: [] }))
+			).resolves.toEqual({ items: [] });
+			expect(liveState.cacheStates[activeKey]).toMatchObject({
+				failed: false,
+				stale: false
+			});
+			expect(liveState.hasCacheFailure).toBe(false);
+
+			// A failure on the newly loaded active-route query persists until
+			// leaving or recovering; leaving the route prunes it as obsolete.
+			const secondActiveKey = 'vms:list:{"page":2,"page_size":50,"filters":{}}';
+			liveState.setActiveRouteKey(secondActiveKey, '/vms');
+			await expect(
+				liveState.cachedFetch(secondActiveKey, () =>
+					Promise.reject(new Error('page two offline'))
+				)
+			).rejects.toThrow('page two offline');
+			expect(liveState.cacheStates[secondActiveKey]).toBeDefined();
+			liveState.setActiveRoutePath('/');
+			expect(liveState.cacheStates[secondActiveKey]).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('prunes an obsolete in-flight failure when it settles after a route key change', async () => {
+		const oldKey = 'vms:list:{"page":1,"page_size":50,"filters":{}}';
+		const newKey = 'vms:list:{"page":2,"page_size":50,"filters":{}}';
+		liveState.setActiveRouteKey(oldKey, '/vms');
+		let rejectOld: (reason: unknown) => void = () => {};
+		const pending = liveState.cachedFetch(
+			oldKey,
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectOld = reject;
+				})
+		);
+		expect(liveState.cacheStates[oldKey]).toMatchObject({ inFlightCount: 1 });
+
+		// A page/query change makes the still-in-flight old key obsolete.
+		liveState.setActiveRouteKey(newKey, '/vms');
+		expect(liveState.cacheStates[oldKey]).toMatchObject({ inFlightCount: 1 });
+
+		rejectOld(new Error('old page offline'));
+		await expect(pending).rejects.toThrow('old page offline');
+		expect(liveState.cacheStates[oldKey]).toBeUndefined();
+		expect(liveState.cacheStates[newKey]).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+		expect(liveState.hasStaleData).toBe(false);
+
+		// The newly active key's own failure must still be retained.
+		await expect(
+			liveState.cachedFetch(newKey, () => Promise.reject(new Error('new page offline')))
+		).rejects.toThrow('new page offline');
+		expect(liveState.cacheStates[newKey]).toMatchObject({ failed: true, stale: true });
+	});
+
+	it('retains only the exact active list key across page and filter changes', async () => {
+		const pageOneKey = 'vms:list:{"page":1,"page_size":50,"filters":{}}';
+		const pageTwoKey = 'vms:list:{"page":2,"page_size":50,"filters":{}}';
+		const filteredKey = 'vms:list:{"page":2,"page_size":50,"filters":{"query":"api"}}';
+
+		liveState.setActiveRouteKey(pageOneKey, '/vms');
+		await expect(
+			liveState.cachedFetch(pageOneKey, () => Promise.reject(new Error('page one offline')))
+		).rejects.toThrow('page one offline');
+		expect(liveState.cacheStates[pageOneKey]).toMatchObject({ failed: true, stale: true });
+
+		// Switching page replaces the active query key and prunes the obsolete
+		// failed key even though the pathname (and layout route) is unchanged.
+		liveState.setActiveRouteKey(pageTwoKey, '/vms');
+		expect(liveState.cacheStates[pageOneKey]).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+
+		await expect(
+			liveState.cachedFetch(pageTwoKey, () => Promise.reject(new Error('page two offline')))
+		).rejects.toThrow('page two offline');
+		expect(liveState.cacheStates[pageTwoKey]).toBeDefined();
+
+		// A same-pathname synchronization must not clear the exact active key.
+		liveState.setActiveRoutePath('/vms');
+		expect(liveState.cacheStates[pageTwoKey]).toBeDefined();
+
+		// A filter change produces a new exact key and prunes page two's failure.
+		liveState.setActiveRouteKey(filteredKey, '/vms');
+		expect(liveState.cacheStates[pageTwoKey]).toBeUndefined();
+		expect(liveState.hasCacheFailure).toBe(false);
+
+		await expect(
+			liveState.cachedFetch(filteredKey, () => Promise.reject(new Error('filter offline')))
+		).rejects.toThrow('filter offline');
+		expect(liveState.cacheStates[filteredKey]).toBeDefined();
+		await expect(
+			liveState.cachedFetch(filteredKey, () => Promise.resolve({ items: [] }))
+		).resolves.toEqual({ items: [] });
+		expect(liveState.hasCacheFailure).toBe(false);
+	});
+
+	it('clears an off-route failed key without cached data once another fetch succeeds', async () => {
+		liveState.setActiveRoutePath('/');
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(9_000_000);
+			const failedRoute = vi.fn().mockRejectedValueOnce(new Error('route offline'));
+			await expect(liveState.cachedFetch('vms:list:off-route', failedRoute)).rejects.toThrow(
+				'route offline'
+			);
+			expect(liveState.hasCacheFailure).toBe(true);
+			expect(liveState.cacheStates['vms:list:off-route']).toMatchObject({
+				failed: true,
+				stale: true
+			});
+
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			vi.setSystemTime(9_010_000);
+			await liveState.fetchInventory();
+
+			expect(liveState.cacheStates['vms:list:off-route']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(false);
+			expect(liveState.hasStaleData).toBe(false);
+			expect(liveState.lastSuccessfulFetchAt).toBe(9_010_000);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('refreshNow prunes obsolete failed keys while preserving active cached fallbacks', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(9_100_000);
+			const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+			const fallbackFetcher = vi
+				.fn()
+				.mockResolvedValueOnce({ data: 'cached' })
+				.mockRejectedValueOnce(new Error('offline'));
+			await liveState.cachedFetch('overview', fallbackFetcher);
+			vi.setSystemTime(9_131_000);
+			await expect(liveState.cachedFetch('overview', fallbackFetcher)).resolves.toEqual({
+				data: 'cached'
+			});
+			await expect(
+				liveState.cachedFetch('nodes:list:dead', () => Promise.reject(new Error('offline')))
+			).rejects.toThrow('offline');
+
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.cacheStates['nodes:list:dead']).toBeDefined();
+			vi.spyOn(liveState, 'fetchInventory').mockResolvedValue(undefined);
+			(refreshAll as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+
+			await liveState.refreshNow();
+			expect(liveState.cacheStates['nodes:list:dead']).toBeUndefined();
+			expect(liveState.cacheStates.overview).toMatchObject({
+				fallback: true,
+				stale: true
+			});
+			expect(liveState.hasCacheFallback).toBe(true);
+			expect(liveState.hasStaleData).toBe(true);
+			consoleWarn.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('ignores cachedFetch settlement from the old auth epoch after re-login', async () => {
+		vi.useFakeTimers();
+		try {
+			vi.setSystemTime(9_200_000);
+
+			// Pending success after markAuthExpired -> clearAuthExpired (re-login)
+			// must not overwrite or populate the new session's cache.
+			let resolveOld: (value: unknown) => void = () => {};
+			const oldSuccess = liveState.cachedFetch(
+				'old:success',
+				() =>
+					new Promise((resolve) => {
+						resolveOld = resolve;
+					})
+			);
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+			vi.setSystemTime(9_201_000);
+			const replacement = vi.fn().mockResolvedValue({ secret: 'new-account' });
+			await expect(liveState.cachedFetch('old:success', replacement)).resolves.toEqual({
+				secret: 'new-account'
+			});
+			resolveOld({ secret: 'old-account' });
+			await expect(oldSuccess).rejects.toThrow(/session changed/i);
+			expect(liveState.cacheStates['old:success']).toMatchObject({
+				lastSuccessAt: 9_201_000,
+				stale: false,
+				fallback: false,
+				failed: false
+			});
+			// Fresh hit serves the new session's cached data without refetching.
+			await expect(liveState.cachedFetch('old:success', replacement)).resolves.toEqual({
+				secret: 'new-account'
+			});
+			expect(replacement).toHaveBeenCalledTimes(1);
+
+			// A pending old-epoch response must reject even when the new session
+			// has no replacement request for that key yet.
+			let resolveUnreplaced: (value: unknown) => void = () => {};
+			const unreplacedOld = liveState.cachedFetch(
+				'old:unreplaced',
+				() =>
+					new Promise((resolve) => {
+						resolveUnreplaced = resolve;
+					})
+			);
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+			resolveUnreplaced({ secret: 'old-account-unreplaced' });
+			await expect(unreplacedOld).rejects.toThrow(/session changed/i);
+			expect(liveState.cacheStates['old:unreplaced']).toBeUndefined();
+
+			// Late network failure must not record stale/error state for the new session.
+			let rejectOld: (reason: unknown) => void = () => {};
+			const oldFailure = liveState.cachedFetch(
+				'old:failure',
+				() =>
+					new Promise((_resolve, reject) => {
+						rejectOld = reject;
+					})
+			);
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+			rejectOld(new Error('old network failure'));
+			await expect(oldFailure).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.cacheStates['old:failure']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(false);
+			expect(liveState.hasStaleData).toBe(false);
+
+			// Late 401 must not re-expire the fresh login.
+			vi.mocked(clearToken).mockClear();
+			let rejectOld401: (reason: unknown) => void = () => {};
+			const old401 = liveState.cachedFetch(
+				'old:401',
+				() =>
+					new Promise((_resolve, reject) => {
+						rejectOld401 = reject;
+					})
+			);
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+			vi.mocked(clearToken).mockClear();
+			rejectOld401(Object.assign(new Error('unauthorized'), { status: 401 }));
+			await expect(old401).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.authExpired).toBe(false);
+			expect(clearToken).not.toHaveBeenCalled();
+			expect(liveState.cacheStates['old:401']).toBeUndefined();
+			expect(liveState.hasCacheFailure).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('ignores an in-flight inventory success after auth expiry and re-login', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		try {
+			let resolveOldNodes: (value: unknown) => void = () => {};
+			vi.mocked(listNodes).mockReturnValueOnce(
+				new Promise((resolve) => {
+					resolveOldNodes = resolve;
+				}) as any
+			);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			const oldFetch = liveState.fetchInventory();
+			liveState.markAuthExpired();
+			liveState.clearAuthExpired();
+
+			vi.mocked(listNodes).mockResolvedValueOnce({
+				items: [{ node_id: 'node-new', name: 'new-session', state: 'TenantReady', health: 'healthy' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			vi.mocked(listVms).mockResolvedValueOnce({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+			await liveState.fetchInventory();
+			const newSuccessAt = liveState.inventoryLastSuccessAt;
+			expect(liveState.nodes.map((node) => node.id)).toEqual(['node-new']);
+
+			resolveOldNodes({
+				items: [{ node_id: 'node-old', name: 'old-session', state: 'TenantReady', health: 'healthy' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+			await expect(oldFetch).resolves.toBeUndefined();
+			expect(liveState.nodes.map((node) => node.id)).toEqual(['node-new']);
+			expect(liveState.inventoryLastSuccessAt).toBe(newSuccessAt);
+			expect(liveState.authExpired).toBe(false);
+			expect(liveState.inventoryError).toBeNull();
+		} finally {
+			consoleError.mockRestore();
+		}
+	});
+
 });

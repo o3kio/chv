@@ -2,6 +2,7 @@ import type { NodeWithResources, VM } from '#lib/api/types.ts';
 import type { OverviewResponse } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
 import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
+import { describeNodeObservation } from '#lib/webui/freshness.ts';
 
 // ------------------------------------------------------------------
 // Overview model types
@@ -24,6 +25,14 @@ export type OverviewTask = {
 	/** #502: the journaled terminal-failure cause — null until a failure records it. */
 	error_code?: string | null;
 	error_message?: string | null;
+};
+
+export type OverviewLoadMeta = {
+	lastSuccessAt: number | null;
+	lastAttemptAt: number | null;
+	stale: boolean;
+	failed: boolean;
+	error: string | null;
 };
 
 export type OverviewModel = {
@@ -206,24 +215,67 @@ export interface FleetBriefingItem {
 export function buildFleetBriefing(
 	overview: OverviewModel,
 	nodes: NodeWithResources[],
-	vms: VM[]
+	vms: VM[],
+	nowMs: number = Date.now(),
+	acquisitionStale = false
 ): FleetBriefingItem[] {
+	const observations = nodes.map((node) => ({
+		observation: describeNodeObservation(
+			{
+				evidence_age_seconds: node.observation_age_seconds ?? null,
+				inventory_age_seconds: node.inventory_age_seconds ?? null
+			},
+			nowMs,
+			node.metadata_received_at_ms
+		),
+		unobserved:
+			node.observation_age_seconds === null || node.observation_age_seconds === undefined
+	}));
+	const staleNodes = observations.filter(({ observation }) => observation.stale).length;
+	const agingNodes = observations.filter(
+		({ observation }) => !observation.stale && observation.level === 'aging'
+	).length;
+	const unobservedNodes = observations.filter(({ unobserved }) => unobserved).length;
+	let hostNote: string;
+	if (acquisitionStale) {
+		if (nodes.length === 0) {
+			hostNote = 'Host observations unavailable while refresh is unavailable';
+		} else if (staleNodes > 0) {
+			hostNote = `${staleNodes} hosts have stale observations while refresh is unavailable`;
+		} else if (agingNodes > 0) {
+			hostNote = `${agingNodes} hosts have aging observations while refresh is unavailable`;
+		} else {
+			hostNote = 'Host observations may be stale while refresh is unavailable';
+		}
+	} else if (overview.nodes_degraded > 0) {
+		hostNote = `${overview.nodes_degraded} hosts need review`;
+	} else if (staleNodes > 0) {
+		hostNote = `${staleNodes} hosts have stale observations`;
+	} else if (agingNodes > 0) {
+		hostNote = `${agingNodes} hosts have aging observations`;
+	} else if (unobservedNodes > 0) {
+		hostNote = `${unobservedNodes} hosts have no observation age`;
+	} else if (nodes.length === 0) {
+		hostNote = 'No hosts reported';
+	} else {
+		hostNote = 'Host observations are fresh';
+	}
+
 	return [
 		{
 			label: 'Host reporting',
-			value: `${nodes.length} reporting hosts`,
-			note:
-				overview.nodes_degraded > 0
-					? `${overview.nodes_degraded} hosts need review`
-					: 'Host reporting is stable'
+			value: `${nodes.length} hosts`,
+			note: hostNote
 		},
 		{
 			label: 'Instance state',
-			value: `${overview.vms_running} active of ${overview.vms_total || vms.length}`,
+			value: `Observed: ${overview.vms_observed_running} running of ${overview.vms_total || vms.length}`,
 			note:
 				overview.unresolved_alerts > 0
 					? `${overview.unresolved_alerts} unresolved alerts`
-					: 'No blocking instance alerts'
+					: overview.vms_observed_unknown > 0
+						? `${overview.vms_observed_unknown} instances without an observation`
+						: 'No blocking instance alerts'
 		},
 		{
 			label: 'Active tasks',

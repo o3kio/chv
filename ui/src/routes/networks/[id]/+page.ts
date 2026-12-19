@@ -42,10 +42,11 @@ export type NetworkDetailModel = {
 
 export const load: PageLoad = async ({ params }) => {
 	const token = getStoredToken() ?? undefined;
+	const cacheKey = `networks:detail:${params.id}`;
 
 	try {
 		const res = await cachedFetch(
-			`networks:detail:${params.id}`,
+			cacheKey,
 			() => getNetwork(params.id, token),
 			DETAIL_TTL
 		);

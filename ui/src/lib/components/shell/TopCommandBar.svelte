@@ -1,6 +1,7 @@
 <script lang="ts">
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import { Search } from 'lucide-svelte';
+	import UpdateStatus from './UpdateStatus.svelte';
 	import { openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
 	import { getCommandPaletteShortcutLabel } from '#lib/stores/keyboard.svelte.ts';
 
@@ -17,16 +18,19 @@
 		<div class="text-(length:--chv-text-sm) font-bold text-(--shell-text)">{page.navLabel}</div>
 	</div>
 
-	<button
-		type="button"
-		class="flex items-center gap-2.5 min-h-[36px] border border-(--content-control-border) rounded-sm bg-(--content-surface-muted) px-3 w-[min(28rem,100%)] cursor-pointer transition-all duration-150 ease-in-out hover:border-(--content-control-border-hover) hover:bg-(--content-hover) focus-visible:outline-hidden focus-visible:border-(--content-focus) focus-visible:shadow-[0_0_0_3px_var(--color-primary-glow)] max-[960px]:w-full"
-		style="font-family: inherit"
-		onclick={openCommandPalette}
-	>
-		<span class="inline-flex shrink-0 text-(--shell-text-muted)" aria-hidden="true">
-			<Search size={14} />
-		</span>
-		<span class="flex-1 border-0 bg-transparent p-0 text-(length:--chv-text-sm) font-medium text-(--shell-text-secondary) text-left">Search commands or jump to a resource</span>
-		<kbd class="shrink-0 text-(length:--chv-text-xs) font-bold text-(--shell-text-muted) bg-(--content-surface) min-w-10 h-6 px-[0.45rem] grid place-items-center rounded-xs border border-(--content-border) font-mono">{getCommandPaletteShortcutLabel()}</kbd>
-	</button>
+	<div class="flex min-w-0 flex-1 items-center justify-end gap-3 max-[960px]:w-full max-[960px]:flex-col max-[960px]:items-stretch">
+		<UpdateStatus />
+		<button
+			type="button"
+			class="flex items-center gap-2.5 min-h-[36px] border border-(--content-control-border) rounded-sm bg-(--content-surface-muted) px-3 w-[min(24rem,100%)] cursor-pointer transition-all duration-150 ease-in-out hover:border-(--content-control-border-hover) hover:bg-(--content-hover) focus-visible:outline-hidden focus-visible:border-(--content-focus) focus-visible:shadow-[0_0_0_3px_var(--color-primary-glow)] max-[960px]:w-full"
+			style="font-family: inherit"
+			onclick={openCommandPalette}
+		>
+			<span class="inline-flex shrink-0 text-(--shell-text-muted)" aria-hidden="true">
+				<Search size={14} />
+			</span>
+			<span class="flex-1 border-0 bg-transparent p-0 text-(length:--chv-text-sm) font-medium text-(--shell-text-secondary) text-left">Search commands or jump to a resource</span>
+			<kbd class="shrink-0 text-(length:--chv-text-xs) font-bold text-(--shell-text-muted) bg-(--content-surface) min-w-10 h-6 px-[0.45rem] grid place-items-center rounded-xs border border-(--content-border) font-mono">{getCommandPaletteShortcutLabel()}</kbd>
+		</button>
+	</div>
 </div>

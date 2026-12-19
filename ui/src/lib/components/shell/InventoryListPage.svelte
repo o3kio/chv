@@ -32,6 +32,7 @@
 		onFilterChange: (key: string, value: unknown) => void;
 		onClearFilters: () => void;
 		state: 'ready' | 'empty' | 'error';
+		stale?: boolean;
 		emptyTitle: string;
 		emptyDescription: string;
 		emptyHint: string;
@@ -51,6 +52,7 @@
 		onFilterChange,
 		onClearFilters,
 		state,
+		stale = false,
 		emptyTitle,
 		emptyDescription,
 		emptyHint,
@@ -81,6 +83,16 @@
 			/>
 		{/each}
 	</div>
+
+	{#if stale}
+		<div
+			class="flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
+			role="status"
+			data-testid="inventory-stale-notice"
+		>
+			Data may be stale — showing last known inventory while refresh is unavailable.
+		</div>
+	{/if}
 
 	<div class="bg-(--bg-surface) border border-(--border-subtle) rounded-xs overflow-hidden">
 		<FilterBar

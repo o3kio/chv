@@ -19,12 +19,13 @@
 		setSearchCoverage
 	} from '#lib/stores/search.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import { activeRouteCacheKey } from '#lib/webui/route-cache-key.ts';
 	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
 	import { theme } from '#lib/stores/theme.svelte.ts';
 	import { goto } from '$app/navigation';
 	import { browser } from '$app/env';
 	import { page } from '$app/state';
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import '../app.css';
 
 	let { children }: { children?: Snippet } = $props();
@@ -42,7 +43,11 @@
 	}
 
 	$effect(() => {
-		setActiveContext(getContextFromPath(page.url.pathname));
+		const pathname = page.url.pathname;
+		const search = page.url.search;
+		setActiveContext(getContextFromPath(pathname));
+		const key = activeRouteCacheKey(pathname, new URLSearchParams(search));
+		untrack(() => liveState.setActiveRouteKey(key, pathname));
 	});
 
 	// Keep the unified search index in sync with the already authorized
@@ -53,13 +58,18 @@
 		const inventoryLoading = liveState.inventoryLoading;
 		const inventoryLoaded = liveState.inventoryLoaded;
 		const inventoryError = liveState.inventoryError;
-		buildSearchIndex({ nodes, vms, includeActions: true });
-		setSearchCoverage({
+		const coverage = {
 			inventoryLoading,
 			inventoryLoaded,
 			inventoryError,
 			hostsCount: nodes.length,
 			instancesCount: vms.length
+		};
+		// The search store owns reactive index/coverage state; untrack those
+		// writes so this effect depends only on the inventory inputs above.
+		untrack(() => {
+			buildSearchIndex({ nodes, vms, includeActions: true });
+			setSearchCoverage(coverage);
 		});
 	});
 
@@ -67,7 +77,11 @@
 	// search, selection, inventory, or cache state from a previous session.
 	$effect(() => {
 		if (!browser || !isPublicRoute) return;
-		void clearSessionScopedState();
+		// Session cleanup resets search/palette stores; keep those writes from
+		// becoming dependencies of this route-scoped effect.
+		untrack(() => {
+			void clearSessionScopedState();
+		});
 	});
 
 	onMount(() => {

@@ -1,15 +1,10 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { inventory } from '#lib/stores/inventory.svelte.ts';
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { Loader2 } from 'lucide-svelte';
-	import {
-		getDisplayNodes,
-		getDisplayVms,
-		getTopologyBox,
-		getShowMinimap,
-		getStatusColor
-	} from './topology-layout.svelte';
+	import { getDisplayNodes, getDisplayVms, getTopologyBox, getShowMinimap, getStatusColor, startTopologyClock } from './topology-layout.svelte';
 	import { getSelectedResource } from './topology-selection.svelte';
 	import TopologyHeader from './TopologyHeader.svelte';
 	import TopologyGraph from './TopologyGraph.svelte';
@@ -32,6 +27,8 @@
 	}
 
 	let { highlightedResourceIds = [] }: Props = $props();
+
+	onMount(() => startTopologyClock());
 
 	let zoom = $state(1);
 	let pan = $state({ x: 0, y: 0 });

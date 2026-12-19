@@ -3,17 +3,60 @@
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { Activity } from 'lucide-svelte';
 	import { getMonitoringHealth, type MonitoringHealthResponse } from '#lib/bff/monitoring.ts';
-	import { BFFError } from '#lib/bff/client.ts';
 	import { formatAge, formatBytes } from '#lib/monitoring/format.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import {
+		FRESHNESS_POLICY,
+		classifyFetchFreshness,
+		formatAgeSeconds,
+		isAuthExpiryError
+	} from '#lib/webui/freshness.ts';
 
 	let health = $state<MonitoringHealthResponse | null>(null);
 	let failed = $state(false);
 	let nowMs = $state(Date.now());
+	let lastSuccessAt = $state<number | null>(null);
 	let pollInterval: number | null = null;
+	let clockInterval: number | null = null;
+
+	const freshness = $derived(
+		classifyFetchFreshness({
+			lastSuccessAt,
+			nowMs,
+			failed,
+			fallback: failed && health !== null,
+			staleAfterMs: FRESHNESS_POLICY.fetch.monitoringHealthStaleAfterMs
+		})
+	);
+
+	function stopPolling() {
+		if (pollInterval !== null) {
+			clearInterval(pollInterval);
+			pollInterval = null;
+		}
+	}
+
+	function startPolling() {
+		if (pollInterval !== null || liveState.authExpired) return;
+		pollInterval = window.setInterval(() => {
+			void load();
+		}, FRESHNESS_POLICY.poll.monitoringHealthMs);
+	}
 
 	async function load() {
+		if (liveState.authExpired) {
+			stopPolling();
+			return;
+		}
+		const authEpoch = liveState.authEpoch;
 		try {
 			const response = await getMonitoringHealth();
+			// Ignore a response that settled after session expiry or re-login;
+			// never apply old-session monitoring state.
+			if (liveState.authExpired || authEpoch !== liveState.authEpoch) {
+				if (liveState.authExpired) stopPolling();
+				return;
+			}
 			// A response that is not the documented shape (a proxy or
 			// misrouted gateway) is a failure — never a guessed state.
 			if (!response || typeof response.available !== 'boolean') {
@@ -22,20 +65,44 @@
 			health = response;
 			failed = false;
 			nowMs = Date.now();
-		} catch {
-			// A failed request is a failed request — the card says so,
-			// it never guesses a state.
+			lastSuccessAt = nowMs;
+		} catch (err) {
+			if (authEpoch !== liveState.authEpoch) {
+				if (liveState.authExpired) stopPolling();
+				return;
+			}
+			if (liveState.authExpired) {
+				stopPolling();
+				return;
+			}
+			if (isAuthExpiryError(err)) {
+				liveState.markAuthExpired();
+				stopPolling();
+				return;
+			}
+			// A failed request retains the last known health but marks it stale;
+			// it never invents a fresh state.
 			failed = true;
+			nowMs = Date.now();
 		}
 	}
 
 	onMount(() => {
-		load();
-		pollInterval = window.setInterval(load, 30_000);
+		// The age/staleness clock is independent of request completion so a hung
+		// request cannot freeze displayed ages or stale classification.
+		clockInterval = window.setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		void load();
+		if (!liveState.authExpired) startPolling();
 	});
 
 	onDestroy(() => {
-		if (pollInterval) clearInterval(pollInterval);
+		stopPolling();
+		if (clockInterval !== null) {
+			clearInterval(clockInterval);
+			clockInterval = null;
+		}
 	});
 
 	let statusLabel = $derived.by(() => {
@@ -58,11 +125,18 @@
 			<span class="status-label">{statusLabel === 'ok' ? 'Operational' : statusLabel === 'degraded' ? 'Degraded' : statusLabel === 'unreachable' ? 'Unreachable' : 'Loading…'}</span>
 		</div>
 
+		{#if freshness.stale}
+			<div class="health-row warn" data-testid="monitoring-stale">
+				<span role="status">Data may be stale</span>
+				<strong>{freshness.ageMs === null ? 'refresh unavailable' : formatAgeSeconds(freshness.ageMs / 1000)}</strong>
+			</div>
+		{/if}
+
 		{#if health}
 			{#if health.available}
 				<div class="health-row">
-					<span>Last ingest</span>
-					<strong>{health.last_ingest_at_ms ? formatAge(health.last_ingest_at_ms, nowMs) : 'never'}</strong>
+					<span>Last observed</span>
+					<strong data-testid="monitoring-last-observed">{health.last_ingest_at_ms ? formatAge(health.last_ingest_at_ms, nowMs) : 'Not reported'}</strong>
 				</div>
 				{#if health.raw_samples !== undefined}
 					<div class="health-row">

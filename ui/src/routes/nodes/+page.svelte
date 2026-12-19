@@ -1,9 +1,15 @@
 <script lang="ts">
 import type { PageData } from './$types';
+import { onMount } from 'svelte';
 	import InventoryListPage from '#lib/components/shell/InventoryListPage.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
-	import { isNodeReady, nodeStateTone } from '#lib/webui/node-state.ts';
+	import {
+		nodeObservationLabel,
+		nodeObservationTone,
+		nodeStateLabel,
+		nodeStateTone
+	} from '#lib/webui/node-state.ts';
 	import { AlertCircle } from 'lucide-svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
@@ -12,6 +18,15 @@ import type { PageData } from './$types';
 
 	const model = $derived(data.nodes);
 	const items = $derived(model.items);
+	const receivedAtMs = $derived(model.metadata_received_at_ms ?? null);
+	let nowMs = $state(Date.now());
+
+	onMount(() => {
+		const timer = setInterval(() => {
+			nowMs = Date.now();
+		}, 1000);
+		return () => clearInterval(timer);
+	});
 
 	const pageDef = getPageDefinition('/nodes');
 
@@ -57,6 +72,7 @@ import type { PageData } from './$types';
 		{ key: 'name', label: 'Host' },
 		{ key: 'cluster', label: 'Cloud' },
 		{ key: 'state', label: 'Status' },
+		{ key: 'observation', label: 'Last observed' },
 		{ key: 'cpu', label: 'CPU capacity', align: 'right' as const },
 		{ key: 'memory', label: 'Memory capacity', align: 'right' as const },
 		{ key: 'storage', label: 'Storage capacity', align: 'right' as const },
@@ -66,16 +82,41 @@ import type { PageData } from './$types';
 
 	const tableRows = $derived(items.map(item => ({
 		...item,
-		state: { label: item.state, tone: nodeStateTone(item.state, item.health) },
+		state: {
+			label: nodeStateLabel(item.state, item.placement, nowMs, receivedAtMs),
+			tone: nodeStateTone(item.state, item.health, item.placement, nowMs, receivedAtMs, item.maintenance)
+		},
+		observation: {
+			label: nodeObservationLabel(item.placement, nowMs, receivedAtMs),
+			tone: nodeObservationTone(item.placement, nowMs, receivedAtMs)
+		},
 		hypervisor_capabilities: item.hypervisor_capabilities?.includes('kvm') ? 'KVM' : '—'
 	})));
 
-	const unhealthyNodes = $derived(items.filter(n => n.health.trim().toLowerCase() !== 'healthy'));
-	const attentionNodes = $derived(items.filter(n => n.health.trim().toLowerCase() !== 'healthy' || n.alerts > 0).slice(0, 3));
+	const unhealthyNodes = $derived(
+		items.filter(
+			(n) => nodeStateTone(n.state, n.health, n.placement, nowMs, receivedAtMs, n.maintenance) !== 'healthy'
+		)
+	);
+	const attentionNodes = $derived(
+		items
+			.filter(
+				(n) =>
+					n.alerts > 0 ||
+					nodeStateTone(n.state, n.health, n.placement, nowMs, receivedAtMs, n.maintenance) !== 'healthy'
+			)
+			.slice(0, 3)
+	);
 
 	const metrics = $derived([
 		{ label: 'Hosts', value: items.length, color: 'neutral' as const },
-		{ label: 'Ready', value: items.filter(n => isNodeReady(n.state)).length, color: 'primary' as const },
+		{
+			label: 'Ready',
+			value: items.filter(
+				(n) => nodeStateTone(n.state, n.health, n.placement, nowMs, receivedAtMs, n.maintenance) === 'healthy'
+			).length,
+			color: 'primary' as const
+		},
 		{ label: 'Needs attention', value: unhealthyNodes.length, color: unhealthyNodes.length > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
@@ -88,6 +129,7 @@ import type { PageData } from './$types';
 	onFilterChange={handleFilterChange}
 	onClearFilters={handleClearFilters}
 	state={model.state}
+	stale={model.stale ?? false}
 	emptyTitle="No hosts found"
 	emptyDescription="Adjust your search criteria or enroll a new host."
 	emptyHint="New hosts must be enrolled via the control-plane CLI."
@@ -106,7 +148,7 @@ import type { PageData } from './$types';
 							<a href={`/nodes/${node.node_id}`} class="attention-card">
 								<div class="attention-card__main">
 									<span class="res-name">{node.name}</span>
-									<span class="res-issue">{node.alerts} alerts / {node.health}</span>
+									<span class="res-issue">{node.alerts} alerts / {nodeStateLabel(node.state, node.placement, nowMs, receivedAtMs)}</span>
 								</div>
 							</a>
 						</li>

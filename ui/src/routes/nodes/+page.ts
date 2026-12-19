@@ -2,14 +2,19 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { cachedFetch, LIST_TTL } from '#lib/stores/api-cache.svelte.ts';
+import { liveState } from '#lib/stores/live-state.svelte.ts';
 import type { ListNodesRequest, NodeListItem } from '#lib/bff/types.ts';
 import { matchesNodeStateFilter } from '#lib/webui/node-state.ts';
+import { nodesListCacheKey, nodesListRequest } from '#lib/webui/route-cache-key.ts';
 
 export type { NodeListItem };
 
 type NodesListModel = {
 	items: NodeListItem[];
 	state: 'ready' | 'empty' | 'error';
+	stale?: boolean;
+	/** Client receive time of the supplied observation metadata. */
+	metadata_received_at_ms?: number | null;
 	filters: { current: Record<string, string>; applied: Record<string, string> };
 	page: { page: number; pageSize: number; totalItems: number };
 };
@@ -35,37 +40,28 @@ function filterNodes(items: NodeListItem[], current: Record<string, string>): No
 
 export const load: PageLoad = async ({ url }) => {
 	const token = getStoredToken() ?? undefined;
-	const page = Math.max(1, parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
-	const pageSize = 50;
-
-	const current: Record<string, string> = {};
-	const query = url.searchParams.get('query');
-	const state = url.searchParams.get('state');
-	const maintenance = url.searchParams.get('maintenance');
-
-	if (query) current.query = query;
-	if (state) current.state = state;
-	if (maintenance) current.maintenance = maintenance;
-
-	const req: ListNodesRequest = {
-		page,
-		page_size: pageSize,
-		filters: current
-	};
-
+	const req: ListNodesRequest = nodesListRequest(url.searchParams);
+	const page = req.page;
+	const pageSize = req.page_size;
+	const current = req.filters;
+	const cacheKey = nodesListCacheKey(url.searchParams);
 	try {
 		const res = await cachedFetch(
-			`nodes:list:${JSON.stringify(req)}`,
+			cacheKey,
 			() => listNodes(req, token),
 			LIST_TTL
 		);
 		const fetchedItems = res.items;
+		const cacheState = liveState.cacheStates[cacheKey];
+		const metadataReceivedAtMs = cacheState?.lastSuccessAt ?? Date.now();
 
 		const filtered = filterNodes(fetchedItems, current);
 
 		const model: NodesListModel = {
 			items: filtered,
 			state: filtered.length === 0 ? 'empty' : 'ready',
+			stale: Boolean(cacheState?.stale || cacheState?.fallback),
+			metadata_received_at_ms: metadataReceivedAtMs,
 			filters: { current, applied: res.filters?.applied ?? current },
 			page: {
 				page,
