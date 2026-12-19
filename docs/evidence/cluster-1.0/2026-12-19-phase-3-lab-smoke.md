@@ -126,23 +126,25 @@ RPCs with valid resource IDs (`vm_id
 | `LifecycleService/SendGratuitousArp` | gRPC `Unimplemented`: `send_gratuitous_arp is unsupported in core-managed mode` |
 
 Before/after SQLite counters on `node2` (`controlplane.db`) per run, and
-aggregate across the lane:
+captured aggregate counters across the lane:
 
 ```text
-run 20261219T011533Z:
+run 20261219T011533Z (retained metadata; refusal_events was not yet captured):
   operations:      5 -> 5
-  refusal events:  0 -> 0
+  events:        388 -> 389  (total includes background StateTransition activity)
   audit_outbox:   12 -> 12
   audit_log:      13 -> 18   (five direct failed gRPC audit rows; row capture
                               file is empty, not retained)
 run 20261219T011551Z:
   operations:      5 -> 5
   refusal events:  0 -> 0
+  events:        392 -> 392
   audit_outbox:   12 -> 12
   audit_log:      18 -> 23   (five direct failed gRPC audit rows captured)
-lane aggregate:
+lane aggregate (captured counters):
   operations:      5 -> 5
-  refusal events:  0 -> 0
+  refusal events:  captured only for run 20261219T011551Z (0 -> 0); run 1
+                   metadata has no refusal_events field
   audit_outbox:   12 -> 12
   audit_log:      13 -> 23   (10 refused RPCs, 10 audit rows across two runs)
 ```
@@ -150,17 +152,31 @@ lane aggregate:
 In the captured run `20261219T011551Z`, the five new `audit_log` rows were
 `failed`/HTTP-equivalent `501` for the expected action, `resource_kind` (`vm`
 or `network`) and resource ID. No operation row, acceptance ack, or orphan
-audit-outbox row was created in either run. (Total `events` also changed
-independently due background `StateTransition` activity while `node1`'s lab
-disk stayed below the agent's free-space threshold; the refusal-specific
-event count stayed zero.)
+audit-outbox row was created in either run. Run 1's retained metadata records
+total `events` changing independently (`388 -> 389`) due background
+`StateTransition` activity while `node1`'s lab disk stayed below the agent's
+free-space threshold, but it predates the refusal-specific event fields; the
+zero refusal-event count is captured only in run `20261219T011551Z` (where
+`refusal_events` stayed `0 -> 0` and total events stayed `392 -> 392`).
 
 ## 5. Evidence boundary and non-claims
 
-- All results above are **isolated nested-KVM lab evidence only**.
+- All results above are **isolated nested-KVM lab evidence only**; raw artifacts
+  remain under `/tmp/opencode/lab` and are not release evidence or retained
+  release artifacts.
 - No rc.23 Stage C service, `/etc/chv`, `/var/lib/chv`, release branch, tag,
   asset, or evidence on host `dev` was changed or stopped.
 - No stable promotion, release qualification, KVM-hardware qualification,
   bare-metal/multi-host production readiness or capability claim is made.
 - #1050 remains **OPEN/NO-GO**; no legacy code/dispatch/reconcile arm was
   removed in this lane.
+
+### Not run / owning lanes
+
+| Item not run | Owning lane |
+|---|---|
+| BFF/HTTP refusal paths for the L1 RPCs | Web/API compatibility and BFF validation lanes |
+| Legacy-authority (non-core-managed) refusal paths | Legacy-authority regression/parity lane; retirement remains blocked by #1050 OPEN/NO-GO |
+| Lifecycle create/start/stop/delete on `node3` or across multiple nodes | Cluster-1.0 3-/5-node KVM lifecycle lanes and E02/E13 |
+| Shared-storage, live-migration, failure-injection, and 40–100 VM scale/soak | E07/E09/E13 qualification lanes |
+| Bare-metal and KVM-hardware production qualification | E13 |
