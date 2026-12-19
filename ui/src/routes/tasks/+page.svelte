@@ -20,10 +20,11 @@
 		sortChangeHref
 	} from '#lib/webui/list-query.ts';
 	import { TASK_FILTER_ALIASES, TASK_FILTER_KEYS } from '#lib/webui/tasks-load.ts';
+	import { replaceCurrentUrl } from '#lib/webui/url-navigation.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import type { PageData } from './$types';
 	import { User } from 'lucide-svelte';
-	import { goto } from '$app/navigation';
+	import { afterNavigate, goto } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 
 	let { data }: { data: PageData } = $props();
@@ -103,22 +104,21 @@
 		goto(pageChangeHref(appPage.url, nextPage), { reset: false });
 	}
 
-	let pendingCanonical: string | null = null;
-	$effect(() => {
+	let canonicalPending = false;
+	afterNavigate(() => {
 		if (tasks.state === 'error') return;
-		const canonical = canonicalPageHref(appPage.url, tasks.page.page);
-		if (!canonical) {
-			pendingCanonical = null;
+		const pageNumber = tasks.page.page;
+		if (!canonicalPageHref(appPage.url, pageNumber)) {
+			canonicalPending = false;
 			return;
 		}
-		if (pendingCanonical === canonical) return;
-		pendingCanonical = canonical;
-		void goto(canonical, {
-			replace: true,
-			shallow: true,
-			state: appPage.state,
-			reset: false
-		});
+		if (canonicalPending) return;
+		canonicalPending = true;
+		void replaceCurrentUrl((current) => canonicalPageHref(current, pageNumber))
+			.catch(() => {})
+			.finally(() => {
+				canonicalPending = false;
+			});
 	});
 
 	const columns = [

@@ -533,13 +533,40 @@ async function installInventoryFixture(page: Page, fixture: InventoryFixture) {
 	});
 }
 
-async function expectUrlParams(page: Page, expected: Record<string, string | null>) {
+async function expectUrlParams(
+	page: Page,
+	expected: Record<string, string | null>,
+	timeout = 5_000
+) {
 	await expect
-		.poll(() => {
-			const params = new URL(page.url()).searchParams;
-			return Object.fromEntries(Object.keys(expected).map((key) => [key, params.get(key)]));
-		})
+		.poll(
+			() => {
+				const params = new URL(page.url()).searchParams;
+				return Object.fromEntries(Object.keys(expected).map((key) => [key, params.get(key)]));
+			},
+			{ timeout }
+		)
 		.toEqual(expected);
+}
+
+async function navigateClientSide(page: Page, href: string) {
+	await page.evaluate((target) => {
+		const anchor = document.createElement('a');
+		anchor.href = target;
+		document.body.appendChild(anchor);
+		anchor.click();
+		anchor.remove();
+	}, href);
+}
+
+const SETTLE_TIMEOUT = 15_000;
+
+async function expectCanonicalUrlParams(page: Page, expected: Record<string, string | null>) {
+	await expectUrlParams(page, expected, SETTLE_TIMEOUT);
+}
+
+async function expectPagerLabel(page: Page, label: string) {
+	await expect(page.getByTestId('pager-page-label')).toHaveText(label, { timeout: SETTLE_TIMEOUT });
 }
 
 function listRequests(requests: ListRequest[]): ListRequest[] {
@@ -760,6 +787,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		});
 
 		await page.goto('/vms?query=missing-instance');
+		await waitForHydration(page);
 		await expect(page.getByText('No instances match these filters')).toBeVisible();
 		await expect(page.getByText('0 results')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 1');
@@ -771,6 +799,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 
 		fixture.state.failVms = true;
 		await page.goto('/vms?page=2');
+		await waitForHydration(page);
 		await expect(page.getByText('Infrastructure communication failure')).toBeVisible();
 		await expect(page.getByTestId('inventory-pager')).toHaveCount(0);
 		await expect(page.locator('body')).not.toContainText('NaN');
@@ -778,6 +807,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 
 		fixture.state.vms = makeVms(101);
 		await page.goto('/vms?query=web&page=3');
+		await waitForHydration(page);
 		await expect(page.getByRole('link', { name: 'web-101', exact: true })).toBeVisible();
 		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
@@ -1128,11 +1158,152 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 			dir: 'desc',
 			page: '2'
 		});
+		const taskRequestsAfterReload = listRequests(fixture.requests.tasks)
+			.slice(tasksBeforeReload)
+			.map((request) => request.page);
+		expect(taskRequestsAfterReload.slice(0, 2)).toEqual([3, 2]);
+		// Tasks are not cached, so the canonical non-shallow replace reloads the
+		// clamped page once and must not loop back to the out-of-range page.
+		expect(taskRequestsAfterReload.slice(2)).toEqual([2]);
+	});
+
+	test('route intent and page recovery compose and consume the intent', async ({ page }) => {
+		const fixture = createFixture();
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/vms?create=1&page=999');
+		await waitForHydration(page);
+		await expect(page.getByText(/Create instance — Step 1 of 3/i)).toBeVisible();
+		await expectCanonicalUrlParams(page, { create: null, page: '3' });
+		await expect
+			.poll(
+				() => {
+					const url = new URL(page.url());
+					return url.pathname + url.search;
+				},
+				{ timeout: SETTLE_TIMEOUT }
+			)
+			.toBe('/vms?page=3');
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–120 of 120')).toBeVisible();
+
+		// Reloading the canonical URL must not reopen or leave create=1 behind.
+		await page.reload();
+		await waitForHydration(page);
+		await expectCanonicalUrlParams(page, { create: null, page: '3' });
+		await expect(page.getByText(/Create instance — Step 1 of 3/i)).toHaveCount(0);
+		await expectPagerLabel(page, 'Page 3 of 3');
+
+		await page.goto('/vms?create=1&page=1');
+		await waitForHydration(page);
+		await expect(page.getByText(/Create instance — Step 1 of 3/i)).toBeVisible();
+		await expectCanonicalUrlParams(page, { create: null, page: null });
+		await expect
+			.poll(
+				() => {
+					const url = new URL(page.url());
+					return url.pathname + url.search;
+				},
+				{ timeout: SETTLE_TIMEOUT }
+			)
+			.toBe('/vms');
+		await expectPagerLabel(page, 'Page 1 of 3');
+		await expect(page.getByText('Showing 1–50 of 120')).toBeVisible();
+	});
+
+	test('canonicalized recovery entries retain history metadata for back/forward', async ({
+		page
+	}) => {
+		const fixture = createFixture();
+		fixture.state.vms = makeVms(101);
+		fixture.state.nodes = makeNodes(101);
+		fixture.state.tasks = makeTasks(101);
+		await installInventoryFixture(page, fixture);
+
+		await page.goto('/vms?query=web&sort=name&dir=asc');
+		await waitForHydration(page);
+		await expectPagerLabel(page, 'Page 1 of 3');
+		await navigateClientSide(page, '/vms?query=web&page=999');
+		await expectCanonicalUrlParams(page, { query: 'web', page: '3', sort: null, dir: null });
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+		await page.goBack();
+		await expectCanonicalUrlParams(page, { query: 'web', page: null, sort: 'name', dir: 'asc' });
+		await expectPagerLabel(page, 'Page 1 of 3');
+		await expect(page.getByRole('link', { name: 'web-001', exact: true })).toBeVisible();
+		const vmsBeforeForward = listRequests(fixture.requests.vms).length;
+		await page.goForward();
+		await expectCanonicalUrlParams(page, { query: 'web', page: '3' });
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+		expect(
+			listRequests(fixture.requests.vms)
+				.slice(vmsBeforeForward)
+				.map((request) => request.page ?? 1)
+		).not.toContain(999);
+
+		await page.goto('/nodes?query=hv&sort=cpu&dir=desc');
+		await waitForHydration(page);
+		await expectPagerLabel(page, 'Page 1 of 3');
+		await navigateClientSide(page, '/nodes?query=hv&sort=cpu&dir=desc&page=999');
+		await expectCanonicalUrlParams(page, { query: 'hv', sort: 'cpu', dir: 'desc', page: '3' });
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+		await page.goBack();
+		await expectCanonicalUrlParams(page, { query: 'hv', sort: 'cpu', dir: 'desc', page: null });
+		await expectPagerLabel(page, 'Page 1 of 3');
+		const nodesBeforeForward = listRequests(fixture.requests.nodes).length;
+		await page.goForward();
+		await expectCanonicalUrlParams(page, { query: 'hv', sort: 'cpu', dir: 'desc', page: '3' });
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+		expect(
+			listRequests(fixture.requests.nodes)
+				.slice(nodesBeforeForward)
+				.map((request) => request.page ?? 1)
+		).not.toContain(999);
+
+		await page.goto('/tasks?query=task&window=7d&sort=started_unix_ms&dir=desc');
+		await waitForHydration(page);
+		await expectPagerLabel(page, 'Page 1 of 3');
+		await navigateClientSide(
+			page,
+			'/tasks?query=task&window=7d&sort=started_unix_ms&dir=desc&page=999'
+		);
+		await expectCanonicalUrlParams(page, {
+			query: 'task',
+			window: '7d',
+			sort: 'started_unix_ms',
+			dir: 'desc',
+			page: '3'
+		});
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
+		await page.goBack();
+		await expectCanonicalUrlParams(page, {
+			query: 'task',
+			window: '7d',
+			sort: 'started_unix_ms',
+			dir: 'desc',
+			page: null
+		});
+		await expectPagerLabel(page, 'Page 1 of 3');
+		const tasksBeforeForward = listRequests(fixture.requests.tasks).length;
+		await page.goForward();
+		await expectCanonicalUrlParams(page, {
+			query: 'task',
+			window: '7d',
+			sort: 'started_unix_ms',
+			dir: 'desc',
+			page: '3'
+		});
+		await expectPagerLabel(page, 'Page 3 of 3');
+		await expect(page.getByText('Showing 101–101 of 101')).toBeVisible();
 		expect(
 			listRequests(fixture.requests.tasks)
-				.slice(tasksBeforeReload)
-				.map((request) => request.page)
-		).toEqual([3, 2]);
+				.slice(tasksBeforeForward)
+				.map((request) => request.page ?? 1)
+		).not.toContain(999);
 	});
 
 	test('host inventory controls are keyboard operable, contained at mobile width, and pass axe', async ({

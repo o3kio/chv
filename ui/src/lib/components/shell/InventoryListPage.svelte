@@ -11,7 +11,8 @@
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import { canonicalPageHref, type ListPageMeta } from '#lib/webui/list-query.ts';
-	import { goto } from '$app/navigation';
+	import { replaceCurrentUrl } from '#lib/webui/url-navigation.ts';
+	import { afterNavigate } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 
 	interface FilterDef {
@@ -78,22 +79,21 @@
 		sidebar
 	}: Props = $props();
 
-	let pendingCanonical: string | null = null;
-	$effect(() => {
+	let canonicalPending = false;
+	afterNavigate(() => {
 		if (state === 'error' || !pagination) return;
-		const canonical = canonicalPageHref(appPage.url, pagination.page);
-		if (!canonical) {
-			pendingCanonical = null;
+		const pageNumber = pagination.page;
+		if (!canonicalPageHref(appPage.url, pageNumber)) {
+			canonicalPending = false;
 			return;
 		}
-		if (pendingCanonical === canonical) return;
-		pendingCanonical = canonical;
-		void goto(canonical, {
-			replace: true,
-			shallow: true,
-			state: appPage.state,
-			reset: false
-		});
+		if (canonicalPending) return;
+		canonicalPending = true;
+		void replaceCurrentUrl((current) => canonicalPageHref(current, pageNumber))
+			.catch(() => {})
+			.finally(() => {
+				canonicalPending = false;
+			});
 	});
 </script>
 
