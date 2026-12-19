@@ -4,10 +4,12 @@
 Predecessor: [`2026-12-18-phase-3-next-phase-execution-plan.md`](2026-12-18-phase-3-next-phase-execution-plan.md)
 and the open-issue audit in
 [`2026-12-18-open-issues-audit-and-next-phase-plan.md`](2026-12-18-open-issues-audit-and-next-phase-plan.md).
-Baseline: `origin/main` at `bf2518f639eafd670462f8cbbc6fe2e9811b78bd` with the remaining Phase 3 PRs
-(#1139 UX10, #1141 UX01, #1142 UX05, #1145 lab evidence) expected to land
-before Phase 4 branches are cut. This plan makes no product, runtime,
-release-branch, tag, or evidence change.
+Baseline recorded before implementation: `origin/main` at
+`bf2518f639eafd670462f8cbbc6fe2e9811b78bd`, with the remaining Phase 3 PRs
+(#1139 UX10, #1141 UX01, #1142 UX05, #1145 lab evidence) still pending. Since
+then #1145 (`dbe1ad5f`) and #1141 (`5347d995`) have landed; #1139 and #1142
+remain the close-out gate for dependent Phase 4 branches. This plan makes no
+product, runtime, release-branch, tag, or evidence change.
 
 **Execution method:** one worktree/branch per implementation slice, implemented
 by a subagent, then reviewed by independent review subagents in loops. Findings
@@ -21,8 +23,11 @@ rc.23 Stage C installation and are **nested-KVM lab evidence only**.
 
 This phase completes the remaining WebUI operational, fleet, depth, and
 qualification work packages of epic #1117 (#1124–#1133), followed by the first
-expanded test-environment lane on the current nested-virt host. It does not
-expand into the cluster-implementation epics or legacy-retirement code slices.
+Phase 4 isolated test-environment smoke lane on the current nested-virt host.
+P4-LAB is deliberately a partial entry smoke, not the expanded #480
+failure/fabric/storage/migration matrix, which remains owned by E07/E08/E09/E13
+and the audit plan's Track C sequence. It does not expand into the
+cluster-implementation epics or legacy-retirement code slices.
 
 | Slice | Branch | Issue | Work | Primary files/area |
 |---|---|---|---|---|
@@ -37,7 +42,7 @@ expand into the cluster-implementation epics or legacy-retirement code slices.
 | P4-UX13 | `feat/ux13-actionable-fleet-triage` | #1131 | Actionable fleet triage ordering, provenance and truthful summaries | Overview page/CSS, dashboard helpers, header/inventory support placement |
 | P4-UX14 | `feat/ux14-architecture-designer-guidance` | #1132 | State-aware designer workflow guidance and canonical task/drift links | architecture entry/detail/canvas, findings/plan/apply/drift components |
 | P4-UX16 | `test/ux16-operator-evidence` | #1133 | Deterministic workflow qualification harness and truthful evidence report | `ui/tests/e2e`, mock-BFF fixtures, qualification script, `docs/evidence/webui-ux/` |
-| P4-LAB | dedicated lab validation worktree | #480 / test environment | Expanded nested-virt test-environment lane on the current host after reviewed implementations | isolated lab harness/build, lab-only evidence |
+| P4-LAB | dedicated lab validation worktree | test environment / partial #480 context | First isolated nested-virt Phase 4 smoke lane on the current host after reviewed implementations; not the expanded #480 failure/fabric matrix | isolated lab harness/build, lab-only evidence |
 
 ### Explicitly out of scope in this phase
 
@@ -58,9 +63,11 @@ InventoryTable, route loaders) overlap across UX-B/C slices. Branches may be
 implemented in parallel in separate worktrees, but they must not be merged
 without rebasing onto current `main` and preserving both change sets.
 
-1. **Baseline gate (Phase 3 close-out):** finish landing #1139, #1141, #1142,
-   and #1145 with fresh green CI and post-merge protection verification before
-   cutting Phase 4 branches.
+1. **Baseline gate (Phase 3 close-out):** #1145 and #1141 have landed with
+   fresh green CI and post-merge protection verification; finish landing #1139
+   and #1142 with the same checks before cutting dependent Phase 4 branches
+   (the independent P4-UX08A backend contract may begin once this plan is
+   recorded).
 2. **Wave 1 — operational foundations (P1):**
    - P4-UX08A backend contract can start first and merge independently.
    - P4-UX07 after UX05 (#1142) lands.
@@ -71,7 +78,7 @@ without rebasing onto current `main` and preserving both change sets.
 3. **Wave 2 — UI integration and fleet surfaces:**
    - P4-UX08B after UX08A and UX01 land.
    - P4-UX12 after UX06, UX07, UX10, UX15, and UX01 land.
-   - P4-UX13 after UX06, UX07, and UX08B land.
+   - P4-UX13 after UX06, UX07, UX08B, and UX01 land.
    - P4-UX14 after UX06, UX07, UX15, and UX01 land.
    - P4-UX09 after UX08B, UX06, UX10, UX05, and UX15 land.
 4. **Wave 3 — qualification and test environment:**
@@ -79,6 +86,8 @@ without rebasing onto current `main` and preserving both change sets.
      begin earlier without claiming results.
    - P4-LAB runs after reviewed/merged Phase 4 implementation state is built
      for the isolated lab; preflight read-only checks may be recorded earlier.
+     It is a partial entry smoke only; expanded #480 failure/fabric/storage/
+     migration lanes wait for E07/E08/E09/E13.
 5. **Merge discipline:** open PRs only after `NO FINDINGS`; require fresh green
    CI on the exact head; merge sequentially; after each UX merge rebase
    remaining overlapping branches onto updated `origin/main`, rerun local
@@ -159,12 +168,15 @@ scopes below bound implementation and proof.
   backed by existing `/v1/tasks/get`, preserving compatible legacy links via
   redirects only where serving constraints allow. Show task ID, operation,
   target, actor, timestamps/timezone, duration, recorded code and complete
-  selectable/copyable message, related events only when supplied; use
-  indeterminate progress when no real metric exists; cancellation/retry only
-  for supported backend semantics; bound/paginate large histories.
+  selectable/copyable message, related events only when supplied; preserve
+  authorization/redaction and never expose internal credentials or raw
+  environment dumps in diagnostics; use indeterminate progress when no real
+  metric exists; cancellation/retry only for supported backend semantics;
+  bound/paginate large histories.
 - **Proof:** Playwright navigation across pages, hard loads, failed tasks,
   long diagnostics, tray keyboard/reflow; contract tests for task-get response
-  normalization; UI check/test/build; Rust tests only if BFF changes.
+  normalization including authorization/redaction and secret/environment-dump
+  exclusion; UI check/test/build; Rust tests only if BFF changes.
 
 ### 3.5 P4-UX04 — unified truthful search and command entry point (#1127)
 
@@ -174,15 +186,19 @@ scopes below bound implementation and proof.
 - **Required outcome:** one owner for palette state/shortcut registration;
   group actions, pages and actual authorized resources with type, name, stable
   ID and host context; accept Instances/VMs and Hosts/Nodes synonyms; wire
-  create commands to real forms through a documented route/query contract;
-  label search coverage truthfully (loaded-inventory coverage or a
+  Create Instance and Create Network commands to their real forms through a
+  documented route/query contract while existing list routes keep working
+  normally; label search coverage truthfully (loaded-inventory coverage or a
   full-inventory path), never fetch unauthorized resources; Ctrl+K, Meta+K and
   top-bar click each open exactly one palette; Escape/selection restore focus;
   stale/deleted results recover gracefully; bounded recent results cleared and
   scoped on logout/account change; action selection never submits a mutation.
+  Add no new permissions, browser-to-node access or client-side credential
+  storage, and do not indiscriminately persist customer inventory.
 - **Proof:** navigation E2E with real key presses after hydration, resource
-  results, form-opening commands, restricted-user fixtures, UX15 focus checks;
-  UI check/test/build.
+  results, Create Instance/Create Network form-opening commands, list-route
+  compatibility, restricted-user fixtures, recent-result logout/account scope,
+  UX15 focus checks; UI check/test/build.
 
 ### 3.6 P4-UX11 — guided recoverable provisioning (#1128)
 
@@ -222,9 +238,11 @@ scopes below bound implementation and proof.
   existing idempotency rules; UI preflight never replaces backend
   authorization.
 - **Proof:** selection/controller tests for bounded concurrency and partial
-  outcomes; Playwright mixed states, exact outgoing target assertions,
-  paging/filter selection changes, keyboard operation; high-risk lifecycle
-  disclosure with linked verification; UI/BFF tests and required gates.
+  outcomes; Playwright mixed states, action bar naming/action-count assertions,
+  exact outgoing target assertions, paging/filter selection changes, keyboard
+  operation and a restricted-user negative fixture proving unauthorized users
+  cannot acquire bulk authority; high-risk lifecycle disclosure with linked
+  verification; UI/BFF tests and required gates.
 
 ### 3.8 P4-UX12 — consistent details, relationships and technical depth (#1130)
 
@@ -255,9 +273,11 @@ scopes below bound implementation and proof.
   existing native alerts/monitoring/task surfaces.
 - **Required outcome:** default order is urgent incidents/failures, active
   changes, observed health/capacity, then optional topology while preserving
-  customizable panels. Each attention item links to target, incident/task and
-  a supported next investigation/action; group duplicate signals without
-  hiding independent incidents. Define provenance and counts globally vs
+  customizable panels. Default overview immediately exposes failed operations,
+  unresolved incidents and degraded live-update/freshness status (from UX07)
+  when present. Each attention item links to target, incident/task and a
+  supported next investigation/action; group duplicate signals without hiding
+  independent incidents. Define provenance and counts globally vs
   filtered/page and desired vs observed and capacity vs allocation/utilization;
   make missing telemetry explicit; label units, sample age where available and
   source; no fake trends or health inferred from desired state. Remove static
@@ -265,8 +285,10 @@ scopes below bound implementation and proof.
   customization cannot permanently obscure critical-state indicators.
 - **Proof:** dashboard helper tests for missing telemetry, mixed
   desired/observed states and pressure thresholds; Playwright healthy, empty,
-  stale and incident-heavy fixtures, actionable links and preference
-  restoration; 1440px and 1024px screenshots/evidence; UI check/test/build.
+  stale and incident-heavy fixtures asserting failed operations, unresolved
+  incidents and degraded update status on the default view, actionable links
+  and preference restoration; 1440px and 1024px screenshots/evidence; UI
+  check/test/build.
 
 ### 3.10 P4-UX14 — architecture designer guidance (#1132)
 
@@ -280,13 +302,18 @@ scopes below bound implementation and proof.
   plain-language cause, exact diagnostic and safe next step while preserving
   schema/version evidence; review creates/updates/deletes, dependencies,
   warnings and plan expiry; mandatory destructive confirmation and
-  stale-plan/failed-plan rejection remain intact; runs link to canonical task
-  detail from UX06; distinguish applied desired configuration from observed
-  runtime state and actionable drift; drift guidance never auto-applies
-  destructive changes. Keep designer placement per ADR-037.
+  stale-plan/failed-plan rejection remain intact; experts can inspect/edit YAML
+  and exact technical diagnostics without losing canvas selection/context;
+  failed, partial and cancelled runs retain their actual per-operation state;
+  runs link to canonical task detail from UX06; distinguish applied desired
+  configuration from observed runtime state and actionable drift; drift
+  guidance never auto-applies destructive changes. Keep designer placement per
+  ADR-037.
 - **Proof:** extend existing starter/plan/apply/drift/fleet-check E2E tests;
-  keyboard/non-canvas coverage, expired-plan and warning-confirmation cases;
-  UI check/test/build and applicable gates.
+  keyboard/non-canvas coverage, YAML/diagnostic editing with preserved canvas
+  selection/context, failed/partial/cancelled per-operation state,
+  expired-plan and warning-confirmation cases; UI check/test/build and
+  applicable gates.
 
 ### 3.11 P4-UX16 — reproducible operator evidence (#1133)
 
@@ -300,21 +327,34 @@ scopes below bound implementation and proof.
   attachments/placement, migrate with downtime warning, manage selected
   instances, review architecture drift. Replace fixed sleeps with hydration or
   visible-outcome waits; record actual completion, time, errors, navigation
-  steps and consequence explanation separately for automated route-click
-  results and human usability. Do not fabricate participants, timings,
-  infrastructure outcomes or improvements; human evidence remains explicitly
-  pending until real infrastructure users and experienced operators run the
-  study. The report names tested commit, fixtures, participants/sample limits,
-  failures and unresolved findings; mocked tests are not production proof.
+  steps and consequence explanation for baseline and post-change runs,
+  separating automated route-click results from human usability. Capture
+  screenshots in both themes at supported widths 1440/1280/1024/390px plus
+  200% zoom/reflow checks. Prove critical journeys with deterministic
+  functional, authorization, keyboard and accessibility checks, including no
+  accidental destructive submission. Define the human-study protocol and
+  proposed targets (at least three infrastructure users unfamiliar with CHV
+  and two experienced operators where available; >=90% unassisted completion
+  of common tasks, no accidental destructive submission, and correct
+  desired/observed/stale-state explanation). Do not fabricate participants,
+  timings, infrastructure outcomes or improvements; human evidence remains
+  explicitly pending until real participants run the study. The report names
+  tested commit, fixtures, participants/sample limits, failures and unresolved
+  findings; mocked tests are not production proof.
 - **Proof:** run targeted E2E first, then UI check/unit/E2E/build and
-  appropriate repository gates; attach results to the evidence report. Keep
-  #1133/#1117 honest about unmet human qualification.
+  appropriate repository gates; attach deterministic results, both-theme
+  width/zoom screenshots or reproducible capture commands, baseline/post-change
+  task metrics, and the human-study protocol/targets with pending status where
+  not run. Keep #1133/#1117 honest about unmet human qualification.
 
-### 3.12 P4-LAB — first expanded test-environment tests (#480 context)
+### 3.12 P4-LAB — first Phase 4 isolated test-environment smoke
 
 After reviewed/merged Phase 4 implementation is available for an isolated
-build, run the first expanded nested-virt test-environment lane from a dedicated
-lab worktree/subagent on the current host.
+build, run the first Phase 4 nested-virt test-environment smoke lane from a
+dedicated lab worktree/subagent on the current host. This lane is a partial
+entry smoke only; it does not substitute for #480's expanded failure,
+fabric-extension, storage-migration or live-migration scenarios, which stay
+with E07/E08/E09/E13 and Track C.
 
 1. **Preflight (read-only):** verify `/dev/kvm`, nested `svm`/`npt`,
    `qemu-system-x86_64`, cloud-hypervisor and image tools, disk/RAM headroom,
@@ -328,18 +368,21 @@ lab worktree/subagent on the current host.
    inside a node and an L3 guest boot under Cloud Hypervisor. Never replace
    host packages or restart host rc.23 services.
 3. **Lane:** build the reviewed/merged commit in a local integration worktree
-   (short path), transfer/install only into lab nodes, and run safe entry smoke:
-   control-plane/agent enrollment, lifecycle create/start/stop/delete, and
-   supported three-node/network/storage/migration checks only where the
-   capability actually exists in that build. Record exact commands,
+   (short path), transfer/install only into lab nodes, and run the bounded
+   entry smoke: control-plane/agent enrollment plus lifecycle
+   create/start/stop/delete for the Phase 4 integrated state. Exercise
+   network/storage/migration checks only if they are within the reviewed
+   Phase 4 scope and actually supported in that build; otherwise record them
+   as out-of-lane gaps owned by Track C/E07/E08/E09/E13. Record exact commands,
    commit/build identity, pass/fail/gaps and every unsupported/partial item;
-   do not claim rows or capabilities that were not exercised.
+   do not claim rows or capabilities that were not exercised or call this the
+   expanded #480 lane.
 4. **Evidence boundary:** save lab-only results under `/tmp/opencode/lab` and
    record them in a separate evidence branch/PR after the lane. This is
    nested-KVM lab evidence only; never transfer it to rc.23, stable promotion,
    bare-metal/recovery, HA, multi-host production, or KVM-hardware
-   qualification. #1050 remains OPEN/NO-GO and #480 remains the umbrella unless
-   its actual remaining criteria are evidenced.
+   qualification. #1050 remains OPEN/NO-GO and #480 remains open with its
+   failure/fabric/storage/migration rows explicitly out of this lane.
 
 ## 4. Validation ladder and completion criteria
 
@@ -376,10 +419,14 @@ Completion for this phase means:
 - each P4 slice has a reviewed branch/PR at `NO FINDINGS`, with fresh green CI
   before merge (or a precise documented blocker);
 - all automated acceptance criteria for #1124–#1132 are behaviorally tested,
-  and #1133's deterministic workflow/evidence deliverable exists with human
-  usability honestly reported as pending unless real participants ran it;
-- the P4-LAB lane has a truthful preflight/test record or exact blocker, kept
-  isolated and labelled lab-only;
+  and #1133's deterministic workflow/evidence deliverable (including
+  baseline/post-change metrics, authorization/keyboard/a11y proof, both-theme
+  width/zoom screenshots or capture commands, and human-study protocol/targets)
+  exists with human usability honestly reported as pending unless real
+  participants ran it;
+- the P4-LAB partial entry-smoke lane has a truthful preflight/test record or
+  exact blocker, is kept isolated and labelled lab-only, and does not claim the
+  expanded #480 failure/fabric/storage/migration matrix;
 - Phase 3 PRs remain accounted for and merged/restored; no change to
   `release/0.4`, rc.23 tags/assets/evidence/status, #1050 OPEN/NO-GO, host
   services/config, or unrelated roadmap work; lab evidence remains isolated
