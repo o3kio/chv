@@ -924,6 +924,10 @@ function decodeShellWordPrefix(text: string): string {
 			i = ansi.end;
 			continue;
 		}
+		if (ch === '$' && text[i + 1] === '"') {
+			i += 1;
+			continue;
+		}
 		if (ch === "'") {
 			i += 1;
 			while (i < text.length) {
@@ -1292,6 +1296,7 @@ interface ShellNormalFrame {
 	atCommandStart: boolean;
 	timePrefix: boolean;
 	coprocPrefix: boolean;
+	functionPrefix: boolean;
 }
 
 interface ShellArithmeticFrame {
@@ -1320,7 +1325,8 @@ function createRootShellFrame(): ShellNormalFrame {
 		caseDepth: 0,
 		atCommandStart: true,
 		timePrefix: false,
-		coprocPrefix: false
+		coprocPrefix: false,
+		functionPrefix: false
 	};
 }
 
@@ -1332,7 +1338,8 @@ function createCommandShellFrame(): ShellNormalFrame {
 		caseDepth: 0,
 		atCommandStart: true,
 		timePrefix: false,
-		coprocPrefix: false
+		coprocPrefix: false,
+		functionPrefix: false
 	};
 }
 
@@ -1367,6 +1374,7 @@ function resetShellLineStart(state: ShellEnvScanState, previousBackslash: boolea
 		frame.atCommandStart = true;
 		frame.timePrefix = false;
 		frame.coprocPrefix = false;
+		frame.functionPrefix = false;
 	}
 }
 
@@ -1445,6 +1453,62 @@ function isStandaloneShellBrace(line: string, index: number): boolean {
 	const isBoundary = (ch: string | undefined): boolean =>
 		ch === undefined || /[\s;|&()<>]/.test(ch);
 	return isBoundary(previous) && isBoundary(next);
+}
+
+function hasClosedShellArraySubscript(line: string, openIndex: number): boolean {
+	let depth = 0;
+	let quote: "'" | '"' | 'ansi-c' | '`' | null = null;
+	let escaped = false;
+	for (let i = openIndex; i < line.length; i += 1) {
+		const ch = line[i];
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (quote) {
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				continue;
+			}
+			if (
+				(quote === 'ansi-c' && ch === "'") ||
+				(quote === '"' && ch === '"') ||
+				(quote === "'" && ch === "'") ||
+				(quote === '`' && ch === '`')
+			) {
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '\\') {
+			escaped = true;
+			continue;
+		}
+		if (ch === '$' && (line[i + 1] === "'" || line[i + 1] === '"')) {
+			quote = line[i + 1] === "'" ? 'ansi-c' : '"';
+			i += 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			quote = ch;
+			continue;
+		}
+		if (ch === '[') {
+			depth += 1;
+		} else if (ch === ']') {
+			depth -= 1;
+			if (depth === 0) return true;
+		}
+	}
+	return false;
+}
+
+function isShellArraySubscriptStart(line: string, index: number): boolean {
+	if (line[index] !== '[') return false;
+	const previous = index === 0 ? undefined : line[index - 1];
+	if (previous === undefined) return false;
+	if (!isShellIdentifierChar(previous) && previous !== ']') return false;
+	return hasClosedShellArraySubscript(line, index);
 }
 
 function scanShellEnvContinuationLine(
@@ -1537,6 +1601,45 @@ function scanShellEnvContinuationLine(
 			continue;
 		}
 		if (top.kind === 'arithmetic') {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\') {
+				escaped = true;
+				continue;
+			}
+			if (ch === '$' && line[i + 1] === "'") {
+				state.frames.push({ kind: 'ansi-c' });
+				i += 1;
+				continue;
+			}
+			if (ch === '$' && (line[i + 1] === '"' || line[i + 1] === '`')) {
+				state.frames.push({ kind: line[i + 1] === '"' ? 'double' : 'backtick' });
+				i += 1;
+				continue;
+			}
+			if (ch === '"' || ch === "'" || ch === '`') {
+				state.frames.push({
+					kind: ch === '"' ? 'double' : ch === "'" ? 'single' : 'backtick'
+				});
+				continue;
+			}
+			if (ch === '$' && line[i + 1] === '(') {
+				if (line[i + 2] === '(') {
+					state.frames.push({ kind: 'arithmetic', closer: ')', depth: 2 });
+					i += 2;
+				} else {
+					state.frames.push(createCommandShellFrame());
+					i += 1;
+				}
+				continue;
+			}
+			if (ch === '$' && line[i + 1] === '[') {
+				state.frames.push({ kind: 'arithmetic', closer: ']', depth: 1 });
+				i += 1;
+				continue;
+			}
 			const opens = top.closer === ')' ? '(' : '[';
 			if (ch === opens) {
 				top.depth += 1;
@@ -1579,6 +1682,7 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = false;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			state.frames.push({ kind: 'ansi-c' });
 			i += 1;
 			continue;
@@ -1587,6 +1691,7 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = false;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			state.frames.push({ kind: 'arithmetic', closer: ']', depth: 1 });
 			i += 1;
 			continue;
@@ -1595,6 +1700,7 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = false;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			if (line[i + 2] === '(') {
 				state.frames.push({ kind: 'arithmetic', closer: ')', depth: 2 });
 				i += 2;
@@ -1608,14 +1714,16 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = false;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			state.frames.push({
 				kind: ch === '"' ? 'double' : ch === "'" ? 'single' : 'backtick'
 			});
 			continue;
 		}
-		if (ch === '[' && !normal.atCommandStart) {
+		if (ch === '[' && !normal.atCommandStart && isShellArraySubscriptStart(line, i)) {
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			state.frames.push({ kind: 'arithmetic', closer: ']', depth: 1 });
 			continue;
 		}
@@ -1623,6 +1731,7 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = false;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			i += 2;
 			continue;
 		}
@@ -1642,6 +1751,7 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = true;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			continue;
 		}
 		if (ch === ' ' || ch === '\t') {
@@ -1652,25 +1762,25 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = false;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			i += 1;
 			continue;
 		}
-		if (isStandaloneShellBrace(line, i) && !normal.root) {
+		if ((ch === '{' || ch === '}') && isStandaloneShellBrace(line, i)) {
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
-			normal.atCommandStart = ch === '{' && normal.atCommandStart;
-			continue;
-		}
-		if (trackBraces && (ch === '{' || ch === '}')) {
-			if (normal.root && isStandaloneShellBrace(line, i) && normal.atCommandStart) {
-				normal.timePrefix = false;
-				normal.coprocPrefix = false;
-				if (ch === '{') {
-					state.braceDepth += 1;
+			normal.functionPrefix = false;
+			if (ch === '{') {
+				if (normal.atCommandStart) {
+					if (trackBraces) state.braceDepth += 1;
 					normal.atCommandStart = true;
 					continue;
 				}
-				if (state.braceDepth > 0) state.braceDepth -= 1;
+				normal.atCommandStart = false;
+				continue;
+			}
+			if (normal.atCommandStart) {
+				if (trackBraces && state.braceDepth > 0) state.braceDepth -= 1;
 				normal.atCommandStart = false;
 				if (stopWhenClosed && isShellEnvScanClosed(state, trackBraces)) {
 					return { stopPosition: i + 1, backslashContinuation: false };
@@ -1689,6 +1799,12 @@ function scanShellEnvContinuationLine(
 			const word = line.slice(i, wordEnd);
 			const nextCh = line[wordEnd];
 			const hasWordBoundary = nextCh === undefined || /[\s;|&()<>]/.test(nextCh);
+			if (normal.functionPrefix && hasWordBoundary) {
+				normal.functionPrefix = false;
+				normal.atCommandStart = true;
+				i = wordEnd - 1;
+				continue;
+			}
 			if (normal.coprocPrefix && hasWordBoundary) {
 				let lookahead = wordEnd;
 				while (lookahead < line.length && /[ \t]/.test(line[lookahead])) lookahead += 1;
@@ -1720,6 +1836,9 @@ function scanShellEnvContinuationLine(
 			} else if (isReservedStart && word === 'coproc') {
 				normal.coprocPrefix = true;
 				normal.atCommandStart = true;
+			} else if (isReservedStart && word === 'function') {
+				normal.functionPrefix = true;
+				normal.atCommandStart = true;
 			} else if (
 				isReservedStart &&
 				/^(?:if|then|elif|else|while|until|do|for|select)$/.test(word)
@@ -1736,6 +1855,7 @@ function scanShellEnvContinuationLine(
 			normal.atCommandStart = true;
 			normal.timePrefix = false;
 			normal.coprocPrefix = false;
+			normal.functionPrefix = false;
 			continue;
 		}
 		if (ch === ')') {
@@ -1743,6 +1863,7 @@ function scanShellEnvContinuationLine(
 				normal.atCommandStart = true;
 				normal.timePrefix = false;
 				normal.coprocPrefix = false;
+				normal.functionPrefix = false;
 				continue;
 			}
 			if (normal.parenDepth > 0) {
@@ -1750,6 +1871,7 @@ function scanShellEnvContinuationLine(
 				normal.atCommandStart = true;
 				normal.timePrefix = false;
 				normal.coprocPrefix = false;
+				normal.functionPrefix = false;
 				continue;
 			}
 			if (normal.caseDepth > 0) {
