@@ -15,7 +15,7 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { listTasks } from '#lib/bff/tasks.ts';
 import type { ListTasksResponse, TaskListItem } from '#lib/bff/types.ts';
 import { operationOutcomes, type OperationOutcomeEntry } from './operation-outcome.svelte.ts';
-import { registerSessionResetListener } from './session-reset.ts';
+import { registerSessionResetListener, type SessionResetOptions } from './session-reset.ts';
 import {
 	buildTaskTrayView,
 	MAX_TRAY_TASKS,
@@ -85,6 +85,7 @@ export class TaskTrayStore {
 	private inFlightController: AbortController | null = null;
 	private generation = 0;
 	private requestSeq = 0;
+	private resetInvalidatedRequestId: number | null = null;
 
 	view = $derived.by<TaskTrayView>(() =>
 		buildTaskTrayView(
@@ -161,6 +162,7 @@ export class TaskTrayStore {
 
 		const generation = this.generation;
 		const requestId = ++this.requestSeq;
+		this.resetInvalidatedRequestId = null;
 		const token = getStoredToken() ?? undefined;
 		const isCurrent = () =>
 			this.generation === generation &&
@@ -216,8 +218,24 @@ export class TaskTrayStore {
 				this.updateState = 'ready';
 			})
 			.catch((error) => {
-				if (!isCurrent()) return;
 				const status = errorStatus(error);
+				if (!isCurrent()) {
+					// A real BFF/API 401/403 calls notifySessionReset() synchronously
+					// before rejecting, which resets this store and invalidates the
+					// in-flight request. Preserve the intended error state for that
+					// request when no newer refresh has superseded it so polling
+					// can recover on the next interval.
+					if (
+						(status === 401 || status === 403) &&
+						this.resetInvalidatedRequestId === requestId &&
+						this.inFlight === null
+					) {
+						this.resetInvalidatedRequestId = null;
+						this.updateState = 'error';
+					}
+					return;
+				}
+				this.resetInvalidatedRequestId = null;
 				// Never retain task rows or operation outcomes after an
 				// authorization failure.
 				if (status === 401 || status === 403) {
@@ -240,9 +258,15 @@ export class TaskTrayStore {
 	}
 
 	/** Test/lifecycle helper: clear in-memory rows without touching storage. */
-	reset(): void {
+	reset(options?: Pick<SessionResetOptions, 'reason'>): void {
 		// Invalidate any in-flight request and abort its network work before
-		// clearing state so a late resolution or rejection is ignored.
+		// clearing state so a late resolution or rejection is ignored. Only an
+		// auth-triggered reset may preserve an error state for the request that
+		// caused it; an explicit logout/session clear must stay idle even if an
+		// old request later rejects with an auth error.
+		if (options?.reason === 'auth' && this.inFlight !== null) {
+			this.resetInvalidatedRequestId = this.requestSeq;
+		}
 		this.generation += 1;
 		this.requestSeq += 1;
 		if (this.inFlightController) {
@@ -267,4 +291,4 @@ export class TaskTrayStore {
 }
 
 export const taskTray = new TaskTrayStore();
-registerSessionResetListener(() => taskTray.reset());
+registerSessionResetListener((options) => taskTray.reset(options));

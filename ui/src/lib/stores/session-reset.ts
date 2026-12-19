@@ -6,7 +6,12 @@
  * ESM cycle through the API client). Stores register their own reset callback
  * when their module is loaded.
  */
-export type SessionResetListener = () => void;
+export interface SessionResetOptions {
+	/** `auth` marks a reset triggered by the current request's auth failure. */
+	reason?: 'auth';
+}
+
+export type SessionResetListener = (options?: SessionResetOptions) => void;
 
 const listeners = new Set<SessionResetListener>();
 
@@ -17,10 +22,10 @@ export function registerSessionResetListener(listener: SessionResetListener): ()
 	};
 }
 
-export function notifySessionReset(): void {
+export function notifySessionReset(options?: SessionResetOptions): void {
 	for (const listener of Array.from(listeners)) {
 		try {
-			listener();
+			listener(options);
 		} catch {
 			// One failing store reset must not leave other session state behind.
 		}

@@ -356,4 +356,73 @@ describe('TaskTrayStore session and refresh behavior', () => {
 		}
 	});
 
+	it('shows error state for the real BFF 403 reset path and recovers on polling', async () => {
+		vi.useFakeTimers();
+		try {
+			let denyNext = false;
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () =>
+					jsonResponse(403, { message: 'forbidden', code: 'FORBIDDEN' })
+				)
+			);
+			vi.mocked(listTasks).mockImplementation((req: ListTasksRequest) => {
+				if (denyNext) {
+					return bffFetch('/v1/tasks', {
+						method: 'POST',
+						body: JSON.stringify(req)
+					});
+				}
+				return Promise.resolve(
+					req.filters.window === 'active'
+						? response([task({ task_id: 'active-1' })], 1)
+						: response([], 0)
+				);
+			});
+
+			taskTray.start();
+			await taskTray.refresh();
+			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
+			seedOutcome('op-before-bff-403');
+			expect(operationOutcomes.entries).toHaveLength(1);
+
+			denyNext = true;
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			// bffFetch called notifySessionReset() synchronously before throwing,
+			// clearing tray + outcomes; the tray must still expose the intended
+			// error state and keep its polling timer alive.
+			expect(taskTray.tasks).toEqual([]);
+			expect(operationOutcomes.entries).toHaveLength(0);
+			expect(taskTray.updateState).toBe('error');
+			expect((taskTray as unknown as { refreshTimer: unknown }).refreshTimer).not.toBeNull();
+
+			denyNext = false;
+			vi.mocked(listTasks).mockClear();
+			await vi.advanceTimersByTimeAsync(TASK_TRAY_REFRESH_MS);
+			expect(listTasks).toHaveBeenCalledTimes(5);
+			expect(taskTray.active.map((item) => item.task_id)).toEqual(['active-1']);
+			expect(taskTray.updateState).toBe('ready');
+		} finally {
+			taskTray.stop();
+			vi.useRealTimers();
+		}
+	});
+
+	it('keeps idle state when an explicit logout reset is followed by a late 403 rejection', async () => {
+		let rejectRefresh!: (reason: unknown) => void;
+		vi.mocked(listTasks).mockImplementation(
+			() =>
+				new Promise((_, reject) => {
+					rejectRefresh = reject;
+				})
+		);
+		const pending = taskTray.refresh();
+		notifySessionReset();
+		expect(taskTray.updateState).toBe('idle');
+		rejectRefresh({ status: 403, code: 'FORBIDDEN', message: 'forbidden' });
+		await pending;
+		expect(taskTray.updateState).toBe('idle');
+		expect(taskTray.tasks).toEqual([]);
+	});
+
 });

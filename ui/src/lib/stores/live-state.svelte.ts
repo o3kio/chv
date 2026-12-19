@@ -14,6 +14,7 @@ import {
 } from '#lib/webui/freshness.ts';
 import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
 import { dashboard } from './dashboard.svelte.ts';
+import { registerSessionResetListener } from './session-reset.ts';
 
 export interface CacheFetchState {
 	lastSuccessAt: number | null;
@@ -907,3 +908,4 @@ class LiveState {
 }
 
 export const liveState = new LiveState();
+registerSessionResetListener(() => liveState.resetInventory());

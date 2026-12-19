@@ -5,6 +5,7 @@ import {
 	isTerminalOutcomeState,
 	normalizeRecordedStatus
 } from '#lib/webui/operation-outcome.ts';
+import { registerSessionResetListener } from './session-reset.ts';
 
 export interface TaskUpdate {
 	task_id: string;
@@ -27,6 +28,9 @@ export class TaskStreamStore {
 	private seen = new Map<string, number>();
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
 	private pollIntervalMs = FRESHNESS_POLICY.poll.taskFallbackMs;
+	// Incremented on session clear so an old SSE reader or in-flight polling
+	// response can never deliver account data into a new session.
+	private sessionGeneration = 0;
 	/** Preserved connection status vocabulary (#660/#799 compatibility). */
 	status = $state<'idle' | 'connecting' | 'open' | 'error'>('idle');
 	/** Transport actually delivering task updates, kept separate from status. */
@@ -45,6 +49,10 @@ export class TaskStreamStore {
 	private readonly maxReconnectDelay = 30000;
 	private readonly SEEN_TTL_MS = 60_000;
 
+	private isCurrentSession(generation: number): boolean {
+		return generation === this.sessionGeneration;
+	}
+
 	private pruneSeen(): void {
 		const cutoff = Date.now() - this.SEEN_TTL_MS;
 		for (const [id, ts] of this.seen) {
@@ -52,9 +60,15 @@ export class TaskStreamStore {
 		}
 	}
 
-	private processTerminalItems(items: TaskUpdate[], source: 'SSE' | 'polling'): void {
+	private processTerminalItems(
+		items: TaskUpdate[],
+		source: 'SSE' | 'polling',
+		generation = this.sessionGeneration
+	): void {
+		if (!this.isCurrentSession(generation)) return;
 		this.pruneSeen();
 		for (const item of items) {
+			if (!this.isCurrentSession(generation)) return;
 			if (!isTerminalOutcomeState(normalizeRecordedStatus(item.status))) continue;
 			if (this.seen.has(item.task_id)) continue;
 			this.seen.set(item.task_id, Date.now());
@@ -97,6 +111,7 @@ export class TaskStreamStore {
 
 	async pollOnce(): Promise<void> {
 		if (this.authExpired || !isLoggedIn()) return;
+		const generation = this.sessionGeneration;
 		try {
 			const res = await fetch('/v1/tasks', {
 				method: 'POST',
@@ -106,6 +121,7 @@ export class TaskStreamStore {
 				},
 				body: JSON.stringify({ page: 1, page_size: 50 }),
 			});
+			if (!this.isCurrentSession(generation)) return;
 			if (this.authExpired) return;
 			if (res.status === 401) {
 				// Token invalid/expired — stop polling and surface auth expiry.
@@ -118,6 +134,7 @@ export class TaskStreamStore {
 				return;
 			}
 			const data = await res.json();
+			if (!this.isCurrentSession(generation)) return;
 			if (this.authExpired) return;
 			const items: TaskUpdate[] = (data.items || []).map((item: any) => ({
 				task_id: item.task_id,
@@ -130,10 +147,11 @@ export class TaskStreamStore {
 				error_code: item.error_code ?? null,
 				error_message: item.error_message ?? null
 			}));
-			this.processTerminalItems(items, 'polling');
+			this.processTerminalItems(items, 'polling', generation);
 			this.lastPollSuccessAt = Date.now();
 			this.pollError = null;
 		} catch (err) {
+			if (!this.isCurrentSession(generation)) return;
 			if (this.authExpired) return;
 			this.lastPollFailureAt = Date.now();
 			this.pollError = err instanceof Error ? err.message : 'Polling request failed';
@@ -153,7 +171,12 @@ export class TaskStreamStore {
 		this.stopPollingFallback();
 		this.pollIntervalMs = intervalMs;
 		this.transport = 'polling';
+		const timerGeneration = this.sessionGeneration;
 		this.pollTimer = setInterval(() => {
+			if (!this.isCurrentSession(timerGeneration)) {
+				this.stopPollingFallback();
+				return;
+			}
 			void this.pollOnce();
 		}, intervalMs);
 	}
@@ -165,19 +188,26 @@ export class TaskStreamStore {
 		}
 	}
 
-	private scheduleReconnect(resourceKinds?: string[]) {
+	private scheduleReconnect(
+		resourceKinds?: string[],
+		generation = this.sessionGeneration
+	) {
+		if (!this.isCurrentSession(generation)) return;
 		if (this.reconnectTimer || this.authExpired) return;
 		const delay = this.reconnectDelay;
 		this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
 		this.reconnectTimer = setTimeout(() => {
 			this.reconnectTimer = null;
-			if (this.authExpired) return;
-			void this.openStream(resourceKinds);
+			if (!this.isCurrentSession(generation) || this.authExpired) return;
+			void this.openStream(resourceKinds, generation);
 		}, delay);
 	}
 
-	private async openStream(resourceKinds?: string[]) {
-		if (!browser || this.authExpired) return;
+	private async openStream(
+		resourceKinds?: string[],
+		generation = this.sessionGeneration
+	) {
+		if (!browser || this.authExpired || !this.isCurrentSession(generation)) return;
 		if (!isLoggedIn()) {
 			this.startPollingFallback();
 			return;
@@ -190,9 +220,11 @@ export class TaskStreamStore {
 			url.searchParams.set('resource_kinds', resourceKinds.join(','));
 		}
 
-		const ctrl = new AbortController();
-		this.abortCtrl = ctrl;
+		const abortCtrl = new AbortController();
+		this.abortCtrl = abortCtrl;
 		this.status = 'connecting';
+		const isCurrentConnection = () =>
+			this.isCurrentSession(generation) && this.abortCtrl === abortCtrl;
 
 		try {
 			const res = await fetch(url.toString(), {
@@ -200,9 +232,9 @@ export class TaskStreamStore {
 				headers: {
 					Accept: 'text/event-stream',
 				},
-				signal: ctrl.signal,
+				signal: abortCtrl.signal,
 			});
-			if (this.abortCtrl !== ctrl) return;
+			if (!isCurrentConnection()) return;
 
 			if (!res.ok) {
 				if (res.status === 401) {
@@ -228,7 +260,7 @@ export class TaskStreamStore {
 
 			while (true) {
 				const { done, value } = await reader.read();
-				if (this.abortCtrl !== ctrl) return;
+				if (!isCurrentConnection()) return;
 				if (done) break;
 
 				buffer += decoder.decode(value, { stream: true });
@@ -251,30 +283,32 @@ export class TaskStreamStore {
 							console.warn('[taskStream] dropping malformed SSE message:', parseErr);
 						}
 						if (payload) {
+							if (!isCurrentConnection()) return;
 							const items: TaskUpdate[] = payload.items ?? [];
-							this.processTerminalItems(items, 'SSE');
+							this.processTerminalItems(items, 'SSE', generation);
 						}
 						dataLine = '';
 					}
 				}
 			}
 
+			if (!isCurrentConnection()) return;
 			// Stream ended normally — fall back to polling and reconnect.
 			this.abortCtrl = null;
 			this.status = 'idle';
 			this.transport = 'none';
 			this.startPollingFallback();
-			this.scheduleReconnect(resourceKinds);
+			this.scheduleReconnect(resourceKinds, generation);
 		} catch (err) {
+			if (!isCurrentConnection()) return;
 			if ((err as Error).name === 'AbortError') {
 				return;
 			}
-			if (this.abortCtrl !== ctrl) return;
 			this.abortCtrl = null;
 			this.status = 'error';
 			this.transport = 'none';
 			this.startPollingFallback();
-			this.scheduleReconnect(resourceKinds);
+			this.scheduleReconnect(resourceKinds, generation);
 		}
 	}
 
@@ -306,6 +340,17 @@ export class TaskStreamStore {
 		this.transport = 'none';
 	}
 
+	/**
+	 * Drop stream state when the authenticated session ends. Aborts the old
+	 * reader, cancels polling/reconnect timers, clears dedupe state, and
+	 * invalidates any in-flight poll or SSE event from that session.
+	 */
+	resetSession() {
+		this.sessionGeneration += 1;
+		this.disconnect();
+		this.seen.clear();
+	}
+
 	/** Test/operator helper: intentionally allow a previously seen task to re-notify. */
 	resetDeduplication() {
 		this.seen.clear();
@@ -313,3 +358,4 @@ export class TaskStreamStore {
 }
 
 export const taskStream = new TaskStreamStore();
+registerSessionResetListener(() => taskStream.resetSession());

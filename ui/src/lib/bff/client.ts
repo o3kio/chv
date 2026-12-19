@@ -124,7 +124,7 @@ export async function bffFetch<T>(
 		// Clear stale tokens and session-scoped UI state so the user can
 		// re-authenticate without seeing prior task/outcome data.
 		if (response.status === 401 || response.status === 403) {
-			notifySessionReset();
+			notifySessionReset({ reason: 'auth' });
 		}
 		if (response.status === 401) {
 			try {

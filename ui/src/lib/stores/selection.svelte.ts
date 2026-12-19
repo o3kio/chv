@@ -1,3 +1,4 @@
+import { registerSessionResetListener } from './session-reset.ts';
 import { browser } from '$app/env';
 
 export type SelectionType = 'datacenter' | 'cluster' | 'node' | 'vm' | 'fleet';
@@ -36,3 +37,5 @@ class SelectionStore {
 }
 
 export const selection = new SelectionStore();
+
+registerSessionResetListener(() => selection.clear());

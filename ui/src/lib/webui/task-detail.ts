@@ -82,6 +82,82 @@ function readTime(obj: Record<string, unknown>, key: string): number | null {
 	return Number.isFinite(parsed) ? parsed : null;
 }
 
+function findMatchingStructuredClose(text: string, openIndex: number): number {
+	const open = text[openIndex];
+	if (open !== '{' && open !== '[') return -1;
+	const stack: string[] = [open === '{' ? '}' : ']'];
+	let quote: string | null = null;
+	let escaped = false;
+	for (let i = openIndex + 1; i < text.length; i++) {
+		const ch = text[i];
+		if (quote) {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				continue;
+			}
+			if (ch === quote) {
+				if (quote === "'" && text[i + 1] === "'") {
+					i += 1;
+					continue;
+				}
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			continue;
+		}
+		if (ch === '{' || ch === '[') {
+			stack.push(ch === '{' ? '}' : ']');
+			continue;
+		}
+		if (ch === '}' || ch === ']') {
+			if (stack[stack.length - 1] !== ch) return -1;
+			stack.pop();
+			if (stack.length === 0) return i;
+		}
+	}
+	return -1;
+}
+
+/**
+ * Replace labeled structured environment values (`env: {...}`, `env: [...]`,
+ * JSON `"env": [...]`, Kubernetes `- env: [...]`) with a single marker while
+ * preserving the surrounding diagnostic text.
+ */
+function redactStructuredEnvAssignments(text: string): string {
+	const labelPattern = /(["']?)\b(?:environment|env|env_vars|environment_variables)\b\1\s*[:=]\s*/gi;
+	let result = '';
+	let lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = labelPattern.exec(text)) !== null) {
+		const valueStart = match.index + match[0].length;
+		const open = text[valueStart];
+		if (open !== '{' && open !== '[') continue;
+		const closeIndex = findMatchingStructuredClose(text, valueStart);
+		if (closeIndex === -1) continue;
+		result += text.slice(lastIndex, match.index) + '[redacted environment]';
+		lastIndex = closeIndex + 1;
+		labelPattern.lastIndex = lastIndex;
+	}
+	return result + text.slice(lastIndex);
+}
+
+// Explicit process-environment variable keys: uppercase env-style names plus
+// the lowercase proxy/path variables that commonly leak in diagnostics.
+const upperEnvKey = /^[A-Z][A-Z0-9_]*$/;
+const lowerEnvKey =
+	/^(?:(?:.*_)?(?:proxy|path)|home|user|username|shell|pwd|lang|term|hostname|tmpdir|ld_library_path)$/i;
+
+function isEnvironmentAssignmentKey(key: string): boolean {
+	return upperEnvKey.test(key) || lowerEnvKey.test(key);
+}
+
 /**
  * Redact credential-like values and raw environment dumps from a journaled
  * diagnostic while preserving all non-sensitive message text (including line
@@ -106,12 +182,10 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		'$1[redacted]@'
 	);
 
-	// Structured/JSON environment objects, including quoted JSON keys and
-	// multiline pretty-printed blocks with simple (non-nested) values.
-	text = text.replace(
-		/["']?\b(?:environment|env|env_vars|environment_variables)\b["']?\s*[:=]\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/gi,
-		'[redacted environment]'
-	);
+	// Structured/JSON environment objects and arrays, including quoted JSON
+	// keys, Kubernetes flow lists (`env: [{name: ...}]`), JSON-style
+	// `"env": [...]`, and multiline values.
+	text = redactStructuredEnvAssignments(text);
 	// Unlabelled JSON objects that are clearly process-environment dumps.
 	text = text.replace(
 		/\{[^{}]*(?:["'](?:PATH|HOME|USER|SHELL|PWD|LANG|TERM|HOSTNAME|LD_LIBRARY_PATH)["']\s*:)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/g,
@@ -122,12 +196,14 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	const sensitiveKey =
 		/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|authorization|session)/i;
 	const envBlockHeader =
-		/^(\s*)(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*:\s*(?:#.*)?$/i;
-	// Environment dump lines, including `env PATH=/...`, `environment=PATH=...`,
-	// YAML/list bullets (`- PATH=/...`) and plain `PATH=/...` entries. Env var
-	// names are matched case-insensitively (`http_proxy=...`, `path=...`).
-	const envDumpLine =
-		/^\s*(?:(?:export\s+)?(?:(?:environment|env|env_vars|environment_variables)\s*(?:[:=]\s*|\s+))?)?(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/i;
+		/^(\s*(?:[-*]\s+)?)(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*:\s*(?:#.*)?$/i;
+	// Explicitly prefixed environment assignments, e.g. `env PATH=/...`,
+	// `environment=PATH=...`, `export PATH=...`, `- env: PATH=...`.
+	const envPrefixedAssignment =
+		/^\s*(?:[-*]\s+)?(?:export\s+)?(?:environment|env|env_vars|environment_variables)\s*(?:[:=]\s*|\s+)(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=/i;
+	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*=/;
+	const bulletAssignment = /^\s*[-*]\s+([A-Za-z_][A-Za-z0-9_]*)\s*=/;
+	const plainAssignment = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/;
 	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
@@ -158,14 +234,24 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 
 		const header = line.match(envBlockHeader);
 		if (header) {
+			// Use the key-column indent (including any leading list dash) so a
+			// sibling Kubernetes list item at the outer indent ends the block.
 			envBlockIndent = header[1].length;
-			sanitizedLines.push(`${header[1]}[redacted environment]`);
+			sanitizedLines.push(`${line.slice(0, indent)}[redacted environment]`);
 			continue;
 		}
 
-		// Raw environment-dump lines (e.g. `PATH=/usr/bin`, `env PATH=/usr/bin`,
-		// `environment=PATH=/...`, `- PATH=/...`, `CHV_TOKEN=...`).
-		if (envDumpLine.test(line)) {
+		// Raw environment-dump lines only: explicit env prefixes, exports, or
+		// assignments whose key is an env-style/proxy/path variable. Ordinary
+		// diagnostic `code=... status=... retry=...` lines pass through.
+		const bulletKey = line.match(bulletAssignment)?.[1];
+		const plainKey = line.match(plainAssignment)?.[1];
+		const isEnvDumpLine =
+			envPrefixedAssignment.test(line) ||
+			exportAssignment.test(line) ||
+			(bulletKey !== undefined && isEnvironmentAssignmentKey(bulletKey)) ||
+			(plainKey !== undefined && isEnvironmentAssignmentKey(plainKey));
+		if (isEnvDumpLine) {
 			sanitizedLines.push('[redacted environment entry]');
 			continue;
 		}

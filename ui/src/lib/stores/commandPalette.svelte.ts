@@ -1,3 +1,4 @@
+import { registerSessionResetListener } from './session-reset.ts';
 let isOpen = $state(false);
 
 export function getIsOpen(): boolean {
@@ -15,3 +16,5 @@ export function closeCommandPalette(): void {
 export function setCommandPaletteOpen(open: boolean): void {
 	isOpen = open;
 }
+
+registerSessionResetListener(closeCommandPalette);

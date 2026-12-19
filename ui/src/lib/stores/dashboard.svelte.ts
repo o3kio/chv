@@ -9,6 +9,7 @@ import {
 } from '#lib/helpers/dashboard.ts';
 import { FRESHNESS_POLICY, isAuthExpiryError } from '#lib/webui/freshness.ts';
 import { liveState } from './live-state.svelte.ts';
+import { registerSessionResetListener } from './session-reset.ts';
 
 const POLL_INTERVAL_MS = FRESHNESS_POLICY.poll.dashboardMs;
 
@@ -243,3 +244,4 @@ export class DashboardStore {
 }
 
 export const dashboard = new DashboardStore();
+registerSessionResetListener(() => dashboard.reset());

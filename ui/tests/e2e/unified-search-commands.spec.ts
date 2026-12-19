@@ -71,6 +71,11 @@ async function installBaseMocks(page: Page, role: 'admin' | 'viewer' = 'admin') 
 	await mockApiResponse(page, '**/v1/images', mockImages);
 	await mockApiResponse(page, '**/v1/networks', mockNetworks);
 	await mockApiResponse(page, '**/v1/volumes', mockVolumes);
+	await mockApiResponse(page, '**/v1/tasks', {
+		items: [],
+		page: { page: 1, page_size: 200, total_items: 0 },
+		filters: { applied: {} }
+	});
 	await page.route(/\/v1\/tasks\/stream/, async (route) => {
 		await route.fulfill({ status: 204, body: '' });
 	});
@@ -280,7 +285,8 @@ test.describe('Unified search and commands', () => {
 			'/v1/vms/get',
 			'/v1/images',
 			'/v1/networks',
-			'/v1/volumes'
+			'/v1/volumes',
+			'/v1/tasks'
 		]);
 		const mutationRequests: string[] = [];
 		page.on('request', (request) => {

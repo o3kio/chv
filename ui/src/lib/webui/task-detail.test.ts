@@ -196,6 +196,110 @@ describe('task-get response normalization', () => {
 		expect(blankLineInEnv).not.toContain('/root');
 	});
 
+	it('preserves ordinary diagnostic key=value lines while redacting real env assignments', () => {
+		const diagnostics = 'code=ECONNREFUSED\nstatus=503\nretry=yes';
+		expect(sanitizeDiagnosticText(diagnostics)).toBe(diagnostics);
+
+		const mixed = sanitizeDiagnosticText(
+			[
+				'request failed code=ECONNREFUSED status=503 retry=yes',
+				'http_proxy=http://proxy:3128',
+				'path=/usr/local/bin',
+				'PATH=/usr/bin',
+				'password=hunter2',
+				'retry=yes'
+			].join('\n')
+		);
+		expect(mixed).toContain('request failed code=ECONNREFUSED status=503 retry=yes');
+		expect(mixed).toContain('retry=yes');
+		expect(mixed).not.toContain('proxy:3128');
+		expect(mixed).not.toContain('/usr/local/bin');
+		expect(mixed).not.toContain('/usr/bin');
+		expect(mixed).not.toContain('hunter2');
+	});
+
+	it('redacts Kubernetes list-form env blocks, inline flow lists, and JSON-style env arrays', () => {
+		const listEnv = sanitizeDiagnosticText(
+			[
+				'pod spec',
+				'containers:',
+				'  - env:',
+				'      - name: DB_PASSWORD',
+				'        value: hunter2',
+				'  - name: app',
+				'    image: web:1',
+				'next line stays'
+			].join('\n')
+		);
+		expect(listEnv).toContain('pod spec');
+		expect(listEnv).toContain('name: app');
+		expect(listEnv).toContain('image: web:1');
+		expect(listEnv).toContain('next line stays');
+		expect(listEnv).toContain('[redacted environment]');
+		expect(listEnv).not.toContain('DB_PASSWORD');
+		expect(listEnv).not.toContain('hunter2');
+
+		const topLevelListEnv = sanitizeDiagnosticText(
+			[
+				'pod spec',
+				'- env:',
+				'  - name: SECRET_TOKEN',
+				'    value: top-secret',
+				'next line stays'
+			].join('\n')
+		);
+		expect(topLevelListEnv).toContain('pod spec');
+		expect(topLevelListEnv).toContain('next line stays');
+		expect(topLevelListEnv).not.toContain('SECRET_TOKEN');
+		expect(topLevelListEnv).not.toContain('top-secret');
+
+		const inlineList = sanitizeDiagnosticText(
+			'failure context\nenv: [{name: DB_PASSWORD, value: hunter2}, {name: MODE, value: production}]\nnext line stays'
+		);
+		expect(inlineList).toContain('failure context');
+		expect(inlineList).toContain('next line stays');
+		expect(inlineList).toContain('[redacted environment]');
+		expect(inlineList).not.toContain('DB_PASSWORD');
+		expect(inlineList).not.toContain('hunter2');
+		expect(inlineList).not.toContain('MODE');
+		expect(inlineList).not.toContain('production');
+
+		const inlineListDash = sanitizeDiagnosticText(
+			'pod spec\n- env: [{name: DB_PASSWORD, value: hunter2}]\nnext line stays'
+		);
+		expect(inlineListDash).toContain('pod spec');
+		expect(inlineListDash).toContain('next line stays');
+		expect(inlineListDash).not.toContain('DB_PASSWORD');
+		expect(inlineListDash).not.toContain('hunter2');
+
+		const jsonArray = sanitizeDiagnosticText(
+			'failure context {"env": [{"name": "DB_PASSWORD", "value": "hunter2"}, {"name": "MODE", "value": "production"}]} suffix'
+		);
+		expect(jsonArray).toContain('failure context');
+		expect(jsonArray).toContain('suffix');
+		expect(jsonArray).toContain('[redacted environment]');
+		expect(jsonArray).not.toContain('DB_PASSWORD');
+		expect(jsonArray).not.toContain('hunter2');
+		expect(jsonArray).not.toContain('MODE');
+		expect(jsonArray).not.toContain('production');
+
+		const multilineJsonArray = sanitizeDiagnosticText(
+			[
+				'{',
+				'  "env": [',
+				'    {"name": "DB_PASSWORD", "value": "hunter2"},',
+				'    {"name": "MODE", "value": "production"}',
+				'  ]',
+				'}'
+			].join('\n')
+		);
+		expect(multilineJsonArray).toContain('[redacted environment]');
+		expect(multilineJsonArray).not.toContain('DB_PASSWORD');
+		expect(multilineJsonArray).not.toContain('hunter2');
+		expect(multilineJsonArray).not.toContain('MODE');
+		expect(multilineJsonArray).not.toContain('production');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
