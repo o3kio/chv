@@ -3,6 +3,7 @@
 		step?: number;
 		submitting?: boolean;
 		canProceedToStep2?: boolean | (() => boolean);
+		canProceed?: boolean;
 		onCancel?: () => void;
 		onNext?: () => void;
 		onBack?: () => void;
@@ -14,6 +15,7 @@
 		step = 1,
 		submitting = false,
 		canProceedToStep2 = false,
+		canProceed: canProceedProp = false,
 		onCancel = () => {},
 		onNext = () => {},
 		onBack = () => {},
@@ -21,7 +23,9 @@
 		done = false
 	}: Props = $props();
 
-	const canProceed = $derived(typeof canProceedToStep2 === 'function' ? canProceedToStep2() : canProceedToStep2);
+	const canProceed = $derived(
+		typeof canProceedToStep2 === 'function' ? canProceedToStep2() : canProceedToStep2 || canProceedProp
+	);
 </script>
 
 {#if done}
@@ -61,7 +65,7 @@
 	<button
 		type="button"
 		onclick={onNext}
-		disabled={submitting}
+		disabled={submitting || !canProceed}
 		class="px-4 py-2 rounded-sm bg-(--action-primary-bg) text-(--action-primary-text) font-medium hover:bg-(--action-primary-bg-hover) transition-colors disabled:bg-(--content-disabled-bg) disabled:text-(--content-disabled-text) disabled:cursor-not-allowed"
 	>
 		Next

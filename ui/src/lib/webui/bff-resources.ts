@@ -124,6 +124,10 @@ function mapVmSummary(vm: {
 }
 
 function mapNetwork(network: Record<string, unknown>): Network {
+	const asNullableString = (value: unknown): string | null =>
+		typeof value === 'string' ? value : null;
+	const asNullableNumber = (value: unknown): number | null =>
+		typeof value === 'number' && Number.isFinite(value) ? value : null;
 	return {
 		id: String(network.network_id ?? network.id ?? ''),
 		name: String(network.name ?? ''),
@@ -133,7 +137,16 @@ function mapNetwork(network: Record<string, unknown>): Network {
 		gateway_ip: String(network.gateway ?? ''),
 		is_system_managed: Boolean(network.is_default ?? false),
 		status: String(network.health ?? network.status ?? 'unknown'),
-		created_at: String(network.created_at ?? '')
+		created_at: String(network.created_at ?? ''),
+		network_class: asNullableString(network.network_class),
+		vlan_id: asNullableNumber(network.vlan_id),
+		uplink_iface: asNullableString(network.uplink_iface) ?? asNullableString(network.uplink),
+		l2_segment_id: asNullableString(network.l2_segment_id),
+		mtu: asNullableNumber(network.mtu),
+		dhcp_mode: asNullableString(network.dhcp_mode),
+		role: asNullableString(network.role),
+		migratable: Boolean(network.migratable ?? false),
+		untagged: Boolean(network.untagged ?? false)
 	};
 }
 

@@ -11,9 +11,13 @@ export interface CreateVmFormValues {
 	sshKey: string;
 	hvOverrides: Record<string, boolean | string | undefined>;
 	vsockEnabled: boolean;
+	/** Absent/blank means the host default (local). */
+	storageClass?: string;
 }
 
-export function buildCreateVmPayload(values: CreateVmFormValues) {
+export function buildCloudInitUserdata(
+	values: Pick<CreateVmFormValues, 'userData' | 'username' | 'sshKey'>
+): string | undefined {
 	const username = values.username.trim();
 	const sshKey = values.sshKey.trim();
 	const userData = values.userData.trim();
@@ -44,6 +48,11 @@ export function buildCreateVmPayload(values: CreateVmFormValues) {
 		}
 		cloudInitUserdata = parts.join('\n') + '\n';
 	}
+	return cloudInitUserdata;
+}
+
+export function buildCreateVmPayload(values: CreateVmFormValues) {
+	const cloudInitUserdata = buildCloudInitUserdata(values);
 
 	const overrides: Record<string, boolean | string> = {};
 	for (const [key, value] of Object.entries(values.hvOverrides)) {
@@ -51,6 +60,7 @@ export function buildCreateVmPayload(values: CreateVmFormValues) {
 	}
 
 	const placementTarget = values.placementTarget;
+	const storageClass = values.storageClass?.trim() ?? '';
 	return {
 		name: values.name.trim(),
 		image_id: values.imageId,
@@ -62,6 +72,7 @@ export function buildCreateVmPayload(values: CreateVmFormValues) {
 		...(placementTarget === 'auto'
 			? { placement: { policy: 'least-allocated' as const } }
 			: { node_id: placementTarget, placement: { policy: 'explicit' as const } }),
+		...(storageClass ? { storage_class: storageClass } : {}),
 		...(cloudInitUserdata ? { cloud_init_userdata: cloudInitUserdata } : {}),
 		...(Object.keys(overrides).length > 0 ? { hypervisor_overrides: overrides } : {}),
 		...(values.vsockEnabled ? { vsock_enabled: true } : {})

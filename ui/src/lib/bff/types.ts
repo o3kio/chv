@@ -347,8 +347,10 @@ export type CreateVmRequest = {
 	requested_by?: string;
 	network_id?: string;
 	volume_size_gb?: number;
+	storage_class?: string;
 	cloud_init_userdata?: string;
 	hypervisor_overrides?: Partial<HypervisorSettings>;
+	vsock_enabled?: boolean;
 };
 
 export type CreateVmResponse = {
@@ -791,6 +793,7 @@ export interface UpdateNetworkInput {
 export interface NetworkListItem {
 	network_id: string;
 	name: string;
+	network_class?: string | null;
 	exposure: string;
 	health: string;
 	attached_vms: number;
@@ -815,6 +818,7 @@ export interface NetworkListItem {
 export interface NetworkDetailModel {
 	network_id: string;
 	name: string;
+	network_class?: string | null;
 	scope: string;
 	health: string;
 	exposure: string;

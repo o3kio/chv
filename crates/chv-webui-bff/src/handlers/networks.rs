@@ -50,6 +50,7 @@ pub async fn list_networks(
         SELECT
             n.network_id,
             n.display_name AS name,
+            n.network_class AS network_class,
             COALESCE(nos.exposure_status, 'private') AS exposure,
             COALESCE(nos.health_status, 'unknown') AS health,
             -- attached_vms mirrors the delete gate's liveness predicate
@@ -104,6 +105,7 @@ pub async fn list_networks(
             json!({
                 "network_id": r.network_id,
                 "name": r.name,
+                "network_class": r.network_class,
                 "scope": "fleet",
                 "health": r.health,
                 "attached_vms": r.attached_vms,
@@ -162,6 +164,7 @@ pub async fn get_network(
         SELECT
             n.network_id,
             n.display_name AS name,
+            n.network_class AS network_class,
             COALESCE(nos.exposure_status, 'private') AS exposure,
             COALESCE(nos.health_status, 'unknown') AS health,
             COALESCE(
@@ -240,6 +243,7 @@ pub async fn get_network(
                 "detail": {
                     "network_id": r.network_id,
                     "name": r.name,
+                    "network_class": r.network_class,
                     "scope": "fleet",
                     "health": r.health,
                     "exposure": r.exposure,
@@ -1866,6 +1870,7 @@ async fn ensure_l2_uniqueness(
 struct NetworkRow {
     network_id: String,
     name: String,
+    network_class: Option<String>,
     exposure: String,
     health: String,
     attached_vms: i32,
@@ -1888,6 +1893,7 @@ struct NetworkRow {
 struct NetworkDetailRow {
     network_id: String,
     name: String,
+    network_class: Option<String>,
     exposure: String,
     health: String,
     last_task: String,

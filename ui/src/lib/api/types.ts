@@ -42,6 +42,15 @@ export interface Network {
   is_system_managed: boolean;
   status: string;
   created_at: string;
+  network_class?: string | null;
+  vlan_id?: number | null;
+  uplink_iface?: string | null;
+  l2_segment_id?: string | null;
+  mtu?: number | null;
+  dhcp_mode?: string | null;
+  role?: string | null;
+  migratable?: boolean;
+  untagged?: boolean;
 }
 
 export interface CreateNetworkInput {

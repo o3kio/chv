@@ -2,6 +2,7 @@
 	import { operationOutcomes, type OperationOutcomeEntry } from '#lib/stores/operation-outcome.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
+	import { operationRetryGuidance } from '#lib/webui/operation-outcome.ts';
 
 	interface Props {
 		entry: OperationOutcomeEntry;
@@ -13,6 +14,7 @@
 	let refreshing = $state(false);
 	let reconcileError = $state('');
 	const entryIdentity = $derived(`${entry.key}:${entry.operationId ?? ''}:${entry.phase}`);
+	const guidance = $derived(operationRetryGuidance(entry.phase));
 	const entryRevision = $derived(`${entryIdentity}:${entry.updatedAt}`);
 
 	// A local reconcile error belongs to the entry phase that produced it. Clear
@@ -147,6 +149,11 @@
 		{/if}
 	</div>
 	<p class="outcome-message">{entry.message}</p>
+	{#if entry.phase === 'terminal-success'}
+		<p class="outcome-target">The operation completed successfully; no retry is needed.</p>
+	{:else if guidance}
+		<p class="outcome-target" data-testid="operation-guidance">{guidance}</p>
+	{/if}
 	{#if entry.errorCode || entry.errorMessage}
 		<p class="outcome-cause">
 			{#if entry.errorCode}<span data-testid="operation-error-code">{entry.errorCode}</span>{/if}
