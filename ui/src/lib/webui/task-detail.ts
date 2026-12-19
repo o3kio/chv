@@ -1276,6 +1276,52 @@ function isExportEnvAssignment(text: string): boolean {
 const envPrefixedAssignmentPattern =
 	/^\s*(?:[-*]\s+)?(?:export\s+)?(?:environment_variables|environment|env_vars|env)\s*(?:[:=]\s*|\s+)(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:=]/i;
 const exportAssignmentPattern = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]/;
+const shellEnvironmentBuiltinWords = new Set([
+	'set',
+	'export',
+	'declare',
+	'typeset',
+	'readonly'
+]);
+
+type ShellEnvironmentBuiltinKind = 'none' | 'assignment' | 'dump';
+
+function classifyShellEnvironmentBuiltinLine(
+	line: string
+): ShellEnvironmentBuiltinKind {
+	const cleaned = stripListMarker(stripInlineComment(line)).trim();
+	if (!cleaned) return 'none';
+	const words = readDecodedShellWords(cleaned);
+	if (words.length === 0) return 'none';
+	const firstLower = words[0].decoded.toLowerCase();
+	if (!shellEnvironmentBuiltinWords.has(firstLower)) return 'none';
+	if (words[0].unclosedQuote) return 'dump';
+	let index = 1;
+	while (index < words.length) {
+		const value = words[index].decoded;
+		if (value === '--') {
+			index += 1;
+			break;
+		}
+		if (value.startsWith('-') && value.length > 1) {
+			index += 1;
+			continue;
+		}
+		break;
+	}
+	for (; index < words.length; index += 1) {
+		const value = words[index].decoded;
+		if (
+			/^[A-Za-z_][A-Za-z0-9_]*=/.test(value) ||
+			isBashFunctionEnvAssignment(value)
+		) {
+			return 'assignment';
+		}
+	}
+	// Bare and option-only environment builtins dump the shell environment
+	// or declare names without values; fail closed rather than preserving.
+	return 'dump';
+}
 
 function isShellEnvAssignmentLine(line: string): boolean {
 	return (
@@ -1283,6 +1329,7 @@ function isShellEnvAssignmentLine(line: string): boolean {
 		exportAssignmentPattern.test(line) ||
 		isExportEnvAssignment(line) ||
 		isDeclareTypesetEnvAssignment(line) ||
+		classifyShellEnvironmentBuiltinLine(line) === 'assignment' ||
 		isEnvCommandAssignmentLine(line) ||
 		isEnvAssignmentSequence(line)
 	);
@@ -1693,6 +1740,8 @@ const shellCommandWords = new Set([
 	'chroot',
 	'clear',
 	'cmp',
+	'column',
+	'comm',
 	'command',
 	'continue',
 	'cp',
@@ -1733,6 +1782,8 @@ const shellCommandWords = new Set([
 	'file',
 	'find',
 	'fish',
+	'fmt',
+	'fold',
 	'for',
 	'free',
 	'function',
@@ -1760,6 +1811,7 @@ const shellCommandWords = new Set([
 	'iptables',
 	'java',
 	'jobs',
+	'join',
 	'journalctl',
 	'kill',
 	'killall',
@@ -1789,6 +1841,7 @@ const shellCommandWords = new Set([
 	'netstat',
 	'nft',
 	'nice',
+	'nl',
 	'nohup',
 	'node',
 	'npm',
@@ -1797,6 +1850,7 @@ const shellCommandWords = new Set([
 	'od',
 	'openssl',
 	'parallel',
+	'paste',
 	'patch',
 	'perl',
 	'php',
@@ -1837,10 +1891,12 @@ const shellCommandWords = new Set([
 	'sh',
 	'sha256sum',
 	'shift',
+	'shuf',
 	'shutdown',
 	'sleep',
 	'socat',
 	'sort',
+	'split',
 	'source',
 	'ss',
 	'ssh',
@@ -1873,6 +1929,7 @@ const shellCommandWords = new Set([
 	'umount',
 	'unalias',
 	'uname',
+	'uniq',
 	'unset',
 	'unshare',
 	'unzip',
@@ -1962,7 +2019,49 @@ const proseAmbiguousShellCommandWords = new Set([
 	'watch',
 	'script',
 	'parallel',
-	'exec'
+	'exec',
+	// Common English words that are also shell utilities. They remain
+	// executable unless paired with diagnostic/status prose (or shell
+	// markers), so arbitrary operands still fail closed.
+	'head',
+	'tail',
+	'sort',
+	'cut',
+	'tr',
+	'wc',
+	'seq',
+	'hostname',
+	'dirname',
+	'realpath',
+	'readlink',
+	'fold',
+	'fmt',
+	'nl',
+	'paste',
+	'join',
+	'comm',
+	'split',
+	'uniq',
+	'shuf',
+	'column',
+	// Shell control/reserved words are never standalone nested executable
+	// tokens in diagnostic prose; actual shell constructs still fail closed
+	// through markers/operators and arbitrary operands.
+	'if',
+	'then',
+	'else',
+	'elif',
+	'fi',
+	'for',
+	'while',
+	'until',
+	'do',
+	'done',
+	'case',
+	'esac',
+	'in',
+	'select',
+	'function'
 ]);
 
 // Output, execution, interpreter, and file-reading commands are unambiguous
@@ -1999,7 +2098,9 @@ for (const command of [
 	'deno',
 	'ts-node'
 ]) {
-	highRiskShellCommandWords.add(command);
+	if (!proseAmbiguousShellCommandWords.has(command)) {
+		highRiskShellCommandWords.add(command);
+	}
 }
 
 interface ShellWrapperSpec {
@@ -2129,6 +2230,52 @@ const shellWrapperSpecs: Record<string, ShellWrapperSpec> = {
 	},
 	ltrace: { shortOptionsWithArg: 'efosuDFn' },
 	'xvfb-run': { shortOptionsWithArg: 'aefhnswe' },
+	'dbus-run-session': {},
+	linux64: {},
+	linux32: {},
+	linux16: {},
+	numactl: {
+		longOptionsWithArg: [
+			'interleave',
+			'preferred',
+			'membind',
+			'cpunodebind',
+			'physcpubind',
+			'weighted-interleave'
+		]
+	},
+	'systemd-inhibit': {
+		shortOptionsWithArg: 'w',
+		longOptionsWithArg: ['what', 'who', 'why', 'mode']
+	},
+	'systemd-run': {
+		shortOptionsWithArg: 'pEuM',
+		longOptionsWithArg: [
+			'unit',
+			'description',
+			'slice',
+			'property',
+			'setenv',
+			'working-directory',
+			'uid',
+			'gid',
+			'machine',
+			'service-type',
+			'path',
+			'socket-path',
+			'timer-property'
+		]
+	},
+	'systemd-cat': {
+		shortOptionsWithArg: 't',
+		longOptionsWithArg: [
+			'identifier',
+			'priority',
+			'stderr-prefix',
+			'level-prefix',
+			'namespace'
+		]
+	},
 	firejail: { shortOptionsWithArg: 'cHp' },
 	proot: { shortOptionsWithArg: 'rRwbq0' },
 	openvt: { shortOptionsWithArg: 'csw' },
@@ -2147,11 +2294,50 @@ const shellWrapperSpecs: Record<string, ShellWrapperSpec> = {
 	composer: { operandsBeforeCommand: 1 }
 };
 
+const commonFilesystemRootSegments = new Set([
+	'bin',
+	'sbin',
+	'usr',
+	'proc',
+	'etc',
+	'tmp',
+	'home',
+	'opt',
+	'var',
+	'dev',
+	'lib',
+	'lib32',
+	'lib64',
+	'mnt',
+	'media',
+	'root',
+	'run',
+	'sys',
+	'boot',
+	'srv',
+	'snap'
+]);
+
+const proseAmbiguousFinalPathCommandWords = proseAmbiguousShellCommandWords;
+
 function isExecutablePathToken(token: string): boolean {
 	if (/^[A-Za-z]:[\\/]/.test(token)) return true;
 	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(token)) return false;
 	if (/^(?:\/|\.{1,2}\/|~\/)/.test(token)) return true;
-	return token.includes('/');
+	if (!token.includes('/')) return false;
+	const segments = token.split('/').filter((segment) => segment.length > 0 && segment !== '.');
+	if (segments.length === 0) return false;
+	const first = segments[0].toLowerCase();
+	if (commonFilesystemRootSegments.has(first)) return true;
+	const finalRaw = segments[segments.length - 1];
+	// All-caps slash identifiers (`TCP/IP`, `TLS/SSL`) and very short
+	// names are prose/acronym tokens unless a filesystem root established
+	// a path above. A lower-case known command in the final segment is
+	// treated as a relative executable path.
+	if (finalRaw.length < 3 || /^[A-Z0-9_+-]+$/.test(finalRaw)) return false;
+	const final = finalRaw.toLowerCase();
+	if (proseAmbiguousFinalPathCommandWords.has(final)) return false;
+	return highRiskShellCommandWords.has(final);
 }
 
 interface ShellWrapperInvocation {
@@ -2460,6 +2646,180 @@ const safeDiagnosticTailWords = new Set([
 	'rejected'
 ]);
 
+// Safely recognizable diagnostic/status vocabulary allowed after a word that
+// is both an ordinary English word and a shell command. Arbitrary operands
+// (such as `secretvalue`) are deliberately absent so they fail closed.
+const safeDiagnosticProseWords = new Set([
+	...safeDiagnosticTailWords,
+	'ready',
+	'complete',
+	'done',
+	'active',
+	'inactive',
+	'disabled',
+	'enabled',
+	'valid',
+	'invalid',
+	'missing',
+	'found',
+	'not',
+	'interrupted',
+	'aborted',
+	'refused',
+	'unreachable',
+	'disconnected',
+	'connected',
+	'dropped',
+	'ignored',
+	'warning',
+	'warn',
+	'fatal',
+	'critical',
+	'debug',
+	'info',
+	'notice',
+	'verbose',
+	'empty',
+	'full',
+	'low',
+	'high',
+	'slow',
+	'fast',
+	'exceeded',
+	'limit',
+	'limited',
+	'mismatch',
+	'positive',
+	'negative',
+	'false',
+	'true',
+	'needed',
+	'required',
+	'optional',
+	'unsupported',
+	'supported',
+	'expired',
+	'waiting',
+	'loading',
+	'starting',
+	'stopping',
+	'stopped',
+	'started',
+	'shutting',
+	'down',
+	'up',
+	'offline',
+	'online',
+	'healthy',
+	'unhealthy',
+	'degraded',
+	'busy',
+	'idle',
+	'locked',
+	'unlocked',
+	'open',
+	'closed',
+	'readable',
+	'writable',
+	'permission',
+	'access',
+	'conflict',
+	'corrupt',
+	'corrupted',
+	'malformed',
+	'unexpected',
+	'expected',
+	'for',
+	'to',
+	'from',
+	'at',
+	'in',
+	'on',
+	'of',
+	'the',
+	'a',
+	'an',
+	'is',
+	'are',
+	'was',
+	'were',
+	'be',
+	'been',
+	'by',
+	'with',
+	'without',
+	'and',
+	'or',
+	'while',
+	'when',
+	'after',
+	'before',
+	'due',
+	'because',
+	'please',
+	'try',
+	'again',
+	'later',
+	'now',
+	'host',
+	'hosts',
+	'node',
+	'server',
+	'service',
+	'connection',
+	'request',
+	'response',
+	'task',
+	'operation',
+	'process',
+	'command',
+	'file',
+	'path',
+	'resource',
+	'memory',
+	'disk',
+	'cpu',
+	'network',
+	'socket',
+	'port',
+	'address',
+	'route',
+	'certificate',
+	'tls',
+	'ssl',
+	'http',
+	'api',
+	'status',
+	'code',
+	'signal',
+	'line',
+	'record',
+	'entry',
+	'data',
+	'output',
+	'input',
+	'read',
+	'write',
+	'connect',
+	'resolve',
+	'lookup',
+	'parse',
+	'close',
+	'load',
+	'save',
+	'start',
+	'stop',
+	'create',
+	'delete',
+	'update',
+	'list',
+	'get',
+	'set',
+	'run',
+	'exec',
+	'execute'
+]);
+
 function isShellCliFlagToken(token: string): boolean {
 	return /^--?[A-Za-z0-9]/.test(token) || token === '--';
 }
@@ -2469,8 +2829,47 @@ function isPlainProseToken(token: string, allowCurrency: boolean): boolean {
 	return /^[A-Za-z]+(?:['’][A-Za-z]+)?[.,;:!?]?$/.test(token);
 }
 
+function normalizeProseToken(token: string): string | null {
+	if (!/^[A-Za-z]+(?:['’][A-Za-z]+)?[.,;:!?]?$/.test(token)) return null;
+	return token.replace(/[.,;:!?]+$/, '').toLowerCase();
+}
+
 function tokensArePlainProse(words: DecodedShellWord[], allowCurrency: boolean): boolean {
 	return words.every((word) => isPlainProseToken(word.decoded, allowCurrency));
+}
+
+function isSafeDiagnosticProseInvocation(
+	words: DecodedShellWord[],
+	allowCurrency: boolean
+): boolean {
+	if (words.length === 0) return false;
+	if (words.length === 1) return true;
+	for (let index = 1; index < words.length; index += 1) {
+		const token = words[index].decoded;
+		if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) continue;
+		const normalized = normalizeProseToken(token);
+		if (!normalized || !safeDiagnosticProseWords.has(normalized)) return false;
+	}
+	return true;
+}
+
+function isSafeDiagnosticSlashOrUrlToken(token: string): boolean {
+	if (isExecutablePathToken(token)) return false;
+	if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[A-Za-z0-9._~:/?#@!$&*+,;=%-]+$/.test(token)) {
+		return true;
+	}
+	if (!token.includes('/')) return false;
+	return /^[A-Za-z0-9][A-Za-z0-9._+-]*(?:\/[A-Za-z0-9][A-Za-z0-9._+-]*)*\/?$/.test(token);
+}
+
+function isNestedHighRiskCommandToken(word: DecodedShellWord): boolean {
+	const decoded = word.decoded;
+	if (!decoded) return false;
+	if (isExecutablePathToken(decoded)) return true;
+	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(decoded)) return false;
+	const lower = decoded.toLowerCase();
+	if (proseAmbiguousShellCommandWords.has(lower)) return false;
+	return highRiskShellCommandWords.has(lower);
 }
 
 function wordHasShellOnlyMarker(
@@ -2526,39 +2925,50 @@ function decodedWordsAreExecutableCommand(
 	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(first.decoded)) return false;
 	const lower = first.decoded.toLowerCase();
 	const allowCurrency = options.allowCurrency === true;
-	if (wrapperDepth < 8) {
-		const wrapper = resolveShellWrapperInvocation(words);
-		if (wrapper) {
-			if (
-				wrapper.commandWords.length > 0 &&
-				decodedWordsAreExecutableCommand(wrapper.commandWords, line, options, wrapperDepth + 1)
-			) {
-				return true;
-			}
-			if (
-				wrapper.nestedWords.length > 0 &&
-				decodedWordsAreExecutableCommand(wrapper.nestedWords, line, options, wrapperDepth + 1)
-			) {
-				return true;
-			}
-			if (
-				proseAmbiguousShellCommandWords.has(lower) &&
-				!lineHasShellOnlyMarkers(line, words, allowCurrency) &&
-				tokensArePlainProse(words, allowCurrency)
-			) {
-				return false;
-			}
-			// A recognized execution wrapper is itself an executable command.
+	const wrapper = resolveShellWrapperInvocation(words);
+	if (wrapper) {
+		// Hitting the recursion cap must fail closed instead of falling
+		// through to prose classification for the outer wrapper word.
+		if (wrapperDepth >= 8) return true;
+		if (
+			wrapper.commandWords.length > 0 &&
+			decodedWordsAreExecutableCommand(wrapper.commandWords, line, options, wrapperDepth + 1)
+		) {
 			return true;
 		}
+		if (
+			wrapper.nestedWords.length > 0 &&
+			decodedWordsAreExecutableCommand(wrapper.nestedWords, line, options, wrapperDepth + 1)
+		) {
+			return true;
+		}
+		if (
+			proseAmbiguousShellCommandWords.has(lower) &&
+			!lineHasShellOnlyMarkers(line, words, allowCurrency) &&
+			isSafeDiagnosticProseInvocation(words, allowCurrency)
+		) {
+			return false;
+		}
+		// A recognized execution wrapper is itself an executable command.
+		return true;
 	}
 	if (highRiskShellCommandWords.has(lower)) return true;
 	const markers = lineHasShellOnlyMarkers(line, words, allowCurrency);
 	if (shellCommandWords.has(lower)) {
 		if (markers) return true;
+		if (proseAmbiguousShellCommandWords.has(lower)) {
+			return !isSafeDiagnosticProseInvocation(words, allowCurrency);
+		}
 		return !tokensArePlainProse(words, allowCurrency);
 	}
 	if (markers) return true;
+	// Unknown launcher/wrapper-shaped first token: fail closed if a later
+	// decoded token is an unambiguous high-risk command or executable path.
+	// Prose-ambiguous words (`file`, `head`, `write`, ...) are intentionally
+	// excluded here so ordinary diagnostics stay readable.
+	if (words.length > 1 && words.slice(1).some(isNestedHighRiskCommandToken)) {
+		return true;
+	}
 	return false;
 }
 
@@ -2569,6 +2979,7 @@ function isSafeDiagnosticTailToken(
 	allowCommandWordProse = false
 ): boolean {
 	if (isShellCliFlagToken(token)) return true;
+	if (isSafeDiagnosticSlashOrUrlToken(token)) return true;
 	const normalized = token.replace(/[.,;:!?]+$/, '');
 	const lower = normalized.toLowerCase();
 	if (safeDiagnosticTailWords.has(lower)) return true;
@@ -2827,44 +3238,118 @@ function classifyEnvCommandLine(line: string): EnvLineKind {
 	return 'options';
 }
 
-function lineStartsWithShellGrouping(line: string): boolean {
+function isValidJsonObjectText(text: string): boolean {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+	try {
+		const parsed = JSON.parse(trimmed);
+		return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+	} catch {
+		return false;
+	}
+}
+
+function findValidJsonObjectPrefixEnd(text: string): number | null {
+	if (!text.startsWith('{')) return null;
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let index = 0; index < text.length; index += 1) {
+		const ch = text[index];
+		if (inString) {
+			if (escaped) {
+				escaped = false;
+			} else if (ch === '\\') {
+				escaped = true;
+			} else if (ch === '"') {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			continue;
+		}
+		if (ch === '{') {
+			depth += 1;
+			continue;
+		}
+		if (ch === '}') {
+			depth -= 1;
+			if (depth === 0) {
+				const prefix = text.slice(0, index + 1);
+				return isValidJsonObjectText(prefix) ? index + 1 : null;
+			}
+		}
+	}
+	return null;
+}
+
+function findValidJsonObjectLineIndices(lines: string[]): Set<number> {
+	const indices = new Set<number>();
+	for (let start = 0; start < lines.length; start += 1) {
+		const trimmed = lines[start].trim();
+		if (!trimmed.startsWith('{')) continue;
+		if (isValidJsonObjectText(trimmed)) {
+			indices.add(start);
+			continue;
+		}
+		let candidate = '';
+		for (let end = start; end < lines.length; end += 1) {
+			candidate += end === start ? lines[end] : `\n${lines[end]}`;
+			if (!candidate.trimEnd().endsWith('}')) continue;
+			if (isValidJsonObjectText(candidate)) {
+				for (let index = start; index <= end; index += 1) indices.add(index);
+				start = end;
+				break;
+			}
+		}
+	}
+	return indices;
+}
+
+function lineStartsWithShellGrouping(line: string, allowJsonObject = false): boolean {
+	if (allowJsonObject) return false;
 	const trimmed = line.trimStart();
 	if (!trimmed) return false;
 	if (trimmed.startsWith('(')) return true;
 	if (trimmed.startsWith('!') && !trimmed.startsWith('!!')) return true;
 	if (trimmed.startsWith('{')) {
-		const rest = trimmed.slice(1).trimStart();
-		if (rest === '' || rest.startsWith('}') || rest.startsWith('[')) {
-			return false;
-		}
-		if (rest.startsWith('"') || rest.startsWith("'")) {
-			// Preserve structurally JSON-like objects whose quoted key is
-			// followed by a colon; a quoted command after `{` is shell grouping.
-			const quotedKeyColon =
-				/^(?:"(?:[^"\\]|\\.)*"|'(?:''|[^'])*')[ \t]*:/.test(rest);
-			return !quotedKeyColon;
-		}
-		return true;
+		// Only a genuinely valid JSON object is preserved; any other
+		// brace-enclosed content is shell grouping and fails closed.
+		return findValidJsonObjectPrefixEnd(trimmed) === null;
 	}
 	return false;
 }
 
-function lineHasStandaloneShellCommand(line: string): boolean {
+function lineHasStandaloneShellCommand(line: string, allowJsonObject = false): boolean {
 	if (isYamlBlockScalarHeaderLine(line)) return false;
 	const trimmed = line.trimStart();
 	if (!trimmed || trimmed.startsWith('#')) return false;
 	const envKind = classifyEnvCommandLine(line);
-	if (envKind === 'command') return true;
-	if (envKind === 'assignment' || envKind === 'options') return false;
+	if (envKind === 'command' || envKind === 'options') return true;
+	if (envKind === 'assignment') return false;
+	const builtinKind = classifyShellEnvironmentBuiltinLine(line);
+	if (builtinKind === 'dump') return true;
+	if (builtinKind === 'assignment') return false;
 	// Assignment-led lines are handled by the dedicated assignment-tail pass
 	// (including spaced `key = value` forms); do not misread the key as a
 	// standalone command when its value contains quoted diagnostics.
 	if (readShellAssignmentPrefixAt(line, 0)) return false;
-	if (lineStartsWithShellGrouping(line)) return true;
+	if (!allowJsonObject) {
+		const jsonPrefixEnd = findValidJsonObjectPrefixEnd(trimmed);
+		if (jsonPrefixEnd !== null) {
+			const remainder = trimmed.slice(jsonPrefixEnd).trimStart();
+			if (!remainder) return false;
+			return (
+				lineHasAssignmentCommandTail(remainder) ||
+				lineHasStandaloneShellCommand(remainder)
+			);
+		}
+	}
+	if (lineStartsWithShellGrouping(line, allowJsonObject)) return true;
 	const words = readDecodedShellWords(line);
 	if (words.length === 0) return false;
-	const firstLower = words[0].decoded.toLowerCase();
-	if (['export', 'declare', 'typeset', 'readonly'].includes(firstLower)) return false;
 	return decodedWordsAreExecutableCommand(words, line);
 }
 
@@ -3268,8 +3753,12 @@ function isRawShellEnvironmentDump(text: string): boolean {
 	if (hasShellFunctionDefinition(text)) return true;
 	if (hasShellHeredocSyntax(text)) return true;
 	if (hasUnsafeMultilineSensitiveCredential(text)) return true;
+	if (isValidJsonObjectText(text)) return false;
+	const lines = text.split('\n');
+	const validJsonObjectLines = findValidJsonObjectLineIndices(lines);
 	let sensitiveHeaderContinuation = false;
-	for (const line of text.split('\n')) {
+	for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+		const line = lines[lineIndex];
 		if (!line.trim()) {
 			sensitiveHeaderContinuation = false;
 			continue;
@@ -3282,6 +3771,9 @@ function isRawShellEnvironmentDump(text: string): boolean {
 				!!headerMatch && isCredentialHeaderKey(headerMatch[1]);
 		}
 		const maskedLine = maskSensitiveCredentialValuesInLine(line);
+		const allowJsonObject = validJsonObjectLines.has(lineIndex);
+		const standaloneLine =
+			allowJsonObject || line.trimStart().startsWith('{') ? line : maskedLine;
 		if (hasDangerousShellAssignmentSyntaxAnywhere(maskedLine)) return true;
 		if (
 			!isYamlBlockScalarHeaderLine(line) &&
@@ -3294,7 +3786,8 @@ function isRawShellEnvironmentDump(text: string): boolean {
 			!isYamlBlockScalarHeaderLine(line) &&
 			!isSafeStandaloneKnownEnvLine(line) &&
 			(lineHasAssignmentCommandTail(maskedLine) ||
-				(!inSensitiveHeaderContinuation && lineHasStandaloneShellCommand(maskedLine)))
+				(!inSensitiveHeaderContinuation &&
+					lineHasStandaloneShellCommand(standaloneLine, allowJsonObject)))
 		) {
 			return true;
 		}

@@ -740,9 +740,9 @@ describe('task-get response normalization', () => {
 		}
 	});
 	it('decodes unicode escapes in single-quoted keys and YAML block-scalar headers', () => {
-		expect(sanitizeDiagnosticText("{'pass\\u0077ord':'abc'}")).toBe(
-			"{'pass\\u0077ord':'[redacted]'}"
-		);
+		const invalidBraceGroup = sanitizeDiagnosticText("{'pass\\u0077ord':'abc'}");
+		expect(invalidBraceGroup).toBe('[redacted environment dump]');
+		expect(invalidBraceGroup).not.toContain('abc');
 		expect(sanitizeDiagnosticText('"\\u0070assword": |\n  hunter2\nstatus: ok')).toBe(
 			'"\\u0070assword": [redacted]\nstatus: ok'
 		);
@@ -1923,7 +1923,6 @@ describe('task-get response normalization', () => {
 			}
 		}
 		for (const preserved of [
-			'env -u FOO',
 			'password= status=ok',
 			'path=/v1/tasks status=404',
 			'REGION=us-east-1 status=ok',
@@ -2040,7 +2039,6 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('/root');
 		}
 		for (const preserved of [
-			'env --uns FOO',
 			'password= status=ok',
 			'path=/v1/tasks status=404',
 			'REGION=us-east-1 status=ok'
@@ -2264,16 +2262,12 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('/root');
 			expect(cleaned).not.toContain('more');
 		}
-		for (const preserved of [
-			"export $'echo hi'",
-			'password= status=ok',
-			'path=/v1/tasks status=404'
-		]) {
+		for (const preserved of ['password= status=ok', 'path=/v1/tasks status=404']) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
-		expect(sanitizeDiagnosticText("env $'echo HOME=/root'")).toBe(
-			'[redacted environment dump]'
-		);
+		for (const input of ["export $'echo hi'", "env $'echo HOME=/root'"]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
 	});
 
 	it('tracks case statements after reserved words inside command substitutions', () => {
@@ -2383,16 +2377,12 @@ describe('task-get response normalization', () => {
 			expect(cleaned).toBe(expected);
 			expect(cleaned).not.toContain('/root');
 		}
-		for (const preserved of [
-			"export 'echo hi'",
-			'password= status=ok',
-			'path=/v1/tasks status=404'
-		]) {
+		for (const preserved of ['password= status=ok', 'path=/v1/tasks status=404']) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
-		expect(sanitizeDiagnosticText("env 'echo' 'HOME=/root'")).toBe(
-			'[redacted environment dump]'
-		);
+		for (const input of ["export 'echo hi'", "env 'echo' 'HOME=/root'"]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
 	});
 
 	it('tracks case statements inside brace groups in command substitutions', () => {
@@ -3737,6 +3727,221 @@ describe('task-get response normalization', () => {
 		}
 		for (const preserved of ['request failed at https://example.test/api']) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('fails closed on bare env and shell environment builtins while keeping assignment forms', () => {
+		for (const input of [
+			'env',
+			'env # comment',
+			'env --',
+			'env -0',
+			'env -u FOO',
+			'env --unset=HOME',
+			'set',
+			'set -e',
+			'set -o pipefail',
+			'export',
+			'export -p',
+			'declare',
+			'declare -x',
+			'typeset',
+			'readonly',
+			'declare -p FOO',
+			'typeset -p FOO',
+			'readonly -p',
+			'export FOO'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		for (const input of [
+			'env PATH=/usr/bin',
+			'export CUSTOM_FLAG=1',
+			'declare -x HOME=/root',
+			'typeset -x HOME=/root',
+			'readonly HOME=/root',
+			'set CUSTOM_FLAG=1'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/root');
+			expect(cleaned).not.toContain('/usr/bin');
+		}
+	});
+
+	it('rejects prose-ambiguous commands with arbitrary plain operands', () => {
+		for (const input of [
+			'yes secretvalue',
+			'status=ok yes secretvalue',
+			'source secretvalue',
+			'status=ok source secretvalue',
+			'more secretvalue',
+			'diff secretvalue othervalue',
+			'command secretvalue',
+			'exec secretvalue',
+			'touch secretvalue',
+			'script secretvalue',
+			'patch secretvalue',
+			'watch secretvalue',
+			'time secretvalue',
+			'clear secretvalue',
+			'write secretvalue',
+			'status=ok write secretvalue',
+			'status=ok command secretvalue',
+			'status=ok time secretvalue'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('secretvalue');
+			expect(cleaned).not.toContain('othervalue');
+		}
+		for (const preserved of [
+			'write failed',
+			'write error',
+			'make failed',
+			'source unavailable',
+			'info unavailable',
+			'help unavailable',
+			'history unavailable',
+			'jobs pending',
+			'type mismatch',
+			'false positive',
+			'free memory low',
+			'stat failed',
+			'mail unavailable',
+			'more info needed',
+			'status=ok write failed',
+			'message=more info needed',
+			'yes'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves only valid JSON objects and fails closed on colon-spaced brace groups', () => {
+		for (const input of [
+			'{ "echo" : top-secret-value\n}',
+			"{ 'echo' : top-secret-value\n}",
+			'{ "echo"\t: top-secret-value\n}',
+			'{ "echo": top-secret-value }',
+			"{ 'echo': top-secret-value }",
+			'{ "e\\x63ho" : top-secret-value\n}',
+			'{ "echo"\\t: top-secret-value\n}'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'{"key": "value"}',
+			'{ "key": "value" }',
+			'{\n  "key": "value"\n}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('detects nested high-risk commands behind installed and unknown wrappers', () => {
+		for (const input of [
+			'dbus-run-session echo top-secret-value',
+			'linux64 echo top-secret-value',
+			'linux32 echo top-secret-value',
+			'numactl echo top-secret-value',
+			'systemd-inhibit echo top-secret-value',
+			'systemd-run echo top-secret-value',
+			'systemd-cat echo top-secret-value',
+			'mystery-launcher echo top-secret-value',
+			'mystery-launcher e\\cho top-secret-value',
+			'mystery-launcher usr/bin/echo top-secret-value',
+			'status=ok systemd-run echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
+	it('fails closed when wrapper recursion reaches the depth limit', () => {
+		for (const input of [
+			'time '.repeat(9) + 'echo secretvalue',
+			'command '.repeat(9) + 'echo secretvalue',
+			'time '.repeat(9) + 'printf secretvalue',
+			'status=ok ' + 'time '.repeat(9) + 'echo secretvalue'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('secretvalue');
+		}
+	});
+
+	it('distinguishes relative command paths from URL and slash prose diagnostics', () => {
+		for (const preserved of [
+			'input/output error',
+			'HTTP/2 error',
+			'request/response mismatch',
+			'TCP/IP connection refused',
+			'A/B test failed',
+			'read/write error',
+			'I/O error',
+			'TLS/SSL handshake failed',
+			'message=see https://example.test/api',
+			'message=see api/v1/tasks failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'usr/bin/echo top-secret-value',
+			'bin/printf %s top-secret-value',
+			'proc/self/../../bin/echo top-secret-value',
+			'status=ok usr/bin/echo top-secret-value',
+			'relative/dir/echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
+	it('preserves common-English utilities paired with diagnostic status words', () => {
+		for (const preserved of [
+			'head failed',
+			'head error',
+			'tail missing',
+			'tail failed',
+			'sort failed',
+			'cut failed',
+			'tr failed',
+			'wc failed',
+			'seq failed',
+			'hostname missing',
+			'hostname unavailable',
+			'hostname error',
+			'dirname failed',
+			'realpath failed',
+			'readlink failed',
+			'fold failed',
+			'nl failed',
+			'paste failed',
+			'join failed',
+			'comm failed',
+			'split failed',
+			'uniq failed',
+			'shuf failed',
+			'column failed',
+			'fmt failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'head secretvalue',
+			'tail secretvalue',
+			'sort secretvalue',
+			'fmt secretvalue',
+			'status=ok head secretvalue'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('secretvalue');
 		}
 	});
 
