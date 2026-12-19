@@ -3423,6 +3423,63 @@ describe('task-get response normalization', () => {
 		).toBe('password=([redacted]), status=ok; token="[redacted]"; retry=yes');
 	});
 
+	it('fails closed on whitespace command tails and adjacent-arrow shell redirections while preserving narrow diagnostics', () => {
+		for (const input of [
+			'status=ok echo top-secret-value',
+			'status=ok printf %s top-secret-value',
+			'status=ok sh -c "echo top-secret-value"',
+			'foo=bar echo top-secret-value',
+			'password=abc status=ok echo top-secret-value',
+			'status=ok A=1 echo top-secret-value',
+			'status=ok\necho top-secret-value',
+			'echo top-secret-value >- /tmp/out',
+			'echo top-secret-value >= /tmp/out',
+			'echo top-secret-value -> /tmp/out',
+			'cat top-secret-value <- /tmp/in',
+			'echo top-secret-value => /tmp/out',
+			'echo top-secret-value <= /tmp/in',
+			'status=ok >- /tmp/out',
+			'status=ok >= /tmp/out',
+			'status=ok -> /tmp/out',
+			'status=ok <- /tmp/in',
+			'status=ok => /tmp/out',
+			'status=ok <= /tmp/in',
+			'foo=bar >- /tmp/out',
+			'foo=bar => /tmp/out'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			for (const leaked of ['top-secret-value', 'printf', 'echo', '/tmp/out', '/tmp/in']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+
+		for (const preserved of [
+			'request failed status=404',
+			'path=/v1/tasks status=404',
+			'path=/v1/tasks failed 404',
+			'message=price is $5 status=200',
+			'password=',
+			'password= status=ok',
+			'cat <<< "hello"',
+			'tool <<< status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('password=abc')).toBe('password=[redacted]');
+		expect(sanitizeDiagnosticText('Authorization: Bearer top-secret')).toBe(
+			'Authorization: [redacted]'
+		);
+		for (const [input, expected] of [
+			['HOME=/root', '[redacted environment entry]'],
+			['PATH=/usr/bin', '[redacted environment entry]'],
+			['LESSOPEN=|lesspipe %s', '[redacted environment entry]'],
+			['LS_COLORS=di=1;34', '[redacted environment entry]']
+		] as Array<[string, string]>) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

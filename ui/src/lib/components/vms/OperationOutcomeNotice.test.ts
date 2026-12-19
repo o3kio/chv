@@ -99,6 +99,12 @@ describe('OperationOutcomeNotice', () => {
 		expect(screen.getByTestId('operation-refresh-error').textContent).toMatch(
 			/retry the state refresh/i
 		);
+		expect(screen.getByTestId('operation-refresh-error').textContent).toContain(
+			'Displayed data may be stale, so retry the state refresh before relying on it.'
+		);
+		expect(screen.getByTestId('operation-refresh-error').textContent).not.toContain(
+			'[redacted environment dump]'
+		);
 		expect(screen.queryByTestId('operation-reconcile')).toBeNull();
 		expect(screen.getByTestId('operation-refresh')).toBeTruthy();
 		expect(toast.toasts.find((t) => t.key === 'op:op-1:refresh')).toBeTruthy();
@@ -153,6 +159,30 @@ describe('OperationOutcomeNotice', () => {
 		await waitFor(() => expect(screen.queryByTestId('operation-refresh-error')).toBeNull());
 		expect(screen.queryByTestId('operation-reconcile-error')).toBeNull();
 	});
+	it('renders reconciliation and stale-refresh guidance without diagnostic redaction', async () => {
+		accept('op-not-found');
+		operationOutcomes.recordRefreshUnknown(context, 'op-not-found', 'inventory 503');
+		vi.mocked(getTask).mockResolvedValue({ detail: undefined } as never);
+		render(OperationOutcomeNotice, {
+			props: { entry: operationOutcomes.byOperationId('op-not-found')! }
+		});
+
+		await fireEvent.click(screen.getByTestId('operation-reconcile'));
+		await waitFor(() =>
+			expect(screen.getByTestId('operation-reconcile-error').textContent).toBe(
+				'Task op-not-found was not found. Inspect task history before retrying.'
+			)
+		);
+		const notice = screen.getByTestId('operation-outcome');
+		expect(notice.textContent).not.toContain('[redacted environment dump]');
+		expect(screen.getByTestId('operation-guidance').textContent).toContain(
+			'Reconcile the operation or retry the state refresh'
+		);
+		expect(notice.textContent).toContain(
+			'Displayed data may be stale, so reconcile before retrying.'
+		);
+	});
+
 	it('ignores a reconcile that resolves after session clear', async () => {
 		accept('op-clear-reconcile');
 		operationOutcomes.recordRefreshUnknown(context, 'op-clear-reconcile', 'inventory 503');

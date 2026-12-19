@@ -35,7 +35,7 @@ export class StaleSessionError extends Error {
 	readonly code = 'STALE_SESSION';
 
 	constructor() {
-		super('Request completed after the session changed; response discarded.');
+		super('Request completed after the session changed. Response discarded.');
 		this.name = 'StaleSessionError';
 	}
 }
@@ -909,7 +909,7 @@ class LiveState {
 						} else {
 							const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
 							toast.error(
-								`State refresh failed: ${message}. Displayed data may be stale; reconcile before retrying.`,
+								`State refresh failed: ${message}. Displayed data may be stale, so reconcile before retrying.`,
 								{ action: { label: 'Inspect tasks', href: '/tasks', ariaLabel: 'Inspect task history before retrying' }, duration: undefined }
 							);
 						}

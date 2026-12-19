@@ -467,7 +467,7 @@ export function operationRetryGuidance(phase: string): string {
 		case 'submitting':
 			return 'Submitting the request. Wait for the control plane response before retrying.';
 		case 'accepted-running':
-			return 'The request is accepted but not complete. Wait for a terminal result before retrying; inspect the task if it does not finish.';
+			return 'The request is accepted but not complete. Wait for a terminal result before retrying, and inspect the task if it does not finish.';
 		case 'terminal-failure':
 			return 'The operation failed. Review the recorded cause and target, check task history and current inventory, and confirm no duplicate resource exists before retrying.';
 		case 'terminal-cancelled':
@@ -475,7 +475,7 @@ export function operationRetryGuidance(phase: string): string {
 		case 'refresh-unknown':
 			return 'The request was accepted or completed, but displayed state is stale. Reconcile the operation or retry the state refresh before retrying the create.';
 		case 'ambiguous':
-			return 'The outcome is unknown; a request may already have been accepted. Check task history and current inventory before retrying.';
+			return 'The outcome is unknown, and a request may already have been accepted. Check task history and current inventory before retrying.';
 		case 'rejected':
 			return 'The control plane rejected the request and no operation was accepted. Correct the reported problem before submitting again.';
 		default:

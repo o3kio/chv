@@ -383,7 +383,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(outcome).toHaveAttribute('data-phase', 'terminal-success');
 		await expect(outcome).toContainText(/Completed/i);
 		await expect(page.getByTestId('operation-reference')).toHaveText('task-guided-ok');
-		await expect(outcome).toContainText('The operation completed successfully; no retry is needed.');
+		await expect(outcome).toContainText('The operation completed successfully. No retry is needed.');
 		await expect(page.getByTestId('operation-reference')).toHaveCount(1);
 
 		const payload = harness.getCreatePayload();

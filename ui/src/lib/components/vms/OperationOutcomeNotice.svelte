@@ -89,7 +89,7 @@
 			if (!isCurrentEntry(startedEpoch, startedKey)) return;
 			if (!updated) {
 				if (entryIdentity === startedIdentity) {
-					reconcileError = `Task ${entry.operationId} was not found; inspect task history before retrying.`;
+					reconcileError = `Task ${entry.operationId} was not found. Inspect task history before retrying.`;
 				}
 				return;
 			}
@@ -167,7 +167,7 @@
 	</div>
 	<p class="outcome-message">{display.message}</p>
 	{#if entry.phase === 'terminal-success'}
-		<p class="outcome-target">The operation completed successfully; no retry is needed.</p>
+		<p class="outcome-target">The operation completed successfully. No retry is needed.</p>
 	{:else if guidance}
 		<p class="outcome-target" data-testid="operation-guidance">{guidance}</p>
 	{/if}
@@ -187,7 +187,7 @@
 	{/if}
 	{#if display.refreshError && entry.phase !== 'refresh-unknown'}
 		<p class="outcome-target" data-testid="operation-refresh-error">
-			Last state refresh failed: {display.refreshError}. Displayed data may be stale; retry the state refresh before relying on it.
+			Last state refresh failed: {display.refreshError}. Displayed data may be stale, so retry the state refresh before relying on it.
 		</p>
 	{/if}
 	{#if display.reconcileError}

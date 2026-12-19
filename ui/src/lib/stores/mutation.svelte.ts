@@ -140,7 +140,7 @@ function refreshUnknownError(
 ): MutationOutcomeError {
 	return new MutationOutcomeError(
 		entry?.message ||
-			'Request was accepted or completed, but state refresh failed. Displayed data may be stale; reconcile before retrying.',
+			'Request was accepted or completed, but state refresh failed. Displayed data may be stale, so reconcile before retrying.',
 		{
 			phase: 'refresh-unknown',
 			outcomeKey: entry?.key,

@@ -1540,9 +1540,6 @@ function scanShellSyntax(text: string): ShellSyntaxScan {
 				i += 2;
 				continue;
 			}
-			const prev = text[i - 1];
-			const next = text[i + 1];
-			if (prev === '-' || prev === '=' || next === '-' || next === '=') continue;
 			return { forbiddenSyntax: true, operators };
 		}
 		if (ch === ';' || ch === '|' || ch === '&') {
@@ -1672,6 +1669,405 @@ function isSafeShellContinuationSegment(segment: string): boolean {
 		return false;
 	}
 	return sawToken;
+}
+
+const shellCommandWords = new Set([
+	'[',
+	'[[',
+	'.',
+	':',
+	'alias',
+	'apt',
+	'apt-get',
+	'awk',
+	'base32',
+	'base64',
+	'bash',
+	'bg',
+	'bind',
+	'break',
+	'builtin',
+	'busybox',
+	'cat',
+	'cc',
+	'cd',
+	'chgrp',
+	'chmod',
+	'chown',
+	'chroot',
+	'clear',
+	'cmp',
+	'command',
+	'continue',
+	'cp',
+	'crontab',
+	'csh',
+	'curl',
+	'cut',
+	'dash',
+	'date',
+	'dd',
+	'declare',
+	'df',
+	'diff',
+	'dir',
+	'dirname',
+	'dirs',
+	'disown',
+	'docker',
+	'doas',
+	'done',
+	'du',
+	'echo',
+	'ed',
+	'egrep',
+	'enable',
+	'env',
+	'esac',
+	'eval',
+	'exec',
+	'exit',
+	'expect',
+	'export',
+	'expr',
+	'false',
+	'fc',
+	'fg',
+	'fi',
+	'file',
+	'find',
+	'fish',
+	'for',
+	'free',
+	'function',
+	'gawk',
+	'gcc',
+	'getopts',
+	'git',
+	'gpg',
+	'grep',
+	'gunzip',
+	'gzip',
+	'halt',
+	'head',
+	'help',
+	'hexdump',
+	'history',
+	'hostname',
+	'htop',
+	'id',
+	'if',
+	'ifconfig',
+	'info',
+	'install',
+	'ip',
+	'iptables',
+	'java',
+	'jobs',
+	'journalctl',
+	'kill',
+	'killall',
+	'ksh',
+	'kubectl',
+	'launchctl',
+	'let',
+	'ln',
+	'local',
+	'logger',
+	'ls',
+	'lsof',
+	'lua',
+	'mail',
+	'make',
+	'man',
+	'mapfile',
+	'md5sum',
+	'mkdir',
+	'mktemp',
+	'more',
+	'mount',
+	'mv',
+	'nc',
+	'ncat',
+	'netcat',
+	'netstat',
+	'nft',
+	'nice',
+	'nohup',
+	'node',
+	'npm',
+	'npx',
+	'nsenter',
+	'od',
+	'openssl',
+	'parallel',
+	'patch',
+	'perl',
+	'php',
+	'pkill',
+	'podman',
+	'popd',
+	'poweroff',
+	'printenv',
+	'printf',
+	'ps',
+	'pushd',
+	'pwd',
+	'python',
+	'python3',
+	'read',
+	'readarray',
+	'readlink',
+	'readonly',
+	'realpath',
+	'reboot',
+	'return',
+	'rev',
+	'rm',
+	'rmdir',
+	'route',
+	'rsync',
+	'ruby',
+	'rustc',
+	'scp',
+	'script',
+	'sed',
+	'select',
+	'seq',
+	'service',
+	'set',
+	'setsid',
+	'sftp',
+	'sh',
+	'sha256sum',
+	'shift',
+	'shutdown',
+	'sleep',
+	'socat',
+	'sort',
+	'source',
+	'ss',
+	'ssh',
+	'stat',
+	'strings',
+	'stty',
+	'su',
+	'sudo',
+	'systemctl',
+	'tac',
+	'tail',
+	'tar',
+	'tee',
+	'telnet',
+	'test',
+	'then',
+	'time',
+	'timeout',
+	'tmux',
+	'top',
+	'touch',
+	'tr',
+	'trap',
+	'true',
+	'truncate',
+	'tty',
+	'type',
+	'ulimit',
+	'umask',
+	'umount',
+	'unalias',
+	'uname',
+	'unset',
+	'unshare',
+	'unzip',
+	'until',
+	'vi',
+	'vim',
+	'wait',
+	'wall',
+	'watch',
+	'wc',
+	'wget',
+	'whence',
+	'whereis',
+	'which',
+	'while',
+	'whoami',
+	'write',
+	'xargs',
+	'xxd',
+	'yes',
+	'zcat',
+	'zip',
+	'zsh'
+]);
+
+const safeDiagnosticTailWords = new Set([
+	'failed',
+	'failure',
+	'error',
+	'ok',
+	'success',
+	'succeeded',
+	'pending',
+	'completed',
+	'cancelled',
+	'canceled',
+	'timeout',
+	'retry',
+	'yes',
+	'no',
+	'denied',
+	'unavailable',
+	'unknown',
+	'stale',
+	'running',
+	'accepted',
+	'rejected'
+]);
+
+function decodeSimpleShellToken(raw: string): string {
+	let token = raw.trim();
+	if (
+		(token.startsWith('"') && token.endsWith('"')) ||
+		(token.startsWith("'") && token.endsWith("'"))
+	) {
+		token = token.slice(1, -1);
+	}
+	return token;
+}
+
+function isShellCliFlagToken(token: string): boolean {
+	return /^--?[A-Za-z0-9]/.test(token);
+}
+
+function isSafeDiagnosticTailToken(token: string, allowProse: boolean, allowCurrency: boolean): boolean {
+	if (isShellCliFlagToken(token)) return true;
+	const normalized = token.replace(/[.,;:!?]+$/, '');
+	const lower = normalized.toLowerCase();
+	if (safeDiagnosticTailWords.has(lower)) return true;
+	if (/^[1-5]\d\d$/.test(normalized)) return true;
+	if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) return true;
+	if (allowProse && /^[a-z][a-z'’-]*$/.test(normalized)) {
+		return !shellCommandWords.has(lower);
+	}
+	return false;
+}
+
+function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boolean {
+	const tokens: string[] = [];
+	let pos = 0;
+	while (pos < remainder.length) {
+		while (pos < remainder.length && /[ \t]/.test(remainder[pos])) pos += 1;
+		if (pos >= remainder.length) break;
+		if (remainder[pos] === '#') break;
+		const prefix = readShellAssignmentPrefixAt(remainder, pos);
+		if (prefix) {
+			let valueStart = prefix.valueStart;
+			while (valueStart < remainder.length && /[ \t]/.test(remainder[valueStart])) {
+				valueStart += 1;
+			}
+			if (valueStart >= remainder.length) {
+				pos = remainder.length;
+				break;
+			}
+			const valueWord = readShellWordAt(remainder, valueStart);
+			if (!valueWord) return false;
+			pos = valueWord.end;
+			continue;
+		}
+		const word = readShellWordAt(remainder, pos);
+		if (!word) return false;
+		tokens.push(word.text);
+		pos = word.end;
+	}
+	if (tokens.length === 0) return true;
+	if (shellCommandWords.has(decodeSimpleShellToken(tokens[0]).toLowerCase())) return false;
+	if (isShellCliFlagToken(tokens[0])) {
+		return tokens.every((token) => {
+			const decoded = decodeSimpleShellToken(token);
+			return (
+				isShellCliFlagToken(decoded) ||
+				!shellCommandWords.has(decoded.toLowerCase())
+			);
+		});
+	}
+	const firstLower = firstKey.toLowerCase();
+	const firstIsDiagnostic =
+		isDiagnosticFieldKey(firstKey) ||
+		isSensitiveDiagnosticKey(firstKey) ||
+		['path', 'status', 'message', 'msg', 'error', 'error_message', 'code', 'retry'].includes(
+			firstLower
+		);
+	if (!firstIsDiagnostic) return false;
+	const allowProse = firstLower === 'message' || firstLower === 'msg' || firstLower === 'error_message';
+	const allowCurrency = allowProse && tokens.some((token) => /^\$\d+(?:[.,;:]?)$/.test(token));
+	return tokens.every((token) =>
+		isSafeDiagnosticTailToken(decodeSimpleShellToken(token), allowProse && allowCurrency, allowCurrency)
+	);
+}
+
+/**
+ * Detect a shell simple-command line that starts with one or more assignments
+ * followed by whitespace-separated command tail tokens (for example
+ * `status=ok echo secret`). Assignment-only diagnostics remain eligible for
+ * normal key/value processing.
+ */
+function lineHasAssignmentCommandTail(line: string): boolean {
+	let pos = 0;
+	while (pos < line.length && /[ \t]/.test(line[pos])) pos += 1;
+	let prefix = readShellAssignmentPrefixAt(line, pos);
+	if (!prefix) return false;
+	const firstKey = prefix.key;
+	// Known environment assignments are already classified by the env-entry
+	// pass (which redacts the whole line). Only unknown/diagnostic/sensitive
+	// keys need this shell-command-tail fail-closed check.
+	if (isEnvKeyName(firstKey)) return false;
+	while (prefix) {
+		let valueStart = prefix.valueStart;
+		while (valueStart < line.length && /[ \t]/.test(line[valueStart])) valueStart += 1;
+		if (valueStart >= line.length) return false;
+		const remainder = line.slice(valueStart);
+		if (remainder.startsWith('#')) return false;
+		if (
+			valueStart > prefix.valueStart &&
+			/^(?:"(?:[^"\\]|\\.)*"|'(?:''|[^'])*'|[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:/.test(
+				remainder
+			)
+		) {
+			return false;
+		}
+		const word = readShellWordAt(line, valueStart);
+		if (!word) return true;
+		pos = word.end;
+		while (pos < line.length && /[ \t]/.test(line[pos])) pos += 1;
+		if (pos >= line.length) return false;
+		if (line[pos] === '#') return false;
+		const nextPrefix = readShellAssignmentPrefixAt(line, pos);
+		if (nextPrefix) {
+			prefix = nextPrefix;
+			continue;
+		}
+		return !isSafeAssignmentCommandTail(firstKey, line.slice(pos));
+	}
+	return false;
+}
+
+function lineHasStandaloneShellCommand(line: string): boolean {
+	if (isYamlBlockScalarHeaderLine(line)) return false;
+	if (line.includes('<<<')) return false;
+	let pos = 0;
+	while (pos < line.length && /[ \t]/.test(line[pos])) pos += 1;
+	if (pos >= line.length) return false;
+	const word = scanShellWord(line, pos);
+	if (word.unclosedQuote || word.end === pos) return false;
+	const token = decodeSimpleShellToken(line.slice(pos, word.end));
+	if (!token || token.includes('=')) return false;
+	if (token.startsWith('/') || token.startsWith('./') || token.startsWith('../')) return true;
+	if (token.startsWith('$') || token.startsWith('~')) return false;
+	const lower = token.toLowerCase();
+	if (['env', 'export', 'declare', 'typeset', 'readonly'].includes(lower)) return false;
+	return shellCommandWords.has(lower);
 }
 
 function valueHasDangerousShellOperators(
@@ -2072,14 +2468,33 @@ function isRawShellEnvironmentDump(text: string): boolean {
 	if (hasShellFunctionDefinition(text)) return true;
 	if (hasShellHeredocSyntax(text)) return true;
 	if (hasUnsafeMultilineSensitiveCredential(text)) return true;
+	let sensitiveHeaderContinuation = false;
 	for (const line of text.split('\n')) {
-		if (!line.trim()) continue;
+		if (!line.trim()) {
+			sensitiveHeaderContinuation = false;
+			continue;
+		}
+		const indented = /^[ \t]/.test(line);
+		const inSensitiveHeaderContinuation = indented && sensitiveHeaderContinuation;
+		if (!indented) {
+			const headerMatch = /^[ \t]*([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:/.exec(line);
+			sensitiveHeaderContinuation =
+				!!headerMatch && isCredentialHeaderKey(headerMatch[1]);
+		}
 		const maskedLine = maskSensitiveCredentialValuesInLine(line);
 		if (hasDangerousShellAssignmentSyntaxAnywhere(maskedLine)) return true;
 		if (
 			!isYamlBlockScalarHeaderLine(line) &&
 			!isSafeStandaloneKnownEnvLine(line) &&
 			lineHasExecutableShellSyntax(maskedLine)
+		) {
+			return true;
+		}
+		if (
+			!isYamlBlockScalarHeaderLine(line) &&
+			!isSafeStandaloneKnownEnvLine(line) &&
+			(lineHasAssignmentCommandTail(maskedLine) ||
+				(!inSensitiveHeaderContinuation && lineHasStandaloneShellCommand(maskedLine)))
 		) {
 			return true;
 		}
