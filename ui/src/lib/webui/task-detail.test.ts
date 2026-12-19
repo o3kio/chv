@@ -1136,6 +1136,250 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts full non-authorization credential header values while preserving following siblings', () => {
+		const cases: Array<[string, string]> = [
+			['Cookie: sessionid=abc; csrftoken=xyz', 'Cookie: [redacted]'],
+			['Cookie: a=1, b=2', 'Cookie: [redacted]'],
+			['Cookie: sessionid=abc; csrftoken=xyz status=ok', 'Cookie: [redacted] status=ok'],
+			['Cookie: a=1, b=2\nstatus=ok', 'Cookie: [redacted]\nstatus=ok'],
+			['Set-Cookie: session=abc; Path=/; HttpOnly status=ok', 'Set-Cookie: [redacted] status=ok'],
+			['X-Auth-Token: Token abc123', 'X-Auth-Token: [redacted]'],
+			['X-Auth-Token: Token abc123 status=ok', 'X-Auth-Token: [redacted] status=ok'],
+			['X-Api-Key: key1, key2', 'X-Api-Key: [redacted]'],
+			['X-Api-Key: key1, key2 status=ok', 'X-Api-Key: [redacted] status=ok'],
+			['X-Api-Key: key1;key2 status=ok', 'X-Api-Key: [redacted] status=ok'],
+			['X-Access-Token: abc def status=ok', 'X-Access-Token: [redacted] status=ok'],
+			['X-Secret: abc, def status=ok', 'X-Secret: [redacted] status=ok'],
+			['Api-Key: key1, key2 status=ok', 'Api-Key: [redacted] status=ok'],
+			['Auth-Token: token1, token2 status=ok', 'Auth-Token: [redacted] status=ok'],
+			['Access-Token: token1;token2 status=ok', 'Access-Token: [redacted] status=ok'],
+			['Client-Secret: a, b status=ok', 'Client-Secret: [redacted] status=ok'],
+			['Cookie: a=1;status=ok', 'Cookie: [redacted];status=ok'],
+			['Cookie: a=1,status=ok', 'Cookie: [redacted],status=ok'],
+			[
+				'Cookie: sessionid=abc; csrftoken=xyz; status=ok',
+				'Cookie: [redacted]; status=ok'
+			],
+			['Cookie: a=1; status=active; token=xyz status=ok', 'Cookie: [redacted] status=ok']
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('redacts cross-line quoted credentials with balanced interior quote pairs across quote styles', () => {
+		const cases: Array<[string, string]> = [
+			[
+				"password='abc\nit is user's secret' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				'password="abc\nsecret with "quote" pair\nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			['password="abc\nfoo "bar"\nbaz" status=ok', 'password="[redacted]" status=ok'],
+			['password=`abc\nit is user\'s secret` status=ok', 'password=`[redacted]` status=ok'],
+			['password=`abc\nfoo `bar`\nbaz` status=ok', 'password=`[redacted]` status=ok'],
+			["password='abc\nfoo 'bar'\nbaz' status=ok", "password='[redacted]' status=ok"],
+			[
+				'password="abc\nfirst "one"\nsecond "two"\nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				'password="abc\nfailed to parse "vm" status=ok',
+				'password="[redacted]\nfailed to parse "vm" status=ok'
+			],
+			[
+				"password='abc\nfailed to parse 'vm' status=ok",
+				"password='[redacted]\nfailed to parse 'vm' status=ok"
+			],
+			[
+				'password=`abc\nfailed to parse `vm` status=ok',
+				'password=`[redacted]\nfailed to parse `vm` status=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('handles authorization plurals, folded headers, punctuation seams, braces, and diagnostic-looking params', () => {
+		const cases: Array<[string, string]> = [
+			['Authorizations: Token abc123 status=ok', 'Authorizations: [redacted] status=ok'],
+			['authorizations: Bearer abc123 status=ok', 'authorizations: [redacted] status=ok'],
+			['Authorizations=Token abc,def status=ok', 'Authorizations=[redacted] status=ok'],
+			[
+				'Proxy-Authorizations: Token abc,def status=ok',
+				'Proxy-Authorizations: [redacted] status=ok'
+			],
+			['http_authorizations=Token abc123 status=ok', 'http_authorizations=[redacted] status=ok'],
+			['Authorization: Token abc}def status=ok', 'Authorization: [redacted] status=ok'],
+			['Authorization: Token abc}def,status=ok', 'Authorization: [redacted],status=ok'],
+			['Authorization: Token abc}def;status=ok', 'Authorization: [redacted];status=ok'],
+			['Authorization: Digest status=401, response="secret"', 'Authorization: [redacted]'],
+			['Authorization: Digest method=GET, response="secret"', 'Authorization: [redacted]'],
+			[
+				'Authorization: Digest host=example.test, response="secret"',
+				'Authorization: [redacted]'
+			],
+			['Authorization: Digest id=1, response="secret"', 'Authorization: [redacted]'],
+			['Authorization: status=401, response="secret"', 'Authorization: [redacted]'],
+			[
+				'Authorization: Digest username="u", response="secret"\nstatus=ok',
+				'Authorization: [redacted]\nstatus=ok'
+			],
+			['Authorization: Token abc,status=ok', 'Authorization: [redacted],status=ok'],
+			['Authorization: Token abc;status=ok', 'Authorization: [redacted];status=ok'],
+			[
+				'Authorization: Token abc,response="secret",status=ok',
+				'Authorization: [redacted],status=ok'
+			],
+			[
+				'Authorization: Token abc;response="secret";status=ok',
+				'Authorization: [redacted];status=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+		for (const punctuation of [',', ';', ')', ']', '}']) {
+			const input = `Authorization: "Token"${punctuation} response="secret" status=ok`;
+			expect(sanitizeDiagnosticText(input)).toBe('Authorization: [redacted] status=ok');
+		}
+		for (const folded of [
+			'Authorization:\n  Token abc123\nstatus=ok',
+			'Authorization:\n  Token abc123\n  more secret\nstatus=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(folded);
+			expect(cleaned).toContain('[redacted]');
+			expect(cleaned).toContain('status=ok');
+			expect(cleaned).not.toContain('Token');
+			expect(cleaned).not.toContain('abc123');
+			expect(cleaned).not.toContain('more secret');
+		}
+	});
+
+	it('preserves request routes and redacts filesystem paths under unlisted roots', () => {
+		for (const preserved of [
+			'path=/tasks/123 status=ok',
+			'path=/tasks/123 status=failed',
+			'path: /tasks/123\nstatus: ok',
+			'path=/login',
+			'path=/api/v1/config status=404',
+			'path=/api/v1/files status=200',
+			'path=/api/v1/data status=404'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const [input, leaked] of [
+			['path=/app/customer-list status=404', '/app/customer-list'],
+			['path=/deployments/current status=200', '/deployments/current'],
+			['path=/keys/prod status=200', '/keys/prod'],
+			['path=/certs/ca status=200', '/certs/ca'],
+			['path=/app/customer-list', '/app/customer-list']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toContain('[redacted environment');
+			expect(cleaned).not.toContain(leaked);
+		}
+		expect(sanitizeDiagnosticText('path: /app/customer-list\nstatus: ok')).toBe(
+			'[redacted environment entry]\nstatus: ok'
+		);
+	});
+
+	it('redacts path-like environment variable variants and standard environment variables', () => {
+		for (const [input, leaked] of [
+			['REQUEST_PATH_FILE_ID=/tmp/secret', '/tmp/secret'],
+			['PATH_TO_STATUS_FILE_ID=/tmp/secret', '/tmp/secret'],
+			['ENDPOINT_PATH_TYPE=/tmp/secret', '/tmp/secret'],
+			['STATUS_PATH_CODE=/tmp/secret', '/tmp/secret'],
+			['AWS_REQUEST_PATH=/tmp/secret', '/tmp/secret'],
+			['CHV_REQUEST_PATH=/tmp/secret', '/tmp/secret'],
+			['PYTHONPATH=/opt/venv/lib/python3.11/site-packages', '/opt/venv'],
+			['MANPATH=/usr/local/share/man', '/usr/local/share/man'],
+			['SSH_AUTH_SOCK=/tmp/ssh.sock', '/tmp/ssh.sock'],
+			['XDG_CONFIG_HOME=/home/user/.config', '/home/user/.config'],
+			['XDG_CACHE_HOME=/home/user/.cache', '/home/user/.cache'],
+			['SSL_CERT_FILE=/etc/ssl/certs/ca.pem', '/etc/ssl/certs'],
+			['GIT_INDEX_FILE=/tmp/index', '/tmp/index'],
+			['NODE_PATH=/opt/node/lib/node_modules', '/opt/node'],
+			['CLASSPATH=/opt/java/classes', '/opt/java'],
+			['REQUESTS_CA_BUNDLE=/etc/ca.pem', '/etc/ca.pem'],
+			['SSL_CERT_DIR=/etc/ssl/certs', '/etc/ssl/certs'],
+			['XDG_DATA_HOME=/home/user/.local/share', '/home/user/.local/share'],
+			['pythonpath=/opt/venv/lib', '/opt/venv/lib']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain(leaked);
+		}
+	});
+
+	it('redacts YAML block-scalar environment dumps while preserving following siblings', () => {
+		const cases: Array<[string, string[]]> = [
+			['env: |\n  PATH=/usr/bin\n  HOME=/root\nstatus: ok', ['PATH=', 'HOME=', '/usr/bin']],
+			['env: >\n  PATH=/usr/bin\n  HOME=/root\nstatus: ok', ['PATH=', 'HOME=', '/root']],
+			['env: |-\n  PATH=/usr/bin\nstatus: ok', ['PATH=', '/usr/bin']],
+			[
+				'env: |+\n  PATH=/usr/bin\n\n  HOME=/root\nstatus: ok',
+				['PATH=', 'HOME=', '/usr/bin', '/root']
+			],
+			['environment: >\n  PATH=/usr/bin\n  HOME=/root\nstatus: ok', ['PATH=', 'HOME=']],
+			['  env: |\n    PATH=/usr/bin\n  status: ok', ['PATH=', '/usr/bin']],
+			['- env: |\n    PATH=/usr/bin\n- status: ok', ['PATH=', '/usr/bin']],
+			['env: |\nPATH=/usr/bin\nHOME=/root\nstatus: ok', ['PATH=', 'HOME=', '/usr/bin']]
+		];
+		for (const [input, forbidden] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toContain('[redacted environment');
+			expect(cleaned).toContain('status: ok');
+			for (const token of forbidden) {
+				expect(cleaned).not.toContain(token);
+			}
+		}
+	});
+
+	it('redacts quoted bracket indexes, quoted-key prefixes, and dotted CLI flags', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'password["a]b"]=secret status=ok',
+				'password["a]b"]=[redacted] status=ok'
+			],
+			[
+				"password['a]b']=secret status=ok",
+				"password['a]b']=[redacted] status=ok"
+			],
+			['"password"[0]=secret status=ok', '"password"[0]=[redacted] status=ok'],
+			["'password'[0]=secret status=ok", "'password'[0]=[redacted] status=ok"],
+			[
+				'"password"["a]b"]=secret status=ok',
+				'"password"["a]b"]=[redacted] status=ok'
+			],
+			[
+				'password["a]b"][0]=secret status=ok',
+				'password["a]b"][0]=[redacted] status=ok'
+			],
+			[
+				'tool --password["a]b"]=secret --host x',
+				'tool --password["a]b"]=[redacted] --host x'
+			],
+			[
+				'tool --password["a]b"] secret --host x',
+				'tool --password["a]b"] [redacted] --host x'
+			],
+			[
+				"tool --password['a]b']=secret --host x",
+				"tool --password['a]b']=[redacted] --host x"
+			],
+			['tool --password.0=secret --host x', 'tool --password.0=[redacted] --host x'],
+			['tool --password.0 secret --host x', 'tool --password.0 [redacted] --host x'],
+			['password.0=secret status=ok', 'password.0=[redacted] status=ok']
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
