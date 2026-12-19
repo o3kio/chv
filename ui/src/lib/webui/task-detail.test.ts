@@ -4383,14 +4383,145 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('preserves ordinary diagnostic status nouns under prose-ambiguous commands', () => {
-		for (const preserved of [
+	it('redacts status-noun file operands under prose-ambiguous commands', () => {
+		for (const input of [
 			'tail line missing',
 			'sort record invalid',
 			'head entry failed',
 			'head signal failed',
 			'head code failed',
-			'message=see tail line missing'
+			'message=see tail line missing',
+			'status=ok tail line missing',
+			'status=ok sort record invalid',
+			'status=ok head entry failed',
+			'status=ok head signal failed',
+			'status=ok head code failed',
+			'message=see head code failed'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('missing');
+			expect(cleaned).not.toContain('failed');
+		}
+		for (const preserved of [
+			'more info needed',
+			'tail log missing',
+			'sort order invalid',
+			'cut off error',
+			'head failed',
+			'status=ok head failed',
+			'message=more info needed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('rejects mixed-case JSON wrapper and path keys while preserving benign pretty JSON keys', () => {
+		for (const input of [
+			'{\n  "My+Tool" : "top-secret-value"\n}',
+			'{\n  "My:Tool" : "top-secret-value"\n}',
+			'{\n  "Status:ok/bin/echo" : "top-secret-value"\n}',
+			'{\n  "Echo" : "top-secret-value"\n}',
+			'{\n  "Cat" : "data"\n}',
+			'{\n  "outer": {\n    "My+Tool" : "top-secret-value"\n  }\n}'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'{\n  "my-key": "value"\n}',
+			'{\n  "task_id": "op-1"\n}',
+			'{\n  "command": "start"\n}',
+			'{\n  "timeout": 30\n}',
+			'{\n  "read": true\n}',
+			'{\n  "test": "ok"\n}',
+			'{\n  "nested": {"node-id": "vm-1"}\n}',
+			'{\n  "nested": {\n    "my-key": "value"\n  }\n}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('rejects slash prose followed by arbitrary operands and preserves expanded slash prose', () => {
+		for (const input of [
+			'api/v1/tasks top-secret-value',
+			'read/write top-secret-value',
+			'request/response top-secret-value',
+			'status:ok/bin/echo top-secret-value',
+			'status:ok/bin/echo',
+			'message=see api/v1/tasks top-secret-value',
+			'status=ok read/write top-secret-value',
+			'status=ok request/response top-secret-value',
+			'message=see status:ok/bin/echo top-secret-value',
+			'api/v1/tasks secretvalue',
+			'relative/mytool',
+			'relative/dir/mytool',
+			'data/write',
+			'data/export',
+			'relative:dir/mytool',
+			'usr/bin/echo',
+			'bin/printf error'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secretvalue');
+		}
+		for (const preserved of [
+			'GET/POST requests failed',
+			'start/stop failed',
+			'primary/replica mismatch',
+			'leader/follower mismatch',
+			'open/close failed',
+			'yes/no',
+			'on/off',
+			'load/save failed',
+			'create/delete failed',
+			'pass/fail',
+			'up/down',
+			'in/out',
+			'key/value',
+			'name/value',
+			'path/to/file',
+			'src/main.go',
+			'foo/bar',
+			'node-1/node-2 failed',
+			'api/v1.2/tasks failed',
+			'users/john-doe/profile missing',
+			'read-only/write-only error',
+			'message=see start/stop failed',
+			'status=ok GET/POST',
+			'message=see GET/POST requests failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('scans all wrapper operands, flags, and -- separators for unsafe nested commands', () => {
+		for (const input of [
+			'my_wrapper user echo top-secret-value',
+			'my_wrapper user head data',
+			'my_wrapper user cat data',
+			'message=see my_wrapper user echo top-secret-value',
+			'my_wrapper user my:tool echo top-secret-value',
+			'my_wrapper --flag user cat data',
+			'my_wrapper -- user echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secretvalue');
+		}
+		for (const preserved of [
+			'node_exporter failed to read file',
+			'kubelet.service failed to read config',
+			'example.com failed to read file',
+			'controller.example.com failed to read config',
+			'job_runner timeout occurred',
+			'load_balancer timeout occurred',
+			'job_runner read file failed',
+			'message=see node_exporter failed to read file'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
