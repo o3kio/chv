@@ -52,6 +52,8 @@ export interface OperationOutcomeEntry {
 	errorCode?: string | null;
 	errorMessage?: string | null;
 	refreshError?: string | null;
+	/** Scope of the refresh that failed, used to avoid over-broad recovery. */
+	refreshScope?: RefreshScope | null;
 	/** Phase/message to restore once a failed state refresh recovers. */
 	previousPhase?: OperationPhase | null;
 	previousMessage?: string | null;
@@ -72,6 +74,12 @@ export interface TerminalTaskLike {
 	error_message?: string | null;
 	finished_unix_ms?: number;
 	event_unix_ms?: number;
+}
+
+export interface RefreshScope {
+	patterns?: string[];
+	sidebar?: boolean;
+	detailId?: string;
 }
 
 const MAX_ENTRIES = 100;
@@ -99,6 +107,46 @@ function mergeTerminalRecordedStatus(
 		return incoming;
 	}
 	return existing ?? null;
+}
+
+function normalizeRefreshScope(scope?: RefreshScope | null): RefreshScope | null {
+	if (!scope) return null;
+	const patterns =
+		Array.isArray(scope.patterns) && scope.patterns.length > 0
+			? Array.from(
+					new Set(scope.patterns.filter((p) => typeof p === 'string' && p.length > 0))
+				).sort()
+			: undefined;
+	return {
+		...(patterns ? { patterns } : {}),
+		sidebar: scope.sidebar === true,
+		...(scope.detailId ? { detailId: scope.detailId } : {})
+	};
+}
+
+function refreshScopeCovers(success: RefreshScope | null, failure: RefreshScope | null): boolean {
+	// Legacy/unscoped failures carry no narrower scope to compare against;
+	// production callers always record a scope. A scoped failure is only
+	// cleared by a successful refresh whose scope covers it.
+	if (!failure) return true;
+	if (!success) return false;
+	if (failure.sidebar && !success.sidebar) return false;
+	const failurePatterns = failure.patterns ?? [];
+	if (failurePatterns.length > 0) {
+		const successPatterns = success.patterns ?? [];
+		if (!failurePatterns.every((pattern) => successPatterns.includes(pattern))) {
+			return false;
+		}
+	}
+	if (failure.detailId && success.detailId !== failure.detailId) return false;
+	return true;
+}
+
+function recoverablePreviousPhase(
+	phase: OperationPhase | null | undefined
+): OperationPhase | null {
+	if (phase === 'accepted-running' || phase === 'ambiguous') return phase;
+	return null;
 }
 
 function actionFromContext(ctx: Partial<OperationContext>, fallback?: string | null): string {
@@ -430,6 +478,7 @@ export class OperationOutcomeStore {
 			nextRefreshPath,
 			retriedAfter,
 			refreshError: existing?.refreshError ?? null,
+			refreshScope: existing?.refreshScope ?? null,
 			createdAt: existing?.createdAt ?? now,
 			updatedAt: now
 		};
@@ -447,7 +496,8 @@ export class OperationOutcomeStore {
 		operationId: string | null,
 		reason: string,
 		requestKey?: string,
-		existingMessage?: string | null
+		existingMessage?: string | null,
+		refreshScope?: RefreshScope | null
 	): OperationOutcomeEntry {
 		const existing = operationId ? this.byOperationId(operationId) : this.byKey(requestKey);
 		const effectiveContext: Partial<OperationContext> = existing
@@ -471,11 +521,15 @@ export class OperationOutcomeStore {
 			reason
 		);
 		const now = Date.now();
+		const normalizedScope = normalizeRefreshScope(refreshScope) ?? existing?.refreshScope ?? null;
 		// A confirmed terminal outcome must not be downgraded by a later
 		// refresh failure. Keep the terminal phase and surface the stale-view
 		// failure as a separate notification.
 		if (existing && isTerminalPhase(existing.phase)) {
-			const updated = this.update(existing.key, { refreshError: reason });
+			const updated = this.update(existing.key, {
+				refreshError: reason,
+				refreshScope: normalizedScope
+			});
 			toast.error(message, {
 				key: `${existing.key}:refresh`,
 				action: effectiveOperationId
@@ -488,6 +542,16 @@ export class OperationOutcomeStore {
 		const key =
 			existing?.key ??
 			(operationId ? `op:${operationId}` : (requestKey ?? `request:${++this.requestSeq}`));
+		const previousPhase =
+			existing?.phase === 'refresh-unknown'
+				? recoverablePreviousPhase(existing.previousPhase)
+				: recoverablePreviousPhase(existing?.phase);
+		const previousMessage =
+			existing?.phase === 'refresh-unknown'
+				? (existing.previousMessage ?? null)
+				: previousPhase
+					? (existing?.message ?? null)
+					: null;
 		const entry: OperationOutcomeEntry = {
 			...existing,
 			key,
@@ -500,14 +564,9 @@ export class OperationOutcomeStore {
 			targetLabel: target.targetLabel ?? existing?.targetLabel,
 			message: existingMessage ? `${message} (${existingMessage})` : message,
 			refreshError: reason,
-			previousPhase:
-				existing?.phase === 'refresh-unknown'
-					? (existing.previousPhase ?? null)
-					: (existing?.phase ?? null),
-			previousMessage:
-				existing?.phase === 'refresh-unknown'
-					? (existing.previousMessage ?? null)
-					: (existing?.message ?? null),
+			refreshScope: normalizedScope,
+			previousPhase,
+			previousMessage,
 			recordedStatus: existing?.recordedStatus ?? null,
 			errorCode: existing?.errorCode ?? null,
 			errorMessage: existing?.errorMessage ?? null,
@@ -529,56 +588,105 @@ export class OperationOutcomeStore {
 	}
 
 	/**
-	 * Resolve stale-view refresh failures once a state refresh succeeds. A
-	 * terminal outcome stays confirmed; refresh-unknown entries return to the
-	 * accepted/ambiguous phase they had before the refresh failure.
+	 * Resolve stale-view refresh failures once a state refresh covers the
+	 * failed scope. A terminal outcome stays confirmed; refresh-unknown entries
+	 * return to the accepted/ambiguous phase they had before the refresh
+	 * failure, or are discarded when no confirmed outcome exists.
 	 */
-	recordRefreshSuccess(): void {
-		let changed = false;
+	recordRefreshSuccess(scope?: RefreshScope | null): void {
+		const successScope = normalizeRefreshScope(scope);
 		const now = Date.now();
-		const next = this.entries.map((entry) => {
-			if (!entry.refreshError) return entry;
+		let changed = false;
+		const next: OperationOutcomeEntry[] = [];
+		for (const entry of this.entries) {
+			const failureScope = entry.refreshScope
+				? normalizeRefreshScope(entry.refreshScope)
+				: null;
+			if (
+				!entry.refreshError ||
+				!refreshScopeCovers(successScope, failureScope)
+			) {
+				next.push(entry);
+				continue;
+			}
 			changed = true;
 			toast.dismissByKey(`${entry.key}:refresh`);
-			const terminal = isTerminalPhase(entry.phase);
-			if (!terminal) toast.dismissByKey(entry.key);
-			if (entry.phase === 'refresh-unknown') {
-				const fallbackPhase: OperationPhase = entry.operationId
-					? 'accepted-running'
-					: entry.phase;
-				const phase = entry.previousPhase ?? fallbackPhase;
-				const message =
-					entry.previousMessage ??
-					(entry.operationId
-						? formatAcceptedMessage(
-								{
-									action: entry.action,
-									actionLabel: entry.actionLabel,
-									targetKind: entry.targetKind,
-									targetId: entry.targetId,
-									targetLabel: entry.targetLabel
-								},
-								entry.operationId
-							)
-						: entry.message);
-				return {
+			if (isTerminalPhase(entry.phase)) {
+				next.push({
 					...entry,
-					phase,
-					message,
 					refreshError: null,
+					refreshScope: null,
 					previousPhase: null,
 					previousMessage: null,
 					updatedAt: now
-				};
+				});
+				continue;
 			}
-			return {
+			if (entry.phase === 'refresh-unknown') {
+				toast.dismissByKey(entry.key);
+				const previousPhase = recoverablePreviousPhase(entry.previousPhase);
+				if (previousPhase) {
+					const message =
+						entry.previousMessage ??
+						(previousPhase === 'accepted-running' && entry.operationId
+							? formatAcceptedMessage(
+									{
+										action: entry.action,
+										actionLabel: entry.actionLabel,
+										targetKind: entry.targetKind,
+										targetId: entry.targetId,
+										targetLabel: entry.targetLabel
+									},
+									entry.operationId
+								)
+							: entry.message);
+					next.push({
+						...entry,
+						phase: previousPhase,
+						message,
+						refreshError: null,
+						refreshScope: null,
+						previousPhase: null,
+						previousMessage: null,
+						updatedAt: now
+					});
+					continue;
+				}
+				if (entry.operationId) {
+					next.push({
+						...entry,
+						phase: 'accepted-running',
+						message: formatAcceptedMessage(
+							{
+								action: entry.action,
+								actionLabel: entry.actionLabel,
+								targetKind: entry.targetKind,
+								targetId: entry.targetId,
+								targetLabel: entry.targetLabel
+							},
+							entry.operationId
+						),
+						refreshError: null,
+						refreshScope: null,
+						previousPhase: null,
+						previousMessage: null,
+						updatedAt: now
+					});
+					continue;
+				}
+				// No confirmed prior outcome and no operation reference: drop the
+				// transient refresh placeholder rather than leaving a dead end.
+				continue;
+			}
+			next.push({
 				...entry,
 				refreshError: null,
+				refreshScope: null,
 				previousPhase: null,
 				previousMessage: null,
 				updatedAt: now
-			};
-		});
+			});
+		}
 		if (changed) this.entries = next;
 	}
 
@@ -590,6 +698,7 @@ export class OperationOutcomeStore {
 		if (existing.phase === 'refresh-unknown') toast.dismissByKey(key);
 		return this.update(key, {
 			refreshError: null,
+			refreshScope: null,
 			previousPhase: null,
 			previousMessage: null
 		});
@@ -665,6 +774,7 @@ export class OperationOutcomeStore {
 			errorCode,
 			errorMessage,
 			refreshError: existing?.refreshError ?? null,
+			refreshScope: existing?.refreshError ? (existing.refreshScope ?? null) : null,
 			previousPhase: null,
 			previousMessage: null,
 			nextRefreshPath,

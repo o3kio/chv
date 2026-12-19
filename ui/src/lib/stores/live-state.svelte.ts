@@ -81,12 +81,18 @@ class LiveState {
 		operationOutcomes.recordTerminalTask(task);
 		const pattern = this.patternForTask(task);
 		if (!pattern) return;
-		this.invalidateAndRefresh({
+		const refreshOpts = {
 			patterns: [pattern],
 			sidebar: true,
-			detailId: task.resource_id,
-		}).then(() => {
-			operationOutcomes.recordRefreshSuccess();
+			detailId: task.resource_id
+		};
+		const refreshScope = {
+			patterns: [pattern],
+			sidebar: true,
+			...(task.resource_id ? { detailId: task.resource_id } : {})
+		};
+		this.invalidateAndRefresh(refreshOpts).then(() => {
+			operationOutcomes.recordRefreshSuccess(refreshScope);
 		}).catch((err) => {
 			const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
 			operationOutcomes.recordRefreshUnknown(
@@ -98,7 +104,10 @@ class LiveState {
 					targetLabel: task.resource_id
 				},
 				task.task_id,
-				message
+				message,
+				undefined,
+				undefined,
+				refreshScope
 			);
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
@@ -282,6 +291,11 @@ class LiveState {
 
 	async invalidateAndRefresh(opts: InvalidateOpts = {}) {
 		if (!browser) return;
+		const refreshScope = {
+			patterns: opts.patterns,
+			sidebar: opts.sidebar === true,
+			detailId: opts.detailId
+		};
 
 		if (opts.patterns) {
 			for (const p of opts.patterns) {
@@ -300,7 +314,7 @@ class LiveState {
 		}
 
 		await refreshAll();
-		operationOutcomes.recordRefreshSuccess();
+		operationOutcomes.recordRefreshSuccess(refreshScope);
 
 		if (opts.delayMs && opts.delayMs > 0) {
 			setTimeout(() => {
@@ -319,7 +333,7 @@ class LiveState {
 				tasks.push(refreshAll());
 				Promise.all(tasks)
 					.then(() => {
-						operationOutcomes.recordRefreshSuccess();
+						operationOutcomes.recordRefreshSuccess(refreshScope);
 					})
 					.catch((err) => {
 						if (opts.onDeferredRefreshError) {

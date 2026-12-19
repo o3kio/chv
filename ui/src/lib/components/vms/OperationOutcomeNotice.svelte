@@ -96,16 +96,21 @@
 	async function refreshState() {
 		if (refreshing) return;
 		refreshing = true;
+		const failedScope = entry.refreshScope;
+		const derivedPattern = entry.targetKind
+			? targetPatterns[entry.targetKind.toLowerCase()]
+			: undefined;
+		const patterns = failedScope?.patterns ?? (derivedPattern ? [derivedPattern] : undefined);
+		const sidebar = failedScope ? failedScope.sidebar === true : true;
+		const detailId = failedScope?.detailId ?? entry.targetId;
+		const refreshOpts = {
+			...(patterns ? { patterns } : {}),
+			sidebar,
+			...(detailId ? { detailId } : {})
+		};
 		try {
-			const patterns = entry.targetKind
-				? targetPatterns[entry.targetKind.toLowerCase()]
-				: undefined;
-			await liveState.invalidateAndRefresh({
-				...(patterns ? { patterns: [patterns] } : {}),
-				sidebar: true,
-				...(entry.targetId ? { detailId: entry.targetId } : {})
-			});
-			operationOutcomes.recordRefreshSuccess();
+			await liveState.invalidateAndRefresh(refreshOpts);
+			operationOutcomes.recordRefreshSuccess(refreshOpts);
 		} catch (err) {
 			const reason = err instanceof Error && err.message ? err.message : 'refresh failed';
 			operationOutcomes.recordRefreshUnknown(
@@ -118,7 +123,9 @@
 				},
 				entry.operationId,
 				reason,
-				entry.key
+				entry.key,
+				undefined,
+				refreshOpts
 			);
 		} finally {
 			refreshing = false;

@@ -706,4 +706,31 @@ describe('mutateWithRefresh', () => {
 			refreshError: null
 		});
 	});
+
+	it('drops the transient submitting placeholder after a synchronous refresh failure recovers', async () => {
+		refreshSpy.mockRejectedValueOnce(new Error('refresh exploded'));
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({ id: 'vm-1' });
+
+		await mutateWithRefresh(mutator, {
+			patterns: ['quotas:'],
+			operation: { action: 'UpdateQuota', actionLabel: 'Update quota', targetLabel: 'quota-1' }
+		});
+		const failed = operationOutcomes.entries[0];
+		expect(failed).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'refresh exploded'
+		});
+		expect(failed.previousPhase).not.toBe('submitting');
+
+		refreshSpy.mockResolvedValue(undefined);
+		await mutateWithRefresh(async () => ({ id: 'vm-2' }), {
+			patterns: ['quotas:'],
+			operation: { action: 'UpdateQuota', actionLabel: 'Update quota', targetLabel: 'quota-2' }
+		});
+
+		expect(operationOutcomes.byKey(failed.key)).toBeUndefined();
+		expect(operationOutcomes.entries.some((entry) => entry.phase === 'submitting')).toBe(false);
+		expect(operationOutcomes.entries).toHaveLength(0);
+	});
 });

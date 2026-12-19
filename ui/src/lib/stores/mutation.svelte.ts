@@ -152,6 +152,11 @@ async function refreshAfterMutation<T>(
 		detailId: opts.detailId,
 		delayMs: opts.delayMs
 	};
+	const refreshScope = {
+		patterns: refreshOpts.patterns,
+		sidebar: refreshOpts.sidebar,
+		detailId: refreshOpts.detailId
+	};
 	if (opts.delayMs && opts.delayMs > 0 && opts.operation) {
 		refreshOpts.onDeferredRefreshError = (err) => {
 			operationOutcomes.recordRefreshUnknown(
@@ -159,13 +164,14 @@ async function refreshAfterMutation<T>(
 				operationId,
 				errorMessageFrom(err, 'Refresh failed'),
 				requestKey,
-				existingMessage
+				existingMessage,
+				refreshScope
 			);
 		};
 	}
 	try {
 		await liveState.invalidateAndRefresh(refreshOpts);
-		operationOutcomes.recordRefreshSuccess();
+		operationOutcomes.recordRefreshSuccess(refreshScope);
 		return { refreshed: true, entry: null };
 	} catch (refreshErr) {
 		const entry = operationOutcomes.recordRefreshUnknown(
@@ -173,7 +179,8 @@ async function refreshAfterMutation<T>(
 			operationId,
 			errorMessageFrom(refreshErr, 'Refresh failed'),
 			requestKey,
-			existingMessage
+			existingMessage,
+			refreshScope
 		);
 		return { refreshed: false, entry };
 	}

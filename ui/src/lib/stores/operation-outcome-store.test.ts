@@ -811,4 +811,139 @@ describe('OperationOutcomeStore', () => {
 		expect(entry?.message).toContain('Create VM accepted');
 		expect(toast.toasts.find((t) => t.key === 'op:op-1')).toBeUndefined();
 	});
+
+	it('scopes refresh recovery to the failed refresh scope instead of clearing every entry', () => {
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const vmScope = { patterns: ['vms:'], sidebar: true, detailId: 'vm-1' };
+		const networkScope = { patterns: ['networks:'], sidebar: true };
+		accept(store, 'op-vm');
+		accept(store, 'op-network');
+		store.recordRefreshUnknown(
+			context,
+			'op-vm',
+			'inventory 503 for vms',
+			undefined,
+			undefined,
+			vmScope
+		);
+		store.recordRefreshUnknown(
+			context,
+			'op-network',
+			'inventory 503 for networks',
+			undefined,
+			undefined,
+			networkScope
+		);
+
+		store.recordRefreshSuccess(vmScope);
+
+		expect(store.byOperationId('op-vm')).toMatchObject({
+			phase: 'accepted-running',
+			refreshError: null
+		});
+		expect(store.byOperationId('op-network')).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'inventory 503 for networks'
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-vm')).toBeUndefined();
+		expect(toast.toasts.find((t) => t.key === 'op:op-network')?.type).toBe('error');
+
+		// A successful refresh that skips the sidebar or a different detail id
+		// does not prove the failed inventory/detail refresh recovered either.
+		store.recordRefreshSuccess({ patterns: ['networks:'], sidebar: false });
+		expect(store.byOperationId('op-network')).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'inventory 503 for networks'
+		});
+
+		store.recordRefreshSuccess(networkScope);
+		expect(store.byOperationId('op-network')).toMatchObject({
+			phase: 'accepted-running',
+			refreshError: null
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-network')).toBeUndefined();
+	});
+
+	it('never restores the transient submitting phase after a synchronous refresh failure recovers', () => {
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'UpdateQuota',
+			actionLabel: 'Update quota',
+			targetLabel: 'quota-1'
+		};
+		const scope = { patterns: ['quotas:'], sidebar: true };
+		const key = store.begin(context);
+		expect(store.byKey(key)?.phase).toBe('submitting');
+
+		const entry = store.recordRefreshUnknown(
+			context,
+			null,
+			'refresh exploded',
+			key,
+			undefined,
+			scope
+		);
+		expect(entry).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'refresh exploded'
+		});
+		expect(entry.previousPhase).not.toBe('submitting');
+		expect(entry.previousPhase).toBeNull();
+
+		store.recordRefreshSuccess(scope);
+
+		expect(store.byKey(key)).toBeUndefined();
+		expect(store.entries.some((candidate) => candidate.phase === 'submitting')).toBe(false);
+	});
+
+	it('restores ambiguous outcomes after refresh recovery without leaving an empty refresh-unknown entry', () => {
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateNetwork',
+			actionLabel: 'Create network',
+			targetKind: 'network',
+			targetId: 'net-1',
+			targetLabel: 'net',
+			allowMissingOperationReference: true
+		};
+		const raw = {
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			recorded_status: 'Accepted'
+		};
+		const normalized = normalizeMutationResponse(raw, context);
+		const accepted = store.recordAcceptedWithoutReference(context, normalized, raw);
+		const scope = { patterns: ['networks:'], sidebar: true };
+		store.recordRefreshUnknown(context, null, 'inventory 503', accepted?.key, undefined, scope);
+		expect(store.byKey(accepted?.key)).toMatchObject({
+			phase: 'refresh-unknown',
+			previousPhase: 'ambiguous',
+			refreshError: 'inventory 503'
+		});
+
+		store.recordRefreshSuccess(scope);
+
+		const recovered = store.byKey(accepted?.key);
+		expect(recovered).toMatchObject({
+			phase: 'ambiguous',
+			operationId: null,
+			refreshError: null
+		});
+		expect(
+			store.entries.some(
+				(candidate) => candidate.phase === 'refresh-unknown' && !candidate.refreshError
+			)
+		).toBe(false);
+	});
 });

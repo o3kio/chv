@@ -362,7 +362,9 @@ describe('liveState', () => {
 
 			await liveState.invalidateAndRefresh({ patterns: ['vms:'] });
 
-			expect(operationOutcomes.byKey('request:refresh-recover')?.refreshError).toBeNull();
+			// An unbacked refresh placeholder is discarded once the covering
+			// refresh succeeds instead of lingering without a refresh error.
+			expect(operationOutcomes.byKey('request:refresh-recover')).toBeUndefined();
 		});
 
 		it('propagates fetchInventory failure from invalidateAndRefresh so callers can report refresh-unknown', async () => {
