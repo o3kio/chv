@@ -378,11 +378,10 @@ describe('task-get response normalization', () => {
 		expect(withPunctuation).not.toContain('secret-value');
 
 		const cli = sanitizeDiagnosticText('request failed --password=(hunter2) --token "secret"');
-		expect(cli).toContain('--password=([redacted])');
-		expect(cli).toContain('--token "[redacted]"');
+		expect(cli).toBe('[redacted environment dump]');
 		expect(cli).not.toContain('hunter2');
 		expect(cli).not.toContain('"secret"');
-		expect(cli).toContain('request failed');
+		expect(cli).not.toContain('request failed');
 	});
 
 	it('redacts sensitive keys after prefixes, separators, newlines, and quoted string text', () => {
@@ -457,16 +456,16 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('secret');
 		}
 	});
-	it('redacts camelCase and compound credential CLI flags while preserving ordinary flags', () => {
+	it('redacts camelCase and compound credential CLI flags while failing closed on command lines', () => {
 		const flags: Array<[string, string, string]> = [
-			['run --apiKey=abc', '--apiKey=abc', 'run --apiKey=[redacted]'],
-			['run --clientSecret=cs', '--clientSecret=cs', 'run --clientSecret=[redacted]'],
-			['run --authToken=at', '--authToken=at', 'run --authToken=[redacted]'],
-			['run --sessionId=sid', '--sessionId=sid', 'run --sessionId=[redacted]'],
-			['run --privateKey=pem', '--privateKey=pem', 'run --privateKey=[redacted]'],
-			['run --accessKey=xyz', '--accessKey=xyz', 'run --accessKey=[redacted]'],
-			['run --access-key-id=AKIA123', '--access-key-id=AKIA123', 'run --access-key-id=[redacted]'],
-			['run --session-id=sid', '--session-id=sid', 'run --session-id=[redacted]'],
+			['run --apiKey=abc', '--apiKey=abc', '[redacted environment dump]'],
+			['run --clientSecret=cs', '--clientSecret=cs', '[redacted environment dump]'],
+			['run --authToken=at', '--authToken=at', '[redacted environment dump]'],
+			['run --sessionId=sid', '--sessionId=sid', '[redacted environment dump]'],
+			['run --privateKey=pem', '--privateKey=pem', '[redacted environment dump]'],
+			['run --accessKey=xyz', '--accessKey=xyz', '[redacted environment dump]'],
+			['run --access-key-id=AKIA123', '--access-key-id=AKIA123', '[redacted environment dump]'],
+			['run --session-id=sid', '--session-id=sid', '[redacted environment dump]'],
 			[
 				'{"command":"run --apiKey=abc --verbose --host example.test"}',
 				'abc',
@@ -483,7 +482,7 @@ describe('task-get response normalization', () => {
 			'"--access-key-id=[redacted]"'
 		);
 		expect(sanitizeDiagnosticText('tool --verbose --host example.test')).toBe(
-			'tool --verbose --host example.test'
+			'[redacted environment dump]'
 		);
 	});
 
@@ -517,10 +516,10 @@ describe('task-get response normalization', () => {
 	it('does not consume sibling tokens or comments when a credential value is absent', () => {
 		expect(sanitizeDiagnosticText('password= status=ok')).toBe('password= status=ok');
 		expect(sanitizeDiagnosticText('tool --token --verbose --host x')).toBe(
-			'tool --token --verbose --host x'
+			'[redacted environment dump]'
 		);
 		expect(sanitizeDiagnosticText('tool --token= --verbose --host x')).toBe(
-			'tool --token= --verbose --host x'
+			'[redacted environment dump]'
 		);
 		expect(sanitizeDiagnosticText('password: # comment')).toBe('password: # comment');
 		expect(sanitizeDiagnosticText('password= # comment')).toBe('password= # comment');
@@ -580,10 +579,10 @@ describe('task-get response normalization', () => {
 		expect(sanitizeDiagnosticText('password= status: ok')).toBe('password= status: ok');
 		expect(sanitizeDiagnosticText('password = status: ok')).toBe('password = status: ok');
 		expect(sanitizeDiagnosticText('tool --token status=ok --host x')).toBe(
-			'tool --token status=ok --host x'
+			'[redacted environment dump]'
 		);
 		expect(sanitizeDiagnosticText('tool --token status: ok --host x')).toBe(
-			'tool --token status: ok --host x'
+			'[redacted environment dump]'
 		);
 	});
 
@@ -633,10 +632,10 @@ describe('task-get response normalization', () => {
 		expect(sanitizeDiagnosticText('password = dXNlcjpwYXNz==')).toBe('password = [redacted]');
 		expect(sanitizeDiagnosticText('password = abc=def')).toBe('password = [redacted]');
 		expect(sanitizeDiagnosticText('tool --token admin:hunter2 --host x')).toBe(
-			'tool --token [redacted] --host x'
+			'[redacted environment dump]'
 		);
 		expect(sanitizeDiagnosticText('tool --token dXNlcjpwYXNz== --host x')).toBe(
-			'tool --token [redacted] --host x'
+			'[redacted environment dump]'
 		);
 		expect(sanitizeDiagnosticText('password= status : ok')).toBe('password= status : ok');
 		expect(sanitizeDiagnosticText('password = "status": "ok"')).toBe(
@@ -819,7 +818,7 @@ describe('task-get response normalization', () => {
 			'password= error_type=timeout'
 		);
 		expect(sanitizeDiagnosticText('tool --token task_id=123 --host x')).toBe(
-			'tool --token task_id=123 --host x'
+			'[redacted environment dump]'
 		);
 		for (const input of [
 			'password="abc\nerror_type="timeout"\nstatus=failed',
@@ -1104,10 +1103,10 @@ describe('task-get response normalization', () => {
 			'password[type]=[redacted] status=ok'
 		);
 		expect(sanitizeDiagnosticText('tool --password[0]=secret --host x')).toBe(
-			'tool --password[0]=[redacted] --host x'
+			'[redacted environment dump]'
 		);
 		expect(sanitizeDiagnosticText('tool --password[]=secret --host x')).toBe(
-			'tool --password[]=[redacted] --host x'
+			'[redacted environment dump]'
 		);
 	});
 
@@ -1331,20 +1330,11 @@ describe('task-get response normalization', () => {
 				'password["a]b"][0]=secret status=ok',
 				'password["a]b"][0]=[redacted] status=ok'
 			],
-			[
-				'tool --password["a]b"]=secret --host x',
-				'tool --password["a]b"]=[redacted] --host x'
-			],
-			[
-				'tool --password["a]b"] secret --host x',
-				'tool --password["a]b"] [redacted] --host x'
-			],
-			[
-				"tool --password['a]b']=secret --host x",
-				"tool --password['a]b']=[redacted] --host x"
-			],
-			['tool --password.0=secret --host x', 'tool --password.0=[redacted] --host x'],
-			['tool --password.0 secret --host x', 'tool --password.0 [redacted] --host x'],
+			['tool --password["a]b"]=secret --host x', '[redacted environment dump]'],
+			['tool --password["a]b"] secret --host x', '[redacted environment dump]'],
+			["tool --password['a]b']=secret --host x", '[redacted environment dump]'],
+			['tool --password.0=secret --host x', '[redacted environment dump]'],
+			['tool --password.0 secret --host x', '[redacted environment dump]'],
 			['password.0=secret status=ok', 'password.0=[redacted] status=ok']
 		];
 		for (const [input, expected] of cases) {
@@ -1426,16 +1416,13 @@ describe('task-get response normalization', () => {
 	});
 	it('redacts colon-separated CLI credential flags including indexed and dotted names', () => {
 		const cases: Array<[string, string]> = [
-			['tool --password:secret --host x', 'tool --password:[redacted] --host x'],
-			['tool --token:abc --host x', 'tool --token:[redacted] --host x'],
-			['tool --api-key:abc --host x', 'tool --api-key:[redacted] --host x'],
-			[
-				'tool --password["a]b"]:secret --host x',
-				'tool --password["a]b"]:[redacted] --host x'
-			],
-			['tool --password.0:secret --host x', 'tool --password.0:[redacted] --host x'],
-			['tool --password: secret --host x', 'tool --password: [redacted] --host x'],
-			['tool --password: status=ok --host x', 'tool --password: status=ok --host x']
+			['tool --password:secret --host x', '[redacted environment dump]'],
+			['tool --token:abc --host x', '[redacted environment dump]'],
+			['tool --api-key:abc --host x', '[redacted environment dump]'],
+			['tool --password["a]b"]:secret --host x', '[redacted environment dump]'],
+			['tool --password.0:secret --host x', '[redacted environment dump]'],
+			['tool --password: secret --host x', '[redacted environment dump]'],
+			['tool --password: status=ok --host x', '[redacted environment dump]']
 		];
 		for (const [input, expected] of cases) {
 			expect(sanitizeDiagnosticText(input)).toBe(expected);
@@ -1514,17 +1501,17 @@ describe('task-get response normalization', () => {
 	});
 	it('consumes comma and semicolon credential suffixes for CLI flags while preserving siblings', () => {
 		const cases: Array<[string, string]> = [
-			['tool --password=abc,def status=ok', 'tool --password=[redacted] status=ok'],
-			['tool --password:abc,def status=ok', 'tool --password:[redacted] status=ok'],
-			['tool --password abc,def status=ok', 'tool --password [redacted] status=ok'],
-			['tool --password=abc;def status=ok', 'tool --password=[redacted] status=ok'],
-			['tool --password:abc;def status=ok', 'tool --password:[redacted] status=ok'],
-			['tool --token=abc,def --host x', 'tool --token=[redacted] --host x'],
-			['tool --api-key=abc;def --host x', 'tool --api-key=[redacted] --host x'],
-			['tool --password=abc,def,status=ok --host x', 'tool --password=[redacted],status=ok --host x'],
-			['tool --password=abc,status=ok --host x', 'tool --password=[redacted],status=ok --host x'],
-			['tool --password=abc;status=ok --host x', 'tool --password=[redacted];status=ok --host x'],
-			['tool --password=abc;--host x', 'tool --password=[redacted];--host x']
+			['tool --password=abc,def status=ok', '[redacted environment dump]'],
+			['tool --password:abc,def status=ok', '[redacted environment dump]'],
+			['tool --password abc,def status=ok', '[redacted environment dump]'],
+			['tool --password=abc;def status=ok', '[redacted environment dump]'],
+			['tool --password:abc;def status=ok', '[redacted environment dump]'],
+			['tool --token=abc,def --host x', '[redacted environment dump]'],
+			['tool --api-key=abc;def --host x', '[redacted environment dump]'],
+			['tool --password=abc,def,status=ok --host x', '[redacted environment dump]'],
+			['tool --password=abc,status=ok --host x', '[redacted environment dump]'],
+			['tool --password=abc;status=ok --host x', '[redacted environment dump]'],
+			['tool --password=abc;--host x', '[redacted environment dump]']
 		];
 		for (const [input, expected] of cases) {
 			const cleaned = sanitizeDiagnosticText(input);
@@ -1936,7 +1923,6 @@ describe('task-get response normalization', () => {
 			}
 		}
 		for (const preserved of [
-			'env -i /bin/true',
 			'env -u FOO',
 			'password= status=ok',
 			'path=/v1/tasks status=404',
@@ -1944,6 +1930,9 @@ describe('task-get response normalization', () => {
 			'request failed code=ECONNREFUSED status=503 retry=yes'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of ['env -i /bin/true', 'env echo top-secret-value']) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
 		}
 	});
 
@@ -2033,18 +2022,24 @@ describe('task-get response normalization', () => {
 			"env --split-string 'HOME=/root'",
 			"env -S 'FOO=bar HOME=/root'",
 			"env -S '-i HOME=/root'",
-			"env -S '-u FOO HOME=/root'",
-			"env -S 'FOO=bar /bin/true'"
+			"env -S '-u FOO HOME=/root'"
 		]) {
 			const cleaned = sanitizeDiagnosticText(input);
 			expect(cleaned).toBe('[redacted environment entry]');
 			expect(cleaned).not.toContain('/root');
 		}
-		for (const preserved of [
+		for (const input of [
+			"env -S 'FOO=bar /bin/true'",
 			'env -i /bin/true',
 			"env -S '/bin/true HOME=/root'",
 			"env -S 'echo HOME=/root'",
-			"env -S '-i /bin/true'",
+			"env -S '-i /bin/true'"
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('/root');
+		}
+		for (const preserved of [
 			'env --uns FOO',
 			'password= status=ok',
 			'path=/v1/tasks status=404',
@@ -2176,12 +2171,13 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('/root');
 		}
 		for (const preserved of [
-			"env -S $'echo HOME=/root'",
-			"env -S $'echo hi'",
 			'password= status=ok',
 			'path=/v1/tasks status=404'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of ["env -S $'echo HOME=/root'", "env -S $'echo hi'"]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
 		}
 	});
 
@@ -2269,13 +2265,15 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('more');
 		}
 		for (const preserved of [
-			"env $'echo HOME=/root'",
 			"export $'echo hi'",
 			'password= status=ok',
 			'path=/v1/tasks status=404'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
+		expect(sanitizeDiagnosticText("env $'echo HOME=/root'")).toBe(
+			'[redacted environment dump]'
+		);
 	});
 
 	it('tracks case statements after reserved words inside command substitutions', () => {
@@ -2386,13 +2384,15 @@ describe('task-get response normalization', () => {
 			expect(cleaned).not.toContain('/root');
 		}
 		for (const preserved of [
-			"env 'echo' 'HOME=/root'",
 			"export 'echo hi'",
 			'password= status=ok',
 			'path=/v1/tasks status=404'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
+		expect(sanitizeDiagnosticText("env 'echo' 'HOME=/root'")).toBe(
+			'[redacted environment dump]'
+		);
 	});
 
 	it('tracks case statements inside brace groups in command substitutions', () => {
@@ -2540,14 +2540,13 @@ describe('task-get response normalization', () => {
 			expect(cleaned).toBe(expected);
 			expect(cleaned).not.toContain('/root');
 		}
-		for (const preserved of [
-			'env -S $"echo HOME=/root"',
-			'$"echo hi"',
-			'password= status=ok',
-			'path=/v1/tasks status=404'
-		]) {
+		for (const preserved of ['password= status=ok', 'path=/v1/tasks status=404']) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
+		expect(sanitizeDiagnosticText('$"echo hi"')).toBe('[redacted environment dump]');
+		expect(sanitizeDiagnosticText('env -S $"echo HOME=/root"')).toBe(
+			'[redacted environment dump]'
+		);
 	});
 
 	it('tracks braces with shell context in arrays, parameter expansions, and case patterns', () => {
@@ -3374,7 +3373,14 @@ describe('task-get response normalization', () => {
 			'foo: bar | cat',
 			'foo: bar && echo top-secret-value',
 			'foo: bar > /tmp/out',
-			'foo: bar $(echo top-secret-value)'
+			'foo: bar $(echo top-secret-value)',
+			'echo top-secret-value <<< ok',
+			'printf %s top-secret-value <<< ok',
+			'bash -c "echo top-secret-value" <<< ok',
+			'# comment <<< top-secret-value',
+			'message="quoted <<< top-secret-value"',
+			'cat <<< "hello"',
+			'tool <<< status=ok'
 		]) {
 			const cleaned = sanitizeDiagnosticText(input);
 			expect(cleaned).toBe('[redacted environment dump]');
@@ -3386,9 +3392,7 @@ describe('task-get response normalization', () => {
 			'request failed status=404',
 			'path=/v1/tasks status=404',
 			'message=price is $5 status=200',
-			'password=',
-			'cat <<< "hello"',
-			'tool <<< status=ok'
+			'password='
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
@@ -3445,7 +3449,14 @@ describe('task-get response normalization', () => {
 			'status=ok => /tmp/out',
 			'status=ok <= /tmp/in',
 			'foo=bar >- /tmp/out',
-			'foo=bar => /tmp/out'
+			'foo=bar => /tmp/out',
+			'cat <<< "hello"',
+			'tool <<< status=ok',
+			'echo top-secret-value <<< ok',
+			'printf %s top-secret-value <<< ok',
+			'bash -c "echo top-secret-value" <<< ok',
+			'# comment <<< top-secret-value',
+			'message="quoted <<< top-secret-value"'
 		]) {
 			const cleaned = sanitizeDiagnosticText(input);
 			expect(cleaned).toBe('[redacted environment dump]');
@@ -3460,9 +3471,7 @@ describe('task-get response normalization', () => {
 			'path=/v1/tasks failed 404',
 			'message=price is $5 status=200',
 			'password=',
-			'password= status=ok',
-			'cat <<< "hello"',
-			'tool <<< status=ok'
+			'password= status=ok'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
@@ -3477,6 +3486,132 @@ describe('task-get response normalization', () => {
 			['LS_COLORS=di=1;34', '[redacted environment entry]']
 		] as Array<[string, string]>) {
 			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('fails closed on here-strings and env command invocation while keeping pure env assignments entries', () => {
+		for (const input of [
+			'cat <<< "hello"',
+			'tool <<< status=ok',
+			'echo top-secret-value <<< ok',
+			'bash -c "echo top-secret-value" <<< ok',
+			'# comment <<< top-secret-value',
+			'message="quoted <<< top-secret-value"',
+			'env echo top-secret-value',
+			'env printf %s top-secret-value',
+			'env sh -c "echo top-secret-value"',
+			"env -S 'echo top-secret-value'",
+			'env -u HOME echo top-secret-value',
+			'env --chdir=/tmp echo top-secret-value',
+			'env /bin/echo top-secret-value',
+			'env "echo" top-secret-value',
+			'env e\\cho top-secret-value',
+			"env $'echo' top-secret-value",
+			"env 'echo' 'HOME=/root'",
+			"env $'echo HOME=/root'"
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('/root');
+		}
+		expect(sanitizeDiagnosticText('env PATH=/usr/bin HOME=/root')).toBe(
+			'[redacted environment entry]'
+		);
+	});
+
+	it('decodes shell words and grouping/continuation prefixes before command recognition', () => {
+		for (const input of [
+			"echo'' top-secret-value",
+			"''echo top-secret-value",
+			'echo"" top-secret-value',
+			'""echo top-secret-value',
+			'"ec"ho top-secret-value',
+			'ec"h"o top-secret-value',
+			"ec'ho' top-secret-value",
+			'\\echo top-secret-value',
+			'e\\cho top-secret-value',
+			'\\ec\\ho top-secret-value',
+			"$'echo' top-secret-value",
+			"$'ec\\x68o' top-secret-value",
+			"$'\\145cho' top-secret-value",
+			'$"echo" top-secret-value',
+			'! echo top-secret-value',
+			'! printf %s top-secret-value',
+			'(echo top-secret-value)',
+			'( echo top-secret-value )',
+			'(printf %s top-secret-value)',
+			'{echo,printf} top-secret-value',
+			'{ echo top-secret-value\n}',
+			'{\necho top-secret-value\n}',
+			'ec\\\nho top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+	});
+
+	it('fails closed on high-risk and marker-bearing unknown commands while preserving prose', () => {
+		for (const input of [
+			`jq -n '"top-secret-value"'`,
+			'stdbuf -o0 printf %s top-secret-value',
+			'jq .',
+			'stdbuf -o0 echo top-secret-value',
+			'python3 -c "print(1)"',
+			'unknown-tool "top-secret-value"',
+			'unknown-tool --flag top-secret-value',
+			'unknown-tool e\\cho top-secret-value',
+			'unknown-tool /tmp/top-secret-value',
+			'unknown-tool $(echo top-secret-value)',
+			'unknown-tool top-secret-value; echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'timeout waiting for host',
+			'file not found',
+			'test failed',
+			'date invalid',
+			'id missing',
+			'service unavailable',
+			'install failed',
+			'sleep interrupted',
+			'read failed',
+			'return error',
+			'wait timeout'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves assignment-led prose tails while rejecting assignment command tails', () => {
+		for (const preserved of [
+			'message=file not found',
+			'message=timeout waiting for host',
+			'message=retry later',
+			'status=ok request failed',
+			'status=ok timeout waiting',
+			'status=ok retry later',
+			'status=failed to connect',
+			'message=price is $5 file not found'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'status=ok echo top-secret-value',
+			'foo=bar echo top-secret-value',
+			"status=ok 'echo' top-secret-value",
+			'status=ok "echo" top-secret-value',
+			'status=ok e\\cho top-secret-value',
+			'status=ok \\echo top-secret-value',
+			"status=ok $'echo' top-secret-value"
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
 		}
 	});
 

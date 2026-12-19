@@ -1536,10 +1536,6 @@ function scanShellSyntax(text: string): ShellSyntaxScan {
 			continue;
 		}
 		if (ch === '<' || ch === '>') {
-			if (text.startsWith('<<<', i)) {
-				i += 2;
-				continue;
-			}
 			return { forbiddenSyntax: true, operators };
 		}
 		if (ch === ';' || ch === '|' || ch === '&') {
@@ -1902,6 +1898,253 @@ const shellCommandWords = new Set([
 	'zsh'
 ]);
 
+// Commands that are also ordinary prose words. A plain alphabetic sentence
+// beginning with one of these is treated as a diagnostic message unless it
+// also contains shell-only syntax markers.
+const proseAmbiguousShellCommandWords = new Set([
+	'timeout',
+	'file',
+	'test',
+	'date',
+	'id',
+	'service',
+	'install',
+	'sleep',
+	'read',
+	'return',
+	'wait'
+]);
+
+// Output, execution, interpreter, and file-reading commands are unambiguous
+// executable commands even when their arguments are plain words.
+const highRiskShellCommandWords = new Set(
+	[...shellCommandWords].filter((word) => !proseAmbiguousShellCommandWords.has(word))
+);
+for (const command of [
+	'jq',
+	'yq',
+	'stdbuf',
+	'rg',
+	'ag',
+	'ack',
+	'bat',
+	'fold',
+	'fmt',
+	'nl',
+	'column',
+	'paste',
+	'join',
+	'comm',
+	'split',
+	'csplit',
+	'shuf',
+	'uniq',
+	'less',
+	'view',
+	'nano',
+	'emacs',
+	'go',
+	'cargo',
+	'bun',
+	'deno',
+	'ts-node'
+]) {
+	highRiskShellCommandWords.add(command);
+}
+
+interface DecodedShellWord {
+	raw: string;
+	decoded: string;
+	end: number;
+	unclosedQuote: boolean;
+	hadQuote: boolean;
+	hadEscape: boolean;
+	hadSubstitution: boolean;
+}
+
+/**
+ * Decode one shell word with quote removal, adjacent quote concatenation,
+ * backslash escapes, ANSI-C `$'...'` escapes, and locale `$"..."` quoting.
+ */
+function readDecodedShellWord(text: string, start: number): DecodedShellWord | null {
+	if (start >= text.length) return null;
+	if (/\s/.test(text[start]) || ';|&<>(){}'.includes(text[start])) return null;
+	let i = start;
+	let decoded = '';
+	let unclosedQuote = false;
+	let hadQuote = false;
+	let hadEscape = false;
+	let hadSubstitution = false;
+	while (i < text.length) {
+		const ch = text[i];
+		if (/\s/.test(ch) || ';|&<>(){}'.includes(ch)) break;
+		if (ch === '\\') {
+			hadEscape = true;
+			if (i + 1 >= text.length) {
+				i += 1;
+				break;
+			}
+			const next = text[i + 1];
+			if (next === '\n') {
+				i += 2;
+				continue;
+			}
+			if (next === '\r' && text[i + 2] === '\n') {
+				i += 3;
+				continue;
+			}
+			decoded += next;
+			i += 2;
+			continue;
+		}
+		if (ch === '$' && text[i + 1] === "'") {
+			hadQuote = true;
+			let j = i + 2;
+			let rawContent = '';
+			let closed = false;
+			while (j < text.length) {
+				const c = text[j];
+				if (c === '\\' && j + 1 < text.length) {
+					rawContent += c + text[j + 1];
+					j += 2;
+					continue;
+				}
+				if (c === "'") {
+					closed = true;
+					j += 1;
+					break;
+				}
+				rawContent += c;
+				j += 1;
+			}
+			decoded += decodeAnsiCShellWord(rawContent);
+			if (!closed) unclosedQuote = true;
+			i = j;
+			continue;
+		}
+		if (ch === '"' || (ch === '$' && text[i + 1] === '"')) {
+			hadQuote = true;
+			i += ch === '$' ? 2 : 1;
+			let closed = false;
+			while (i < text.length) {
+				const c = text[i];
+				if (c === '\\') {
+					if (i + 1 >= text.length) {
+						i += 1;
+						break;
+					}
+					const next = text[i + 1];
+					if (next === '\n') {
+						i += 2;
+						continue;
+					}
+					if (next === '\r' && text[i + 2] === '\n') {
+						i += 3;
+						continue;
+					}
+					if (next === '$' || next === '`' || next === '"' || next === '\\') {
+						hadEscape = true;
+						decoded += next;
+					} else {
+						decoded += '\\' + next;
+					}
+					i += 2;
+					continue;
+				}
+				if (c === '"') {
+					closed = true;
+					i += 1;
+					break;
+				}
+				if (
+					c === '`' ||
+					(c === '$' && (text[i + 1] === '(' || text[i + 1] === '{' || text[i + 1] === '['))
+				) {
+					hadSubstitution = true;
+				}
+				decoded += c;
+				i += 1;
+			}
+			if (!closed) unclosedQuote = true;
+			continue;
+		}
+		if (ch === "'") {
+			hadQuote = true;
+			i += 1;
+			let closed = false;
+			while (i < text.length) {
+				if (text[i] === "'") {
+					closed = true;
+					i += 1;
+					break;
+				}
+				decoded += text[i];
+				i += 1;
+			}
+			if (!closed) unclosedQuote = true;
+			continue;
+		}
+		if (ch === '`') {
+			hadQuote = true;
+			hadSubstitution = true;
+			i += 1;
+			let closed = false;
+			while (i < text.length) {
+				const c = text[i];
+				if (c === '\\' && i + 1 < text.length) {
+					decoded += c + text[i + 1];
+					i += 2;
+					continue;
+				}
+				if (c === '`') {
+					closed = true;
+					i += 1;
+					break;
+				}
+				decoded += c;
+				i += 1;
+			}
+			if (!closed) unclosedQuote = true;
+			continue;
+		}
+		if (
+			ch === '$' &&
+			(text[i + 1] === '(' ||
+				text[i + 1] === '{' ||
+				text[i + 1] === '[' ||
+				/[A-Za-z0-9_@*#?!$-]/.test(text[i + 1] ?? ''))
+		) {
+			hadSubstitution = true;
+		}
+		decoded += ch;
+		i += 1;
+	}
+	return {
+		raw: text.slice(start, i),
+		decoded,
+		end: i,
+		unclosedQuote,
+		hadQuote,
+		hadEscape,
+		hadSubstitution
+	};
+}
+
+function readDecodedShellWords(text: string): DecodedShellWord[] {
+	const words: DecodedShellWord[] = [];
+	let pos = 0;
+	while (pos < text.length) {
+		while (pos < text.length && /[ \t\r\n]/.test(text[pos])) pos += 1;
+		if (pos >= text.length) break;
+		if (text[pos] === '#') break;
+		const word = readDecodedShellWord(text, pos);
+		if (!word) break;
+		words.push(word);
+		pos = word.end;
+	}
+	return words;
+}
+
 const safeDiagnosticTailWords = new Set([
 	'failed',
 	'failure',
@@ -1926,22 +2169,87 @@ const safeDiagnosticTailWords = new Set([
 	'rejected'
 ]);
 
-function decodeSimpleShellToken(raw: string): string {
-	let token = raw.trim();
-	if (
-		(token.startsWith('"') && token.endsWith('"')) ||
-		(token.startsWith("'") && token.endsWith("'"))
-	) {
-		token = token.slice(1, -1);
-	}
-	return token;
-}
-
 function isShellCliFlagToken(token: string): boolean {
-	return /^--?[A-Za-z0-9]/.test(token);
+	return /^--?[A-Za-z0-9]/.test(token) || token === '--';
 }
 
-function isSafeDiagnosticTailToken(token: string, allowProse: boolean, allowCurrency: boolean): boolean {
+function isPlainProseToken(token: string, allowCurrency: boolean): boolean {
+	if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) return true;
+	return /^[A-Za-z]+(?:['’][A-Za-z]+)?[.,;:!?]?$/.test(token);
+}
+
+function tokensArePlainProse(words: DecodedShellWord[], allowCurrency: boolean): boolean {
+	return words.every((word) => isPlainProseToken(word.decoded, allowCurrency));
+}
+
+function wordHasShellOnlyMarker(
+	word: DecodedShellWord,
+	allowCurrency: boolean
+): boolean {
+	const currencyToken =
+		allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(word.decoded);
+	if (currencyToken) return false;
+	if (
+		word.unclosedQuote ||
+		word.hadQuote ||
+		word.hadEscape ||
+		word.hadSubstitution
+	) {
+		return true;
+	}
+	const token = word.decoded;
+	if (isShellCliFlagToken(token) || /^-[A-Za-z]/.test(token)) return true;
+	if (/^(?:\/|\.{1,2}\/|~\/|[A-Za-z]:[\\/])/.test(token)) return true;
+	return false;
+}
+
+function lineHasShellOnlyMarkers(
+	line: string,
+	words: DecodedShellWord[],
+	allowCurrency: boolean
+): boolean {
+	const scan = scanShellSyntax(line);
+	if (scan.forbiddenSyntax || scan.operators.length > 0) return true;
+	return words.some((word) => wordHasShellOnlyMarker(word, allowCurrency));
+}
+
+interface ExecutableLineOptions {
+	allowCurrency?: boolean;
+}
+
+function decodedWordsAreExecutableCommand(
+	words: DecodedShellWord[],
+	line: string,
+	options: ExecutableLineOptions = {}
+): boolean {
+	if (words.length === 0) return false;
+	const first = words[0];
+	if (first.unclosedQuote) return true;
+	if (first.decoded.includes('=')) return false;
+	if (first.decoded.startsWith('-')) return false;
+	if (first.decoded.length === 0) {
+		return first.hadQuote || first.hadEscape || first.hadSubstitution;
+	}
+	if (/^[A-Za-z_][A-Za-z0-9_.-]*:/.test(first.decoded)) return false;
+	if (/^(?:\/|\.{1,2}\/|~\/|[A-Za-z]:[\\/])/.test(first.decoded)) return true;
+	const lower = first.decoded.toLowerCase();
+	if (highRiskShellCommandWords.has(lower)) return true;
+	const allowCurrency = options.allowCurrency === true;
+	const markers = lineHasShellOnlyMarkers(line, words, allowCurrency);
+	if (shellCommandWords.has(lower)) {
+		if (markers) return true;
+		return !tokensArePlainProse(words, allowCurrency);
+	}
+	if (markers) return true;
+	return false;
+}
+
+function isSafeDiagnosticTailToken(
+	token: string,
+	allowProse: boolean,
+	allowCurrency: boolean,
+	allowCommandWordProse = false
+): boolean {
 	if (isShellCliFlagToken(token)) return true;
 	const normalized = token.replace(/[.,;:!?]+$/, '');
 	const lower = normalized.toLowerCase();
@@ -1949,13 +2257,13 @@ function isSafeDiagnosticTailToken(token: string, allowProse: boolean, allowCurr
 	if (/^[1-5]\d\d$/.test(normalized)) return true;
 	if (allowCurrency && /^\$\d+(?:[.,;:]?)$/.test(token)) return true;
 	if (allowProse && /^[a-z][a-z'’-]*$/.test(normalized)) {
-		return !shellCommandWords.has(lower);
+		return allowCommandWordProse || !highRiskShellCommandWords.has(lower);
 	}
 	return false;
 }
 
 function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boolean {
-	const tokens: string[] = [];
+	const tokens: DecodedShellWord[] = [];
 	let pos = 0;
 	while (pos < remainder.length) {
 		while (pos < remainder.length && /[ \t]/.test(remainder[pos])) pos += 1;
@@ -1976,22 +2284,13 @@ function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boole
 			pos = valueWord.end;
 			continue;
 		}
-		const word = readShellWordAt(remainder, pos);
+		const word = readDecodedShellWord(remainder, pos);
 		if (!word) return false;
-		tokens.push(word.text);
+		tokens.push(word);
 		pos = word.end;
 	}
 	if (tokens.length === 0) return true;
-	if (shellCommandWords.has(decodeSimpleShellToken(tokens[0]).toLowerCase())) return false;
-	if (isShellCliFlagToken(tokens[0])) {
-		return tokens.every((token) => {
-			const decoded = decodeSimpleShellToken(token);
-			return (
-				isShellCliFlagToken(decoded) ||
-				!shellCommandWords.has(decoded.toLowerCase())
-			);
-		});
-	}
+	if (tokens.some((token) => token.unclosedQuote)) return false;
 	const firstLower = firstKey.toLowerCase();
 	const firstIsDiagnostic =
 		isDiagnosticFieldKey(firstKey) ||
@@ -2000,10 +2299,36 @@ function isSafeAssignmentCommandTail(firstKey: string, remainder: string): boole
 			firstLower
 		);
 	if (!firstIsDiagnostic) return false;
-	const allowProse = firstLower === 'message' || firstLower === 'msg' || firstLower === 'error_message';
-	const allowCurrency = allowProse && tokens.some((token) => /^\$\d+(?:[.,;:]?)$/.test(token));
-	return tokens.every((token) =>
-		isSafeDiagnosticTailToken(decodeSimpleShellToken(token), allowProse && allowCurrency, allowCurrency)
+	const firstDecoded = tokens[0].decoded;
+	if (isShellCliFlagToken(firstDecoded)) {
+		return tokens.every((token) => {
+			const decoded = token.decoded;
+			return (
+				!token.hadQuote &&
+				!token.hadEscape &&
+				!token.hadSubstitution &&
+				(isShellCliFlagToken(decoded) ||
+					(!highRiskShellCommandWords.has(decoded.toLowerCase()) &&
+						!shellCommandWords.has(decoded.toLowerCase())))
+			);
+		});
+	}
+	const allowProse = true;
+	const allowCurrency =
+		(firstLower === 'message' || firstLower === 'msg' || firstLower === 'error_message') &&
+		tokens.some((token) => /^\$\d+(?:[.,;:]?)$/.test(token.decoded));
+	if (decodedWordsAreExecutableCommand(tokens, remainder, { allowCurrency })) {
+		return false;
+	}
+	return tokens.every((token, index) =>
+		isSafeDiagnosticTailToken(
+			token.decoded,
+			allowProse,
+			allowCurrency,
+			// Once the tail does not start with an executable command, ordinary
+			// prose words that overlap command names (`for`, `file`, ...) are safe.
+			index > 0
+		)
 	);
 }
 
@@ -2053,21 +2378,153 @@ function lineHasAssignmentCommandTail(line: string): boolean {
 	return false;
 }
 
+type EnvLineKind = 'none' | 'options' | 'assignment' | 'command';
+
+interface EnvTokenAnalysis {
+	hasAssignment: boolean;
+	hasCommand: boolean;
+	malformed: boolean;
+}
+
+function analyzeEnvTokens(tokens: DecodedShellWord[], depth = 0): EnvTokenAnalysis {
+	let index = 0;
+	let hasAssignment = false;
+	let hasCommand = false;
+	let malformed = false;
+	const mergeSplitString = (value: string) => {
+		if (depth >= 4) {
+			malformed = true;
+			return;
+		}
+		const inner = analyzeEnvTokens(readDecodedShellWords(value), depth + 1);
+		hasAssignment = hasAssignment || inner.hasAssignment;
+		hasCommand = hasCommand || inner.hasCommand;
+		malformed = malformed || inner.malformed;
+	};
+	while (index < tokens.length) {
+		const token = tokens[index];
+		if (token.unclosedQuote) {
+			malformed = true;
+			index += 1;
+			continue;
+		}
+		const value = token.decoded;
+		if (value === '--') {
+			index += 1;
+			break;
+		}
+		if (value.startsWith('--') && value.length > 2) {
+			const equalsIndex = value.indexOf('=');
+			const optionName = equalsIndex === -1 ? value : value.slice(0, equalsIndex);
+			const attachedValue = equalsIndex === -1 ? null : value.slice(equalsIndex + 1);
+			const spec = resolveEnvLongOption(optionName);
+			if (!spec) {
+				malformed = true;
+				index += 1;
+				continue;
+			}
+			let optionValue = attachedValue;
+			if (spec.requiresArg && optionValue === null) {
+				if (index + 1 >= tokens.length || tokens[index + 1].unclosedQuote) {
+					malformed = true;
+					index += 1;
+					continue;
+				}
+				index += 1;
+				optionValue = tokens[index].decoded;
+			}
+			if (spec.splitString && optionValue !== null) mergeSplitString(optionValue);
+			index += 1;
+			continue;
+		}
+		if (value.startsWith('-') && value.length > 1) {
+			const flags = value.slice(1);
+			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
+				const flag = flags[flagIndex];
+				if (!envShortOptionsWithArg.has(flag)) continue;
+				let optionValue: string;
+				if (flagIndex < flags.length - 1) {
+					optionValue = flags.slice(flagIndex + 1);
+				} else {
+					if (index + 1 >= tokens.length || tokens[index + 1].unclosedQuote) {
+						malformed = true;
+						break;
+					}
+					index += 1;
+					optionValue = tokens[index].decoded;
+				}
+				if (flag === 'S') mergeSplitString(optionValue);
+				break;
+			}
+			index += 1;
+			continue;
+		}
+		if (
+			/^[A-Za-z_][A-Za-z0-9_]*=/.test(value) ||
+			isBashFunctionEnvAssignment(value)
+		) {
+			hasAssignment = true;
+			index += 1;
+			continue;
+		}
+		hasCommand = true;
+		break;
+	}
+	return { hasAssignment, hasCommand, malformed };
+}
+
+function classifyEnvCommandLine(line: string): EnvLineKind {
+	const withoutMarker = line.replace(/^[ \t]*[-*][ \t]+/, '');
+	let start = 0;
+	while (start < withoutMarker.length && /[ \t]/.test(withoutMarker[start])) start += 1;
+	if (start >= withoutMarker.length || withoutMarker[start] === '#') return 'none';
+	const first = readDecodedShellWord(withoutMarker, start);
+	if (!first || first.decoded !== 'env') return 'none';
+	const tokens = readDecodedShellWords(withoutMarker.slice(first.end));
+	const analysis = analyzeEnvTokens(tokens);
+	if (analysis.hasCommand || analysis.malformed) return 'command';
+	if (analysis.hasAssignment) return 'assignment';
+	return 'options';
+}
+
+function lineStartsWithShellGrouping(line: string): boolean {
+	const trimmed = line.trimStart();
+	if (!trimmed) return false;
+	if (trimmed.startsWith('(')) return true;
+	if (trimmed.startsWith('!') && !trimmed.startsWith('!!')) return true;
+	if (trimmed.startsWith('{')) {
+		const rest = trimmed.slice(1).trimStart();
+		if (
+			rest === '' ||
+			rest.startsWith('"') ||
+			rest.startsWith("'") ||
+			rest.startsWith('}') ||
+			rest.startsWith('[')
+		) {
+			return false;
+		}
+		return true;
+	}
+	return false;
+}
+
 function lineHasStandaloneShellCommand(line: string): boolean {
 	if (isYamlBlockScalarHeaderLine(line)) return false;
-	if (line.includes('<<<')) return false;
-	let pos = 0;
-	while (pos < line.length && /[ \t]/.test(line[pos])) pos += 1;
-	if (pos >= line.length) return false;
-	const word = scanShellWord(line, pos);
-	if (word.unclosedQuote || word.end === pos) return false;
-	const token = decodeSimpleShellToken(line.slice(pos, word.end));
-	if (!token || token.includes('=')) return false;
-	if (token.startsWith('/') || token.startsWith('./') || token.startsWith('../')) return true;
-	if (token.startsWith('$') || token.startsWith('~')) return false;
-	const lower = token.toLowerCase();
-	if (['env', 'export', 'declare', 'typeset', 'readonly'].includes(lower)) return false;
-	return shellCommandWords.has(lower);
+	const trimmed = line.trimStart();
+	if (!trimmed || trimmed.startsWith('#')) return false;
+	const envKind = classifyEnvCommandLine(line);
+	if (envKind === 'command') return true;
+	if (envKind === 'assignment' || envKind === 'options') return false;
+	// Assignment-led lines are handled by the dedicated assignment-tail pass
+	// (including spaced `key = value` forms); do not misread the key as a
+	// standalone command when its value contains quoted diagnostics.
+	if (readShellAssignmentPrefixAt(line, 0)) return false;
+	if (lineStartsWithShellGrouping(line)) return true;
+	const words = readDecodedShellWords(line);
+	if (words.length === 0) return false;
+	const firstLower = words[0].decoded.toLowerCase();
+	if (['export', 'declare', 'typeset', 'readonly'].includes(firstLower)) return false;
+	return decodedWordsAreExecutableCommand(words, line);
 }
 
 function valueHasDangerousShellOperators(
@@ -2350,8 +2807,8 @@ function hasShellFunctionDefinition(text: string): boolean {
 
 function hasShellHeredocSyntax(text: string): boolean {
 	// Any heredoc redirection (`<<` / `<<-`) is shell grammar, regardless of
-	// delimiter spelling, including ANSI-C and locale-quoted delimiters. Do not
-	// confuse here-strings (`<<<`) with heredoc operators.
+	// delimiter spelling, including ANSI-C and locale-quoted delimiters.
+	// Here-strings (`<<<`) are handled as shell redirection syntax separately.
 	return /(?<!<)<<(?!<)-?[ \t]*[^\s]/.test(text);
 }
 
@@ -2465,6 +2922,8 @@ function hasUnsafeMultilineSensitiveCredential(text: string): boolean {
 
 function isRawShellEnvironmentDump(text: string): boolean {
 	if (/BASH_FUNC_/i.test(text)) return true;
+	if (text.includes('<<<')) return true;
+	if (text.split('\n').some((line) => /\\[ \t]*$/.test(line))) return true;
 	if (hasShellFunctionDefinition(text)) return true;
 	if (hasShellHeredocSyntax(text)) return true;
 	if (hasUnsafeMultilineSensitiveCredential(text)) return true;
