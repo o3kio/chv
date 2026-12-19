@@ -222,7 +222,7 @@
 			class="app-nav__infrastructure-link {isActive('/vms', page.url.pathname)
 				? 'app-nav__tree-link--active'
 				: ''}"
-			aria-current={isActive('/vms', page.url.pathname) ? 'page' : undefined}
+			aria-current={page.url.pathname === '/vms' ? 'page' : undefined}
 		>
 			<span class="app-nav__tree-spacer" aria-hidden="true"></span>
 			<Box size={12} aria-hidden="true" />

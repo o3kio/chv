@@ -325,6 +325,38 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		await expect(nav.getByRole('link', { name: 'hv-01' })).toHaveAttribute('aria-current', 'page');
 	});
 
+	test('VM detail marks only the instance link as the current page', async ({ page }) => {
+		await setupFleet(page);
+		await mockApiResponse(page, '**/v1/vms/get', {
+			summary: {
+				vm_id: 'vm-db',
+				name: 'database-01',
+				node_id: 'node-1',
+				power_state: 'running',
+				health: 'healthy',
+				cpu: '2',
+				memory: '4 GB',
+				attached_volumes: [],
+				attached_nics: [],
+				recent_tasks: [],
+				snapshot_count: 0
+			}
+		});
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+
+		await nav.getByRole('link', { name: /database-01/ }).click();
+		await expect(page).toHaveURL(/\/vms\/vm-db$/);
+		await expect(nav.getByRole('link', { name: /database-01/ })).toHaveAttribute(
+			'aria-current',
+			'page'
+		);
+		await expect(nav.getByRole('link', { name: /^Instances/ })).not.toHaveAttribute(
+			'aria-current',
+			'page'
+		);
+		await expect(nav.locator('[aria-current="page"]')).toHaveCount(1);
+	});
+
 	test('instance actions are reachable by keyboard and pointer, not context-menu-only', async ({
 		page
 	}) => {
