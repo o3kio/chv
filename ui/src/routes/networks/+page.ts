@@ -2,7 +2,6 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { listNetworks } from '#lib/bff/networks.ts';
 import { cachedFetch, LIST_TTL } from '#lib/stores/api-cache.svelte.ts';
-import { liveState } from '#lib/stores/live-state.svelte.ts';
 
 export type NetworkListItem = {
 	network_id: string;
@@ -53,7 +52,6 @@ function filterNetworks(items: NetworkListItem[], current: Record<string, string
 }
 
 export const load: PageLoad = async ({ url }) => {
-	liveState.setActiveRouteKey('networks:list', url?.pathname ?? '/networks');
 	const token = getStoredToken() ?? undefined;
 	const page = Math.max(1, parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
 	const pageSize = 50;

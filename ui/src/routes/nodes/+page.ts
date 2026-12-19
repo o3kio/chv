@@ -5,6 +5,7 @@ import { cachedFetch, LIST_TTL } from '#lib/stores/api-cache.svelte.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import type { ListNodesRequest, NodeListItem } from '#lib/bff/types.ts';
 import { matchesNodeStateFilter } from '#lib/webui/node-state.ts';
+import { nodesListCacheKey, nodesListRequest } from '#lib/webui/route-cache-key.ts';
 
 export type { NodeListItem };
 
@@ -39,26 +40,11 @@ function filterNodes(items: NodeListItem[], current: Record<string, string>): No
 
 export const load: PageLoad = async ({ url }) => {
 	const token = getStoredToken() ?? undefined;
-	const page = Math.max(1, parseInt(url.searchParams.get('page') ?? '1', 10) || 1);
-	const pageSize = 50;
-
-	const current: Record<string, string> = {};
-	const query = url.searchParams.get('query');
-	const state = url.searchParams.get('state');
-	const maintenance = url.searchParams.get('maintenance');
-
-	if (query) current.query = query;
-	if (state) current.state = state;
-	if (maintenance) current.maintenance = maintenance;
-
-	const req: ListNodesRequest = {
-		page,
-		page_size: pageSize,
-		filters: current
-	};
-
-	const cacheKey = `nodes:list:${JSON.stringify(req)}`;
-	liveState.setActiveRouteKey(cacheKey, url?.pathname ?? '/nodes');
+	const req: ListNodesRequest = nodesListRequest(url.searchParams);
+	const page = req.page;
+	const pageSize = req.page_size;
+	const current = req.filters;
+	const cacheKey = nodesListCacheKey(url.searchParams);
 	try {
 		const res = await cachedFetch(
 			cacheKey,

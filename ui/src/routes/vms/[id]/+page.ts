@@ -2,7 +2,6 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { getVm, getVmConsoleUrl } from '#lib/bff/vms.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
-import { liveState } from '#lib/stores/live-state.svelte.ts';
 import type { VmSummary } from '#lib/bff/types.ts';
 import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 
@@ -109,7 +108,6 @@ export const load: PageLoad = async ({ params, url }) => {
 	const token = getStoredToken() ?? undefined;
 	const currentTab = resolveTab(url.searchParams.get('tab'));
 	const cacheKey = `vms:detail:${params.id}`;
-	liveState.setActiveRouteKey(cacheKey, url?.pathname ?? `/vms/${params.id}`);
 	try {
 		const res = await cachedFetch(
 			cacheKey,

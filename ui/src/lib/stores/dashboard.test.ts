@@ -16,7 +16,7 @@ vi.mock('#lib/bff/overview.ts', () => ({
 }));
 
 import { loadOverview } from '#lib/bff/overview.ts';
-import { toOverviewModel } from '#lib/helpers/dashboard.ts';
+import { createOverview, toOverviewModel } from '#lib/helpers/dashboard.ts';
 import { DashboardStore } from './dashboard.svelte.ts';
 import { liveState } from './live-state.svelte.ts';
 
@@ -358,6 +358,21 @@ describe('DashboardStore freshness and retention', () => {
 		expect(store.overview.nodes_total).toBe(8);
 		expect(store.stale).toBe(false);
 		expect(store.error).toBeNull();
+	});
+
+	it('does not mark an initial uncached route overview failure stale', () => {
+		const store = new DashboardStore();
+		store.applyRouteOverview(createOverview('error'), {
+			lastSuccessAt: null,
+			lastAttemptAt: 1_000,
+			stale: true,
+			failed: true,
+			error: 'overview offline'
+		});
+		expect(store.overview.state).toBe('error');
+		expect(store.error).toBe('overview offline');
+		expect(store.lastSuccessAt).toBeNull();
+		expect(store.stale).toBe(false);
 	});
 
 	it('ignores stale refresh and route-loader settlements after a newer overview success', async () => {

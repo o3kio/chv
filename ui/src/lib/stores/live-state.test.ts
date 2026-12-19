@@ -399,7 +399,11 @@ describe('liveState', () => {
 			const pending = liveState.cachedFetch('key', staleFetcher);
 			liveState.clearCache();
 			rejectFetcher(new Error('network'));
-			await expect(pending).rejects.toThrow('network');
+			await expect(pending).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
+			expect(liveState.cacheStates['key']).toBeUndefined();
 		} finally {
 			vi.useRealTimers();
 		}
@@ -896,7 +900,7 @@ describe('liveState', () => {
 		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 
-	it('does not serve cached fallback or mutate cache state for an old-session settlement after auth expiry', async () => {
+	it('rejects old-session success and failure settlements as stale without mutating cache state', async () => {
 		vi.useFakeTimers();
 		try {
 			vi.setSystemTime(6_000_000);
@@ -911,7 +915,10 @@ describe('liveState', () => {
 			const fallbackPromise = liveState.cachedFetch('fallback-secret', () => pendingFailure);
 			liveState.markAuthExpired();
 			rejectFetch(new Error('network failed'));
-			await expect(fallbackPromise).rejects.toThrow(/session expired/i);
+			await expect(fallbackPromise).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
 			expect(liveState.cacheStates['fallback-secret']).toMatchObject({
 				fallback: false,
 				stale: false,
@@ -1425,7 +1432,10 @@ describe('liveState', () => {
 			liveState.markAuthExpired();
 			liveState.clearAuthExpired();
 			rejectOld(new Error('old network failure'));
-			await expect(oldFailure).rejects.toThrow('old network failure');
+			await expect(oldFailure).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
 			expect(liveState.cacheStates['old:failure']).toBeUndefined();
 			expect(liveState.hasCacheFailure).toBe(false);
 			expect(liveState.hasStaleData).toBe(false);
@@ -1444,7 +1454,10 @@ describe('liveState', () => {
 			liveState.clearAuthExpired();
 			vi.mocked(clearToken).mockClear();
 			rejectOld401(Object.assign(new Error('unauthorized'), { status: 401 }));
-			await expect(old401).rejects.toMatchObject({ status: 401 });
+			await expect(old401).rejects.toMatchObject({
+				name: 'StaleSessionError',
+				code: 'STALE_SESSION'
+			});
 			expect(liveState.authExpired).toBe(false);
 			expect(clearToken).not.toHaveBeenCalled();
 			expect(liveState.cacheStates['old:401']).toBeUndefined();

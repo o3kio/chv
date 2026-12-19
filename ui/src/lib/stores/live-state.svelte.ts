@@ -519,6 +519,26 @@ class LiveState {
 		if (changed) this.cacheStates = next;
 	}
 
+	/**
+	 * Mirror a failed out-of-band refresh (e.g. dashboard) onto an existing
+	 * cached entry so off-route global stale indicators remain honest until
+	 * that key recovers. A first-ever failure with no cached data does not
+	 * fabricate a fallback/stale entry.
+	 */
+	recordCacheFallback(key: string, error: string, timestamp = Date.now()) {
+		const entry = this.cache.get(key);
+		if (!entry) return;
+		this.updateCacheState(key, {
+			lastSuccessAt: entry.timestamp,
+			lastAttemptAt: timestamp,
+			lastErrorAt: timestamp,
+			lastError: error,
+			stale: true,
+			fallback: true,
+			failed: true
+		});
+	}
+
 	/** Synchronize a cache key that was refreshed outside cachedFetch (e.g. dashboard). */
 	recordCacheSuccess(key: string, data: unknown, timestamp = Date.now(), ttlMs?: number) {
 		const previousEntry = this.cache.get(key);
@@ -599,11 +619,10 @@ class LiveState {
 		} catch (err) {
 			if (this.isStaleSessionError(err)) throw err;
 			// Session epoch changes take precedence over auth-expired handling:
-			// an old-session settlement must reject before any cache-state
+			// an old-session settlement must reject as stale before any cache-state
 			// mutation, including stale/fallback/failed failure records.
 			if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
-				if (this.authExpired) throw this.authExpiredError();
-				throw err;
+				throw this.staleSessionError();
 			}
 			const now = Date.now();
 			const message = err instanceof Error ? err.message : 'Request failed';
@@ -763,12 +782,10 @@ class LiveState {
 		} catch (err) {
 			tasks.push(Promise.reject(err));
 		}
-		// On the dashboard route refreshAll reruns +page.ts, which revalidates
-		// the overview cache and updates the dashboard store; starting another
-		// dashboard.refresh here would race with that acquisition.
-		if (this.activeRoutePath !== '/' && this.activeRoutePath !== '/overview') {
-			tasks.push(dashboard.refresh());
-		}
+		// The root universal loader is side-effect-free so hover preloading
+		// cannot fetch; the dashboard store owns route-entry and refresh-now
+		// overview acquisition.
+		tasks.push(dashboard.refresh());
 		try {
 			await Promise.allSettled(tasks);
 		} finally {

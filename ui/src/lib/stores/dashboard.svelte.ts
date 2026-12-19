@@ -67,13 +67,17 @@ export class DashboardStore {
 		if (meta?.lastAttemptAt !== null && meta?.lastAttemptAt !== undefined) {
 			this.lastAttemptAt = meta.lastAttemptAt;
 		}
-		if (meta?.stale) {
+		const hasKnownOverview = overview.state === 'ready' || overview.state === 'empty';
+		// Stale classification requires both prior successful acquisition and
+		// actual retained overview data. A first-load failure is unavailable,
+		// not stale, and must not show the stale banner/chip.
+		if (meta?.stale && hasKnownOverview && incomingSuccessAt !== null) {
 			this.overviewStale = true;
 			this.error = meta.error ?? this.error;
-			if (incomingSuccessAt !== null) this.lastSuccessAt = incomingSuccessAt;
+			this.lastSuccessAt = incomingSuccessAt;
 			return;
 		}
-		if (overview.state === 'ready' || overview.state === 'empty') {
+		if (hasKnownOverview) {
 			this.overviewStale = false;
 			this.error = null;
 			if (incomingSuccessAt !== null) this.lastSuccessAt = incomingSuccessAt;
@@ -149,15 +153,18 @@ export class DashboardStore {
 				this.markAuthExpired();
 				return;
 			}
-			this.error = err instanceof Error ? err.message : 'Failed to load overview';
+			const message = err instanceof Error ? err.message : 'Failed to load overview';
+			this.error = message;
 			const hasKnownOverview =
 				this.overview.state === 'ready' || this.overview.state === 'empty';
 			if (hasKnownOverview) {
 				// Retain last-known fleet counts and the stale marker during an
 				// outage rather than replacing the overview with an empty model.
 				// The marker is hidden off-route by the `stale` getter and kept
-				// until a successful refresh clears it.
+				// until a successful refresh clears it. Mirror the cached fallback
+				// so global stale indicators stay honest off-route too.
 				this.overviewStale = true;
+				liveState.recordCacheFallback('overview', message);
 			} else {
 				this.overview = createOverview('error');
 				this.overviewStale = false;

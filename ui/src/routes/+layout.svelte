@@ -19,6 +19,7 @@
 		setSearchCoverage
 	} from '#lib/stores/search.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import { activeRouteCacheKey } from '#lib/webui/route-cache-key.ts';
 	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
 	import { theme } from '#lib/stores/theme.svelte.ts';
 	import { goto } from '$app/navigation';
@@ -43,8 +44,10 @@
 
 	$effect(() => {
 		const pathname = page.url.pathname;
+		const search = page.url.search;
 		setActiveContext(getContextFromPath(pathname));
-		untrack(() => liveState.setActiveRoutePath(pathname));
+		const key = activeRouteCacheKey(pathname, new URLSearchParams(search));
+		untrack(() => liveState.setActiveRouteKey(key, pathname));
 	});
 
 	// Keep the unified search index in sync with the already authorized

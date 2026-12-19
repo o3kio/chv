@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { browser } from '$app/env';
-	import type { PageData } from './$types';
 	import './+page.css';
 	import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
@@ -36,12 +35,6 @@
 		type PanelId
 	} from '#lib/helpers/dashboard.ts';
 
-	let { data }: { data: PageData } = $props();
-
-	$effect(() => {
-		dashboard.applyRouteOverview(data.overview, data.overviewMeta);
-	});
-
 	let panelVisible = $state<Record<PanelId, boolean>>({ ...defaultPanelState });
 	let panelCollapsed = $state<Record<PanelId, boolean>>({
 		briefing: false,
@@ -71,9 +64,9 @@
 	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
 
 	onMount(() => {
-		// The route loader already revalidated the overview and supplied its
-		// staleness metadata; avoid an immediate duplicate refresh on mount.
-		dashboard.setRouteActive(true, { skipRefresh: true });
+		// Route-entry revalidation happens after navigation/mount, never during
+		// SvelteKit hover preloading of the universal loader.
+		dashboard.setRouteActive(true);
 		dashboard.startPolling();
 		const clock = setInterval(() => {
 			nowMs = Date.now();

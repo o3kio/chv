@@ -351,6 +351,77 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		expect(overviewRequests).toBe(3);
 	});
 
+	test('initial all-offline dashboard shows unavailable without stale banner or chip', async ({ page }) => {
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const offline = {
+			status: 503,
+			contentType: 'application/json',
+			body: JSON.stringify({ message: 'offline' })
+		};
+		await page.route('**/v1/overview', (route) => route.fulfill(offline));
+		await page.route('**/v1/nodes', (route) => route.fulfill(offline));
+		await page.route('**/v1/vms', (route) => route.fulfill(offline));
+
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect(page.getByText('Overview unavailable', { exact: true })).toBeVisible();
+		await expect(page.getByTestId('dashboard-stale-notice')).toHaveCount(0);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+	});
+
+	test('hover preloading does not fetch overview or prune active route failures before navigation', async ({ page }) => {
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		let overviewRequests = 0;
+		await page.route('**/v1/overview', async (route) => {
+			overviewRequests += 1;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(mockOverview)
+			});
+		});
+		await mockApiResponse(page, '**/v1/nodes', fleetNodes);
+		await page.route('**/v1/vms', async (route) => {
+			const body = route.request().postDataJSON() as { page_size?: number };
+			if (body?.page_size === 50) {
+				await route.fulfill({
+					status: 503,
+					contentType: 'application/json',
+					body: JSON.stringify({ message: 'instances list offline' })
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(fleetVms)
+			});
+		});
+
+		await page.goto('/vms');
+		await waitForHydration(page);
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+		expect(overviewRequests).toBe(0);
+
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		const overviewLink = nav.getByRole('link', { name: 'Overview' });
+		await overviewLink.hover();
+		await page.waitForTimeout(300);
+		await expect(page).toHaveURL(/\/vms$/);
+		expect(overviewRequests).toBe(0);
+		// Hovering the destination route must not steal the active key or prune
+		// the active instances-list failure record.
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+
+		await overviewLink.click();
+		await expect(page).toHaveURL(/\/$/);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+		expect(overviewRequests).toBe(1);
+		await expect(page.locator('.cockpit-metrics').getByText('Hosts', { exact: true })).toBeVisible();
+	});
+
 	test('stream failure falls back to polling and recovers without duplicate streams', async ({ page }) => {
 		await installStreamControl(page, 'error');
 		let taskPolls = 0;
