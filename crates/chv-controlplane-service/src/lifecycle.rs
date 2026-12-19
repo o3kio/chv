@@ -2657,48 +2657,36 @@ impl LifecycleServiceImplementation {
         }
     }
 
-    /// Resolve the durable effective dispatch node for VM-resource operations
-    /// exactly as `CLAIM_ACCEPTED_OPERATIONS_SQL` does:
-    /// `vm_desired_state.target_node_id` keyed by the VM id. The claim SQL
-    /// has no `live_vms`/`vms` fallback for these operation types, so neither
-    /// does this check. `None` when the VM has no desired-state row or its
-    /// placement is NULL.
-    async fn resolve_undispatchable_vm_node(
+    /// Resolve the durable effective dispatch node for the five
+    /// undispatchable lifecycle operations exactly as
+    /// `CLAIM_ACCEPTED_OPERATIONS_SQL` does. None of these operation types is
+    /// an attach/detach/restore special case, so the claim SQL resolves them
+    /// through the full COALESCE chain:
+    /// `vm_desired_state.target_node_id` by resource id, then
+    /// `volumes.node_id` by resource id, then `networks.node_id` by resource
+    /// id. `None` when every source row is missing or all resolved nodes are
+    /// NULL.
+    async fn resolve_undispatchable_effective_node(
         &self,
-        vm_id: &ResourceId,
+        resource_id: &ResourceId,
     ) -> Result<Option<String>, ControlPlaneServiceError> {
         sqlx::query_scalar::<_, Option<String>>(
-            "SELECT target_node_id FROM vm_desired_state WHERE vm_id = ?",
+            "SELECT COALESCE( \
+                 (SELECT target_node_id FROM vm_desired_state WHERE vm_id = ?), \
+                 (SELECT node_id FROM volumes WHERE volume_id = ?), \
+                 (SELECT node_id FROM networks WHERE network_id = ?) \
+             )",
         )
-        .bind(vm_id.as_str())
-        .fetch_optional(self.node_repo.pool())
+        .bind(resource_id.as_str())
+        .bind(resource_id.as_str())
+        .bind(resource_id.as_str())
+        .fetch_one(self.node_repo.pool())
         .await
-        .map(|row| row.flatten())
         .map_err(|e| {
             ControlPlaneServiceError::Internal(format!(
-                "failed to resolve durable VM dispatch node: {e}"
+                "failed to resolve durable dispatch node: {e}"
             ))
         })
-    }
-
-    /// Resolve the durable effective dispatch node for network-resource
-    /// operations exactly as `CLAIM_ACCEPTED_OPERATIONS_SQL` does:
-    /// `networks.node_id` keyed by the network id. `None` when the network
-    /// row is missing or its node is NULL.
-    async fn resolve_undispatchable_network_node(
-        &self,
-        network_id: &ResourceId,
-    ) -> Result<Option<String>, ControlPlaneServiceError> {
-        sqlx::query_scalar::<_, Option<String>>("SELECT node_id FROM networks WHERE network_id = ?")
-            .bind(network_id.as_str())
-            .fetch_optional(self.node_repo.pool())
-            .await
-            .map(|row| row.flatten())
-            .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!(
-                    "failed to resolve durable network dispatch node: {e}"
-                ))
-            })
     }
 
     /// Reject a legacy-only operation that has no Core dispatch arm before it
@@ -7617,7 +7605,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
-        let effective_node_id = self.resolve_undispatchable_vm_node(&vm_id).await?;
+        let effective_node_id = self.resolve_undispatchable_effective_node(&vm_id).await?;
         self.reject_core_managed_undispatchable(
             "add_disk",
             &node_id,
@@ -7650,7 +7638,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
-        let effective_node_id = self.resolve_undispatchable_vm_node(&vm_id).await?;
+        let effective_node_id = self.resolve_undispatchable_effective_node(&vm_id).await?;
         self.reject_core_managed_undispatchable(
             "remove_device",
             &node_id,
@@ -7683,7 +7671,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
-        let effective_node_id = self.resolve_undispatchable_vm_node(&vm_id).await?;
+        let effective_node_id = self.resolve_undispatchable_effective_node(&vm_id).await?;
         self.reject_core_managed_undispatchable(
             "add_net",
             &node_id,
@@ -7716,7 +7704,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
-        let effective_node_id = self.resolve_undispatchable_vm_node(&vm_id).await?;
+        let effective_node_id = self.resolve_undispatchable_effective_node(&vm_id).await?;
         self.reject_core_managed_undispatchable(
             "resize_disk",
             &node_id,
@@ -8493,7 +8481,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             ControlPlaneServiceError::InvalidArgument(format!("invalid network_id: {}", e))
         })?;
         let effective_node_id = self
-            .resolve_undispatchable_network_node(&network_id)
+            .resolve_undispatchable_effective_node(&network_id)
             .await?;
         self.reject_core_managed_undispatchable(
             "send_gratuitous_arp",

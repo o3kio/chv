@@ -25066,19 +25066,80 @@ async fn seed_undispatchable_effective_node(
 ) {
     match rpc {
         UndispatchableLifecycleRpc::SendGratuitousArp => {
-            sqlx::query(
-                "INSERT INTO networks (network_id, node_id, display_name) \
-                 VALUES ('net-1', ?, 'net-1')",
-            )
-            .bind(node_id)
-            .execute(pool)
-            .await
-            .unwrap();
+            seed_network_row(pool, "net-1", Some(node_id)).await;
         }
         _ => {
             seed_vm_authoritative_node(pool, "vm-1", Some(node_id), Some(node_id)).await;
         }
     }
+}
+
+async fn seed_vm_desired_state_row(pool: &StorePool, vm_id: &str, target_node_id: Option<&str>) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES (?, 1, ?)",
+    )
+    .bind(vm_id)
+    .bind(target_node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_network_row(pool: &StorePool, network_id: &str, node_id: Option<&str>) {
+    sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES (?, ?, ?)")
+        .bind(network_id)
+        .bind(node_id)
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn assert_undispatchable_legacy_accepted(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    pool: &StorePool,
+    rpc: UndispatchableLifecycleRpc,
+    operation_id: &str,
+    context: &str,
+) {
+    let ack = call_undispatchable_lifecycle_rpc(service, rpc, "node-request", operation_id)
+        .await
+        .unwrap_or_else(|e| panic!("{context} / {rpc:?}: legacy admission failed: {e:?}"));
+    assert_eq!(
+        ack.result.expect("ack result").status,
+        "OK",
+        "{context} / {rpc:?}: legacy admission must still be accepted"
+    );
+
+    let operations: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT operation_id, status, operation_type FROM operations")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_else(|e| panic!("{context} / {rpc:?}: missing operation: {e}"));
+    assert_eq!(
+        operations.len(),
+        1,
+        "{context} / {rpc:?}: legacy admission must journal exactly one operation"
+    );
+    let (journal_operation_id, status, operation_type) = &operations[0];
+    assert_eq!(status, "Accepted", "{context} / {rpc:?}");
+    assert_eq!(operation_type, rpc.operation_type(), "{context} / {rpc:?}");
+    let started: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE operation_id = ? AND event_type = 'OperationStarted'",
+    )
+    .bind(journal_operation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(started, 1, "{context} / {rpc:?}: OperationStarted event");
 }
 
 async fn assert_no_lifecycle_journal_rows(pool: &StorePool) {
@@ -25224,6 +25285,156 @@ async fn undispatchable_effective_node_mismatch_refuses_in_both_directions_witho
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum UndispatchableVmPrimary {
+    Missing,
+    NullTarget,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UndispatchableFallbackTable {
+    Volumes,
+    Networks,
+}
+
+async fn seed_undispatchable_request_node(
+    pool: &StorePool,
+    seed_inventory: bool,
+    mode: Option<&str>,
+) {
+    if seed_inventory {
+        seed_node_with_authority_mode(pool, "node-request", mode).await;
+    } else {
+        seed_node_without_inventory(pool, "node-request").await;
+    }
+}
+
+#[tokio::test]
+async fn undispatchable_vm_ops_resolve_claim_coalesce_fallbacks_without_rows() {
+    let vm_rpcs = [
+        UndispatchableLifecycleRpc::AddDisk,
+        UndispatchableLifecycleRpc::RemoveDevice,
+        UndispatchableLifecycleRpc::AddNet,
+        UndispatchableLifecycleRpc::ResizeDisk,
+    ];
+    for rpc in vm_rpcs {
+        for (request_label, seed_request_inventory, request_mode) in [
+            ("legacy request", true, Some("legacy")),
+            ("no-inventory request", false, None),
+        ] {
+            for primary in [
+                UndispatchableVmPrimary::Missing,
+                UndispatchableVmPrimary::NullTarget,
+            ] {
+                for fallback in [
+                    UndispatchableFallbackTable::Volumes,
+                    UndispatchableFallbackTable::Networks,
+                ] {
+                    let (service, pool) = snapshot_family_test_service().await;
+                    seed_undispatchable_request_node(&pool, seed_request_inventory, request_mode)
+                        .await;
+                    seed_node_with_authority_mode(&pool, "node-effective", Some("core-managed"))
+                        .await;
+                    if matches!(primary, UndispatchableVmPrimary::NullTarget) {
+                        seed_vm_desired_state_row(&pool, "vm-1", None).await;
+                    }
+                    match fallback {
+                        UndispatchableFallbackTable::Volumes => {
+                            seed_volume_on_node(&pool, "vm-1", "node-effective").await;
+                        }
+                        UndispatchableFallbackTable::Networks => {
+                            seed_network_row(&pool, "vm-1", Some("node-effective")).await;
+                        }
+                    }
+
+                    let context =
+                        format!("{request_label} / {primary:?} primary / {fallback:?} fallback");
+                    let error = call_undispatchable_lifecycle_rpc(
+                        &service,
+                        rpc,
+                        "node-request",
+                        "op-coalesce",
+                    )
+                    .await
+                    .expect_err("COALESCE fallback to a core-managed node must refuse");
+                    assert_undispatchable_unsupported(error, rpc, &context);
+                    assert_no_lifecycle_journal_rows(&pool).await;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UndispatchableNetworkPrimary {
+    Missing,
+    NullNode,
+    LegacyNode,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UndispatchableNetworkFallback {
+    VmDesiredState,
+    Volumes,
+}
+
+#[tokio::test]
+async fn send_gratuitous_arp_resolves_claim_coalesce_fallbacks_without_rows() {
+    for (request_label, seed_request_inventory, request_mode) in [
+        ("legacy request", true, Some("legacy")),
+        ("no-inventory request", false, None),
+    ] {
+        for primary in [
+            UndispatchableNetworkPrimary::Missing,
+            UndispatchableNetworkPrimary::NullNode,
+            UndispatchableNetworkPrimary::LegacyNode,
+        ] {
+            for fallback in [
+                UndispatchableNetworkFallback::VmDesiredState,
+                UndispatchableNetworkFallback::Volumes,
+            ] {
+                let (service, pool) = snapshot_family_test_service().await;
+                seed_undispatchable_request_node(&pool, seed_request_inventory, request_mode).await;
+                seed_node_with_authority_mode(&pool, "node-effective", Some("core-managed")).await;
+                match primary {
+                    UndispatchableNetworkPrimary::Missing => {}
+                    UndispatchableNetworkPrimary::NullNode => {
+                        seed_network_row(&pool, "net-1", None).await;
+                    }
+                    UndispatchableNetworkPrimary::LegacyNode => {
+                        seed_network_row(&pool, "net-1", Some("node-request")).await;
+                    }
+                }
+                match fallback {
+                    UndispatchableNetworkFallback::VmDesiredState => {
+                        seed_vm_desired_state_row(&pool, "net-1", Some("node-effective")).await;
+                    }
+                    UndispatchableNetworkFallback::Volumes => {
+                        seed_volume_on_node(&pool, "net-1", "node-effective").await;
+                    }
+                }
+
+                let context =
+                    format!("{request_label} / {primary:?} primary / {fallback:?} fallback");
+                let error = call_undispatchable_lifecycle_rpc(
+                    &service,
+                    UndispatchableLifecycleRpc::SendGratuitousArp,
+                    "node-request",
+                    "op-coalesce",
+                )
+                .await
+                .expect_err("COALESCE fallback to a core-managed node must refuse");
+                assert_undispatchable_unsupported(
+                    error,
+                    UndispatchableLifecycleRpc::SendGratuitousArp,
+                    &context,
+                );
+                assert_no_lifecycle_journal_rows(&pool).await;
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn undispatchable_missing_or_tombstoned_request_node_returns_not_found_without_rows() {
     for rpc in UndispatchableLifecycleRpc::ALL {
@@ -25334,40 +25545,83 @@ async fn non_core_managed_authority_preserves_legacy_admission_for_undispatchabl
     for (label, mode, seed_inventory) in cases {
         for rpc in UndispatchableLifecycleRpc::ALL {
             let (service, pool) = snapshot_family_test_service().await;
-            if seed_inventory {
-                seed_node_with_authority_mode(&pool, "node-leg", mode).await;
-            } else {
-                seed_node_without_inventory(&pool, "node-leg").await;
+            seed_undispatchable_request_node(&pool, seed_inventory, mode).await;
+
+            assert_undispatchable_legacy_accepted(&service, &pool, rpc, "op-leg-accepted", label)
+                .await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UndispatchableDurableState {
+    LegacyNode,
+    NullPlacement,
+    MissingInventory,
+    NullAuthorityMode,
+}
+
+async fn seed_undispatchable_fail_open_durable_row(
+    pool: &StorePool,
+    rpc: UndispatchableLifecycleRpc,
+    state: UndispatchableDurableState,
+) {
+    match state {
+        UndispatchableDurableState::NullPlacement => match rpc {
+            UndispatchableLifecycleRpc::SendGratuitousArp => {
+                seed_network_row(pool, "net-1", None).await;
             }
+            _ => seed_vm_desired_state_row(pool, "vm-1", None).await,
+        },
+        UndispatchableDurableState::LegacyNode => {
+            seed_node_with_authority_mode(pool, "node-effective", Some("legacy")).await;
+            seed_undispatchable_effective_node(pool, rpc, "node-effective").await;
+        }
+        UndispatchableDurableState::MissingInventory => {
+            seed_node_without_inventory(pool, "node-effective").await;
+            seed_undispatchable_effective_node(pool, rpc, "node-effective").await;
+        }
+        UndispatchableDurableState::NullAuthorityMode => {
+            seed_node_with_authority_mode(pool, "node-effective", None).await;
+            seed_undispatchable_effective_node(pool, rpc, "node-effective").await;
+        }
+    }
+}
 
-            let ack =
-                call_undispatchable_lifecycle_rpc(&service, rpc, "node-leg", "op-leg-accepted")
-                    .await
-                    .unwrap_or_else(|e| {
-                        panic!("{label} / {rpc:?}: legacy admission failed: {e:?}")
-                    });
-            assert_eq!(
-                ack.result.expect("ack result").status,
-                "OK",
-                "{label} / {rpc:?}: legacy admission must still be accepted"
-            );
+#[tokio::test]
+async fn undispatchable_durable_fail_open_rows_accept_legacy_admission() {
+    let cases = [
+        (
+            "legacy request + durable row on legacy node",
+            UndispatchableDurableState::LegacyNode,
+        ),
+        (
+            "legacy request + durable row with NULL placement",
+            UndispatchableDurableState::NullPlacement,
+        ),
+        (
+            "legacy request + durable node missing inventory",
+            UndispatchableDurableState::MissingInventory,
+        ),
+        (
+            "legacy request + durable node with NULL authority_mode",
+            UndispatchableDurableState::NullAuthorityMode,
+        ),
+    ];
+    for (label, state) in cases {
+        for rpc in UndispatchableLifecycleRpc::ALL {
+            let (service, pool) = snapshot_family_test_service().await;
+            seed_node_with_authority_mode(&pool, "node-request", Some("legacy")).await;
+            seed_undispatchable_fail_open_durable_row(&pool, rpc, state).await;
 
-            let (operation_id, status, operation_type): (String, String, String) =
-                sqlx::query_as("SELECT operation_id, status, operation_type FROM operations")
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap_or_else(|e| panic!("{label} / {rpc:?}: missing operation: {e}"));
-            assert_eq!(status, "Accepted", "{label} / {rpc:?}");
-            assert_eq!(operation_type, rpc.operation_type(), "{label} / {rpc:?}");
-            let started: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM events \
-                 WHERE operation_id = ? AND event_type = 'OperationStarted'",
+            assert_undispatchable_legacy_accepted(
+                &service,
+                &pool,
+                rpc,
+                "op-durable-leg-accepted",
+                &format!("{label} / {state:?}"),
             )
-            .bind(&operation_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-            assert_eq!(started, 1, "{label} / {rpc:?}: OperationStarted event");
+            .await;
         }
     }
 }
