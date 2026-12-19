@@ -434,7 +434,15 @@ test.describe('UX15 shell and dialogs', () => {
 		await expectNoAxeViolations(page, 'create VM wizard step 2');
 
 		await page.keyboard.press('Escape');
+		const discardDialog = page.getByRole('dialog', { name: 'Discard unsaved instance input?' });
+		await expect(discardDialog).toBeVisible();
+		await discardDialog.getByRole('button', { name: 'Keep editing' }).click();
+		await expect(step2).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(discardDialog).toBeVisible();
+		await discardDialog.getByRole('button', { name: 'Discard input' }).click();
 		await expect(page.getByRole('dialog', { name: /Create instance — Step/ })).toHaveCount(0);
+		await expect(page.getByRole('dialog', { name: 'Discard unsaved instance input?' })).toHaveCount(0);
 		await expect(deploy).toBeFocused();
 		await expect(page.locator('[inert]')).toHaveCount(0);
 	});

@@ -210,15 +210,6 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 
 
-<!-- Create From Template Modal -->
-<CreateFromTemplate
-  bind:open={createFromTemplateOpen}
-  template={selectedTemplate}
-  {images}
-  {networks}
-  onSuccess={refreshTemplates}
-/>
-
 <!-- Cloud-init Viewer Modal -->
 <CloudInitModalViewer
   bind:open={cloudInitViewerOpen}

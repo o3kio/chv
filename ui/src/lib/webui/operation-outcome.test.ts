@@ -6,7 +6,8 @@ import {
 	formatTerminalMessage,
 	normalizeMutationResponse,
 	normalizeRecordedStatus,
-	operationLink
+	operationLink,
+	operationRetryGuidance
 } from './operation-outcome.ts';
 
 describe('operation-outcome normalization', () => {
@@ -165,5 +166,13 @@ describe('operation-outcome normalization', () => {
 		expect(message).toContain('op-cancel-1');
 		expect(message).toContain('OPERATOR_CANCELLED');
 		expect(message).toContain('cancelled by operator');
+	});
+
+	it('gives safe retry guidance for pending, failed, ambiguous and rejected outcomes', () => {
+		expect(operationRetryGuidance('accepted-running')).toContain('Wait for a terminal result');
+		expect(operationRetryGuidance('terminal-failure')).toContain('confirm no duplicate resource');
+		expect(operationRetryGuidance('ambiguous')).toContain('before retrying');
+		expect(operationRetryGuidance('rejected')).toContain('no operation was accepted');
+		expect(operationRetryGuidance('terminal-success')).toBe('');
 	});
 });

@@ -347,8 +347,10 @@ export type CreateVmRequest = {
 	requested_by?: string;
 	network_id?: string;
 	volume_size_gb?: number;
+	storage_class?: string;
 	cloud_init_userdata?: string;
 	hypervisor_overrides?: Partial<HypervisorSettings>;
+	vsock_enabled?: boolean;
 };
 
 export type CreateVmResponse = {

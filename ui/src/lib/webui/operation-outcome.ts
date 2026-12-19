@@ -428,3 +428,28 @@ export function formatRejectedMessage(
 	const detail = parts.length > 0 ? ` ${parts.join(' ')}` : '';
 	return `Rejected: ${label} for ${target}.${detail}`;
 }
+
+/**
+ * Safe next-step guidance for an operation outcome. Pending or ambiguous
+ * operations must not be blindly retried; rejected requests created nothing.
+ */
+export function operationRetryGuidance(phase: string): string {
+	switch (phase) {
+		case 'submitting':
+			return 'Submitting the request. Wait for the control plane response before retrying.';
+		case 'accepted-running':
+			return 'The request is accepted but not complete. Wait for a terminal result before retrying; inspect the task if it does not finish.';
+		case 'terminal-failure':
+			return 'The operation failed. Review the recorded cause and target, check task history and current inventory, and confirm no duplicate resource exists before retrying.';
+		case 'terminal-cancelled':
+			return 'The operation was cancelled. Verify the current state before submitting a new request.';
+		case 'refresh-unknown':
+			return 'The request was accepted or completed, but displayed state is stale. Reconcile the operation or retry the state refresh before retrying the create.';
+		case 'ambiguous':
+			return 'The outcome is unknown; a request may already have been accepted. Check task history and current inventory before retrying.';
+		case 'rejected':
+			return 'The control plane rejected the request and no operation was accepted. Correct the reported problem before submitting again.';
+		default:
+			return '';
+	}
+}

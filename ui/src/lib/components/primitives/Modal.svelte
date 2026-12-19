@@ -10,6 +10,8 @@
 		closeOnEscape?: boolean;
 		/** Blocks Escape, backdrop, and close-button dismissal while an operation is in flight. */
 		closeDisabled?: boolean;
+		/** Return false to intercept dismissal (Escape, backdrop, or close button). */
+		beforeClose?: () => boolean;
 		onClose?: () => void;
 		description?: string;
 		ariaLabel?: string;
@@ -26,6 +28,7 @@
 		closeOnBackdrop = true,
 		closeOnEscape = true,
 		closeDisabled = false,
+		beforeClose,
 		onClose,
 		description,
 		ariaLabel,
@@ -47,6 +50,7 @@
 
 	function handleClose() {
 		if (!open || closeDisabled) return;
+		if (beforeClose && beforeClose() === false) return;
 		open = false;
 		onClose?.();
 	}
