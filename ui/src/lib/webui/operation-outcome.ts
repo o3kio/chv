@@ -417,7 +417,7 @@ export function formatRefreshFailureMessage(
 ): string {
 	const target = describeTarget(ctx);
 	const ref = operationId ? `task ${operationId}` : 'the request';
-	return `State refresh failed after ${ref} for ${target}: ${errorMessage}. Displayed data may be stale; reconcile before retrying.`;
+	return `State refresh failed after ${ref} for ${target}: ${errorMessage}. Displayed data may be stale, so reconcile before retrying.`;
 }
 
 export function formatAmbiguousMessage(
@@ -431,7 +431,7 @@ export function formatAmbiguousMessage(
 	if (errorCode) parts.push(`[${errorCode}]`);
 	if (errorMessage) parts.push(errorMessage);
 	const detail = parts.join(' ') || 'outcome could not be confirmed';
-	return `Request outcome unknown for ${label} (${target}): ${detail}. No success or failure is confirmed; reconcile before retrying.`;
+	return `Request outcome unknown for ${label} (${target}): ${detail}. No success or failure is confirmed, so reconcile before retrying.`;
 }
 
 export function formatAcceptedWithoutReferenceMessage(

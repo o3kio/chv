@@ -3314,6 +3314,115 @@ describe('task-get response normalization', () => {
 		);
 	});
 
+	it('fails closed on executable shell tails, header siblings, and blank-line YAML continuations', () => {
+		for (const input of [
+			'status=ok; A=1 echo top-secret-value',
+			'error=oops; X=1 printf %s top-secret-value',
+			'status=ok; A=1>/tmp/out echo top-secret-value',
+			'status=ok; A=1</dev/null echo top-secret-value',
+			'status=ok; A+=1 echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('printf');
+		}
+
+		for (const input of [
+			'password: "abc" status=ok; MY_VAR="line1\ntop-secret-value"; printf %s "$MY_VAR"',
+			'password: "abc" status=ok; MY_VAR="line1\ntop-secret-value"',
+			'"password": "abc" status=ok; MY_VAR="line1\ntop-secret-value"',
+			"'password': \"abc\" status=ok; MY_VAR=\"line1\ntop-secret-value\"",
+			"'password': 'abc' status=ok; MY_VAR=\"line1\ntop-secret-value\"",
+			'password: "abc" status=ok; MY_VAR=`echo top-secret-value`'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('line1');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('status=ok');
+		}
+
+		for (const input of [
+			'password: "abc" status=ok; echo top-secret-value',
+			'Authorization: "Bearer x" status=ok; echo `echo top-secret-value`',
+			'Cookie: "a=b" status=ok; echo top-secret-value',
+			'X-Api-Key: "abc" status=ok; echo top-secret-value'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('status=ok');
+		}
+
+		for (const input of [
+			'password:\n\n  secret',
+			'password: abc\n\n  secret\nstatus=ok',
+			'Authorization: Bearer abc\n\n  secret',
+			'X-Api-Key: abc\n\n  secret',
+			'error: password: abc\n\n  secret'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('secret');
+		}
+
+		for (const input of [
+			'foo: bar; echo top-secret-value',
+			'status: ok; echo top-secret-value',
+			'request failed; echo top-secret-value',
+			'foo: bar | cat',
+			'foo: bar && echo top-secret-value',
+			'foo: bar > /tmp/out',
+			'foo: bar $(echo top-secret-value)'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('cat');
+		}
+
+		for (const preserved of [
+			'request failed status=404',
+			'path=/v1/tasks status=404',
+			'message=price is $5 status=200',
+			'password=',
+			'cat <<< "hello"',
+			'tool <<< status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(sanitizeDiagnosticText('password=abc status=ok')).toBe(
+			'password=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('HOME=/root')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('PATH=/usr/bin')).toBe('[redacted environment entry]');
+		expect(sanitizeDiagnosticText('LESSOPEN=|lesspipe %s')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('LS_COLORS=di=1;34')).toBe(
+			'[redacted environment entry]'
+		);
+		expect(sanitizeDiagnosticText('Authorization: Bearer top-secret')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(sanitizeDiagnosticText('Authorization: Token abc;status=ok')).toBe(
+			'Authorization: [redacted];status=ok'
+		);
+		expect(sanitizeDiagnosticText('Cookie: sessionid=abc; csrftoken=xyz status=ok')).toBe(
+			'Cookie: [redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('Set-Cookie: session=abc; Path=/; HttpOnly status=ok')).toBe(
+			'Set-Cookie: [redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('X-Api-Key: abc123 status=ok')).toBe(
+			'X-Api-Key: [redacted] status=ok'
+		);
+		expect(
+			sanitizeDiagnosticText('password=(hunter2), status=ok; token="secret-value"; retry=yes')
+		).toBe('password=([redacted]), status=ok; token="[redacted]"; retry=yes');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

@@ -1447,7 +1447,265 @@ interface DangerousAssignmentValueOptions {
 	allowLeadingPipe?: boolean;
 	allowAnsiSemicolon?: boolean;
 	allowDiagnosticCurrency?: boolean;
-	allowDiagnosticSemicolonAssignments?: boolean;
+}
+
+interface ShellOperatorOccurrence {
+	op: string;
+	start: number;
+	end: number;
+}
+
+interface ShellSyntaxScan {
+	forbiddenSyntax: boolean;
+	operators: ShellOperatorOccurrence[];
+}
+
+/**
+ * Scan shell metacharacters outside quotes. Redirections and command
+ * substitutions are immediately executable syntax; control operators are
+ * returned so the caller can validate the following command segment.
+ */
+function scanShellSyntax(text: string): ShellSyntaxScan {
+	const operators: ShellOperatorOccurrence[] = [];
+	let quote: "'" | '"' | null = null;
+	let ansiC = false;
+	for (let i = 0; i < text.length; i += 1) {
+		const ch = text[i];
+		if (quote === "'") {
+			if (ansiC) {
+				if (ch === '\\') {
+					i += 1;
+					continue;
+				}
+				if (ch === "'") {
+					quote = null;
+					ansiC = false;
+				}
+				continue;
+			}
+			if (ch === "'") {
+				if (text[i + 1] === "'") {
+					i += 1;
+					continue;
+				}
+				quote = null;
+			}
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '\\') {
+				i += 1;
+				continue;
+			}
+			if (ch === '"') {
+				quote = null;
+				continue;
+			}
+			if (
+				ch === '`' ||
+				(ch === '$' && (text[i + 1] === '(' || text[i + 1] === '{' || text[i + 1] === '['))
+			) {
+				return { forbiddenSyntax: true, operators };
+			}
+			continue;
+		}
+		if (ch === '\\') {
+			i += 1;
+			continue;
+		}
+		if (ch === '`') return { forbiddenSyntax: true, operators };
+		if (ch === '$' && text[i + 1] === "'") {
+			quote = "'";
+			ansiC = true;
+			i += 1;
+			continue;
+		}
+		if (
+			ch === '$' &&
+			(text[i + 1] === '(' || text[i + 1] === '{' || text[i + 1] === '[')
+		) {
+			return { forbiddenSyntax: true, operators };
+		}
+		if (ch === "'") {
+			quote = "'";
+			ansiC = false;
+			continue;
+		}
+		if (ch === '"') {
+			quote = '"';
+			continue;
+		}
+		if (ch === '<' || ch === '>') {
+			if (text.startsWith('<<<', i)) {
+				i += 2;
+				continue;
+			}
+			const prev = text[i - 1];
+			const next = text[i + 1];
+			if (prev === '-' || prev === '=' || next === '-' || next === '=') continue;
+			return { forbiddenSyntax: true, operators };
+		}
+		if (ch === ';' || ch === '|' || ch === '&') {
+			let op = ch;
+			if ((ch === '&' && text[i + 1] === '&') || (ch === '|' && text[i + 1] === '|')) {
+				op += text[i + 1];
+			}
+			const start = i;
+			const end = i + op.length;
+			operators.push({ op, start, end });
+			i = end - 1;
+		}
+	}
+	return { forbiddenSyntax: false, operators };
+}
+
+function scanShellWord(
+	text: string,
+	start: number
+): { end: number; unclosedQuote: boolean } {
+	let i = start;
+	let quote: "'" | '"' | '`' | null = null;
+	let ansiC = false;
+	while (i < text.length) {
+		const ch = text[i];
+		if (quote === "'") {
+			if (ansiC) {
+				if (ch === '\\') {
+					i += 2;
+					continue;
+				}
+				if (ch === "'") {
+					quote = null;
+					ansiC = false;
+				}
+				i += 1;
+				continue;
+			}
+			if (ch === "'") {
+				if (text[i + 1] === "'") {
+					i += 2;
+					continue;
+				}
+				quote = null;
+			}
+			i += 1;
+			continue;
+		}
+		if (quote === '"' || quote === '`') {
+			if (ch === '\\') {
+				i += 2;
+				continue;
+			}
+			if (ch === quote) quote = null;
+			i += 1;
+			continue;
+		}
+		if (ch === '\\') {
+			i += 2;
+			continue;
+		}
+		if (ch === '$' && text[i + 1] === "'") {
+			quote = "'";
+			ansiC = true;
+			i += 2;
+			continue;
+		}
+		if (ch === "'" || ch === '"' || ch === '`') {
+			quote = ch;
+			ansiC = false;
+			i += 1;
+			continue;
+		}
+		if (/[ \t\r]/.test(ch) || ';|&<>(){}'.includes(ch)) break;
+		i += 1;
+	}
+	return { end: i, unclosedQuote: quote !== null };
+}
+
+/**
+ * A shell segment after a control operator is safe only when it consists of
+ * complete assignments (or diagnostic CLI flags) and contains no command.
+ * Anything that can execute a program or redirection fails closed.
+ */
+function isSafeShellContinuationSegment(segment: string): boolean {
+	let pos = 0;
+	let sawToken = false;
+	const skipWhitespace = () => {
+		while (pos < segment.length && /[ \t\r]/.test(segment[pos])) pos += 1;
+	};
+	skipWhitespace();
+	if (pos >= segment.length) return false;
+	while (pos < segment.length) {
+		skipWhitespace();
+		if (pos >= segment.length) break;
+		const ch = segment[pos];
+		if ('<>(){}'.includes(ch)) return false;
+		if (looksLikeCliFlagAt(segment, pos)) {
+			const flag = scanShellWord(segment, pos);
+			if (flag.unclosedQuote || flag.end === pos) return false;
+			pos = flag.end;
+			sawToken = true;
+			skipWhitespace();
+			if (pos < segment.length) {
+				const next = segment[pos];
+				const startsFlag = looksLikeCliFlagAt(segment, pos);
+				const startsAssignment =
+					/^[A-Za-z_][A-Za-z0-9_]*(?:\+)?=/.test(segment.slice(pos)) &&
+					!startsFlag;
+				if (!startsFlag && !startsAssignment && !'<>(){}'.includes(next)) {
+					const arg = scanShellWord(segment, pos);
+					if (arg.unclosedQuote || arg.end === pos) return false;
+					pos = arg.end;
+				}
+			}
+			continue;
+		}
+		if (/^[A-Za-z_][A-Za-z0-9_]*(?:\+)?=/.test(segment.slice(pos))) {
+			const equals = segment.indexOf('=', pos);
+			const valueStart = equals + 1;
+			const value = scanShellWord(segment, valueStart);
+			if (value.unclosedQuote) return false;
+			pos = value.end;
+			sawToken = true;
+			continue;
+		}
+		return false;
+	}
+	return sawToken;
+}
+
+function valueHasDangerousShellOperators(
+	value: string,
+	options: DangerousAssignmentValueOptions
+): boolean {
+	const scan = scanShellSyntax(value);
+	if (scan.forbiddenSyntax) return true;
+	const trimmedStart = value.search(/\S/);
+	for (let index = 0; index < scan.operators.length; index += 1) {
+		const operator = scan.operators[index];
+		const nextStart =
+			index + 1 < scan.operators.length ? scan.operators[index + 1].start : value.length;
+		const segment = value.slice(operator.end, nextStart);
+		if (operator.op === '&&' || operator.op === '||') return true;
+		if (operator.op === '|') {
+			if (options.allowLeadingPipe && operator.start === trimmedStart) continue;
+			return true;
+		}
+		if (operator.op === ';') {
+			if (
+				options.allowAnsiSemicolon &&
+				/^\d+(?:$|[;:.\w=*?+-])/.test(value.slice(operator.end))
+			) {
+				continue;
+			}
+			if (!isSafeShellContinuationSegment(segment)) return true;
+			continue;
+		}
+		if (operator.op === '&') {
+			if (!isSafeShellContinuationSegment(segment)) return true;
+		}
+	}
+	return false;
 }
 
 function hasDangerousAssignmentValueSyntax(
@@ -1466,28 +1724,7 @@ function hasDangerousAssignmentValueSyntax(
 		: unescaped;
 	if (/\$(?:[A-Za-z_@*#?0-9!$&-])/.test(parameterSource)) return true;
 	if (hasUnquotedShellGroupingSyntax(value)) return true;
-	const trimmed = unescaped.trimStart();
-	for (const separator of trimmed.matchAll(/&&|\|\||[|&]|;/g)) {
-		const position = separator.index ?? 0;
-		if (options.allowLeadingPipe && position === 0 && separator[0] === '|') continue;
-		if (
-			options.allowAnsiSemicolon &&
-			separator[0] === ';' &&
-			/^\d+(?:$|[;:.\w=*?+-])/.test(trimmed.slice(position + 1))
-		) {
-			continue;
-		}
-		if (
-			options.allowDiagnosticSemicolonAssignments &&
-			separator[0] === ';' &&
-			/^[ \t]*[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\n]*\])?[ \t]*\+?=/.test(
-				trimmed.slice(position + 1)
-			)
-		) {
-			continue;
-		}
-		return true;
-	}
+	if (valueHasDangerousShellOperators(value, options)) return true;
 	return false;
 }
 
@@ -1547,19 +1784,6 @@ function hasDangerousSensitiveAssignmentValueSyntax(value: string): boolean {
 	return /\$(?:[A-Za-z_@*#?0-9!$&-])/.test(unescaped);
 }
 
-function colonLineHeaderKey(line: string): string | null {
-	const match = line.match(
-		/^[ \t]*(?:[-*][ \t]+)?(?:'([^'\n]+)'|"([^"\n]+)"|([A-Za-z_][A-Za-z0-9_-]*))[ \t]*:[ \t]/
-	);
-	if (!match) return null;
-	return match[1] ?? match[2] ?? match[3] ?? null;
-}
-
-function isSensitiveColonHeaderLine(line: string): boolean {
-	const key = colonLineHeaderKey(line);
-	return key !== null && isSensitiveDiagnosticKey(key);
-}
-
 function getStandaloneKnownEnvExemptions(
 	line: string,
 	startIndex: number,
@@ -1570,6 +1794,22 @@ function getStandaloneKnownEnvExemptions(
 	if (prefix.key === 'LESSOPEN') return { allowLeadingPipe: true };
 	if (prefix.key === 'LS_COLORS') return { allowAnsiSemicolon: true };
 	return null;
+}
+
+function isSafeStandaloneKnownEnvLine(line: string): boolean {
+	const marker = /^[ \t]*(?:[-*][ \t]+)?/.exec(line);
+	const start = marker ? marker[0].length : 0;
+	const prefix = readShellAssignmentPrefixAt(line, start);
+	if (!prefix) return false;
+	const options = getStandaloneKnownEnvExemptions(line, start, prefix);
+	if (!options) return false;
+	return !hasDangerousAssignmentValueSyntax(line.slice(prefix.valueStart), options);
+}
+
+function isYamlBlockScalarHeaderLine(line: string): boolean {
+	return /^[ \t]*(?:[-*][ \t]+)?(?:(?:&[^ \t#]+|![^ \t#]+)[ \t]+)*(?:"(?:[^"\\\n]|\\.)*"|'(?:''|\\.|[^'\n])*'|[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:[ \t]*(?:(?:&[^ \t#]+|![^ \t#]+)[ \t]+)*[|>][0-9+-]*[ \t]*(?:#.*)?$/.test(
+		line
+	);
 }
 
 /**
@@ -1610,7 +1850,6 @@ function skipShellQuotedRegion(line: string, startIndex: number): number {
 }
 
 function hasDangerousShellAssignmentSyntaxAnywhere(line: string): boolean {
-	if (isSensitiveColonHeaderLine(line)) return false;
 	for (let index = 0; index < line.length; ) {
 		const ch = line[index];
 		if (
@@ -1646,10 +1885,24 @@ function hasDangerousShellAssignmentSyntaxAnywhere(line: string): boolean {
 			getStandaloneKnownEnvExemptions(line, index, prefix) ?? {};
 		if (isDiagnosticFieldKey(prefix.key)) {
 			options.allowDiagnosticCurrency = true;
-			options.allowDiagnosticSemicolonAssignments = true;
 		}
 		if (hasDangerousAssignmentValueSyntax(value, options)) return true;
 		index += 1;
+	}
+	return false;
+}
+
+function lineHasExecutableShellSyntax(line: string): boolean {
+	if (isYamlBlockScalarHeaderLine(line)) return false;
+	const scan = scanShellSyntax(line);
+	if (scan.forbiddenSyntax) return true;
+	for (let index = 0; index < scan.operators.length; index += 1) {
+		const operator = scan.operators[index];
+		if (operator.op === '&&' || operator.op === '||' || operator.op === '|') return true;
+		const nextStart =
+			index + 1 < scan.operators.length ? scan.operators[index + 1].start : line.length;
+		const segment = line.slice(operator.end, nextStart);
+		if (!isSafeShellContinuationSegment(segment)) return true;
 	}
 	return false;
 }
@@ -1732,7 +1985,7 @@ function sensitiveCredentialValueSpansLines(
 	if (hasDangerousSensitiveAssignmentValueSyntax(firstLineValue)) return true;
 	const first = text[valueStart];
 	if (first === '"' || first === "'" || first === '`') {
-		return findEmbeddedQuoteEnd(text, valueStart, first) === -1;
+		if (findEmbeddedQuoteEnd(text, valueStart, first) === -1) return true;
 	}
 	if (
 		first === '(' ||
@@ -1753,7 +2006,48 @@ function sensitiveCredentialValueSpansLines(
 	return false;
 }
 
+function lineHasSensitiveKeyAssignment(line: string): boolean {
+	let index = 0;
+	while (index < line.length) {
+		const ch = line[index];
+		if (
+			ch === '"' ||
+			ch === "'" ||
+			ch === '`' ||
+			(ch === '$' && (line[index + 1] === '"' || line[index + 1] === "'"))
+		) {
+			const assignment = matchKeyAssignmentAt(line, index);
+			if (assignment && isSensitiveDiagnosticKey(assignment.key)) return true;
+			const next = skipShellQuotedRegion(line, index);
+			index = next > index ? next : index + 1;
+			continue;
+		}
+		const assignment = matchKeyAssignmentAt(line, index);
+		if (assignment && isSensitiveDiagnosticKey(assignment.key)) return true;
+		index += 1;
+	}
+	return false;
+}
+
+function hasBlankLineIndentedSensitiveContinuation(lines: string[]): boolean {
+	for (let index = 0; index < lines.length - 1; index += 1) {
+		const line = lines[index];
+		if (!line.trim() || !lineHasSensitiveKeyAssignment(line)) continue;
+		let nextIndex = index + 1;
+		let sawBlank = false;
+		while (nextIndex < lines.length && lines[nextIndex].trim() === '') {
+			sawBlank = true;
+			nextIndex += 1;
+		}
+		if (!sawBlank || nextIndex >= lines.length) continue;
+		const continuation = lines[nextIndex];
+		if (/^[ \t]/.test(continuation) && continuation.trim().length > 0) return true;
+	}
+	return false;
+}
+
 function hasUnsafeMultilineSensitiveCredential(text: string): boolean {
+	if (hasBlankLineIndentedSensitiveContinuation(text.split('\n'))) return true;
 	for (let index = 0; index < text.length; index += 1) {
 		const cli = matchCliFlagAt(text, index);
 		if (cli && sensitiveCredentialValueSpansLines(text, cli.valueStart)) return true;
@@ -1780,7 +2074,15 @@ function isRawShellEnvironmentDump(text: string): boolean {
 	if (hasUnsafeMultilineSensitiveCredential(text)) return true;
 	for (const line of text.split('\n')) {
 		if (!line.trim()) continue;
-		if (hasDangerousShellAssignmentSyntaxAnywhere(line)) return true;
+		const maskedLine = maskSensitiveCredentialValuesInLine(line);
+		if (hasDangerousShellAssignmentSyntaxAnywhere(maskedLine)) return true;
+		if (
+			!isYamlBlockScalarHeaderLine(line) &&
+			!isSafeStandaloneKnownEnvLine(line) &&
+			lineHasExecutableShellSyntax(maskedLine)
+		) {
+			return true;
+		}
 		if (hasExplicitShellEnvPrefix(line)) {
 			if (hasRawShellSyntax(line)) return true;
 			continue;
@@ -3076,6 +3378,90 @@ function redactCredentialHeaderValue(
 		}
 	}
 	return { end, replacement };
+}
+
+function maskSpan(line: string, start: number, end: number): string {
+	const clampedStart = Math.max(0, Math.min(start, line.length));
+	const clampedEnd = Math.max(clampedStart, Math.min(end, line.length));
+	return 'x'.repeat(clampedEnd - clampedStart);
+}
+
+/**
+ * Replace sensitive credential values that will be redacted with inert
+ * placeholders before scanning for executable shell syntax. This keeps
+ * credential-header punctuation/values from looking like shell commands while
+ * leaving tail assignments, siblings, and commands visible to the detector.
+ */
+function maskSensitiveCredentialValuesInLine(line: string): string {
+	let result = '';
+	let lastEmit = 0;
+	let i = 0;
+	while (i < line.length) {
+		const cli = matchCliFlagAt(line, i);
+		if (cli) {
+			const redaction = redactSensitiveValue(line, cli.valueStart, {
+				spaced: cli.spaced,
+				allowSiblingFlag: cli.spaced,
+				allowSiblingAssignment: cli.spaced,
+				consumeCliSeparators: true
+			});
+			if (redaction) {
+				result +=
+					line.slice(lastEmit, cli.valueStart) +
+					maskSpan(line, cli.valueStart, redaction.end);
+				lastEmit = redaction.end;
+				i = redaction.end;
+				continue;
+			}
+		}
+		const assignment = matchKeyAssignmentAt(line, i);
+		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			const firstValueChar = line[assignment.valueStart];
+			const headerAbsentStart =
+				(firstValueChar === '#' && assignment.spaced) ||
+				(assignment.spaced && looksLikeCliFlagAt(line, assignment.valueStart)) ||
+				(assignment.separator === '=' &&
+					assignment.spaced &&
+					looksLikeSiblingAssignmentAt(line, assignment.valueStart));
+			if (
+				isCredentialHeaderKey(assignment.key) &&
+				!headerAbsentStart &&
+				firstValueChar !== undefined &&
+				firstValueChar !== '{' &&
+				firstValueChar !== '['
+			) {
+				const headerRedaction = redactCredentialHeaderValue(
+					line,
+					assignment.valueStart,
+					assignment.key
+				);
+				if (headerRedaction) {
+					result +=
+						line.slice(lastEmit, assignment.valueStart) +
+						maskSpan(line, assignment.valueStart, headerRedaction.end);
+					lastEmit = headerRedaction.end;
+					i = headerRedaction.end;
+					continue;
+				}
+			}
+			const spacedEquals = assignment.separator === '=' && assignment.spaced;
+			const redaction = redactSensitiveValue(line, assignment.valueStart, {
+				spaced: assignment.spaced,
+				allowSiblingFlag: spacedEquals,
+				allowSiblingAssignment: spacedEquals
+			});
+			if (redaction) {
+				result +=
+					line.slice(lastEmit, assignment.valueStart) +
+					maskSpan(line, assignment.valueStart, redaction.end);
+				lastEmit = redaction.end;
+				i = redaction.end;
+				continue;
+			}
+		}
+		i += 1;
+	}
+	return result + line.slice(lastEmit);
 }
 
 /**
