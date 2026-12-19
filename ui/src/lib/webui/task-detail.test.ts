@@ -1012,6 +1012,130 @@ describe('task-get response normalization', () => {
 		);
 	});
 
+	it('redacts whole Authorization values for equals/colon and quoted-prefix forms', () => {
+		expect(sanitizeDiagnosticText('Authorization=Token abc123')).toBe(
+			'Authorization=[redacted]'
+		);
+		expect(sanitizeDiagnosticText('Authorization = Token abc123')).toBe(
+			'Authorization = [redacted]'
+		);
+		expect(sanitizeDiagnosticText('Proxy-Authorization=Token abc123')).toBe(
+			'Proxy-Authorization=[redacted]'
+		);
+		expect(sanitizeDiagnosticText('http_authorization=Token abc123 status=ok')).toBe(
+			'http_authorization=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('Authorization: "Token" abc123')).toBe(
+			'Authorization: [redacted]'
+		);
+		expect(sanitizeDiagnosticText('Authorization: "Token" abc123 status=ok')).toBe(
+			'Authorization: [redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('http_authorization=Token abc123\nstatus=ok')).toBe(
+			'http_authorization=[redacted]\nstatus=ok'
+		);
+	});
+
+	it('classifies request routes and filesystem paths using context rather than a route allowlist', () => {
+		for (const preserved of [
+			'path=/tasks/123 status=404',
+			'path=/login status=401',
+			'path=/users/42 status=200',
+			'path=/oauth/token status=400',
+			'path=/actuator/health status=200',
+			'path=/swagger-ui/index.html status=200',
+			'path=/assets/app.js status=200',
+			'path=/ws/events status=101',
+			'path=/ status=200',
+			'path: /tasks/123\nstatus: 404'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const input of [
+			'path=/api/secrets/file status=ok',
+			'path=/v1/secrets/file status=ok',
+			'path=/metrics/data/file status=ok',
+			'path=/api/secrets/file'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/api');
+			expect(cleaned).not.toContain('/v1');
+			expect(cleaned).not.toContain('/metrics');
+		}
+		expect(sanitizeDiagnosticText('path: /api/secrets/file\nstatus=ok')).toBe(
+			'[redacted environment entry]\nstatus=ok'
+		);
+	});
+
+	it('redacts cross-line quoted credentials with interior matching quotes and spaces', () => {
+		expect(
+			sanitizeDiagnosticText('password="abc\nsecret with "quote" inside" status=ok')
+		).toBe('password="[redacted]" status=ok');
+		expect(
+			sanitizeDiagnosticText("password='abc\nsecret with 'quote' inside' status=ok")
+		).toBe("password='[redacted]' status=ok");
+		expect(
+			sanitizeDiagnosticText('password=`abc\nsecret with `quote` inside` status=ok')
+		).toBe('password=`[redacted]` status=ok');
+		const interior = sanitizeDiagnosticText(
+			'password="abc\nsecret with "quote" inside" status=ok'
+		);
+		expect(interior).not.toContain('secret');
+		expect(interior).not.toContain('quote');
+		expect(interior).not.toContain('inside');
+		expect(sanitizeDiagnosticText('password="abc\nfailed to parse "vm" status=ok')).toBe(
+			'password="[redacted]\nfailed to parse "vm" status=ok'
+		);
+	});
+
+	it('preserves separators and diagnostic siblings after unmatched embedded quotes', () => {
+		const cases: Array<[string, string]> = [
+			['password=abc"def&status=ok', 'password=[redacted]&status=ok'],
+			['password=abc"def,status=ok', 'password=[redacted],status=ok'],
+			['password=abc"def;status=ok', 'password=[redacted];status=ok'],
+			['password=abc"def)status=ok', 'password=[redacted])status=ok'],
+			['password=abc"def]status=ok', 'password=[redacted]]status=ok'],
+			['password=abc"def)ghi status=ok', 'password=[redacted] status=ok'],
+			['password=abc"def]ghi status=ok', 'password=[redacted] status=ok']
+		];
+		for (const [input, expected] of cases) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
+	it('supports general bracket indexes on bare keys and CLI flags', () => {
+		expect(sanitizeDiagnosticText('password[]=secret status=ok')).toBe(
+			'password[]=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('passwords[]=secret status=ok')).toBe(
+			'passwords[]=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('password[type]=secret status=ok')).toBe(
+			'password[type]=[redacted] status=ok'
+		);
+		expect(sanitizeDiagnosticText('tool --password[0]=secret --host x')).toBe(
+			'tool --password[0]=[redacted] --host x'
+		);
+		expect(sanitizeDiagnosticText('tool --password[]=secret --host x')).toBe(
+			'tool --password[]=[redacted] --host x'
+		);
+	});
+
+	it('keeps env-style path variable suffixes redacted', () => {
+		for (const input of [
+			'REQUEST_PATH_FILE=/tmp/secret',
+			'URL_PATH_ROOT=/tmp/secret',
+			'HTTP_PATH_CACHE=/tmp/secret',
+			'ENDPOINT_PATH=/tmp/secret',
+			'ROUTE_PATH_TMP=/tmp/secret'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/tmp/secret');
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
