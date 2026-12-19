@@ -4636,6 +4636,31 @@ mod tests {
         );
     }
 
+    /// P3-L1: a core-managed refusal of an undispatchable lifecycle surface is
+    /// typed `Unsupported` and must cross the BFF boundary as HTTP 501
+    /// `NotImplemented`, matching the gRPC `UNIMPLEMENTED` contract.
+    #[test]
+    fn map_ack_unsupported_maps_to_bff_not_implemented() {
+        let err = ControlPlaneServiceError::Unsupported(
+            "add_disk is unsupported in core-managed mode".into(),
+        );
+        let mapped = ControlPlaneMutationService::map_ack(Err(err))
+            .expect_err("Unsupported must map to an error");
+        match &mapped {
+            BffError::NotImplemented(msg) => {
+                assert!(msg.contains("add_disk"), "got: {msg}");
+                assert!(msg.contains("core-managed mode"), "got: {msg}");
+            }
+            other => panic!("expected BffError::NotImplemented, got {other:?}"),
+        }
+        let response = mapped.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "Unsupported must be HTTP 501 at the BFF boundary"
+        );
+    }
+
     /// E07 BLOCKER 3/4 test fixture: one linked NFS volume on a node with
     /// fresh, eligible, advertised NFS facts and a matching registry export.
     #[allow(clippy::too_many_arguments)]
