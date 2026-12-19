@@ -9,6 +9,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
+	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
 	import type { PageData } from './$types';
 	import CreateVolumeModal from '#lib/components/volumes/CreateVolumeModal.svelte';
 	import { getStoredRole } from '#lib/api/client.ts';
@@ -27,7 +28,6 @@ import Button from '#lib/components/primitives/Button.svelte';
 	// its write surface). Client-side hiding is cosmetic; the server
 	// enforces the tier.
 	let canAllocate = $state(['operator', 'admin'].includes(getStoredRole() ?? ''));
-
 	const model = $derived(data.volumes);
 	const items = $derived(model.items);
 
@@ -208,10 +208,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	</main>
 </div>
 
-<CreateVolumeModal
-	bind:open={modalOpen}
-	onSuccess={() => {}}
-/>
+<RouteIntentHandler intent="createVolume" onOpen={() => { if (canAllocate) modalOpen = true; }} />
+<CreateVolumeModal bind:open={modalOpen} onSuccess={() => {}} />
 
 <style>
 	.inventory-page {

@@ -33,10 +33,10 @@ import {
  *   JAWS, VoiceOver, Orca) or human keyboard/reflow testing. Manual
  *   screen-reader and human evidence remains pending and must be attached to
  *   the issue/PR separately.
- * - `SearchModal.svelte` is not reachable from the running app: the layout
- *   wires `onSearchOpen` but no global shortcut or visible control invokes it.
- *   Its focus entry, Tab trap, Escape restore, inert background, and unique
- *   accessible naming are covered by component tests in
+ * - `SearchModal.svelte` is a legacy component not mounted by the running
+ *   app; the root layout owns the single `CommandPalette`. Its focus entry,
+ *   Tab trap, Escape restore, inert background, and unique accessible naming
+ *   remain covered by component tests in
  *   `src/lib/components/shell/SearchModal.test.ts`; no shortcut behavior is
  *   invented here.
  */

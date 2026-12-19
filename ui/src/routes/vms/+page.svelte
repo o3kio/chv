@@ -5,6 +5,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import CreateVMModal from '#lib/components/vms/CreateVMModal.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
+	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
 	import { mapPowerTone } from '#lib/shell/power-tone.ts';
 	import type { VmListItem } from '#lib/bff/types.ts';
 	import { Plus, Activity, AlertCircle } from 'lucide-svelte';
@@ -192,10 +193,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	{/snippet}
 </InventoryListPage>
 
-<CreateVMModal
-		bind:open={modalOpen}
-		onSuccess={() => {}}
-	/>
+<RouteIntentHandler intent="createInstance" onOpen={() => (modalOpen = true)} />
+<CreateVMModal bind:open={modalOpen} onSuccess={() => {}} />
 
 <style>
 	.dispatch-cue {

@@ -126,6 +126,14 @@ Copy rules that follow from the glossary:
 - **Search accepts legacy synonyms while routes stay stable.** Searching `VM`
   or `workload` finds Instances; `node` or `server` finds Hosts; `cluster` finds
   Clouds; `storage` or `disk` finds Volumes.
+- **One command palette, truthful coverage.** The top command bar, `Ctrl+K`
+  and `Meta+K` open a single root-layout palette grouping actions, pages, and
+  authorized loaded resources. The palette states that only loaded authorized
+  inventory is indexed and links to the full Hosts/Instances lists instead of
+  fetching unauthorized resources. Create/import commands open real forms via
+  route/query intents (`?create=1` / `?import=1`), consumed once by the target
+  page without performing a mutation; see the WebUI information architecture
+  spec for the contract.
 
 ### Rename Rules
 - **Datacenter / Cluster / Default-DC** → **Cloud** (Infrastructure root)

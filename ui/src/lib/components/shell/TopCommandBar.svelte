@@ -1,7 +1,6 @@
 <script lang="ts">
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import { Search } from 'lucide-svelte';
-	import CommandPalette from './CommandPalette.svelte';
 	import { openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
 	import { getCommandPaletteShortcutLabel } from '#lib/stores/keyboard.svelte.ts';
 
@@ -31,5 +30,3 @@
 		<kbd class="shrink-0 text-(length:--chv-text-xs) font-bold text-(--shell-text-muted) bg-(--content-surface) min-w-10 h-6 px-[0.45rem] grid place-items-center rounded-xs border border-(--content-border) font-mono">{getCommandPaletteShortcutLabel()}</kbd>
 	</button>
 </div>
-
-<CommandPalette />

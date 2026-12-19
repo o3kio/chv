@@ -241,6 +241,12 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
       // Handle 401 Unauthorized - clear token and redirect to login
       if (response.status === 401) {
         clearToken();
+        try {
+          const { clearSessionScopedState } = await import('#lib/shell/session-scope.ts');
+          await clearSessionScopedState();
+        } catch {
+          // Best-effort cleanup; the redirect below still ends the session.
+        }
         
         // Show toast notification
         toast.error('Session expired. Please log in again.');

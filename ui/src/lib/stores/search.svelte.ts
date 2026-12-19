@@ -1,11 +1,12 @@
 import { browser } from '$app/env';
 import Fuse from 'fuse.js';
 import type { FuseResultMatch } from 'fuse.js';
-import type { VM, Image, Network } from '#lib/api/types.ts';
+import type { VM, Image, Network, NodeWithResources } from '#lib/api/types.ts';
 import { OPERATOR_VOCABULARY, searchSynonymKeys } from '#lib/shell/operator-vocabulary.ts';
+import { ROUTE_INTENTS, routeIntentHref } from '#lib/shell/route-intent.ts';
 
 // Types
-export type SearchItemType = 'vm' | 'image' | 'network' | 'page';
+export type SearchItemType = 'vm' | 'node' | 'image' | 'network' | 'page' | 'action';
 
 export interface SearchItem {
   id: string;
@@ -14,6 +15,10 @@ export interface SearchItem {
   description?: string;
   route?: string;
   keywords?: string;
+  /** Stable resource identifier shown separately from the display name. */
+  resourceId?: string;
+  /** Placement context for resources that live on a host. */
+  hostContext?: string;
   meta?: Record<string, unknown>;
 }
 
@@ -23,17 +28,18 @@ export interface SearchResult {
   matches?: readonly FuseResultMatch[];
 }
 
-// State
-let searchIndex = $state<SearchItem[]>([]);
-let recentSearches = $state<SearchItem[]>([]);
-let fuse = $state<Fuse<SearchItem> | null>(null);
-let isOpen = $state(false);
-let searchQuery = $state('');
-let debounceTimer = $state<number | null>(null);
+export interface SearchCoverage {
+  inventoryLoading: boolean;
+  inventoryLoaded: boolean;
+  inventoryError: string | null;
+  hostsCount: number;
+  instancesCount: number;
+}
 
-const RECENT_SEARCHES_KEY = 'chv-recent-searches';
-const MAX_RECENT_SEARCHES = 10;
-const DEBOUNCE_MS = 300;
+export interface SearchGroup {
+  type: SearchItemType;
+  results: SearchResult[];
+}
 
 function synonymsFor(key: keyof typeof OPERATOR_VOCABULARY): string {
   const term = OPERATOR_VOCABULARY[key];
@@ -57,6 +63,51 @@ const pages: SearchItem[] = [
   { id: 'quotas', type: 'page', name: 'Quotas', description: 'Allocated usage against configured quotas', route: '/quotas', keywords: 'quotas quota limits usage vcpu memory storage networks instances' }
 ];
 
+// Navigation and form-opening commands. Selecting an action only navigates;
+// it never submits a mutation.
+const commandActions: SearchItem[] = [
+  { id: 'go-overview', type: 'action', name: 'Go to Overview', description: 'Open fleet overview', route: '/', keywords: 'open navigate view overview dashboard' },
+  { id: 'go-clusters', type: 'action', name: 'Go to Clouds', description: 'Open cloud inventory', route: '/clusters', keywords: 'open navigate view clouds clusters' },
+  { id: 'go-vms', type: 'action', name: 'Go to Instances', description: 'Open instance inventory', route: '/vms', keywords: 'open navigate view instances vms' },
+  { id: 'go-hosts', type: 'action', name: 'Go to Hosts', description: 'Open host inventory', route: '/nodes', keywords: 'open navigate view hosts nodes' },
+  { id: 'go-networks', type: 'action', name: 'Go to Networks', description: 'Open network inventory', route: '/networks', keywords: 'open navigate view networks' },
+  { id: 'go-volumes', type: 'action', name: 'Go to Volumes', description: 'Open volume inventory', route: '/volumes', keywords: 'open navigate view volumes' },
+  { id: 'go-images', type: 'action', name: 'Go to Images', description: 'Open image library', route: '/images', keywords: 'open navigate view images' },
+  { id: 'go-settings', type: 'action', name: 'Go to Settings', description: 'Open settings', route: '/settings', keywords: 'open navigate view settings preferences' },
+  { id: 'go-alerts', type: 'action', name: 'Go to Alerts', description: 'Open alerts', route: '/alerts', keywords: 'open navigate view alerts incidents' },
+  { id: 'create-instance', type: 'action', name: 'Create instance', description: 'Open the create instance form', route: routeIntentHref(ROUTE_INTENTS.createInstance), keywords: 'create new launch instance' },
+  { id: 'create-network', type: 'action', name: 'Create network', description: 'Open the create network form', route: routeIntentHref(ROUTE_INTENTS.createNetwork), keywords: 'create new network' },
+  { id: 'create-volume', type: 'action', name: 'Create volume', description: 'Open the create volume form', route: routeIntentHref(ROUTE_INTENTS.createVolume), keywords: 'create new allocate volume storage disk' },
+  { id: 'import-image', type: 'action', name: 'Import image', description: 'Open the import image form', route: routeIntentHref(ROUTE_INTENTS.importImage), keywords: 'import upload image template iso' }
+];
+
+// State
+let searchIndex = $state<SearchItem[]>([...pages, ...commandActions]);
+let recentSearches = $state<SearchItem[]>([]);
+let fuse = $state<Fuse<SearchItem> | null>(null);
+let isOpen = $state(false);
+let searchQuery = $state('');
+let debounceTimer = $state<number | null>(null);
+let coverage = $state<SearchCoverage>({
+  inventoryLoading: false,
+  inventoryLoaded: false,
+  inventoryError: null,
+  hostsCount: 0,
+  instancesCount: 0
+});
+
+const RECENT_SEARCHES_KEY = 'chv-recent-searches';
+const MAX_RECENT_SEARCHES = 10;
+const DEBOUNCE_MS = 300;
+const VALID_ITEM_TYPES = new Set<SearchItemType>([
+  'vm',
+  'node',
+  'image',
+  'network',
+  'page',
+  'action'
+]);
+
 // Initialize fuse
 function initFuse() {
   fuse = new Fuse(searchIndex, {
@@ -68,21 +119,33 @@ function initFuse() {
       { name: 'id', weight: 0.25 },
       { name: 'keywords', weight: 0.2 }
     ],
-    threshold: 0.3,
+    threshold: 0.2,
     includeScore: true,
     includeMatches: true
   });
 }
 
+function isSearchItem(value: unknown): value is SearchItem {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Partial<SearchItem>;
+  return (
+    typeof item.id === 'string' &&
+    typeof item.name === 'string' &&
+    typeof item.type === 'string' &&
+    VALID_ITEM_TYPES.has(item.type as SearchItemType)
+  );
+}
+
 // Load recent searches from localStorage
 export function loadRecentSearches() {
   if (!browser) return;
-  
+
   try {
     const stored = localStorage.getItem(RECENT_SEARCHES_KEY);
-    if (stored) {
-      recentSearches = JSON.parse(stored);
-    }
+    const parsed = stored ? JSON.parse(stored) : [];
+    recentSearches = Array.isArray(parsed)
+      ? parsed.filter(isSearchItem).slice(0, MAX_RECENT_SEARCHES)
+      : [];
   } catch {
     recentSearches = [];
   }
@@ -91,57 +154,156 @@ export function loadRecentSearches() {
 // Save recent searches to localStorage
 function saveRecentSearches() {
   if (!browser) return;
-  
+
   try {
-    localStorage.setItem(RECENT_SEARCHES_KEY, JSON.stringify(recentSearches.slice(0, MAX_RECENT_SEARCHES)));
+    if (recentSearches.length === 0) {
+      localStorage.removeItem(RECENT_SEARCHES_KEY);
+    } else {
+      localStorage.setItem(
+        RECENT_SEARCHES_KEY,
+        JSON.stringify(recentSearches.slice(0, MAX_RECENT_SEARCHES))
+      );
+    }
   } catch {
     // Ignore storage errors
   }
 }
 
+function persistRecentSearches() {
+  recentSearches = recentSearches.slice(0, MAX_RECENT_SEARCHES);
+  saveRecentSearches();
+}
+
 // Add to recent searches
 export function addToRecentSearches(item: SearchItem) {
-  // Remove if already exists
   recentSearches = recentSearches.filter(r => r.id !== item.id || r.type !== item.type);
-  // Add to front
   recentSearches = [item, ...recentSearches].slice(0, MAX_RECENT_SEARCHES);
-  saveRecentSearches();
+  persistRecentSearches();
+}
+
+export function removeFromRecentSearches(item: SearchItem) {
+  const next = recentSearches.filter(r => r.id !== item.id || r.type !== item.type);
+  if (next.length !== recentSearches.length) {
+    recentSearches = next;
+    persistRecentSearches();
+  }
 }
 
 // Clear recent searches
 export function clearRecentSearches() {
   recentSearches = [];
-  saveRecentSearches();
+  if (!browser) return;
+  try {
+    localStorage.removeItem(RECENT_SEARCHES_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
-// Build search index from data
+/** Clear session-scoped search state when logging out or switching accounts. */
+export function resetSearchSession() {
+  clearRecentSearches();
+  closeSearch();
+  searchIndex = [...pages, ...commandActions];
+  coverage = {
+    inventoryLoading: false,
+    inventoryLoaded: false,
+    inventoryError: null,
+    hostsCount: 0,
+    instancesCount: 0
+  };
+  initFuse();
+}
+
+function searchKey(item: SearchItem): string {
+  return `${item.type}:${item.id}`;
+}
+
+function isResourceType(type: SearchItemType): boolean {
+  return type === 'vm' || type === 'node' || type === 'image' || type === 'network';
+}
+
+function pruneStaleRecentResources() {
+  // Only prune resource kinds that search currently indexes from loaded
+  // inventory. Stale recent resources are removed instead of being offered as
+  // dead targets after a deletion.
+  if (!coverage.inventoryLoaded) return;
+  const available = new Set(searchIndex.map(searchKey));
+  const next = recentSearches.filter((item) => {
+    if (item.type !== 'vm' && item.type !== 'node') return true;
+    return available.has(searchKey(item));
+  });
+  if (next.length !== recentSearches.length) {
+    recentSearches = next;
+    persistRecentSearches();
+  }
+}
+
+// Build search index from data. Resources come only from the caller's already
+// authorized inventory payload; buildSearchIndex never performs a fetch.
 export function buildSearchIndex(data: {
+  nodes?: NodeWithResources[];
   vms?: VM[];
   images?: Image[];
   networks?: Network[];
+  includeActions?: boolean;
 }) {
-  const items: SearchItem[] = [...pages];
-  
-  // Add VMs
-  if (data.vms) {
-    for (const vm of data.vms) {
+  const items: SearchItem[] = data.includeActions
+    ? [...pages, ...commandActions]
+    : [...pages];
+  const nodeById = new Map<string, NodeWithResources>();
+  for (const node of data.nodes ?? []) {
+    nodeById.set(node.id, node);
+  }
+
+  // Add Hosts (API identifier: nodes)
+  if (data.nodes) {
+    for (const node of data.nodes) {
+      const displayName = node.name || node.hostname || node.id;
       items.push({
-        id: vm.id,
-        type: 'vm',
-        name: vm.name,
-        description: `State: ${vm.actual_state}${vm.ip_address ? ` | IP: ${vm.ip_address}` : ''}`,
-        route: `/vms/${vm.id}`,
-        keywords: `${OPERATOR_VOCABULARY.instance.singular} ${OPERATOR_VOCABULARY.instance.plural} ${vm.name} ${vm.actual_state} ${vm.ip_address ?? ''}`,
+        id: node.id,
+        type: 'node',
+        name: displayName,
+        description: `Status: ${node.status}`,
+        route: `/nodes/${node.id}`,
+        keywords: `${OPERATOR_VOCABULARY.host.singular} ${OPERATOR_VOCABULARY.host.plural} node nodes ${displayName} ${node.id} ${node.status}`,
+        resourceId: node.id,
         meta: {
-          state: vm.actual_state,
-          ip: vm.ip_address,
-          vcpu: vm.vcpu,
-          memory: vm.memory_mb
+          status: node.status
         }
       });
     }
   }
-  
+
+  // Add Instances (API identifier: vms)
+  if (data.vms) {
+    for (const vm of data.vms) {
+      const hostId = vm.node_id ?? '';
+      const host = hostId ? nodeById.get(hostId) : undefined;
+      const hostContext = host
+        ? `Host ${host.name || host.hostname || host.id} (${host.id})`
+        : hostId
+          ? `Host ${hostId}`
+          : 'Host unassigned';
+      items.push({
+        id: vm.id,
+        type: 'vm',
+        name: vm.name,
+        description: `State: ${vm.actual_state}${vm.ip_address ? ` · IP: ${vm.ip_address}` : ''}`,
+        route: `/vms/${vm.id}`,
+        keywords: `${OPERATOR_VOCABULARY.instance.singular} ${OPERATOR_VOCABULARY.instance.plural} vm vms ${vm.name} ${vm.id} ${vm.actual_state} ${hostId} ${host?.name ?? ''} ${vm.ip_address ?? ''}`,
+        resourceId: vm.id,
+        hostContext,
+        meta: {
+          state: vm.actual_state,
+          ip: vm.ip_address,
+          hostId,
+          hostName: host?.name
+        }
+      });
+    }
+  }
+
   // Add Images
   if (data.images) {
     for (const img of data.images) {
@@ -152,6 +314,7 @@ export function buildSearchIndex(data: {
         description: `${img.os_family} | ${img.architecture}`,
         route: '/images',
         keywords: `${OPERATOR_VOCABULARY.image.singular} ${OPERATOR_VOCABULARY.image.plural} ${img.os_family} ${img.architecture} ${img.format}`,
+        resourceId: img.id,
         meta: {
           osFamily: img.os_family,
           arch: img.architecture,
@@ -160,7 +323,7 @@ export function buildSearchIndex(data: {
       });
     }
   }
-  
+
   // Add Networks
   if (data.networks) {
     for (const net of data.networks) {
@@ -171,6 +334,7 @@ export function buildSearchIndex(data: {
         description: `${net.mode}${net.bridge_name ? ` | ${net.bridge_name}` : ''}${net.cidr ? ` | ${net.cidr}` : ''}`,
         route: '/networks',
         keywords: `${OPERATOR_VOCABULARY.network.singular} ${OPERATOR_VOCABULARY.network.plural} ${net.mode} ${net.bridge_name ?? ''} ${net.cidr ?? ''}`,
+        resourceId: net.id,
         meta: {
           mode: net.mode,
           bridge: net.bridge_name,
@@ -179,13 +343,31 @@ export function buildSearchIndex(data: {
       });
     }
   }
-  
+
   searchIndex = items;
   initFuse();
+  pruneStaleRecentResources();
+}
+
+export function getSearchCoverage(): SearchCoverage {
+  return coverage;
+}
+
+export function setSearchCoverage(next: SearchCoverage) {
+  coverage = next;
+  pruneStaleRecentResources();
+}
+
+export function getCommandActions(): SearchItem[] {
+  return commandActions;
+}
+
+export function findIndexedItem(type: SearchItemType, id: string): SearchItem | undefined {
+  return searchIndex.find((item) => item.type === type && item.id === id);
 }
 
 function itemTokenMatches(item: SearchItem, normalized: string): boolean {
-  const fields = [item.name, item.id, item.keywords ?? ''];
+  const fields = [item.name, item.id, item.resourceId ?? '', item.keywords ?? ''];
   return fields.some((field) => {
     const lower = field.trim().toLowerCase();
     if (lower === normalized) return true;
@@ -196,42 +378,96 @@ function itemTokenMatches(item: SearchItem, normalized: string): boolean {
   });
 }
 
+function normalizePhrase(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function itemSearchText(item: SearchItem): string {
+  if (isResourceType(item.type)) {
+    return [item.name, item.id, item.resourceId ?? '', item.hostContext ?? ''].join(' ');
+  }
+  return [item.name, item.id, item.keywords ?? ''].join(' ');
+}
+
+function itemMatchesQuery(item: SearchItem, normalizedQuery: string): boolean {
+  const searchable = normalizePhrase(itemSearchText(item));
+  if (isResourceType(item.type)) {
+    // Resources must match their identity (name, stable ID, or placement
+    // context) as a normalized phrase. This keeps fuzzy matches from
+    // surfacing sibling resources (for example, web-server vs db-server).
+    return searchable.includes(normalizedQuery);
+  }
+  const tokens = normalizedQuery.split(' ').filter(Boolean);
+  return tokens.every((token) => searchable.includes(token));
+}
+
+function exactMatchScore(item: SearchItem, normalizedQuery: string): number | null {
+  const identityFields = [item.name, item.id, item.resourceId ?? '']
+    .map(normalizePhrase)
+    .filter(Boolean);
+  if (identityFields.some((field) => field === normalizedQuery)) return -2;
+  if (identityFields.some((field) => field.includes(normalizedQuery))) return -1;
+  if (!isResourceType(item.type)) {
+    const keywordTokens = normalizePhrase(item.keywords ?? '').split(' ');
+    if (keywordTokens.includes(normalizedQuery)) return -1;
+    const searchable = normalizePhrase(itemSearchText(item));
+    const tokens = normalizedQuery.split(' ').filter(Boolean);
+    if (tokens.length > 1 && tokens.every((token) => searchable.includes(token))) return -1;
+  }
+  return null;
+}
+
 // Search function with debounce
 export function search(query: string): SearchResult[] {
-  searchQuery = query;
-
-  if (!fuse || !query.trim()) {
+  if (!query.trim()) {
     return [];
   }
+  if (!fuse) initFuse();
 
   const normalized = query.trim().toLowerCase();
+  const normalizedPhrase = normalizePhrase(query);
   const merged = new Map<string, SearchResult>();
+  const merge = (
+    item: SearchItem,
+    score: number,
+    matches?: readonly FuseResultMatch[]
+  ) => {
+    if (!itemMatchesQuery(item, normalizedPhrase)) return;
+    const key = searchKey(item);
+    const existing = merged.get(key);
+    if (!existing || score < existing.score) {
+      merged.set(key, { item, score, matches: matches ?? existing?.matches });
+    }
+  };
   const collect = (searchTerm: string) => {
     for (const r of fuse!.search(searchTerm)) {
-      const key = `${r.item.type}:${r.item.id}`;
-      const existing = merged.get(key);
-      const score = r.score ?? 1;
-      if (!existing || score < existing.score) {
-        merged.set(key, { item: r.item, score, matches: r.matches });
-      }
+      merge(r.item, r.score ?? 1, r.matches);
     }
   };
 
   if (normalized.length >= 3) {
     collect(query);
+    for (const item of searchIndex) {
+      const score = exactMatchScore(item, normalizedPhrase);
+      if (score !== null) merge(item, score);
+    }
   } else if (normalized.length === 2) {
     // Two-character queries must match a whole token/field exactly; fuzzy
     // expansion at this length turns almost any pair of letters into noise.
     for (const item of searchIndex) {
       if (itemTokenMatches(item, normalized)) {
-        merged.set(`${item.type}:${item.id}`, { item, score: 0.1 });
+        merged.set(searchKey(item), { item, score: 0.1 });
       }
     }
   } else {
     // One-character queries only match an exact indexed name or ID.
     for (const item of searchIndex) {
       if (item.name.trim().toLowerCase() === normalized || item.id.trim().toLowerCase() === normalized) {
-        merged.set(`${item.type}:${item.id}`, { item, score: 0 });
+        merged.set(searchKey(item), { item, score: 0 });
       }
     }
   }
@@ -252,16 +488,23 @@ export function searchDebounced(query: string, callback: (results: SearchResult[
   if (debounceTimer) {
     clearTimeout(debounceTimer);
   }
-  
+
   debounceTimer = window.setTimeout(() => {
+    searchQuery = query;
     callback(search(query));
   }, DEBOUNCE_MS);
 }
 
-// Get grouped results
+const GROUP_ORDER: SearchItemType[] = ['action', 'page', 'vm', 'node', 'image', 'network'];
+
+// Get grouped results in a stable presentation order.
 export function getGroupedResults(results: SearchResult[]): Map<SearchItemType, SearchResult[]> {
   const grouped = new Map<SearchItemType, SearchResult[]>();
-  
+  for (const type of GROUP_ORDER) {
+    if (results.some((result) => result.item.type === type)) {
+      grouped.set(type, []);
+    }
+  }
   for (const result of results) {
     const type = result.item.type;
     if (!grouped.has(type)) {
@@ -269,25 +512,41 @@ export function getGroupedResults(results: SearchResult[]): Map<SearchItemType, 
     }
     grouped.get(type)!.push(result);
   }
-  
   return grouped;
 }
 
 // Type labels for display
 export const typeLabels: Record<SearchItemType, string> = {
+  action: 'Actions',
+  page: 'Pages',
   vm: 'Instances',
+  node: 'Hosts',
   image: 'Images',
-  network: 'Networks',
-  page: 'Pages'
+  network: 'Networks'
+};
+
+export const typeSingularLabels: Record<SearchItemType, string> = {
+  action: 'Action',
+  page: 'Page',
+  vm: 'Instance',
+  node: 'Host',
+  image: 'Image',
+  network: 'Network'
 };
 
 // Type icons (using simple identifiers that components can map to icons)
 export const typeIcons: Record<SearchItemType, string> = {
+  action: 'command',
   vm: 'server',
+  node: 'server',
   image: 'image',
   network: 'network',
   page: 'file'
 };
+
+export function isResourceSearchItem(item: SearchItem): boolean {
+  return isResourceType(item.type);
+}
 
 // Modal state
 export function openSearch() {
@@ -337,22 +596,22 @@ function escapeHtml(str: string): string {
 // Highlight matches in text
 export function highlightMatches(text: string, matches: readonly FuseResultMatch[] | undefined, key: string): string {
   if (!matches) return escapeHtml(text);
-  
+
   const match = matches.find(m => m.key === key);
   if (!match) return escapeHtml(text);
-  
+
   let result = '';
   let lastIndex = 0;
-  
+
   // Sort indices by start position
   const indices = [...match.indices].sort((a, b) => a[0] - b[0]);
-  
+
   for (const [start, end] of indices) {
     result += escapeHtml(text.slice(lastIndex, start));
     result += `<mark class="search-highlight">${escapeHtml(text.slice(start, end + 1))}</mark>`;
     lastIndex = end + 1;
   }
-  
+
   result += escapeHtml(text.slice(lastIndex));
   return result;
 }

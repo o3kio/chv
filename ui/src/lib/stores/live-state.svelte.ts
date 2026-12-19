@@ -225,6 +225,16 @@ class LiveState {
 		}
 	}
 
+	/** Drop account-scoped inventory when logging out or switching accounts. */
+	resetInventory() {
+		this.stopInventoryPolling();
+		this.nodes = [];
+		this.vms = [];
+		this.inventoryLoaded = false;
+		this.inventoryError = null;
+		this.inventoryLoading = false;
+	}
+
 	// Cache
 	private cache = new Map<string, { data: unknown; timestamp: number; ttl: number }>();
 	private readonly LIST_TTL = 30_000;

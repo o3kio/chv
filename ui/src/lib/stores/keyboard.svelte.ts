@@ -2,10 +2,14 @@ import { browser } from '$app/env';
 import { goto } from '$app/navigation';
 
 // Types
+export type ShortcutModifier = 'ctrl' | 'meta' | 'alt' | 'shift';
+
 export interface Shortcut {
   id: string;
   key: string;
-  modifiers?: ('ctrl' | 'meta' | 'alt' | 'shift')[];
+  modifiers?: ShortcutModifier[];
+  /** Additional exact modifier combinations accepted without changing help labels. */
+  alternateModifiers?: ShortcutModifier[][];
   context?: 'global' | 'vms' | 'vm-detail' | 'navigation' | string;
   description: string;
   handler: (event: KeyboardEvent) => void | Promise<void>;
@@ -99,21 +103,31 @@ function isInputElement(element: Element | null): boolean {
 }
 
 // Check if modifiers match
-function modifiersMatch(event: KeyboardEvent, expected: ('ctrl' | 'meta' | 'alt' | 'shift')[] | undefined): boolean {
+function modifierSetMatches(
+  event: KeyboardEvent,
+  expected: ShortcutModifier[] | undefined
+): boolean {
   if (!expected || expected.length === 0) {
     return !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
   }
-  
+
   const hasCtrl = expected.includes('ctrl');
   const hasMeta = expected.includes('meta');
   const hasAlt = expected.includes('alt');
   const hasShift = expected.includes('shift');
-  
+
   return (
     event.ctrlKey === hasCtrl &&
     event.metaKey === hasMeta &&
     event.altKey === hasAlt &&
     event.shiftKey === hasShift
+  );
+}
+
+function modifiersMatch(event: KeyboardEvent, shortcut: Shortcut): boolean {
+  if (modifierSetMatches(event, shortcut.modifiers)) return true;
+  return Boolean(
+    shortcut.alternateModifiers?.some((alternate) => modifierSetMatches(event, alternate))
   );
 }
 
@@ -217,7 +231,7 @@ function handleKeyDown(event: KeyboardEvent) {
     }
     
     // Check modifiers
-    if (!modifiersMatch(event, s.modifiers)) {
+    if (!modifiersMatch(event, s)) {
       return false;
     }
     
@@ -328,15 +342,17 @@ export function getShortcutsByContext(): ShortcutGroup[] {
 
 // Built-in global shortcuts
 export function createGlobalShortcuts(
-  onSearchOpen: () => void,
   onQuickActionsOpen: () => void,
   onCommandPaletteOpen: () => void
 ): Shortcut[] {
+  const primaryModifier: ShortcutModifier = isMac ? 'meta' : 'ctrl';
+  const alternateModifier: ShortcutModifier = isMac ? 'ctrl' : 'meta';
   return [
     {
       id: 'command-palette',
       key: 'k',
-      modifiers: [isMac ? 'meta' : 'ctrl'],
+      modifiers: [primaryModifier],
+      alternateModifiers: [[alternateModifier]],
       context: 'global',
       description: 'Open command palette',
       handler: onCommandPaletteOpen,
@@ -345,7 +361,8 @@ export function createGlobalShortcuts(
     {
       id: 'quick-actions',
       key: 'p',
-      modifiers: [isMac ? 'meta' : 'ctrl', 'shift'],
+      modifiers: [primaryModifier, 'shift'],
+      alternateModifiers: [[alternateModifier, 'shift']],
       context: 'global',
       description: 'Open quick actions',
       handler: onQuickActionsOpen,
