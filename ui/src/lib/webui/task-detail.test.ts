@@ -2657,6 +2657,130 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('tracks braces with shell context in arrays, parameter expansions, and case patterns', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  arr=(});\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo $(arr=(}));\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  arr=([0]=x "{ }");\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo ${x:-\n};\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  case x in\n { ) echo ok ;;\nesac\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['top-secret-value', 'status=0', 'arr=(', 'echo ok', '${x:-']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+		const parameterContinuation = sanitizeDiagnosticText(
+			'HOME=${x:-\nsecret-value\n}\nstatus=ok'
+		);
+		expect(parameterContinuation).toBe('[redacted environment entry]\nstatus=ok');
+		expect(parameterContinuation).not.toContain('secret-value');
+		const nestedParameterContinuation = sanitizeDiagnosticText(
+			'HOME=${x:-$(echo secret\n)}\n  echo success\nstatus=ok'
+		);
+		expect(nestedParameterContinuation).toBe(
+			'[redacted environment entry]\n  echo success\nstatus=ok'
+		);
+		expect(nestedParameterContinuation).not.toContain('secret');
+	});
+
+	it('parses nested shell constructs when checking array subscript containment', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  echo a[$(echo ]);\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  x=a[$(echo ]);\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo a[$(echo ]) ];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo a[$((1 << 2))];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo a[$[1 << 2]];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo a[${x:-]}];\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['top-secret-value', 'status=0', 'echo a[']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+		const nonFunction = sanitizeDiagnosticText(
+			'HOME=a[$(echo ])\n  echo success\nstatus=ok'
+		);
+		expect(nonFunction).toBe('[redacted environment entry]\n  echo success\nstatus=ok');
+	});
+
+	it('accepts punctuation-ending function names after the function keyword', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'PROMPT_COMMAND=$(function f- { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(function f. { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(function f+ { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'declare -x PROMPT_COMMAND=$(function f- { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(function f-() { case x in\n foo)\nmycommand top-secret-value\n;;\nesac; } )\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  function f+ { echo ok; };\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  function f-() { case x in\n foo) echo ok ;;\nesac; };\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['mycommand', 'top-secret-value', 'function f', 'case x', 'esac']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
