@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { fade, fly } from 'svelte/transition';
+  import { onMount, tick } from 'svelte';
+  import { fly } from 'svelte/transition';
   import { User, Settings, LogOut, Sun, Moon } from 'lucide-svelte';
   import { theme } from '#lib/stores/theme.svelte.ts';
   import { goto } from '$app/navigation';
@@ -29,19 +29,33 @@
     theme.toggle();
   }
   
+  function focusMenuItem(index: number) {
+    const items = menuElement?.querySelectorAll<HTMLElement>('[role="menuitem"]');
+    items?.[index]?.focus({ preventScroll: true });
+  }
+
+  function syncMenuFocus(index: number) {
+    focusIndex = index;
+    tick().then(() => focusMenuItem(index));
+  }
+
   function toggleMenu() {
     isOpen = !isOpen;
     if (isOpen) {
-      focusIndex = 0;
+      syncMenuFocus(0);
     }
   }
   
-  function closeMenu() {
+  function closeMenu(restoreFocus = false) {
     isOpen = false;
     focusIndex = -1;
+    if (restoreFocus) {
+      triggerElement?.focus({ preventScroll: true });
+    }
   }
   
-  function handleItemClick(href: string) {
+  function handleItemClick(event: Event, href: string) {
+    event.preventDefault();
     closeMenu();
     goto(href);
   }
@@ -63,45 +77,41 @@
   
   function handleKeyDown(event: KeyboardEvent) {
     if (!isOpen) {
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        toggleMenu();
-      }
       return;
     }
     
     switch (event.key) {
       case 'Escape':
         event.preventDefault();
-        closeMenu();
-        triggerElement?.focus();
+        event.stopPropagation();
+        closeMenu(true);
         break;
       
       case 'ArrowDown':
         event.preventDefault();
-        focusIndex = (focusIndex + 1) % (menuItems.length + 2); // +2 for theme toggle and logout
+        syncMenuFocus((focusIndex + 1) % (menuItems.length + 2)); // +2 for theme toggle and logout
         break;
       
       case 'ArrowUp':
         event.preventDefault();
-        focusIndex = (focusIndex - 1 + menuItems.length + 2) % (menuItems.length + 2);
+        syncMenuFocus((focusIndex - 1 + menuItems.length + 2) % (menuItems.length + 2));
         break;
       
       case 'Home':
         event.preventDefault();
-        focusIndex = 0;
+        syncMenuFocus(0);
         break;
       
       case 'End':
         event.preventDefault();
-        focusIndex = menuItems.length + 1;
+        syncMenuFocus(menuItems.length + 1);
         break;
       
       case 'Enter':
       case ' ':
         event.preventDefault();
         if (focusIndex < menuItems.length) {
-          handleItemClick(menuItems[focusIndex].href);
+          handleItemClick(event, menuItems[focusIndex].href);
         } else if (focusIndex === menuItems.length) {
           handleThemeToggle();
         } else {
@@ -127,7 +137,8 @@
   });
 </script>
 
-<div class="relative">
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="relative" onkeydown={handleKeyDown}>
   <!-- Trigger Button -->
   <button
     bind:this={triggerElement}
@@ -135,7 +146,6 @@
     type="button"
     class="w-full min-h-11 flex items-center gap-3 px-2 py-2 rounded-sm hover:bg-(--sidebar-hover) cursor-pointer transition-colors duration-150 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-primary focus-visible:outline-offset-2"
     onclick={toggleMenu}
-    onkeydown={handleKeyDown}
     aria-haspopup="true"
     aria-expanded={isOpen}
     aria-controls="user-menu"
@@ -168,7 +178,7 @@
           type="button"
           class={menuItemClasses(focusIndex === index)}
           role="menuitem"
-          onclick={() => handleItemClick(item.href)}
+          onclick={(event) => handleItemClick(event, item.href)}
           tabindex="-1"
         >
           <Icon size={16} aria-hidden="true" />
