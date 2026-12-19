@@ -17,10 +17,11 @@
 	interface Props {
 		actions: InstanceActionDefinition[];
 		onAction: (actionId: string) => void;
+		onOpenChange?: (open: boolean) => void;
 		instanceName: string;
 	}
 
-	let { actions, onAction, instanceName }: Props = $props();
+	let { actions, onAction, onOpenChange, instanceName }: Props = $props();
 
 	let menuOpen = $state(false);
 	let menuPos = $state({ x: 0, y: 0 });
@@ -57,6 +58,7 @@
 			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		menuPos = { x, y };
 		menuOpen = true;
+		onOpenChange?.(true);
 	}
 
 	export function close(options: { restoreFocus?: boolean } = {}) {
@@ -64,6 +66,7 @@
 		menuOpen = false;
 		const target = previouslyFocused;
 		previouslyFocused = null;
+		onOpenChange?.(false);
 		if (options.restoreFocus) restoreFocusIfConnected(target);
 	}
 

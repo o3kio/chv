@@ -62,6 +62,8 @@ class LiveState {
 	nodes = $state<NodeWithResources[]>([]);
 	vms = $state<VM[]>([]);
 	inventoryLoading = $state(true);
+	inventoryLoaded = $state(false);
+	inventoryError = $state<string | null>(null);
 
 	// Derived
 	pinnedVms = $derived(
@@ -132,6 +134,9 @@ class LiveState {
 			this.inventoryLoading = false;
 			return;
 		}
+		if (!this.inventoryLoaded) {
+			this.inventoryLoading = true;
+		}
 		try {
 			const [nodesRes, vmsRes] = await Promise.all([
 				listNodes({ page: 1, page_size: 100, filters: {} }),
@@ -139,12 +144,15 @@ class LiveState {
 			]);
 			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item));
 			this.vms = (vmsRes.items || []).map((item) => this.mapVm(item));
+			this.inventoryLoaded = true;
+			this.inventoryError = null;
 		} catch (err) {
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to load inventory:', err);
-			this.nodes = [];
-			this.vms = [];
+			// Keep the last successfully loaded inventory visible during a
+			// failed refresh (#1120); surface the error separately.
+			this.inventoryError = err instanceof Error ? err.message : 'Inventory request failed';
 		} finally {
 			this.inventoryLoading = false;
 		}

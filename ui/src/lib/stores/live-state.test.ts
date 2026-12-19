@@ -30,6 +30,9 @@ describe('liveState', () => {
 		liveState.clearCache();
 		liveState.nodes = [];
 		liveState.vms = [];
+		liveState.inventoryLoaded = false;
+		liveState.inventoryError = null;
+		liveState.inventoryLoading = true;
 		vi.restoreAllMocks();
 	});
 
@@ -110,6 +113,41 @@ describe('liveState', () => {
 		// The CP projection is never promoted to an observation.
 		expect(liveState.vms[1].desired_state).toBe('running');
 		expect(liveState.vms[1].actual_state).toBe('unknown');
+	});
+
+	it('keeps loaded inventory and records the error on a failed refresh (#1120)', async () => {
+		vi.mocked(listNodes).mockResolvedValueOnce({
+			items: [{ node_id: 'node-1', name: 'hv-01', state: 'ready' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		} as any);
+		vi.mocked(listVms).mockResolvedValueOnce({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		await liveState.fetchInventory();
+		expect(liveState.inventoryLoaded).toBe(true);
+		expect(liveState.nodes.map((node) => node.id)).toEqual(['node-1']);
+
+		vi.mocked(listNodes).mockRejectedValueOnce(new Error('network down'));
+		vi.mocked(listVms).mockRejectedValueOnce(new Error('network down'));
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		await liveState.fetchInventory();
+
+		expect(liveState.inventoryError).toBe('network down');
+		expect(liveState.inventoryLoaded).toBe(true);
+		expect(liveState.nodes.map((node) => node.id)).toEqual(['node-1']);
+
+		vi.mocked(listNodes).mockResolvedValueOnce({
+			items: [{ node_id: 'node-1', name: 'hv-01', state: 'ready' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		} as any);
+		vi.mocked(listVms).mockResolvedValueOnce({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		await liveState.fetchInventory();
+		expect(liveState.inventoryError).toBeNull();
+		consoleError.mockRestore();
 	});
 
 	it('returns stale data on fetch error if cache exists', async () => {

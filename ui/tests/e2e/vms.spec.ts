@@ -11,8 +11,8 @@ test.describe('VM Management', () => {
 	});
 
 	test('renders VM list table with mocked workloads', async ({ page }) => {
-		await expect(page.getByRole('link', { name: 'web-server' })).toBeVisible();
-		await expect(page.getByRole('link', { name: 'db-server' })).toBeVisible();
+		await expect(page.getByRole('link', { name: 'web-server', exact: true })).toBeVisible();
+		await expect(page.getByRole('link', { name: 'db-server', exact: true })).toBeVisible();
 		await expect(page.getByRole('button', { name: /deploy workload/i })).toBeVisible();
 	});
 
@@ -21,15 +21,15 @@ test.describe('VM Management', () => {
 		// navigation must settle first — a fill that lands while the router
 		// is still mid-navigation gets its goto() dropped (a pre-existing
 		// flake, reproducible on the pre-migration toolchain as well).
-		await expect(page.getByRole('link', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('link', { name: 'web-server', exact: true })).toBeVisible();
 		const searchInput = page.getByPlaceholder(/name or node/i);
 		await searchInput.fill('web');
 		await page.waitForURL(/query=web/, { timeout: 10000 });
-		await expect(page.getByRole('link', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('link', { name: 'web-server', exact: true })).toBeVisible();
 	});
 
 	test('clears VM filters', async ({ page }) => {
-		await expect(page.getByRole('link', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('link', { name: 'web-server', exact: true })).toBeVisible();
 		const searchInput = page.getByPlaceholder(/name or node/i);
 		await searchInput.fill('web');
 		await page.waitForURL(/query=web/, { timeout: 10000 });
