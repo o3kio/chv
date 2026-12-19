@@ -34,7 +34,8 @@ operation that changed it.
 
 ## 4. Non-goals
 
-- HA restart placement (E12) and admission reserve.
+- Automatic HA-lite restart placement/fencing (ADR-034/E12, superseded by
+  ADR-051) and admission reserve.
 - Live migration placement moves (E09 uses this record).
 - Bin-packing beyond least-allocated.
 - Capacity-based overcommit policy changes.
@@ -123,4 +124,4 @@ created, so there is nothing to retry.
 - Evidence: `docs/evidence/cluster-1.0/E05-inventory-placement.md`
 
 **No capability claim.** Explicit placement and least-allocated are not a
-general scheduler; do not advertise bin-packing, overcommit, or HA placement.
+general scheduler; do not advertise bin-packing, overcommit, or superseded HA-lite placement.

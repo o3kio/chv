@@ -336,8 +336,10 @@ readme_status:
     multi-host fabric are outside the qualified profile.
   unsupported: >-
     Multi-host transport is **code-supported and lab-exercised**, but
-    multi-host operation is **not qualified or supported**; HA,
-    live/concurrent-write migration, and tenant-data backup/restore are not
-    implemented. Pause-first stop-the-world maintenance migration is the only
-    operator-facing mode; backup/restore is hard-fenced with
+    multi-host operation is **not qualified or supported**; automatic
+    control-plane HA/failover, live/concurrent-write migration, and tenant-data
+    backup/restore are not implemented. Active-passive control-plane SQLite
+    replication with manual fenced promotion is design-only (ADR-051/E14).
+    Pause-first stop-the-world maintenance migration is the only
+    operator-facing mode; tenant backup/restore is hard-fenced with
     `501 NOT_IMPLEMENTED`.

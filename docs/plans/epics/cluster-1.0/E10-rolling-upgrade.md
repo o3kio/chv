@@ -38,7 +38,9 @@ is explicit rather than a runtime surprise.
 
 ## 4. Non-goals
 
-- Control-plane HA or multi-CP upgrades (ADR-011).
+- Control-plane HA/failover or multi-CP upgrades (ADR-011 as amended by
+  ADR-051; active-passive replication is E14 and adds no second serving
+  control plane).
 - Automatic package download/signing (release pipeline).
 - Cross-major upgrades.
 - Changing Cloud Hypervisor or guest compatibility.

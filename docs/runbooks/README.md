@@ -10,6 +10,11 @@ This directory contains operational runbooks for backup, restore, disaster recov
 > produced outside CHV (or artifacts from a pre-fence CHV job that still
 > exist); CHV cannot create new ones. See
 > [`DEPLOYMENT-ARCHITECTURE.md`](../DEPLOYMENT-ARCHITECTURE.md) §7.
+>
+> **Control-plane state is separate.** ADR-051/E14 active-passive SQLite
+> replication, verified snapshot bundles, optional S3 upload, and fenced
+> `adopt --new-instance` promotion are design-only today; current CP recovery
+> is the manual, fenced procedure in [Control Plane DR](control-plane-dr.md).
 
 ## Runbook Index
 
@@ -18,7 +23,7 @@ This directory contains operational runbooks for backup, restore, disaster recov
 | [VM Snapshot Restore](vm-snapshot-restore.md) | Restore a stopped VM from a local snapshot | API automated on legacy and Core-managed (Core-managed needs API-supplied `expected_generation`; Core-managed UI fails closed) | 2–5 min |
 | [Volume Snapshot Restore](volume-snapshot-restore.md) | Restore a volume from a local snapshot | Automated (local/Ceph); manual steps for LVM/iSCSI | 2–10 min |
 | [Backup Artifact Restore](backup-artifact-restore.md) | Restore a VM from an externally produced S3/NFS disk artifact | **Manual** — no CHV backup engine | 10–30 min |
-| [Control Plane DR](control-plane-dr.md) | Recover the control plane after a host failure | Partially automated + manual steps | 15–30 min |
+| [Control Plane DR](control-plane-dr.md) | Recover the control plane after a host failure (manual, fenced; ADR-051 replication design-only) | Manual, fenced | 30–60 min |
 | [Full Site Recovery](full-site-recovery.md) | Rebuild entire site using externally produced artifacts | Manual | 1–4 hrs |
 | [Monitoring Store](monitoring-store.md) | Monitoring history degraded/corrupted/disabled (retention, disk headroom, reset) | Automatic degradation + manual recovery | 5–10 min |
 | [Alerting and Notifications](alerting.md) | Alert rules, incidents, webhook/Slack delivery (configuration, secret rotation, dead-letter triage) | Automatic evaluation + manual configuration | 5–15 min |
@@ -63,4 +68,4 @@ All runbooks assume:
 ## See Also
 
 - [`docs/OPERATIONS.md`](../OPERATIONS.md) — Day-2 operations, monitoring, troubleshooting
-- [Backup and restore operations](../OPERATIONS.md#backup-and-restore) — Backup schedules, DB backups, and restore behavior in `docs/OPERATIONS.md`
+- [Backup and restore operations](../OPERATIONS.md#backup-and-restore) — Tenant backup fence, DB backups, and restore behavior in `docs/OPERATIONS.md`

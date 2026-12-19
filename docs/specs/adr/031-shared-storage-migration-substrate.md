@@ -437,9 +437,11 @@ Mapped to the program waves (brief §6).
 - ADR-036 reads volumes through a read-only lease; the class exposes
   snapshot+reflink where available.
 
-**Wave 7 — Consumed by HA**
+**Wave 7 — (Historical) HA integration**
 
-- ADR-034's fence is the only automatic path to steal an expired lease.
+- The former ADR-034 automatic post-fence lease-steal path is superseded by
+  ADR-051/E14 and is not implemented. Lease steal remains operator-initiated
+  with recorded evidence (qualification gate 7); no automatic path exists.
 
 **Wave 8 — Hardening**
 
@@ -501,6 +503,7 @@ Evidence artifacts under `docs/evidence/cluster-1.0/031-nfs-substrate/`.
 - [ADR-033 — Live Migration on Shared Storage](033-live-migration-shared-storage.md)
 - [ADR-036 — Backup and Restore Architecture](036-backup-and-restore-architecture.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
+  (superseded by ADR-051; volume-lease/ownership invariants remain in force)
 - [`../contracts/chv-volume-backend-v1.md`](../contracts/chv-volume-backend-v1.md)
   §3 (ownership), §5 (capabilities), §9 (errors), §10 (refusal matrix)
 - [`../../plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §4 D4, §6 Wave 4

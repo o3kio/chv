@@ -1,7 +1,7 @@
 # CHV Cluster Compatibility Matrix v1
 **Status:** Proposed — 2026-12-08
 **Consumers:** `chv-controlplane-service` (`crates/chv-controlplane-service/src/compat.rs`), `chv-agent-core` (handshake), `chvctl` (`cmd/chvctl/src/compat.rs`), CI, release engineering, support-matrix docs
-**Authority:** ADR-035 (rolling upgrade and cluster compatibility), constrained by ADR-014 (API evolution) and ADR-011 (single active control plane)
+**Authority:** ADR-035 (rolling upgrade and cluster compatibility), constrained by ADR-014 (API evolution), ADR-011 as amended by ADR-051 (single active control plane plus passive artifact peer), and the replication contract where passive-artifact compatibility applies
 
 ## 1. Purpose and scope
 
@@ -20,7 +20,7 @@ In scope:
 
 Out of scope:
 
-- control-plane HA or multi-CP version skew (ADR-011 stands);
+- automatic control-plane HA, active-active/multi-serving CP version skew, or serving-CP failover (ADR-011 as amended by ADR-051). The passive artifact peer is not a serving CP; its artifact-format compatibility and fail-closed behavior are in ADR-051/[`chv-control-plane-replication-v1`](chv-control-plane-replication-v1.md);
 - Volvisor's own API compatibility (`chv-volume-backend-v1` owns the pin);
 - Cloud Hypervisor version compatibility with guest operating systems;
 - package repository layout and signing (release pipeline).
@@ -117,8 +117,9 @@ used in the support matrix as a shipped capability.
 | `live-migration.shared-storage` | Optional sub-token; the concrete mode. | `live-migration` alone does not imply it. |
 | `nfs` | `nfs` class and lease support (ADR-031). | Class not advertised; placement refuses. |
 | `vlan` | Access-mode VLAN realization (ADR-032). | VLAN fields refused. |
-| `ha` | HA-lite policy and fencing (ADR-034). | HA requests refused. |
-| `ha.fencing.ipmi`, `ha.fencing.redfish` | Concrete fencing providers. | The corresponding provider is unavailable. |
+| `ha` | Superseded HA-lite policy and fencing (historical ADR-034/E12; replaced by ADR-051). | Historical HA-lite requests refused. |
+| `ha.fencing.ipmi`, `ha.fencing.redfish` | Historical concrete fencing providers (superseded; not part of CP availability). | The corresponding provider is unavailable. |
+| `control-plane-replication` | Node supports the additive passive artifact receiver/ack RPC (ADR-051). | Node cannot be selected as passive peer; status reports `local_only` or refuses configured peer. |
 | `backup` | Backup engine (ADR-036). | Backup routes stay fenced (501). |
 | `backup.nfs`, `backup.s3` | Backup target kinds. | Target refused. |
 

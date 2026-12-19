@@ -35,8 +35,10 @@ changes are fenced, and a revoked node cannot reconnect.
 ## 4. Non-goals
 
 - No cluster scheduling, drain, or placement semantics (E02/E05).
-- No storage, migration, VLAN, or HA behaviour.
-- No control-plane HA; ADR-011 stands.
+- No storage, migration, VLAN, or HA behaviour, including no control-plane
+  replication or passive-receiver implementation (ADR-051/E14 is separate).
+- No control-plane HA or automatic failover; ADR-011 stands as amended by
+  ADR-051 (one passive, non-serving replica is permitted, not delivered here).
 - No second identity mechanism, token format, or crypto suite.
 
 ## 5. Dependencies
@@ -142,5 +144,6 @@ history.
 - Proto: `proto/controlplane/control-plane-node.proto`
 
 **No capability claim.** Passing E01 proves transport, not cluster operation:
-no UI or doc may claim multi-host scheduling, migration, or HA on this
+no UI or doc may claim multi-host scheduling, migration, HA, or control-plane
+replication on this
 evidence alone.

@@ -1,7 +1,7 @@
 # CHV HA Policy v1
-**Status:** Proposed — 2026-12-08
+**Status:** Superseded by ADR-051 (2026-12-18) — Proposed 2026-12-08. Historical; do not implement the HA-lite host-fencing/VM-restart direction. The replacement is [`chv-control-plane-replication-v1`](chv-control-plane-replication-v1.md).
 **Consumers:** `chv-controlplane-service` (HA coordinator, placement, lifecycle), `chv-agent-core` (lease enforcement, start refusal), `chvctl`, `chv-webui-bff`, operators, qualification harness
-**Authority:** ADR-034 (HA, fencing, and failure recovery), constrained by ADR-011 (single active control plane) and ADR-031 (shared storage)
+**Authority:** historical ADR-034 (HA, fencing, and failure recovery), superseded by ADR-051; constrained by ADR-011 (single active writer, amended by ADR-051) and ADR-031 (shared storage). ADR-034's ownership-lease/fencing invariants remain relevant only to live migration (ADR-033) and are not CHV's CP availability solution.
 
 ## 1. Purpose and scope
 
@@ -21,8 +21,8 @@ In scope:
 
 Out of scope:
 
-- control-plane HA. ADR-011 stands: one active CP, no leader election. A CP
-  outage means no automatic failover; VMs keep running on their nodes.
+- Historical scope note: control-plane availability is now ADR-051 active-passive SQLite replication with manual fenced promotion, not VM HA-lite. Automatic CP failover/leader election remains out of scope; VMs keep running during a CP outage (ADR-006).
+- The historical "2-node cluster refuses HA because it has fewer than 3 voters" rule applies only to VM HA-lite, not to a two-host active-passive CP pair.
 - application-level health checks and guest-level restart policy.
 - multi-site DR and cross-cluster failover.
 - watchdog/self-fence as a supported provider. It MAY be documented as an

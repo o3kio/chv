@@ -11,6 +11,8 @@ depends_on:
   - E11
 ---
 
+> **Status: SUPERSEDED by ADR-051 / E14 (2026-12-18).** Retained for history; do not implement. The replacement is active-passive SQLite control-plane replication with manual fenced promotion.
+
 ## 1. Summary
 
 Deliver HA-lite for shared-storage VMs: quorum evaluation, the unified per-VM
@@ -40,7 +42,7 @@ survivors within RTO, with no double-writes and no split brain, repeated 20×.
 
 ## 4. Non-goals
 
-- Control-plane HA; ADR-011 stands and a CP outage means no automatic failover.
+- Former non-goal: control-plane HA. ADR-051 now defines active-passive CP replication with manual fenced promotion; automatic CP failover remains a non-goal. This epic's HA-lite host-fencing/VM-restart direction is superseded by ADR-051/E14.
 - Application health checks and guest-level restart policy.
 - Multi-site DR, cross-cluster failover, witness-based quorum.
 - Watchdog/self-fence as a supported provider or as fence confirmation.
@@ -146,7 +148,9 @@ Timers are D-CL3 (heartbeat 5 s, suspect 15 s, unreachable 30 s, fence-eligible
 ## 11. References
 
 - `docs/specs/adr/034-ha-fencing-and-failure-recovery.md`
-- `docs/specs/adr/011-*` (single active control plane)
+- `docs/specs/adr/011-*` (single active writer, amended by ADR-051)
+- `docs/specs/adr/051-active-passive-control-plane-replication.md` (supersedes this epic)
+- `docs/plans/epics/cluster-1.0/E14-control-plane-replication.md` (replacement epic)
 - `docs/specs/cluster/ha-failover-spec.md`
 - `docs/specs/contracts/chv-ha-policy-v1.md` (§3–§6)
 - `docs/specs/contracts/chv-cluster-storage-profile-v1.md` (§4 lease/epoch)

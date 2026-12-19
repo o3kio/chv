@@ -9,6 +9,13 @@ Provide local operator-safe inspection and limited recovery workflows for the CH
 - output aligned with node state machine and operation IDs
 - structured output via `--output json|yaml` for automation
 
+## Proposed Surfaces (Not Implemented)
+
+ADR-051/E14 (design-only) proposes `chvctl sync status`, `chvctl trust sign`,
+and `chv-controlplane adopt --new-instance` / `--record-trust-acks` /
+`snapshot verify`. They are not part of the built binary and are specified in
+[`chv-control-plane-replication-v1`](../contracts/chv-control-plane-replication-v1.md).
+
 ## Implemented Commands
 
 This section documents the binary as built (`cmd/chvctl`); it was

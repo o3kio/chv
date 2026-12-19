@@ -471,17 +471,31 @@ to define and document an air-gap profile is decision **D4**.
 
 ### UC-9 — High availability and disaster recovery
 
-**Status: [UNSUPPORTED/ABSENT] for HA — explicitly rejected by design.**
+**Status: [DESIGN-ONLY] for active-passive control-plane replication;
+automatic HA/failover is explicitly rejected; tenant backup/restore is
+[UNSUPPORTED/ABSENT] and hard-fenced.**
 
-- [ADR-011](specs/adr/011-single-node-controlplane.md): one control-plane
-  process per cluster; SQLite single-writer; **no leader election, no
-  replication, no multi-instance deployment**. "Speculative control-plane HA"
-  is declaration §6 non-scope.
-- DR posture: pre-migration and operator-run SQLite backups plus runbooks
+- [ADR-011](specs/adr/011-single-node-controlplane.md), amended by
+  [ADR-051](specs/adr/051-active-passive-control-plane-replication.md): one
+  active control-plane process per cluster; SQLite single-writer; **no leader
+  election, no multi-writer deployment, no automatic failover**. ADR-051
+  proposes one passive, non-serving SQLite replica on a second host with
+  verified periodic snapshot bundles (DB + `/etc/chv/encryption.key` + CA/CP
+  certs + cluster identity), checkpoint-safe commit-ordered stream with durable
+  peer ack, optional S3 in v1 that can become mandatory later via
+  `required = true` (RustFS reference; default-flip deferred), manual fenced
+  `chv-controlplane adopt --new-instance` promotion, and a truthful WebUI sync
+  indicator. **None of this is implemented today**; no replication, peer-ack,
+  S3, promotion, or sync-status claim exists (E14/E13 evidence required).
+  Automatic control-plane HA/failover and superseded HA-lite host failover
+  remain declaration §6 non-scope.
+- DR posture today: pre-migration raw SQLite copies under
+  `/var/lib/chv/backups/` (last 10, after best-effort WAL checkpoint, no key or
+  PKI) plus operator-run DB + key + PKI copies and runbooks
   ([runbooks/control-plane-dr.md](runbooks/control-plane-dr.md),
-  [runbooks/full-site-recovery.md](runbooks/full-site-recovery.md)). The
-  control plane keeps pre-migration DB backups under
-  `/var/lib/chv/backups/` (last 10).
+  [runbooks/full-site-recovery.md](runbooks/full-site-recovery.md)).
+  Restores are manual and fenced; a DB copy without the matching credential key
+  and certificates is not a usable restore.
 - **Backup/restore is hard-fenced, not merely unfinished** (declaration
   §3: "a backup without restore validation is not DR"). CHV ships no
   tenant-data backup execution engine, so the whole surface — every

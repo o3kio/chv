@@ -80,7 +80,8 @@ when #815/#816 landed on `main`. rc.12 is not qualified and a new
 LVM storage qualified; backup/restore hard-fenced (`501 NOT_IMPLEMENTED`);
 multi-host ([ADR-029](specs/adr/029-multi-host-dispatch.md)) and Volvisor
 ([ADR-028](specs/adr/028-volvisor-storage-orchestration.md)) are design-only;
-migration is pause-first only; no HA
+migration is pause-first only; no automatic HA/failover (active-passive
+control-plane replication is design-only, ADR-051/E14)
 ([DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §7).
 
 The 2026-06 analysis marked several rows "RESOLVED" that are not resolved

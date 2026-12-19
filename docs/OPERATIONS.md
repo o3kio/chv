@@ -221,6 +221,16 @@ chvctl vm resize <VM_ID> --cpu 4 --memory 8G
 > procedures below back up and restore the operational database, which is
 > required for control-plane recovery and is *not* a DR story for guest
 > data.
+>
+> **Active-passive replication design (ADR-051/E14) is design-only.** Periodic
+> verified snapshot bundles (DB + `/etc/chv/encryption.key` + CA/CP certs +
+> cluster identity, client-side encrypted with a separate recovery key),
+> default replication to a passive second host, optional S3 upload in v1 that
+> can become mandatory later via `required = true` (RustFS reference;
+> default-flip deferred), fenced `chv-controlplane adopt
+> --new-instance` promotion, and the WebUI sync indicator are proposed and
+> **not implemented** in this release. No replication, peer-ack, S3, or
+> promotion capability may be claimed until E14/E13 evidence is reviewed.
 
 ### SQLite Database Backup
 
@@ -232,7 +242,11 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" ".backup '/backup/chv-$(date
 
 # Automated pre-migration backup (built into chv-controlplane)
 # The control plane automatically backs up the DB before running migrations,
-# keeping the last 10 backups in /var/lib/chv/backups/.
+# keeping the last 10 backups in /var/lib/chv/backups/ as
+# controlplane.db.<YYYYMMDDHHMMSS>.bak. This is a raw DB copy after a
+# best-effort WAL checkpoint: it is NOT a complete recovery bundle (no key,
+# no PKI, no checksum/manifest). Copy the credential key and certs separately
+# until ADR-051/E14 verified snapshots ship.
 ```
 
 #### Credential encryption key (back it up with the database)
@@ -328,8 +342,8 @@ migrated verbatim.
   fail-closed shutdown on a failed credential refresh, regular mode-0600 file
   checks, symlink rejection, and no downgrade after adoption) is in
   [`runbooks/agent-auth-and-secret-rotation.md`](runbooks/agent-auth-and-secret-rotation.md)
-  §5–6; DR restoration steps are in
-  [`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
+  (`Trust model`, `Verifying`, and `Rollback` headings); DR restoration steps
+  are in [`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
 
 ## Live Database Access
 
@@ -343,19 +357,60 @@ connections. Rules for touching it from outside:
 
 ### Restore from Backup
 
+Restore is manual and fenced: stop and network/power-fence the old control
+plane and record the confirmation before a restored DB starts. Current manual
+recovery requires a verified/stopped SQLite database, the matching
+`/etc/chv/encryption.key`, and PKI material; a plain DB copy without the
+matching key and certificates is not a usable restore. Full procedure:
+[`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
+
 ```bash
+# Stop the old CP first; the old host must also be fenced/stopped so two
+# active control-plane writers cannot serve from the same database.
 sudo systemctl stop chv-controlplane chv-agent
-sudo cp /backup/chv-YYYYMMDD-HHMMSS.db /var/lib/chv/controlplane.db
-sudo chown chv:chv /var/lib/chv/controlplane.db
+# Verify the backup before restoring:
+sqlite3 /backup/chv-YYYYMMDD-HHMMSS.db "PRAGMA integrity_check;"   # expect ok
+sudo install -m 0640 -o chv -g chv \
+  /backup/chv-YYYYMMDD-HHMMSS.db /var/lib/chv/controlplane.db
+# Restore matching /etc/chv/encryption.key and certs (/etc/chv/certs/ and/or
+# /etc/chv/pki/); see control-plane-dr.md.
 sudo systemctl start chv-controlplane
-# Re-enroll the local agent if certificates were rotated
+# Re-enroll agents only if the CA changed; otherwise they reconnect.
 ```
+
+Once ADR-051/E14 ships, its cluster identity/epoch/instance metadata and signed
+agent trust enforcement (an E14 implementation prerequisite) will be present,
+and manual restore will use verified bundles and `chv-controlplane adopt
+--new-instance`; that command and schema do not exist today, so manual fencing
+is the only substitute.
 
 ### Certificate Backup
 
 ```bash
-sudo tar czf /backup/chv-certs-$(date +%Y%m%d).tar.gz /etc/chv/certs/
+# Single-host and multi-host layouts differ; archive whichever certificate
+# directory actually exists. Check each path explicitly; do not hide errors.
+cert_dirs=()
+for dir in /etc/chv/certs /etc/chv/pki; do
+  if [ -d "$dir" ]; then
+    cert_dirs+=("$dir")
+  elif [ -e "$dir" ]; then
+    echo "error: $dir exists but is not a directory" >&2
+    exit 1
+  fi
+done
+if [ "${#cert_dirs[@]}" -eq 0 ]; then
+  echo "error: neither /etc/chv/certs nor /etc/chv/pki exists" >&2
+  exit 1
+fi
+sudo tar czf /backup/chv-certs-$(date +%Y%m%d).tar.gz "${cert_dirs[@]}"
 ```
+
+Back up the database and matching `/etc/chv/encryption.key` with this archive
+using the SQLite and key procedures above; the certificate archive contains
+only the PKI directories.
+
+CA key loss without a backup requires every node to re-enroll. Do not copy
+the control plane's TLS key or `node-ca.key` to worker nodes.
 
 ### Node Certificate Revocation
 
@@ -411,8 +466,10 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 > multi-host mTLS transport, enrollment, rotation/revocation, endpoint fencing,
 > and TCP dispatch are implemented (cluster-1.0 E01) and were exercised on a
 > five-node nested-KVM lane, but there is no bare-metal 3-/5-node
-> qualification, no control-plane HA, and no live migration. The qualified
-> topology is the single-host all-in-one install.
+> qualification, no automatic control-plane HA/failover, and no live migration.
+> Active-passive control-plane SQLite replication with manual fenced
+> promotion is design-only (ADR-051/E14). The qualified topology is the
+> single-host all-in-one install.
 > `scripts/install.sh --role=control-plane` / `--role=node` generates the
 > multi-host three-CA shape and writes the corresponding TOMLs (covered by
 > offline contract tests and tarball assembly, not by a bare-metal qualification
@@ -534,7 +591,9 @@ from the stuck-operation reaper while the registry owns them. After a control
 plane crash or restart the registry is empty, so the ordinary 600 s copy grace
 reclaims the orphaned `Running` row; the replay marker makes the re-dispatch
 an observation rather than a second copy. There is **no exactly-once outcome
-application across a restart** and no control-plane HA claim.
+application across a restart**. No automatic control-plane failover or HA is
+claimed; active-passive replication with manual fenced promotion is design-only
+(ADR-051/E14).
 
 On graceful shutdown the lane stops admitting, drops queued copies without
 sending them, and aborts running tasks without writing lifecycle state. The
@@ -2422,15 +2481,26 @@ The Architecture Designer ships six tables (migrations `0046`–`0051`):
 
 The standard SQLite backup procedure documented earlier (`sqlite3 ... ".backup"`) covers all six tables — they live in `/var/lib/chv/controlplane.db` along with everything else. No separate dump is required.
 
-**Recommended cadence:**
+**Operator-managed cadence (not implemented or scheduled by CHV):**
 - Hourly online backup retained 24h.
 - Daily backup retained 30d.
 - Weekly off-host backup retained 12 months.
 
-**Recovery posture:**
-- **RPO** ≤ 1 hour (last hourly backup).
-- **RTO** ≤ 15 minutes for control-plane restore (stop service → copy file → start) on a single-node deployment.
-- A restored database loses any plans / apply runs created after the backup window. Topologies and accepted versions are unaffected if backups are taken before user-facing edits.
+**Current single-node recovery posture (manual):**
+- Raw SQLite copies alone are not a complete recovery set; also retain the
+  matching `/etc/chv/encryption.key` and CA/CP certificates
+  (see [Control Plane DR](runbooks/control-plane-dr.md)).
+- For an operator-managed hourly cadence, **RPO** is up to 1 hour (last
+  backup); **RTO** is approximately 15 minutes for manual single-node restore
+  (stop service → restore DB + key + PKI → start).
+- A restored database loses any plans / apply runs created after the backup
+  window. Topologies and accepted versions are unaffected if backups are taken before user-facing edits.
+- **Proposed ADR-051/E14 active-passive replication** (design-only, not
+  implemented) adds cluster identity/epoch/instance metadata and signed agent
+  trust enforcement as implementation prerequisites, and targets verified
+  encrypted snapshots every 15 minutes with 96 local/peer copies, optional S3,
+  manual fenced promotion, and the separate management RPO/RTO targets in that
+  contract. Do not present these as current capabilities.
 
 ### Starter topologies — opt-out and re-seed
 

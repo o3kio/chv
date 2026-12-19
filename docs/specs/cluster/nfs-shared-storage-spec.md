@@ -226,8 +226,9 @@ never authority. The spec MUST NOT claim a filesystem CAS.
 
 **Expiry and steal:** renewal every 10 s, TTL 30 s. **Expiry alone never
 authorizes a second writer** — the old host may still be alive. Steal happens
-only via an explicit operator command or ADR-034 after a *confirmed* fence,
-with the operator/fence evidence recorded; an operator override is `suspect`.
+only via an explicit operator command after a *confirmed* fence, with the
+operator/fence evidence recorded; the former ADR-034 automatic post-fence path
+is superseded by ADR-051 and not implemented. An operator override is `suspect`.
 
 **Renew/release:** release is best-effort at detach and mandatory before
 `destroy`; a failed release leaves the volume leased (safe direction). Detach
@@ -387,7 +388,8 @@ live `held` witness exists. [`live-migration-cluster-spec`](live-migration-clust
 §5.6 pins the mechanics.
 
 **Crash recovery:** a holder crash leaves the lease non-terminal, not stealable
-automatically; the operator/HA path above applies. An NFS server restart may
+automatically; the operator path above applies; the former automatic HA path is superseded
+(ADR-051) and does not exist. An NFS server restart may
 invalidate locks; the CP row and witness, not the lock, are truth. Split-brain
 is bounded by the CP grant + epoch + confirmed steal. An unreadable lease file
 is `NFS_LEASE_UNAVAILABLE` and blocks start; the class MUST NOT "assume

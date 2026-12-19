@@ -24,11 +24,13 @@ stale evidence rather than on absence of data.
 
 ## 3. Scope
 
-- Metric names for cluster, node, placement, migration, storage, network, HA,
-  and backup families (contracts already name them).
+- Metric names for cluster, node, placement, migration, storage, network,
+  control-plane replication/S3, and backup families (contracts already name
+  them).
 - Health endpoint aggregation with observation age.
 - Alert rules: stale node, export unmounted, migration stalled, lease
-  conflict, quorum lost.
+  conflict, membership quorum lost, and CP replication/S3 states (emitters land
+  with E14; no fabricated zero).
 - Audit/log field conventions for cluster operations.
 - Dashboards or a documented query set.
 
@@ -67,9 +69,16 @@ The canonical cluster names (D-CL12, normative) are:
 | `chv_cluster_quorum_state` | gauge | `state` |
 
 Feature epics MUST emit these exact names and labels; a differently spelled
-variant is a defect. Families for storage, network, HA, and backup follow the
-same rule and are enumerated in their contracts, but these five are fixed here
-so migration and HA evidence is comparable before E09/E12 land.
+variant is a defect. Families for storage, network, control-plane replication/
+S3, and backup follow the same rule and are enumerated in their contracts
+(D-CL12), but these five are fixed here so migration and cluster evidence is
+comparable before E09/E14 land. D-CL12 also fixes the CP replication/S3 names
+(`chv_cp_replication_state`, `chv_cp_replication_lag_seconds`,
+`chv_cp_replication_peer_ack_age_seconds`,
+`chv_cp_replication_failures_total`, `chv_cp_snapshot_last_verified_timestamp_seconds`,
+`chv_cp_snapshot_failures_total`, `chv_cp_s3_state`,
+`chv_cp_s3_last_success_timestamp_seconds`); E14 wires their emitters and
+`chv_cluster_quorum_state` is membership-only, not a replication state.
 
 ### Files and crates
 
@@ -89,7 +98,9 @@ so migration and HA evidence is comparable before E09/E12 land.
    D-CL12 canonical names verbatim.
 2. Wire node/cluster/health emitters to existing state.
 3. Implement `chv_cluster_quorum_state` and
-   `chv_lease_renewal_failures_total{class}` early, so E12 has a stable series.
+   `chv_lease_renewal_failures_total{class}` early, so membership/storage
+   evidence has a stable series (the passive CP peer is not a voter; E12 is
+   superseded by E14/ADR-051).
 4. Implement the health aggregation endpoint with ages.
 5. Add alert rules and a query/dashboard set.
 6. Add log/audit field conventions (`node_id`, `operation_id`, `code`).
@@ -136,7 +147,8 @@ handler.
 - `docs/specs/contracts/chv-cluster-api-v1.md` (§9)
 - `docs/specs/contracts/chv-live-migration-v1.md` (§9)
 - `docs/specs/contracts/chv-cluster-storage-profile-v1.md` (§9)
-- `docs/specs/contracts/chv-ha-policy-v1.md` (§9)
+- `docs/specs/contracts/chv-control-plane-replication-v1.md` (§11)
+- `docs/specs/contracts/chv-ha-policy-v1.md` (§9, superseded historical)
 
 **No capability claim.** Dashboards do not prove an SLO; the SLO claim requires
-the E09/E12/E13 evidence, not this baseline.
+the E09/E14/E13 evidence, not this baseline.

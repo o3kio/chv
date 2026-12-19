@@ -13,8 +13,14 @@ Relationship to existing decisions:
   authority, listener posture, or console routing; ADR-029 invariants I1–I12
   remain in force exactly as written.
 - **Upholds** [ADR-011](011-single-node-controlplane.md) (one active control
-  plane, SQLite in WAL mode, no leader election, no replication) and
-  **does not amend** it. Control-plane HA is declared out of scope below.
+  plane, SQLite in WAL mode, no leader election, no active-active writer) as
+  amended by [ADR-051](051-active-passive-control-plane-replication.md).
+  **Amended by ADR-051**: the cold-standby/no-off-host-transport availability
+  model in §3, §5(c), §6, §8, alternatives, and qualification gates is replaced
+  by active-passive SQLite replication plus verified snapshot bundles and manual
+  fenced promotion. ADR-030's membership, liveness, quorum, cluster identity,
+  and agent-trust invariants remain in force; control-plane replication and
+  promotion never become a second writer or a quorum election.
 - **Extends** [ADR-006](006-partition-policy.md): the partition policy is
   adopted unchanged and made concrete for the three partitions that a
   multi-host cluster can actually experience.
@@ -81,13 +87,15 @@ model does not carry:
 
 ### 3. What the program explicitly does not need
 
-Control-plane HA. ADR-011 already rejected leader election and replicated
-SQLite as disproportionate at this scale, and the brief (§4 D2, §5) keeps that
-decision. Adding a second active control plane would require a database
-consensus design, a CP leader election, agent endpoint failover, and shared
-certificate authority — none of which exists, and all of which would gate live
-migration behind a distributed-systems project. Control-plane availability is
-therefore delivered as **cold standby with documented restore**, not failover.
+Automatic control-plane HA. Adding a second active control plane would require
+a database consensus design, a CP leader election, agent endpoint failover, and
+shared certificate authority — none of which exists, and all of which would gate
+live migration behind a distributed-systems project. As amended by ADR-051,
+control-plane availability is delivered as **active-passive SQLite replication
+to one passive, non-serving second host plus verified snapshot bundles and
+manual fenced promotion**, not automatic failover. The passive replica is not a
+writer, not a second serving CP, and not a quorum voter; D-CL4 membership
+quorum remains unchanged and is not reused for CP promotion.
 
 ### 4. Constraints
 
@@ -96,7 +104,8 @@ therefore delivered as **cold standby with documented restore**, not failover.
 - A node must not be able to enroll itself into a cluster it was not invited
   to (ADR-029 §3 bootstrap token, `EnrollNode`).
 - No new component may own cluster state; the control plane's SQLite remains
-  the single writer.
+  the single writer. The ADR-051 passive replica stores only encrypted
+  artifacts and never opens SQLite writable or serves control-plane traffic.
 - Every statement here is design-only until the gates pass; no cluster
   capability is claimed by this document.
 
@@ -162,14 +171,15 @@ Rules:
 1. `membership_state` MUST NOT be inferred from ADR-003 readiness; a
    `TenantReady` node with a stale heartbeat is `suspect`/`unreachable`, not
    `Degraded`. This keeps "the node is broken" and "we cannot reach the node"
-   distinct, which is required before HA fencing (ADR-034) can be safe.
+   distinct, which is required for safe liveness accounting; no automatic VM restart is proposed (ADR-051 supersedes ADR-034's host-failover direction).
 2. Liveness bounds are the canonical values in **D-CL3**: heartbeat interval
    5 s, `t_suspect = 15 s`, `t_unreachable = 30 s`. The existing 30 s migration
    heartbeat bound (`migration.rs:504`) is a *preflight* gate; a document that
    restates different multiples (for example `3 ×` / `10 ×`) is superseded.
 3. Reaching `unreachable` MUST NOT stop, restart, or fence any VM. It only
-   removes the node from placement and dispatch. VM restart on another node is
-   ADR-034's decision and requires a confirmed fence.
+   removes the node from placement and dispatch. ADR-051 supersedes the former
+   ADR-034 automatic VM-restart direction; a future host-restart design would
+   require its own fenced decision.
 4. A node MUST NOT transition itself out of `removed`. Re-enrollment of a
    removed host creates a **new** `node_id` (new key pair, new serial, new
    endpoint generation). Reusing a `node_id` after `removed` is refused
@@ -222,7 +232,8 @@ Three partitions are distinguishable and are handled differently.
 continue. The CP stops placing and dispatching to those nodes, marks them
 `suspect` then `unreachable`, and preserves their rows. It MUST NOT auto-remove
 them: absence of evidence is not evidence of destruction, and auto-removal is
-how a cluster converts a network fault into a double-write (ADR-034).
+how a cluster converts a network fault into a double-write (the superseded
+ADR-034 host-failover design; control-plane recovery is ADR-051).
 
 **(b) Control-plane outage (all nodes reachable from each other, CP down).**
 ADR-006 applies verbatim at every node: preserve runtime state, self-heal local
@@ -231,50 +242,82 @@ mutations. Agents queue reports and flush them in order after reconnect
 (ADR-011 guardrails). No node may promote itself to control plane.
 
 **(c) Management-plane split-brain (two control planes).** Impossible by
-construction while one process holds one SQLite file, but reachable by operator
-error: a cold-standby host booted while the primary is alive. Controls:
+construction while one process holds one SQLite file and the ADR-051 replica
+never serves or accepts writes, but reachable by operator error: a restored
+standby or copied DB booted while the primary is alive. Controls:
 
-1. The standby is a **stopped** control plane. The restore procedure (§6)
-   requires the primary to be stopped and network-fenced before the standby
-   starts; this is a documented operator step, not an automated one.
-2. `cluster_epoch` monotonicity: a standby restored from a backup carries the
-   epoch of that backup. Promotion runs `chv-controlplane adopt --new-instance`,
-   which mints a **new** `cp_instance_id` and increments `cluster_epoch`; the
-   new instance id is distributed to every agent as an operator-signed trust
-   update **before** the CP serves. Two restores of the same backup therefore
-   produce two different instance ids and cannot both be trusted (D-CL5).
+1. The passive peer is **not** a serving control plane: it stores encrypted
+   artifacts and never serves API/gRPC or opens SQLite writable. Promotion
+   (ADR-051 §5) requires the old active CP to be stopped and network/power
+   fenced with recorded operator confirmation before the restored database
+   starts; this is a documented manual step, not automated failover.
+2. `cluster_epoch` monotonicity: a standby restored from a backup or passive
+   replica carries the epoch of that point. Promotion runs
+   `chv-controlplane adopt --new-instance`, which mints a **new**
+   `cp_instance_id` and increments `cluster_epoch`; the canonical trust payload
+   is signed with the offline-held operator key pinned on agents, applied with
+   durable persistence and acknowledged by every enrolled, non-removed agent
+   **before** the CP serves (details in ADR-051 §5 and the replication
+   contract). Two restores of the same point therefore produce two different
+   instance ids and cannot both be trusted (D-CL5).
 3. Agent-side refusal: an agent accepts only instance ids in its
    `trusted_cp_instances` set, refuses a lower epoch for the same `cluster_id`,
    and fails closed on equal epoch with a different instance id. This converts
    the operator error into a bounded, visible failure on the nodes instead of
    two control planes steering the same VM.
-4. Certificate authority: the standby must hold the same CA or the nodes will
-   not trust it. CA key backup is therefore part of the standby procedure
-   (§6), not an afterthought.
-5. There is no automatic detection between two control planes because there is
-   no CP↔CP channel and this ADR does not add one. Residual risk is stated in
+4. Certificate authority: the restored control plane must hold the same CA or
+   the nodes will not trust it. CA key material is therefore part of the
+   verified encrypted snapshot bundle (ADR-051 §3), not an afterthought.
+5. There is no automatic CP↔CP detection or election. ADR-051 adds only a
+   one-way CP→agent artifact replication channel on the existing ADR-029 mTLS
+   listener, not a second serving CP channel. Residual risk is stated in
    Consequences.
 
-### 6. Cold standby and restore
+### 6. Active-passive replication, verified snapshots, and fenced restore
 
-The documented availability mechanism is restore, not failover:
+Amended by ADR-051; the detailed contract is
+[`chv-control-plane-replication-v1`](../contracts/chv-control-plane-replication-v1.md)
+and the spec is
+[`control-plane-replication-spec.md`](../cluster/control-plane-replication-spec.md).
 
-1. **Backup unit** = SQLite database (existing pre-migration backups under
-   `/var/lib/chv/backups/{db}.{timestamp}.bak`, ADR-011), the control-plane and
-   node CA material (`/etc/chv/certs/ca.crt` + `ca.key`, the CP client CA, the
-   CP server cert/key), the control-plane client identity, and
-   `cluster_identity`. Losing the CA key means every node must re-enroll; that
-   cost MUST be stated in the runbook.
-2. **Restore** = stop CP, replace the DB file and certificate material on the
-   standby host, run `chv-controlplane adopt --new-instance` (new
-   `cp_instance_id`, `cluster_epoch + 1`), distribute the signed trust update to
-   every agent, then start. Verify `cluster_id`, verify agents converge (§5.3),
-   then re-issue any certificate that expired between backup and restore.
-3. Restore loses every mutation after the last backup. There is no
-   write-ahead shipping and none is proposed. The operator-facing RPO of the
-   management plane is therefore the backup interval, and it MUST be published
-   as such.
-4. The control plane MUST NOT start on a host whose `cluster_identity` conflicts
+1. **Backup unit** = SQLite snapshot plus `/etc/chv/encryption.key`, configured
+   CA/CP certificate/key material (covering `/etc/chv/certs/` and
+   `/etc/chv/pki/` layouts), and `cluster_identity`. Existing pre-migration
+   copies under `/var/lib/chv/backups/` remain a separate upgrade safeguard,
+   not the verified DR artifact. Losing the CA key means every node must
+   re-enroll; that cost MUST be stated in the runbook.
+2. **Replication** = the active CP starts a base generation from a verified
+   SQLite online snapshot (`PRAGMA integrity_check`, manifest/checksums) and
+   streams checkpoint-safe commit-ordered changes with monotonic
+   `(generation, position)`. If an eligible second host exists it is selected
+   deterministically and used by default; artifacts travel as client-side
+   encrypted immutable bundles over a new additive receiver RPC on the existing
+   ADR-029 mTLS agent listener (no SSH/rsync or second listener). The passive
+   host never serves control-plane traffic or opens SQLite writable.
+3. **Verified snapshots and S3** = periodic verified snapshot bundles (15 min/
+   96 retention baseline) are mandatory even with the stream; a separate
+   recovery key wraps per-bundle DEKs and never enters the bundle or S3. S3
+   upload is disabled by default, optional while `required = false`, and can
+   become mandatory later without changing the artifact format. RustFS is the
+   reference S3-compatible test target.
+4. **Durable acknowledgement** = the peer acknowledges only after verifying
+   framing/digest, fsync, atomic rename, and directory fsync. Status `in_sync`
+   requires a fresh durable ack of the current committed position; gaps,
+   checksum failures, or incompatible generations fail closed to
+   `restore_required`. RPO is the newest durably acknowledged point or verified
+   snapshot, never zero.
+5. **Restore/promotion** = stop and fence the old CP with recorded confirmation,
+   select the newest contiguous verified point, verify manifest/checksums/
+   decryptability and DB integrity, restore DB + matching credential key +
+   certificates + `cluster_identity`, run
+   `chv-controlplane adopt --new-instance` (new `cp_instance_id`,
+   `cluster_epoch + 1`), distribute the signed trust update to every agent and
+   record a durable ack from every enrolled, non-removed agent, then start.
+   Verify `cluster_id`, agents converge (§5.3), no VM was recreated, and
+   re-issue any certificate that expired between the restore point and
+   recovery. This command and identity/trust model are prerequisites and do not
+   exist in code yet (E14).
+6. The control plane MUST NOT start on a host whose `cluster_identity` conflicts
    with a live epoch it can observe through a reachable agent. Failing to
    start is the correct outcome; two active control planes is not.
 
@@ -317,34 +360,43 @@ serial (denylist, ADR-029 §3), tombstones the endpoint, reconciles in-flight
 operations, and sets `membership_state = removed`. Removal is idempotent and
 audited.
 
-### 8. Control-plane HA is out of scope
+### 8. Control-plane availability amendment (ADR-051)
 
-Control-plane HA requires a separate ADR and MUST NOT be smuggled into this
-program. Such an ADR must decide, at minimum: the database consensus or
-external-DB model, CP leader election and fencing, agent endpoint failover and
-how it interacts with ADR-029's learned endpoints and certificate pinning, CA
-and secret distribution to multiple CP instances, and how a split CP pair is
-fenced without fencing the VMs. Until that ADR exists and is qualified, the
-product claims cold standby only.
+ADR-051 is the separate ADR this section required. It decides the replacement:
+active-passive SQLite replication to one passive non-serving peer plus verified
+encrypted snapshot bundles, optional S3 upload in v1 that can become mandatory
+later via `required = true` (RustFS reference; default-flip deferred), manual
+fenced promotion, and the sync status surface. It explicitly rejects automatic
+failover, leader election, consensus/external-DB replacement, active-active
+writers, and a second serving CP. Requirements that remain out of scope without
+a further ADR: agent endpoint automatic failover, multi-writer CA/secret
+distribution to multiple serving CPs, and any fencing mechanism that fences the
+VMs. Until ADR-051's qualification gates pass with evidence, the product claims
+neither CP replication nor CP availability operationally; status stays
+design-only/unqualified.
 
 ## Consequences
 
 ### Positive
 
-- One availability story, consistent with ADR-011 and ADR-006, instead of a
-  per-feature improvization.
+- One availability story, consistent with ADR-011, ADR-006, and ADR-051,
+  instead of a per-feature improvization.
 - Membership and liveness become explicit data, which live migration
-  (ADR-033), rolling upgrade (ADR-035), and HA (ADR-034) all need.
+  (ADR-033), rolling upgrade (ADR-035), and control-plane recovery need.
 - `cluster_epoch` + agent-side refusal turns a realistic operator error (boot
-  the standby while the primary runs) into a visible, bounded failure.
-- No new component, no consensus, no second writer.
+  a standby or copied DB while the primary runs) into a visible, bounded
+  failure.
+- No new component, no consensus, no second writer; the passive replica is an
+  encrypted artifact receiver.
 
 ### Negative
 
 - Losing a majority of voting members blocks creates and migrations even
   though the surviving nodes are healthy. At 3 hosts, losing 2 stops new work.
-  This is deliberate, and it is a real availability cost.
-- Management-plane RPO equals the backup interval; the restore is manual.
+  This is deliberate, and it is a real availability cost. (Membership quorum
+  does not govern CP replication or promotion.)
+- Management-plane RPO is the newest durably acknowledged replication position
+  or verified snapshot interval; promotion is manual and fenced.
 - Re-enrolling a removed host requires a new `node_id`, which is operator
   work and invalidates any external automation keyed by the old id.
 - Every node must now persist and check an epoch, which is new agent state
@@ -359,19 +411,19 @@ product claims cold standby only.
 | Operator boots a standby while primary runs | Medium | Critical (two writers to desired state) | Documented stop+fence step, epoch monotonicity, agent-side epoch refusal, restore runbook with a mandatory pre-check |
 | CA key lost, restore requires full re-enrollment | Medium | High | CA key in the backup unit; documented re-enrollment path; test it once per release |
 | Membership state drifts from ADR-003 scheduling state | Medium | Medium | Membership is derived only from heartbeat + explicit operator intents; scheduling reads ADR-003 only; a single writer computes both |
-| `unreachable` mistaken for `dead`, VMs restarted without a fence | Low before ADR-034, then High | Critical (double-write) | ADR-034 owns restarts; this ADR forbids any restart on `unreachable`; negative test |
+| `unreachable` mistaken for `dead`, VMs restarted without a fence | Medium | Critical (double-write) | No automatic VM restart is proposed (ADR-034 superseded by ADR-051); this ADR forbids any restart on `unreachable`; negative test |
 | Synthetic `c-fleet-1` leaks into new code as an authority | Medium | Low | Replace with stored `cluster_id` in the same change; grep-level check for the literal outside the BFF viewmodel |
 
 ## Alternatives considered
 
 | Alternative | Why rejected |
 |---|---|
-| Replicated SQLite (LiteFS/rqlite) behind the existing store | New failure modes and a new operational dependency; ADR-011's single-writer model is load-bearing for idempotency and generation checks; not needed for 3–5 hosts |
-| Raft/etcd for membership and CP election | A consensus protocol for a 3–5 node SMB cluster; the program's easiest defensible path is exclusion, not consensus (brief §3) |
+| Active-active/multi-writer SQLite, or external replication service (LiteFS/rqlite) behind the existing store | New failure modes and an operational dependency; ADR-011's single-writer model is load-bearing for idempotency and generation checks; ADR-051 uses one passive non-serving replica instead |
+| Raft/etcd for membership and CP election | A consensus protocol for a 3–5 node SMB cluster; the program's easiest defensible path is exclusion, not consensus (brief §3); ADR-051 promotion is manual and fenced |
 | Active/active control planes with a shared database file on NFS | Two SQLite writers over NFS is a corruption path; also depends on ADR-031's substrate for the wrong reason |
 | Control plane in Kubernetes with a leader-elected singleton | Adds a platform dependency the target customer does not run; moves the SPOF rather than removing it |
-| Automatic CP failover via a VIP and a warm standby | Requires replication, fencing of the old CP, and CA distribution; that is the separate CP-HA ADR, not this one |
-| Automatic node removal after heartbeat loss | Converts a partition into destruction and enables double-writes; explicitly rejected by ADR-006 and ADR-034 |
+| Automatic CP failover via a VIP and a warm standby | Requires consensus/election, fencing automation, and CA distribution to serving pairs; ADR-051 explicitly chooses manual fenced promotion of one passive replica instead |
+| Automatic node removal after heartbeat loss | Converts a partition into destruction and enables double-writes; explicitly rejected by ADR-006 and retained ownership/lease invariants |
 | Reusing `node_id` after removal | Stale leases, cached desired state, and peer expectations are keyed by `node_id`; resurrection is indistinguishable from a replay |
 | Carrying membership in static configuration on the CP | Drift, no audit, no generation; ADR-029 D-MH4 rejects the same shape for endpoints |
 
@@ -411,14 +463,16 @@ Mapped to the program waves (brief §6).
   directly. `DrainNode` gains evacuation in ADR-035; membership semantics here
   do not change.
 
-**Wave 7 — HA hand-off**
+**Wave 7 — Control-plane replication hand-off (ADR-051/E14)**
 
-- ADR-034 consumes `suspect`/`unreachable` as its input signal and owns every
-  VM restart decision. No HA code may modify membership.
+- ADR-051 supersedes the ADR-034/E12 VM host-failover direction. Membership
+  `suspect`/`unreachable` remains the liveness input; no replication code may
+  modify membership, and the passive replica is not a voter or serving CP.
 
 **Wave 8 — Qualification**
 
-- 3- and 5-host lanes; partition, CP kill, restore, and stray-CP drills.
+- 3- and 5-host lanes; partition, CP kill, active-passive promotion/restore,
+  peer ack/lag, and stray-CP drills (ADR-051/E14 gates).
 
 ## Qualification gates
 
@@ -439,20 +493,22 @@ A gate passes only with the artifact present and reviewed.
 4. **Quorum loss**: stop 2 of 3 voting members; creates/migrations/destructive
    mutations refused with a quorum reason; stop/reboot of an existing VM on the
    survivor succeeds; audit record contains `V`, counted members, verdict.
-5. **Cold-standby restore drill**: from a backup taken with running VMs, restore
-   DB + CA on a second host, run `adopt --new-instance`, distribute the trust
-   update, and prove nodes re-converge with the same `cluster_id` and no VM
-   re-creation. Include the measured RPO (time since backup) and restore
-   duration.
-6. **Stray-CP rejection**: start a standby restored from the same backup
-   **without** promotion. It still carries the original `cp_instance_id` and
-   epoch, so it is the *same* authority, not an ambiguous one; the supported
-   path keeps it stopped and denies it service until `adopt --new-instance`
-   mints a new id and increments the epoch (the stopped/fenced standby
-   procedure). Then simulate the ambiguity D-CL5 actually names: two CPs
-   presenting the same `cluster_epoch` with **different** `cp_instance_id`
-   values MUST both be rejected by every agent (typed error, counted metric),
-   VMs untouched, failure visible in the CP log.
+5. **Active-passive promotion/restore drill**: from a backup/verified replica
+   taken with running VMs, stop and fence the old CP, verify the newest
+   contiguous verified point, restore DB + matching credential key + CA/CP
+   certs + cluster identity on the second host, run `adopt --new-instance`,
+   distribute the signed trust update and collect a durable ack from every
+   enrolled, non-removed agent, and prove nodes re-converge with the same
+   `cluster_id` and no VM re-creation. Include measured RPO (durable ack age /
+   time since snapshot) and promotion duration; ADR-051 gates are normative.
+6. **Stray-CP rejection**: a passive replica or restored DB MUST NOT serve or
+   write without promotion. Start a restored copy **without** promotion: it
+   still carries the original `cp_instance_id` and epoch, so the supported path
+   refuses service until `adopt --new-instance` mints a new id and increments
+   the epoch. Then simulate the ambiguity D-CL5 names: two CPs presenting the
+   same `cluster_epoch` with **different** `cp_instance_id` values MUST both be
+   rejected by every agent (typed error, counted metric), VMs untouched, failure
+   visible in the CP log.
 7. **Node removal**: remove a node with no VMs; serial revoked; endpoint
    tombstoned; in-flight operations reconciled; re-enrollment with the same
    `node_id` refused; new `node_id` accepted.
@@ -478,11 +534,13 @@ A gate passes only with the artifact present and reviewed.
 
 - [ADR-029 — Multi-Host Dispatch](029-multi-host-dispatch.md) (transport,
   identity, endpoints; executed, not re-decided)
-- [ADR-011 — Single-Node Control Plane with SQLite](011-single-node-controlplane.md)
+- [ADR-011 — Single-Node Control Plane with SQLite](011-single-node-controlplane.md) (amended by ADR-051)
+- [ADR-051 — Active-Passive Control-Plane SQLite Replication and Recovery](051-active-passive-control-plane-replication.md)
+- [Control-plane replication spec](../cluster/control-plane-replication-spec.md) and [contract](../contracts/chv-control-plane-replication-v1.md)
 - [ADR-006 — Partition and Autonomy Policy](006-partition-policy.md)
 - [ADR-003 — Node State Machine](003-node-state-machine.md)
 - [ADR-002 — Control Plane to Node Boundary](002-control-plane-boundary.md)
-- [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
+- [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md) (superseded by ADR-051)
 - [ADR-035 — Rolling Upgrade and Cluster Compatibility](035-rolling-upgrade-and-cluster-compatibility.md)
 - [`../../plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §4 D2, §6
 - [`../../plans/2026-11-02-multihost-and-volvisor-transition.md`](../../plans/2026-11-02-multihost-and-volvisor-transition.md) P1, P2, P2.7

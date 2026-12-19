@@ -9,7 +9,7 @@
 > share. If a downstream document disagrees, the brief wins until a maintainer
 > changes it. The canonical annex
 > [`2026-12-08-cluster-canonical-decisions.md`](2026-12-08-cluster-canonical-decisions.md)
-> (D-CL1…D-CL12) is newer and normative for the topics it covers; it wins over
+> (D-CL1…D-CL13) is newer and normative for the topics it covers; it wins over
 > this brief and every cluster ADR/spec/contract/epic on any conflict. Do not
 > silently widen scope.
 >
@@ -31,7 +31,10 @@ with:
 1. **Live migration** as a first-class operation.
 2. **Shared storage** as the live-migration substrate.
 3. **VLAN-aware cluster networking** (access-mode VLAN per network).
-4. **HA/failover** with fencing (HA-lite), sequenced after live migration.
+4. **Control-plane availability** via active-passive SQLite replication and
+   manual fenced recovery (ADR-051/E14), sequenced after live migration (E09)
+   and backup/restore (E11); the former HA-lite host-fencing/VM-restart
+   direction is superseded.
 5. **Backup/restore** with tested restore validation.
 6. **Rolling host upgrades** using live migration to evacuate.
 7. **Cluster observability and qualification evidence** at 3 and 5 hosts.
@@ -110,7 +113,9 @@ configuration:
 - VLAN tagging was absent at assessment time; E03 has since landed access-mode
   VLAN networking (one `vlan_id` on a declared uplink, no 802.1Q trunking or
   VLAN-aware filtering). Tenant firewall is still IPv4-only.
-- There is no HA, no backup/restore, and no rolling upgrade.
+- There is no automatic HA or implemented control-plane replication (ADR-051
+  is design-only), no tenant backup/restore (hard-fenced), and no rolling
+  upgrade.
 
 The program deliberately chooses the **easiest defensible path**:
 
@@ -129,11 +134,15 @@ The program deliberately chooses the **easiest defensible path**:
 - **External DHCP/DNS for cluster networks** instead of per-host dnsmasq.
   Multiple dnsmasq instances on one L2 would conflict; this is a correctness
   requirement, not a preference.
-- **Single active control plane** with autonomous nodes instead of
-  control-plane HA. Avoids a consensus/database rewrite; documented as a
-  residual risk.
-- **HA-lite last** because fencing and split-brain are the hardest and
-  riskiest part. Live migration and shared storage must be proven first.
+- **Single active control plane** with autonomous nodes and one passive,
+  non-serving SQLite replica instead of automatic control-plane HA (ADR-051).
+  Avoids a consensus/database rewrite; promotion is manual and fenced.
+- **Active-passive replication after live migration and backup/restore**
+  (E14, depends on E09 and E11) because durable peer acknowledgement,
+  bundle/key custody, and split-brain refusal are the riskiest parts. E11 is
+  sequencing plus key-separation/contract coordination: E14 does not call the
+  tenant-backup engine or reuse its tables/routes. The former HA-lite
+  host-failover direction is superseded.
 
 ---
 
@@ -160,15 +169,25 @@ Implement **ADR-029 exactly** and the ratified P1/P2 work packages in
 
 ### D2 — Cluster control plane
 
-- **One active `chv-controlplane` per cluster.** No leader election, no
-  replicated SQLite in v1 (ADR-011 stands).
+- **One active `chv-controlplane` per cluster** and one SQLite writer (ADR-011
+  as amended by ADR-051). No leader election and no active-active/multi-writer
+  SQLite.
+- One **passive, non-serving replica** on a second host when eligible (ADR-051):
+  verified encrypted snapshot bundles (DB + `/etc/chv/encryption.key` + CA/CP
+  certs + cluster identity) plus checkpoint-safe commit-ordered stream artifacts
+  with durable peer acknowledgement. The passive host never serves control-plane
+  traffic or opens SQLite writable.
 - Nodes keep running VMs and preserve local runtime state during a CP outage;
   new creates, migrations, and destructive topology mutations are denied
   (ADR-006 partition policy).
-- Cold standby: documented DB backup/restore plus certificate backup; no
-  automatic CP failover.
-- CP HA is a **separate future ADR**, not a hidden requirement of this
-  program.
+- S3 upload of verified encrypted bundles is disabled by default and optional
+  in v1; it can be made mandatory later by enabling `required = true` without
+  format change (RustFS reference; when the default flips is deferred).
+- Recovery is **manual, fenced promotion** (`adopt --new-instance`, new
+  `cp_instance_id`, `cluster_epoch + 1`, signed trust distribution); no
+  automatic failover.
+- WebUI sync indicator reports `in_sync` only from a fresh durable peer ack,
+  with lag/error/peer context and a separate S3 state.
 
 ### D3 — Live migration v1 (shared storage, memory-only)
 
@@ -269,17 +288,30 @@ behind an unimplemented prototype would not be the easiest path. Therefore:
 - GARP after cutover; destination network/tap pre-created and validated.
 - MTU must match end-to-end; jumbo frames are validated, not assumed.
 
-### D6 — HA/failover
+### D6 — Control-plane availability (active-passive SQLite replication)
 
-- **HA-lite**, sequenced after live migration and shared storage.
-- Quorum (majority of 3/5), lease-based VM ownership, and **fencing**
-  (IPMI/Redfish; watchdog/self-fence as a documented fallback) before any
-  restart on a surviving host.
-- **No fencing = no automatic failover.** The platform must refuse HA for
-  nodes without a fencing provider rather than risk double-writes.
-- Admission control ensures the surviving hosts can hold the failed host's
-  VMs; anti-affinity protects HA pairs.
-- CP remains single active; HA covers VMs, not the management plane.
+- **Replacement HA direction:** ADR-051 supersedes the former HA-lite
+  host-fencing/VM-restart direction (ADR-034/E12). CHV does not propose
+  automatic VM restart or BMC-based host failover in this program.
+- **Sole writer:** the active control-plane SQLite database remains the only
+  writer/source. One passive peer on a second host receives encrypted artifacts
+  and durably acknowledges `(generation, position)`; it never serves API/gRPC or
+  accepts writes.
+- **Default peer:** if a second eligible host exists it is selected
+  deterministically and used by default; no eligible host reports `local_only`.
+  Configured-peer unavailability reports `degraded` without silent switching.
+- **Verified snapshots:** periodic verified bundles (15 min/96 baseline)
+  contain DB, credential-encryption key, CA/CP certs, and cluster identity,
+  client-side encrypted with a separate recovery key (operator/offline custody
+  default; a passive-peer copy is opt-in only). S3 upload is optional in v1;
+  it can later be made mandatory via `required = true` without format change
+  (when the default flips is deferred).
+- **Failure policy:** gaps/checksum/generation failures fail closed to
+  persisted `restore_required`; retention never deletes unacknowledged material;
+  CP restart resets status to `syncing`. Promotion is manual/fenced with epoch
+  increment, new instance id, signed trust payload applied and durably acked
+  by every enrolled, non-removed agent before serving; no automatic election or
+  quorum promotion. Membership quorum (D-CL4) is not replication quorum.
 
 ### D7 — Backup/restore
 
@@ -310,13 +342,16 @@ behind an unimplemented prototype would not be the easiest path. Therefore:
 
 **In scope:** multi-host transport (ADR-029 P1/P2), cluster membership,
 placement, maintenance mode, NFS storage class, VLAN access-mode networking,
-live migration (shared storage), rolling upgrade, backup/restore, HA-lite,
+live migration (shared storage), rolling upgrade, backup/restore,
+active-passive control-plane SQLite replication and fenced recovery (E14),
 observability, qualification at 3 and 5 hosts, packaging split.
 
 **Out of scope for this program:** Windows production qualification,
 AD/LDAP/OIDC/MFA, Ceph/iSCSI-first storage, VXLAN overlay, trunked VM NICs,
-local-storage live migration (block migration), control-plane HA, multi-site
-DR, Kubernetes/CNI, GPU/PCI passthrough, nested virtualization claims, ARM.
+local-storage live migration (block migration), automatic control-plane
+failover/leader election/active-active SQLite, superseded HA-lite host
+fencing/VM restart, multi-site DR, Kubernetes/CNI, GPU/PCI passthrough, nested
+virtualization claims, ARM.
 
 These are **adjacent tracks**. They remain production gates for the baseline
 SMB if required, but they must not be smuggled into this program's epics.
@@ -331,7 +366,7 @@ SMB if required, but they must not be smuggled into this program's epics.
 | AD/LDAP/OIDC + MFA | SMB identity and privileged access | Parallel to HA; separate ADR/spec |
 | Ceph/iSCSI storage | Sites without NFS or needing block semantics | After NFS is qualified; reuse provider interface |
 | VXLAN/overlay networking | Cross-subnet/multi-site L2 | After VLAN and live migration; ADR-021 already exists |
-| Control-plane HA | CP is a management SPOF | After HA-lite; requires DB/consensus decision |
+| Automatic control-plane failover | CP is a management SPOF | Explicitly rejected by ADR-051; active-passive manual-fenced replication (E14) is in scope |
 | Local-storage live migration | Sites without shared storage | Only if NFS is impossible; #394 hard problem |
 
 The program tracker must show these as **blocked/adjacent**, not silently
@@ -347,7 +382,11 @@ included.
   for CI, bare metal preferred for evidence).
 - Feature flags and config schema: `cluster.enabled`,
   `migration.live.enabled`, `storage.nfs.enabled`, `network.vlan.enabled`,
-  `ha.enabled`, `backup.enabled`; default off.
+  `control_plane_replication.enabled`, `backup.enabled` (and, once E14
+  implements the new gate, superseded `ha.enabled` retained only as a
+  refusal/no-op compatibility gate); default off. Until E14 lands,
+  `[control_plane_replication]` is design-only and the current binary still
+  fences `ha.enabled` as documented in ADR-050.
 - API/proto versioning plan and compatibility matrix.
 - Cluster inventory/capacity data model (CPU, memory, storage classes,
   networks, labels, anti-affinity).
@@ -395,14 +434,16 @@ a three-node fleet installed from packages.
 9. **Backup/restore** (pause-snapshot-resume, raw disk, export to NFS/S3,
    retention, restore validation, encryption).
 
-### Wave 7 — HA/failover (8–12 weeks; needs Waves 4–6)
+### Wave 7 — Control-plane replication and recovery (8–12 weeks; needs E01/E02, E09 live migration in Wave 5, and E11 backup in Wave 6)
 
-10. **HA-lite** (quorum, lease, fencing, restart, admission control,
-    anti-affinity, split-brain handling).
+10. **Active-passive CP replication (E14)** (verified snapshot bundles,
+    checkpoint-safe stream with durable peer ack, optional S3, manual fenced
+    promotion, sync status/WebUI indicator).
+11. **Superseded HA-lite/E12** retained for history only; do not implement.
 
 ### Wave 8 — Hardening and qualification (ongoing)
 
-11. **Scale/performance/chaos/security/field qualification** (3 and 5
+12. **Scale/performance/chaos/security/field qualification** (3 and 5
     hosts, 40–100 VMs, soak, failure injection, evidence, support matrix).
 
 **Dependency summary:**
@@ -413,13 +454,13 @@ Wave 0 -> Wave 3 (VLAN, snapshots, inventory, observability)  [parallel]
 Wave 0 -> Wave 4 (NFS)                                        [parallel]
 Wave 1 + Wave 2 + Wave 4 -> Wave 5 (live migration -> rolling upgrade)
 Wave 3 + Wave 4 -> Wave 6 (backup)
-Wave 4 + Wave 5 + Wave 6 -> Wave 7 (HA)
+Wave 1 + Wave 2 + Wave 4 + Wave 5 (E09) + Wave 6 (E11) -> Wave 7 (CP replication E14)
 All -> Wave 8 (qualification)
 ```
 
 The ordering is deliberately **not** "hardest first": VLAN, snapshots,
 inventory, and observability land before live migration; NFS lands before
-live migration; live migration lands before HA.
+live migration; live migration lands before control-plane replication.
 
 ---
 
@@ -428,10 +469,11 @@ live migration; live migration lands before HA.
 ### ADRs (Subagent A)
 
 - `docs/specs/adr/030-cluster-topology-and-control-plane-availability.md`
+- `docs/specs/adr/051-active-passive-control-plane-replication.md`
 - `docs/specs/adr/031-shared-storage-migration-substrate.md`
 - `docs/specs/adr/032-cluster-network-vlan-model.md`
 - `docs/specs/adr/033-live-migration-shared-storage.md`
-- `docs/specs/adr/034-ha-fencing-and-failure-recovery.md`
+- `docs/specs/adr/034-ha-fencing-and-failure-recovery.md` (superseded by ADR-051)
 - `docs/specs/adr/035-rolling-upgrade-and-cluster-compatibility.md`
 - `docs/specs/adr/036-backup-and-restore-architecture.md`
 - `docs/specs/adr/049-storage-class-roadmap.md` (cross-program storage
@@ -443,7 +485,8 @@ live migration; live migration lands before HA.
 - `docs/specs/cluster/nfs-shared-storage-spec.md`
 - `docs/specs/cluster/live-migration-cluster-spec.md`
 - `docs/specs/cluster/cluster-network-vlan-spec.md`
-- `docs/specs/cluster/ha-failover-spec.md`
+- `docs/specs/cluster/control-plane-replication-spec.md`
+- `docs/specs/cluster/ha-failover-spec.md` (superseded)
 - `docs/specs/cluster/rolling-upgrade-spec.md`
 - `docs/specs/cluster/backup-restore-spec.md`
 - `docs/specs/cluster/cluster-qualification-spec.md`
@@ -455,7 +498,8 @@ live migration; live migration lands before HA.
 - `docs/specs/contracts/chv-cluster-storage-profile-v1.md`
 - `docs/specs/contracts/chv-network-model-v1.md`
 - `docs/specs/contracts/chv-cluster-compatibility-matrix-v1.md`
-- `docs/specs/contracts/chv-ha-policy-v1.md`
+- `docs/specs/contracts/chv-control-plane-replication-v1.md`
+- `docs/specs/contracts/chv-ha-policy-v1.md` (superseded)
 - `docs/specs/contracts/chv-backup-restore-v1.md`
 - `docs/plans/epics/cluster-1.0/*.md` (issue bodies, not live issues)
 
@@ -480,7 +524,7 @@ live migration; live migration lands before HA.
 - Use RFC 2119 keywords only where normative.
 - Link, do not duplicate: ADR-029 owns transport; ADR-012 owns disk migration;
   ADR-004 owns storage datapath; ADR-021 owns overlay; ADR-028 owns Volvisor
-  direction; ADR-011 owns single-CP posture.
+  direction; ADR-011 owns single-active-writer posture as amended by ADR-051.
 - New ADRs must state explicitly whether they **extend**, **amend**, or
   **supersede** an existing ADR. None may silently contradict one.
 - Never claim a capability above its evidence tier. Use the repo's tier
@@ -510,9 +554,12 @@ under CPU/memory/network/disk load, with zero data-integrity failures,
 zero lost VMs, blackout p99 ≤ 5 s (target ≤ 1 s), and a tested rollback for
 pre-cutover failures.
 
-**HA DoD:** kill a host with running VMs; fenced node restarts VMs on
-survivors within RTO; no double-writes; no split-brain; admission control
-respected; repeated 20×.
+**CP replication DoD:** enable a two-host active-passive pair; peer durably
+acknowledges current committed replication; verified bundles (DB + key + certs
++ identity) replicate by default; optional S3 works against RustFS and
+`required=true` gates without format change; manual fenced promotion restores
+within RTO with epoch/trust enforcement and no VM recreation; peer failure and
+checksum/gap fail closed; WebUI shows truthful states.
 
 **Backup DoD:** 30-day retention, 10 restore drills, checksum verification,
 documented RPO/RTO, encrypted target, and a restore that boots and passes
@@ -535,8 +582,9 @@ Development will be done by LLM agents. The protocol is mandatory:
   checks and UI build before declaring done.
 - **No hand-editing generated proto.** Change `proto/`, run
   `cargo build --workspace`.
-- **Feature flags default off.** Multi-host, live migration, HA, NFS, VLAN,
-  and backup must be independently enableable and fail closed.
+- **Feature flags default off.** Multi-host, live migration,
+  control-plane replication, NFS, VLAN, and backup must be independently
+  enableable and fail closed.
 - **Separate reviewer.** The implementing agent must not be the only
   reviewer. Use a review agent/session with no write access.
 - **Evidence file per milestone.** Store commands, versions, host count,
@@ -561,8 +609,9 @@ Development will be done by LLM agents. The protocol is mandatory:
 4. Memory sharing: force `shared=true` for all cluster VMs, or only
    migratable VMs? (Recommend per-VM `migratable` flag, default true for
    cluster-created VMs.)
-5. HA fencing providers: IPMI/Redfish only, or also watchdog? (Recommend
-   IPMI/Redfish required; watchdog fallback documented as unsupported.)
+5. Control-plane snapshot/WAL capture mechanism: checkpoint-safe WAL reader
+   with retained segments vs commit-ordered change log? (Resolved in principle
+   by ADR-051; E14 selects and crash-tests behind the store boundary.)
 6. Backup target: NFS and S3 in v1, or NFS only? (Recommend NFS first; S3
    behind the same interface.)
 7. Snapshot consistency: pause vs guest fs-freeze? (v1 pause; document
@@ -585,9 +634,9 @@ Development will be done by LLM agents. The protocol is mandatory:
 
 - Do not claim live migration works on local storage in v1.
 - Do not claim qcow2 volumes are live-migratable.
-- Do not claim HA without fencing.
+- Do not claim automatic host/VM failover or HA-lite; ADR-051 supersedes it.
 - Do not claim VLAN trunking; only access-mode VLANs.
-- Do not claim control-plane HA.
+- Do not claim automatic control-plane failover or CP HA; active-passive replication is design-only until E14/E13 evidence passes.
 - Do not claim Windows/AD support.
 - Do not let multiple DHCP servers share an L2.
 - Do not forget the cloud-init seed disk and console state during migration.
@@ -596,7 +645,7 @@ Development will be done by LLM agents. The protocol is mandatory:
 - Do not forget NFS UID/locking and single-writer leases.
 - Do not forget node-only packaging (no control plane on every host).
 - Do not forget API versioning and N-1 compatibility.
-- Do not sequence HA before live migration and shared storage.
+- Do not sequence control-plane replication before live migration and shared storage.
 - Do not contradict ADR-028 silently; state the interim deviation and its
   sunset.
 - Do not contradict ADR-004 silently; amend it explicitly.

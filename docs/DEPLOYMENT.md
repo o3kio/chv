@@ -59,8 +59,9 @@ WebUI. The installer requires `bash` (`set -o pipefail`); do not replace
 **Disclosures:** x86_64/amd64 only. The installer pins Cloud Hypervisor and
 `ch-remote` to v53.0; `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` keeps host binaries
 that differ, producing an **OFF-PIN and UNQUALIFIED** install. This quick
-start is single host only: no multi-host, HA, backup/restore, or live
-migration. The separate `--role=control-plane` / `--role=node` path below
+start is single host only: no multi-host, automatic HA/failover, tenant
+backup/restore, or live migration. ADR-051/E14 active-passive control-plane
+replication is design-only. The separate `--role=control-plane` / `--role=node` path below
 writes the multi-host mTLS shape; it is unit/contract-tested but not part of
 this all-in-one qualified lane.
 
@@ -855,7 +856,10 @@ legacy shared token.
 **Key loss, key change, and recovery.** Treat the key as part of the database
 backup. A database restored without the matching key cannot read stored S3 or
 NetBox credentials, and its active per-node agent credentials are undecryptable
-until reissued. The exact recovery paths are:
+until reissued. The current manual recovery procedure is in the
+[Control Plane DR runbook](runbooks/control-plane-dr.md); ADR-051/E14 verified
+recovery bundles (DB + key + CA/CP certificates + cluster identity) are
+design-only and not implemented. The exact recovery paths are:
 
 - **Original key available:** restore `/etc/chv/encryption.key` together with
   the database (0600, owned by the service user), restart `chv-controlplane`,

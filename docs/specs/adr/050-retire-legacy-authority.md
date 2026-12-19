@@ -109,6 +109,12 @@ config load, before secret materialization or startup side effects:
   fence is configuration-enforced, not merely documentation; targeted tests
   cover every gate, the combined error, single-host legacy acceptance, and
   core-managed/core-native acceptance.
+- ADR-051/E14 (design-only) proposes a separate default-off
+  `control_plane_replication.enabled` gate, not present in the current binary.
+  When implemented it must also be added to this legacy fence; the program
+  direction is then to retain `ha.enabled` only as a refusal/no-op
+  compatibility gate. Until that implementation lands, the code fence above
+  remains the as-built contract.
 - This intentionally closes the previously exercised legacy multi-host and
   legacy live-migration lab configuration shape. Those lanes must run in
   `core-managed` once the migration parity gap is implemented; they cannot be

@@ -18,8 +18,11 @@ Relationship to existing decisions:
   feature flags, and N-1 is mandatory.
 - **Depends on** [ADR-033](033-live-migration-shared-storage.md) for
   evacuation, [ADR-030](030-cluster-topology-and-control-plane-availability.md)
-  for membership/quorum, and [ADR-036](036-backup-and-restore-architecture.md)
-  for the pre-upgrade backup.
+  for membership/quorum,
+  [ADR-051](051-active-passive-control-plane-replication.md) for the
+  pre-upgrade control-plane backup, and
+  [ADR-036](036-backup-and-restore-architecture.md) for tenant VM/volume
+  backup.
 - **Does not amend** ADR-011 (single active control plane), ADR-029
   (transport), ADR-031 (storage), or ADR-021 (fabric).
 - **Replaces the absent mechanism**: `DEPLOYMENT-ARCHITECTURE.md` §6 states
@@ -48,11 +51,15 @@ procedure, and it has no notion of API or feature compatibility.
 
 ### 2. The control plane is a singleton, and that shapes the order
 
-ADR-011 keeps one active control plane on SQLite. There is no CP HA (ADR-030
-§8), so a CP upgrade is a management-plane outage: the CP stops, the binary and
-schema change, and it starts again. Workloads keep running because agents are
-autonomous during CP absence (ADR-006, ADR-011 guardrails), but no creates,
-migrations, or topology mutations can be issued while it is down.
+ADR-011 keeps one active control plane on SQLite; ADR-051 (design-only) permits
+one passive, non-serving replica and manual fenced promotion, but there is no
+automatic CP HA/failover (ADR-030 §8). A CP upgrade is a management-plane
+outage: the CP stops, the binary and schema change, and it starts again.
+Workloads keep running because agents are autonomous during CP absence (ADR-006,
+ADR-011 guardrails), but no creates, migrations, or topology mutations can be
+issued while it is down. A passive peer may receive replicated artifacts across
+the upgrade and must fail closed to `restore_required` on any epoch/generation/
+schema skew rather than serving or auto-promoting.
 
 That makes the safe order **control plane first, then workers one at a time**:
 the new CP must understand the old (N-1) agents that are still running, and the
@@ -159,15 +166,21 @@ by the control plane (it would require forward compatibility).
 For each worker, in order:
 
 1. **Preflight**
-   - cluster healthy; quorum holds with the node cordoned (cordoned members
-     still count, ADR-030 §4);
-   - survivors have capacity for every VM after `ha_reserve` (ADR-034 §5);
+   - cluster healthy; membership quorum holds with the node cordoned (cordoned
+     members still count, ADR-030 §4; membership quorum is not CP
+     replication/promotion quorum);
+   - survivors have capacity for every VM after any configured reserve;
+     superseded HA-lite `ha_reserve`/restart placement is not implemented
+     (ADR-051/E14);
    - every VM is `shared`-migratable (ADR-033 §4), or the operator explicitly
      set `allow_workload_stop = true`;
-   - a fresh pre-upgrade backup exists (ADR-036);
+   - a fresh pre-upgrade control-plane backup exists (ADR-051);
    - the new bundle's signature and version are verified, and the matrix admits
      the node's current version → target version;
-   - the node has no in-flight operation, migration, snapshot, or restore.
+   - the node has no in-flight operation, migration, snapshot, or restore;
+     if the node is the passive CP replication peer, replication state is
+     recorded and fail-closed skew to `restore_required` is expected until the
+     upgraded CP re-establishes a compatible generation.
 2. **Cordon** — `scheduling_paused = true` (existing
    `ResumeNodeScheduling` surface, `lifecycle.rs:1570-1609`). No new placements.
 3. **Drain** — evacuate VMs one at a time with ADR-033 `shared` migration. Wait
@@ -182,7 +195,9 @@ For each worker, in order:
    kernel or hypervisor change.
 7. **Rejoin** — agent starts, reports inventory and the new version tuple, and
    proves: storage mount valid, network VLAN/bridge/MTU ready, Cloud Hypervisor
-   version correct, fence provider reachable if HA-eligible.
+   version correct. HA-lite fence eligibility is historical and not required
+   (ADR-051/E14); a repurposed passive replication peer must not be presented
+   as an automatic HA target.
 8. **Soak** — a configurable health window (default 30 min) with no failed
    health check, no crash loop, and stable metrics.
 9. **Uncordon** — clear `scheduling_paused`; the node returns to placement.
@@ -295,7 +310,9 @@ For a cluster, this section supersedes it.
 
 ### Negative
 
-- CP upgrades still stop the management plane; there is no CP HA to hide it.
+- CP upgrades still stop the management plane; there is no automatic CP HA to
+  hide it (ADR-051 active-passive replication is design-only with manual fenced
+  promotion).
 - Rollback is slow and loses post-backup mutations; operators may find that
   worse than the old "swap the binary" habit (which was never safe).
 - One-at-a-time with a 30-minute soak makes a 5-host rollout a multi-hour
@@ -326,7 +343,7 @@ For a cluster, this section supersedes it.
 | Workers first, then CP (forward compatibility) | Requires the old CP to understand new agents; that is N+1 support and doubles the matrix. CP-first with N-1 is the smaller claim. |
 | Upgrade all hosts at once | Cluster-wide outage and no rollback boundary; loses the point of the program. |
 | Drain by stopping VMs | Simple but is the outage the program exists to remove; allowed only with explicit `allow_workload_stop`. |
-| CP HA to avoid the management outage | Out of scope (ADR-030 §8) and a separate distributed-systems project. |
+| Automatic CP HA/failover to avoid the management outage | Out of scope (ADR-030 §8, ADR-051); active-passive replication with manual fenced promotion is design-only (E14) and does not remove the upgrade outage. |
 | Blue/green duplicate fleet | Doubles hardware for a 3–5 host SMB cluster and needs traffic cutover; disproportionate. |
 | Transactional OS package upgrades as rollback | Does not cover the SQLite schema or the hypervisor/kernel state; rollback would still be restore + reinstall. |
 | Per-node snapshot/restore of the whole host | Slow, storage-heavy, and does not address the database; backup of the CP is the real undo. |
@@ -344,7 +361,8 @@ Mapped to the program waves (brief §6). Rolling upgrade is part of Wave 5.
   protocol/schema/feature flags and to return typed `VersionIncompatible`.
 - Proposed migration (next free number): `node_component_versions`,
   `upgrade_runs`, `upgrade_node_steps`, `cluster_schema_version`.
-- Pre-upgrade backup hook (ADR-036) wired into the upgrade entry point.
+- Pre-upgrade control-plane backup hook (ADR-051) wired into the upgrade entry
+  point.
 
 **Wave 2 — Drain and maintenance**
 
@@ -363,8 +381,8 @@ Mapped to the program waves (brief §6). Rolling upgrade is part of Wave 5.
 
 **Wave 6 — Backup integration**
 
-- The pre-upgrade backup is a hard gate; a missing/failed backup refuses the
-  run (ADR-036).
+- The pre-upgrade control-plane backup is a hard gate; a missing/failed backup
+  refuses the run (ADR-051).
 
 **Wave 8 — Qualification**
 
@@ -424,6 +442,8 @@ Evidence artifacts under `docs/evidence/cluster-1.0/035-rolling-upgrade/`.
 - [ADR-031 — Shared-Storage Migration Substrate](031-shared-storage-migration-substrate.md)
 - [ADR-033 — Live Migration on Shared Storage](033-live-migration-shared-storage.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
+  (superseded by ADR-051)
+- [ADR-051 — Active-Passive Control-Plane Replication](051-active-passive-control-plane-replication.md)
 - [ADR-036 — Backup and Restore Architecture](036-backup-and-restore-architecture.md)
 - [ADR-011 — Single-Node Control Plane with SQLite](011-single-node-controlplane.md)
 - [`../../plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §4 D7, §6 Wave 5, §12

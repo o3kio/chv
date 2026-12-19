@@ -37,11 +37,14 @@ A container leg or several processes on one kernel never counts as
 | E09 | `E09-live-migration.md` | preflight refusal matrix, cutover, measured blackout, activation failure, split-VM prevention, no source resume | 3-node and 5-node KVM + NFS |
 | E10 | `E10-rolling-upgrade.md` | N-1 lane with real binaries, drain/evacuate, abort, stop-based bootstrap | 3-node and 5-node KVM |
 | E11 | `E11-backup-restore.md` | pause-window, manifest/checksums/`fsck -n`, `Uploaded→Verified→RestoreValidated`, restore drill | 3-node KVM + NFS/S3 |
-| E12 | `E12-ha-lite.md` | quorum loss, confirmed IPMI/Redfish fence, restart after fence, split-brain refusal, no fencing = no HA | bare-metal 3-node + BMC |
-| E13 | `E13-qualification.md` | scale (40–100 VMs), soak, chaos, security, support matrix, field sign-off | 3-node and 5-node bare metal |
+| E12 | [`E12-ha-lite.md`](../../plans/epics/cluster-1.0/E12-ha-lite.md) | **Superseded by ADR-051/E14** — historical only: quorum loss, confirmed IPMI/Redfish fence, restart after fence, split-brain refusal, no fencing = no HA | not an active lane; retained for history |
+| E13 | `E13-qualification.md` | scale (40–100 VMs), soak, chaos, security, support matrix, field sign-off, CP replication/promotion/RustFS/UI qualification per qualification-spec `R1`–`R11` (mapping to ADR-051 gates 1–11 plus its gate-12 evidence record) | 3-node and 5-node bare metal |
+| E14 | [`E14-control-plane-replication.md`](../../plans/epics/cluster-1.0/E14-control-plane-replication.md) (prospective evidence file; evidence pending) | verified snapshot/bundle/key hierarchy, commit-ordered stream + durable peer ack, restart resets to `syncing`, gap/checksum fail-closed `restore_required`, peer offline/retention new generation, optional/required S3 against RustFS, TLS refusal, fenced `adopt --new-instance` epoch/instance/trust update, truthful WebUI states; no automatic failover | 2-host active-passive pair (3/5-node for cluster interactions), RustFS test target; bare metal for promotion/DR evidence |
 
-E12 HA-lite is **not** satisfied by a nested lab. It still requires a bare-metal
-3-node lane plus a confirmed BMC/PDU fence, as the row above states.
+E12 HA-lite is superseded and is **not** an active evidence requirement; its
+historical row and `E12-nested-lab.md` file are retained for history. E14 is
+design-only until its evidence file exists, and no CP replication/promotion
+claim is made before E14 and E13 qualification evidence is reviewed.
 
 ## Lab infrastructure evidence (not epic completion)
 

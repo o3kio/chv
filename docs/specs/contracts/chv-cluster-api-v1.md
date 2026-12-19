@@ -1,7 +1,7 @@
 # CHV Cluster API v1
 **Status:** Proposed — 2026-12-08
 **Consumers:** `chv-controlplane-service`, `chv-controlplane-store`, `chv-webui-bff`, `chvctl`, `chv-agent` (enrollment/inventory client), operator automation, qualification scripts
-**Authority:** ADR-030 (cluster topology and control-plane availability), with transport owned by ADR-029, single-CP posture owned by ADR-011, and node-state vocabulary already implemented in `crates/chv-controlplane-types/src/domain.rs`
+**Authority:** ADR-030 (cluster topology and control-plane availability, availability amended by ADR-051), with transport owned by ADR-029, single-active-writer posture owned by ADR-011 as amended by ADR-051, and node-state vocabulary already implemented in `crates/chv-controlplane-types/src/domain.rs`
 
 ## 1. Purpose and scope
 
@@ -27,10 +27,14 @@ Out of scope, owned elsewhere:
 - Storage owner selection (`chv-volume-backend-v1`), the NFS class
   (`chv-cluster-storage-profile-v1`), network fields
   (`chv-network-model-v1`), version refusal
-  (`chv-cluster-compatibility-matrix-v1`), and HA restart policy
-  (`chv-ha-policy-v1`).
-- Control-plane HA. ADR-011 stands: one active control plane; no leader
-  election and no replicated SQLite in v1.
+  (`chv-cluster-compatibility-matrix-v1`), and the superseded HA-lite restart
+  policy (`chv-ha-policy-v1`, historical only; ADR-051/E14 owns control-plane
+  replication).
+- Automatic control-plane HA/failover, leader election, or active-active/
+  multi-writer SQLite. ADR-011 as amended by ADR-051 keeps one active control
+  plane; active-passive replication and fenced promotion are owned by
+  [`chv-control-plane-replication-v1`](chv-control-plane-replication-v1.md),
+  including `GET /v1/control-plane/sync` and peer role/status fields.
 
 ## 2. Normative terms
 
@@ -38,7 +42,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 
 | Term | Meaning |
 |---|---|
-| Cluster | The single control plane plus every enrolled node it manages. `cluster_id` is stable for the control plane's lifetime. |
+| Cluster | One active control plane (plus an optional passive, non-serving replication peer) and every enrolled node it manages. `cluster_id` is stable for the control plane's lifetime. |
 | Node | An enrolled `chv-agent` host. A node is not present in the cluster until enrollment succeeds. |
 | Lifecycle state | The durable `NodeState` value. Reuses the implemented vocabulary: `Discovered`, `Bootstrapping`, `HostReady`, `StorageReady`, `NetworkReady`, `TenantReady`, `Degraded`, `Draining`, `Maintenance`, `Failed`, `Unreachable`. |
 | Schedulable | `NodeState::TenantReady` and not scheduling-paused. Nothing else is schedulable. |
@@ -113,7 +117,7 @@ load-bearing across the orchestrator, the reaper, and the BFF.
 | `POST /v1/cluster/nodes/enroll` | `EnrollmentRequest{bootstrap_token, inventory, versions}` | Single-use bootstrap token. Returns `node_id`, `node-client` and `node-server` material, and the node CA. |
 | `POST /v1/nodes/{id}/rotate-certificate` | `RotateNodeCertificateRequest` | Issues both identities, bumps `agent_endpoint_generation`, evicts the pooled client. |
 | `POST /v1/nodes/{id}/revoke-certificate` | `{serial, reason}` | Adds the serial to `node_certificate_revocations`; a revoked serial cannot re-enroll without a new bootstrap token. |
-| `DELETE /v1/nodes/{id}` | `{allow_workload_stop: bool, reason}` | Removes the node from placement, fails every queued operation it owns with `NODE_REMOVED`, and tombstones the identity. Refuses (`NODE_REMOVAL_UNSAFE`) while any non-stop operation it owns is still `Running`, because that work may already be on the wire. With running VMs it stops them only when `allow_workload_stop=true` and tombstones only after `Stopped` is observed. Every unreachable node is refused until a confirmed hard power-off/fence exists (E12); certificate revocation is never the fence. Volume-lease release is E07's addition. Idempotent; a replay returns the recorded removal operation. |
+| `DELETE /v1/nodes/{id}` | `{allow_workload_stop: bool, reason}` | Removes the node from placement, fails every queued operation it owns with `NODE_REMOVED`, and tombstones the identity. Refuses (`NODE_REMOVAL_UNSAFE`) while any non-stop operation it owns is still `Running`, because that work may already be on the wire. With running VMs it stops them only when `allow_workload_stop=true` and tombstones only after `Stopped` is observed. Every unreachable node is refused until a confirmed hard power-off/fence exists (D-CL5; no BMC-based automatic VM restart is proposed after ADR-051 superseded ADR-034); certificate revocation is never the fence. Volume-lease release is E07's addition. Idempotent; a replay returns the recorded removal operation. |
 
 Enrollment MUST be idempotent on the bootstrap-token id: replaying the same
 token with the same identity returns the same `node_id`; a consumed token with
@@ -287,7 +291,7 @@ every dimension MUST carry the age of its observation.
 | `NODE_UNREACHABLE` | Endpoint learned but dial fails / circuit open | `BackendUnavailable` | `UNAVAILABLE` | 503 |
 | `NODE_REMOVAL_UNSAFE` | Running VMs remain without a confirmed stop, a non-stop operation is still in flight, or an unreachable node has no confirmed hard power-off | `FailedPrecondition` | `FAILED_PRECONDITION` | 409 |
 | `STALE_GENERATION` | Observed generation behind expected | `StaleGeneration` | `FAILED_PRECONDITION` | 409 |
-| `QUORUM_LOST` | HA decision requires quorum (produced by `chv-ha-policy-v1`) and quorum is absent | `Conflict` | `FAILED_PRECONDITION` | 409 |
+| `QUORUM_LOST` | Membership decision requires D-CL4 quorum and quorum is absent (never a CP replication/promotion quorum) | `Conflict` | `FAILED_PRECONDITION` | 409 |
 | `PLACEMENT_UNSATISFIABLE` | No node satisfies explicit/derived constraints | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | 409 |
 | `TOPOLOGY_MISMATCH` | Declared `deployment.topology` contradicts configured listeners or the peer's declared topology | `InvalidArgument` | `FAILED_PRECONDITION` | 409 |
 
@@ -384,9 +388,11 @@ Drain refusal with a local-storage VM present:
 
 ## 11. Open questions
 
-1. Quorum arithmetic for even-sized clusters (2 and 4 nodes): is a witness
-   required, or is HA refused below 3 nodes? ADR-034 must answer; this
-   contract only transports `QUORUM_LOST`.
+1. Quorum arithmetic for even-sized clusters (2 and 4 nodes) is membership
+   quorum only (D-CL4: majority of configured non-removed voters; no odd-count
+   requirement); 2-node VM HA-lite was refused historically and the HA-lite
+   direction is superseded by ADR-051. Control-plane replication/promotion
+   does not use this quorum. This contract only transports `QUORUM_LOST`.
 2. Should `least-allocated` consider committed disk on shared classes, or only
    CPU/memory in v1? Disk on NFS is pool-wide.
 3. Are labels free-form or validated against a registry? A registry prevents

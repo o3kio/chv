@@ -146,8 +146,11 @@ be designed twice.
 
 - Single-host installs MUST keep working with no new listener, no new
   certificate, and no new failure mode.
-- The control plane remains a single authority (ADR-011). This ADR does not
-  introduce control-plane HA.
+- The control plane remains a single active authority (ADR-011, amended by
+  ADR-051: one passive, non-serving SQLite replica is permitted). This ADR
+  does not introduce control-plane HA or automatic failover. The
+  authenticated agent channel defined here is reused by ADR-051 for the
+  additive passive receiver/acknowledgement RPC.
 - Cloud Hypervisor remains reachable only through `chv-agent` (ADR-002).
 - Tenant L2 across hosts remains ADR-021's problem; this ADR only makes
   remote dispatch possible.

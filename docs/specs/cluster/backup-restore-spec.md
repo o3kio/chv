@@ -44,9 +44,9 @@ validation boots the copy and passes a health check.
   snapshot as part of "restore" (that is a separate snapshot feature).
 - Cross-cluster restore. Restore is within the same CP/DB and storage
   namespace.
-- Backup of the control-plane database (that is
-  [control-plane standby](cluster-control-plane-spec.md) §12.2; the two are
-  separate artifacts and may share a target).
+- Backup/replication of the control-plane database (owned by ADR-051 and
+  [`control-plane-replication-spec.md`](control-plane-replication-spec.md); the
+  two are separate artifacts and may share a target).
 
 ## 4. Terminology
 

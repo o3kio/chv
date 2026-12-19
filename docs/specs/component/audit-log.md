@@ -161,9 +161,12 @@ table below). The remaining direct inserts are denials, failed requests
 that rolled back, read-shaped/unknown/fenced/stub paths that perform no
 local state mutation, and the inferential relay/unimplemented gRPC
 paths. See
-[Adoption and residual status](#adoption-and-residual-status-706) for the
-complete path→transaction classification. No claim is made for HA or
-multi-host operation.
+[Adoption and residual status](#adoption-and-residual-status-706-1056) for the
+complete path→transaction classification. No claim is made for automatic
+failover/HA or qualified multi-host operation. Under ADR-051 (design-only) a
+passive non-serving replica may receive replicated `audit_log`/`audit_outbox`
+rows, but only the active control plane writes or dispatches them; promotion is
+manual and fenced, and no second dispatcher may run.
 
 ## Mounting
 
@@ -535,14 +538,18 @@ patch race) keeps the commit-time prediction and logs the mismatch.
 
 **Not covered.**
 
-- **No HA, single host.** `audit_outbox` and `audit_log` live in the same
-  control-plane SQLite database on one host. There is no replication, no
-  failover, and no second dispatcher; the 60 s claim lease only recovers
-  rows across a process restart on that host. Disk loss or database
-  corruption loses the mutation and its evidence together, and no code
-  path can replay it. Multi-host control-plane HA/replication remains
-  unsupported. ADR-029 P1 transport is implemented and lab-exercised, but
-  unqualified and unsupported.
+- **No automatic HA / no second dispatcher.** `audit_outbox` and `audit_log`
+  live in the active control-plane SQLite database; only one active writer and
+  dispatcher may run. ADR-051 (design-only) permits one passive, non-serving
+  replica to store encrypted replicated database artifacts, including audit
+  rows, but that replica never dispatches and cannot serve or write without a
+  manual fenced promotion (`cluster_epoch` increment + new `cp_instance_id` +
+  signed trust update). No replication implementation exists today; the 60 s
+  claim lease only recovers rows across a process restart on the active host.
+  Until ADR-051/E14 ships, disk loss or database corruption loses the mutation
+  and its evidence together and no code path can replay it. Multi-host
+  control-plane automatic HA remains unsupported; ADR-029 P1 transport is
+  implemented and lab-exercised but unqualified.
 - **Multi-commit residuals.** A path can be adopted and still have
   earlier or later commits outside the coupled transaction: the
   lifecycle `operations` + `OperationStarted` commits (and the
@@ -924,7 +931,7 @@ machine-transport, denied/failed-before-commit, and no-op/idempotent
 branches that change no local state; migration cancel (all outcomes) and
 force-release idempotent replay are deliberate outbox-committing
 exceptions that still enqueue evidence without a state change. See
-[Adoption and residual status](#adoption-and-residual-status-706).
+[Adoption and residual status](#adoption-and-residual-status-706-1056).
 
 For the intent-anchored lifecycle RPCs (`CreateVm`, `ResizeVm`,
 `PowerButtonVm`, network start/stop/restart), the operation row and
@@ -1270,9 +1277,11 @@ The contract adoption relies on:
     RPCs have no earlier mutation commit on their adopted path.
 
   This is a per-path guarantee only. It does not cover no-emitter
-  writers, and it assumes the single control-plane database survives a
-  crash — there is no HA or replication (see
-  [Adoption and residual status](#adoption-and-residual-status-706)).
+  writers, and it assumes the single active control-plane database survives a
+  crash — there is no automatic HA/failover or implemented replication today
+  (ADR-051/E14 is design-only; a passive non-serving replica would not
+  dispatch or serve without fenced promotion). See
+  [Adoption and residual status](#adoption-and-residual-status-706-1056).
 
 **Lock scope.** Wrapping the formerly autocommit `users`/`tokens`
 statements in a transaction extends the SQLite write lock by one INSERT
@@ -1534,7 +1543,7 @@ and the outbox above. They are **no-emitter** — not post-hoc, because no
 row is ever attempted — are tracked under #706, and this branch changes
 no behavior for any of them. A crash consequence for this class is
 therefore "mutation durable, evidence absent forever" (see
-[Adoption and residual status](#adoption-and-residual-status-706)).
+[Adoption and residual status](#adoption-and-residual-status-706-1056)).
 
 **Migration reaper (background, no audit emitter).**
 `MigrationReaper` in

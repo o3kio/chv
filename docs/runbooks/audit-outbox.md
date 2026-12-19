@@ -20,7 +20,7 @@ recovery path we cannot honour.
 The transactional outbox is adopted **per write**, not per surface. The
 normative classification with code anchors is
 [`docs/specs/component/audit-log.md` § Adoption and residual
-status](../specs/component/audit-log.md#adoption-and-residual-status-706);
+status](../specs/component/audit-log.md#adoption-and-residual-status-706-1056);
 this section is the operator-facing view and states the same set.
 
 **Outbox-backed today: every audited state-mutating BFF/operator/control-plane HTTP route and all 43 adopted gRPC RPCs (all 35 non-shim
@@ -401,14 +401,17 @@ visible failure, but it does not retract or replay anything.
 
 **Not covered by the outbox.**
 
-- **No HA, single host.** `audit_outbox` and `audit_log` live in the
-  same control-plane SQLite database on one host. There is no
-  replication, failover, or second dispatcher; the 60 s lease only
-  recovers rows across a process restart on that host. Disk loss or
-  database corruption loses the mutation and its evidence together, and
-  no code path can replay it. Multi-host control-plane HA/replication
-  remains unsupported. ADR-029 P1 transport is implemented and
-  lab-exercised, but unqualified and unsupported.
+- **No automatic HA / no second dispatcher.** `audit_outbox` and `audit_log`
+  live in the active control-plane SQLite database. Only one active writer and
+  dispatcher may run. ADR-051/E14 active-passive replication with manual
+  fenced promotion is design-only: it may eventually replicate the audit
+  tables into a passive, non-serving store, but that replica never dispatches
+  or serves without promotion, and no replication is implemented or claimable
+  today. Until it ships, disk loss or database corruption loses the mutation
+  and its evidence together with no replay path, and the 60 s lease only
+  recovers rows across a process restart on the active host. Multi-host
+  control-plane automatic HA remains unsupported; ADR-029 P1 transport is
+  implemented and lab-exercised, but unqualified and unsupported.
 - **Multi-commit residuals.** The lifecycle `operations`/
   `OperationStarted` commits precede the coupled intent or guarded
   acceptance; the later `Accepted` status update and the reconcile event
@@ -445,11 +448,13 @@ band — investigate before assuming adoption.
 | Configuration | `/etc/chv/controlplane.toml`, `[audit]` (`outbox_dispatch_interval_secs`, `outbox_retention_days`) |
 | Admin read surface | `POST /v1/audit-log`, `POST /v1/audit-log/export` — reads `audit_log` only; pending outbox rows are never exposed |
 
-Both tables live on **one** control-plane host in the same database
-file. There is no replication, failover, or second dispatcher; the 60 s
-lease recovers rows across a process restart only. Disk loss loses the
-mutation and its evidence together (see
-[Adoption and residual status](#adoption-and-residual-status-706)).
+Both tables live in the **active** control-plane database. Only one active
+writer/dispatcher exists; ADR-051/E14 active-passive replication is
+design-only and would store encrypted artifacts on a passive, non-serving
+peer that never dispatches. No replication, automatic failover, or second
+dispatcher exists today; the 60 s lease recovers rows across a process restart
+only, and until replication ships disk loss loses the mutation and its
+evidence together (see [Adoption and residual status](#adoption-and-residual-status-706)).
 
 A pending outbox row is **not** evidence that the mutation failed. On an
 adopted route it means the mutation committed — the caller normally
