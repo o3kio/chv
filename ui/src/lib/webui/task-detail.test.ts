@@ -4098,7 +4098,170 @@ describe('task-get response normalization', () => {
 		}
 	});
 
-	it('parses related events only when supplied, redacts them, and bounds the history', () => {
+	it('fails closed on valid JSON containing shell substitution syntax while preserving benign JSON', () => {
+		for (const input of [
+			'{"key":"$(cat data)"}',
+			'{"key":"$(cat data >&2)"}',
+			'{\n  "key": "$(cat data >&2)"\n}',
+			'{"key":"`echo top-secret-value`"}',
+			'{"key":"${HOME}"}',
+			'{"key":"<(echo top-secret-value)"}',
+			'{"key":">(echo top-secret-value)"}',
+			'{"key":"a\\n`echo top-secret-value`"}'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('cat data');
+		}
+		for (const preserved of [
+			'{"key": "value"}',
+			'{ "key": "value" }',
+			'{\n  "key": "value"\n}',
+			'{"price":"$5","note":"ok"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('uses path structure and slash-prose context instead of slash count or safe nouns', () => {
+		for (const input of [
+			'relative/mytool top-secret-value',
+			'relative:dir/mytool top-secret-value',
+			'data/write top-secret-value',
+			'status=ok data/write top-secret-value',
+			'data/export top-secret-value',
+			'relative/head failed',
+			'data/write failed',
+			'data/export error',
+			'usr/bin/echo failed',
+			'bin/printf error',
+			'relative:dir/mytool failed'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'HTTP/2/3 error',
+			'read/write/execute error',
+			'request/response/status',
+			'api/v1/tasks failed',
+			'client/server/protocol mismatch',
+			'users/42/profile missing',
+			'input/output error',
+			'HTTP/2 error',
+			'request/response mismatch',
+			'TCP/IP connection refused',
+			'A/B test failed',
+			'read/write error',
+			'I/O error',
+			'TLS/SSL handshake failed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('applies slash-prose context rules to assignment tails and nested wrapper analysis', () => {
+		for (const input of [
+			'message=see relative/dir/mytool top-secret-value',
+			'msg=see relative/dir/head data',
+			'status=ok my-wrapper relative/dir/head data',
+			'message=see data/write top-secret-value',
+			'status=ok usr/bin/echo top-secret-value',
+			'status=ok usr/bin/echo failed'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+		}
+		for (const preserved of [
+			'message=see https://example.test/api',
+			'message=see api/v1/tasks failed',
+			'message=see relative/dir/mytool failed',
+			'message=more info needed'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('rejects file-like operands on prose-ambiguous commands even with status words', () => {
+		for (const input of [
+			'head data failed',
+			'tail info error',
+			'nl data failed',
+			'more data failed',
+			'source data failed',
+			'status=ok head data failed',
+			'my-wrapper head data failed',
+			'head data',
+			'head info',
+			'head status',
+			'head output',
+			'head log failed',
+			'head file failed',
+			'head path failed',
+			'diff data output',
+			'status=source data'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		for (const preserved of [
+			'more info needed',
+			'tail log missing',
+			'sort order invalid',
+			'cut off error',
+			'write failed',
+			'source unavailable',
+			'head failed',
+			'status=ok head failed',
+			'head error',
+			'free memory low',
+			'false positive',
+			'type mismatch'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('detects underscore, dotted, hyphenated, and digit wrapper-shaped launchers', () => {
+		for (const input of [
+			'my_wrapper echo top-secret-value',
+			'my_wrapper head data',
+			'my_wrapper yes secretvalue',
+			'mystery_launcher echo top-secret-value',
+			'foo.bar echo top-secret-value',
+			'foo.bar head data',
+			'status=ok my_wrapper echo top-secret-value',
+			'foo.bar usr/bin/echo top-secret-value',
+			'my-wrapper relative/dir/head data'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('top-secret-value');
+			expect(cleaned).not.toContain('secretvalue');
+		}
+		for (const preserved of [
+			'failed to start node',
+			'The node is unavailable',
+			'connection to docker daemon failed',
+			'unable to reach git server',
+			'failed to curl endpoint',
+			'operation failed while starting podman',
+			'request to ssh failed',
+			'request cat failed',
+			'error in git config',
+			'failed to load python module',
+			'checking ssh connection',
+			'status=ok failed to start node',
+			'status=ok failed curl request',
+			'operation failed while starting podman.'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+		it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
 		const supplied = normalizeTaskGetResponse({
