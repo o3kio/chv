@@ -1,6 +1,6 @@
 import { liveState, type InvalidateOpts } from './live-state.svelte';
 import { toast } from './toast.svelte';
-import { operationOutcomes } from './operation-outcome.svelte';
+import { operationOutcomes, type OperationOutcomeEntry } from './operation-outcome.svelte';
 import {
 	inferTargetId,
 	inferTargetKind,
@@ -21,9 +21,16 @@ export interface MutateOpts<T = unknown> {
 	operation?: Partial<OperationContext>;
 	expectOperationReference?: boolean;
 	allowMissingOperationReference?: boolean;
+	/** Reject with a refresh-unknown outcome so callers retain form/navigation context. */
+	throwOnRefreshFailure?: boolean;
 }
 
-export type MutationOutcomePhase = 'ambiguous' | 'rejected' | 'terminal-failure' | 'terminal-cancelled';
+export type MutationOutcomePhase =
+	| 'ambiguous'
+	| 'rejected'
+	| 'terminal-failure'
+	| 'terminal-cancelled'
+	| 'refresh-unknown';
 
 export class MutationOutcomeError extends Error {
 	readonly outcomePhase: MutationOutcomePhase;
@@ -109,13 +116,36 @@ function errorMessageFrom(err: unknown, fallback: string): string {
 	return fallback;
 }
 
+interface RefreshResult {
+	refreshed: boolean;
+	entry: OperationOutcomeEntry | null;
+}
+
+function refreshUnknownError(
+	entry: OperationOutcomeEntry | null,
+	context: Partial<OperationContext>,
+	operationId: string | null
+): MutationOutcomeError {
+	return new MutationOutcomeError(
+		entry?.message ||
+			'Request was accepted or completed, but state refresh failed. Displayed data may be stale; reconcile before retrying.',
+		{
+			phase: 'refresh-unknown',
+			outcomeKey: entry?.key,
+			operationId: entry?.operationId ?? operationId,
+			code: entry?.errorCode ?? null,
+			context
+		}
+	);
+}
+
 async function refreshAfterMutation<T>(
 	opts: MutateOpts<T>,
 	context: Partial<OperationContext>,
 	operationId: string | null,
 	requestKey: string,
 	existingMessage?: string | null
-): Promise<boolean> {
+): Promise<RefreshResult> {
 	const refreshOpts: InvalidateOpts = {
 		patterns: opts.patterns,
 		sidebar: opts.sidebar ?? true,
@@ -135,16 +165,16 @@ async function refreshAfterMutation<T>(
 	}
 	try {
 		await liveState.invalidateAndRefresh(refreshOpts);
-		return true;
+		return { refreshed: true, entry: null };
 	} catch (refreshErr) {
-		operationOutcomes.recordRefreshUnknown(
+		const entry = operationOutcomes.recordRefreshUnknown(
 			context,
 			operationId,
 			errorMessageFrom(refreshErr, 'Refresh failed'),
 			requestKey,
 			existingMessage
 		);
-		return false;
+		return { refreshed: false, entry };
 	}
 }
 
@@ -162,10 +192,14 @@ export async function mutateWithRefresh<T>(
 		if (isAmbiguousTransportError(err)) {
 			const reason = getErrorMessage(err);
 			const context = mergeContext(baseContext, undefined);
-			const entry = operationOutcomes.recordAmbiguous(context, reason, requestKey);
+			const entry = operationOutcomes.recordAmbiguous(context, reason, requestKey, undefined, {
+				errorCode: errorCodeOf(err),
+				errorMessage: reason
+			});
 			throw new MutationOutcomeError(entry.message, {
 				phase: 'ambiguous',
 				outcomeKey: entry.key,
+				code: entry.errorCode,
 				context
 			});
 		}
@@ -219,11 +253,17 @@ export async function mutateWithRefresh<T>(
 		const reason =
 			normalized.errorMessage ||
 			'Accepted response did not include a task_id or operation_id';
-		const entry = operationOutcomes.recordAmbiguous(context, reason, requestKey, result);
+		const entry = operationOutcomes.recordAmbiguous(context, reason, requestKey, result, {
+			errorCode: normalized.errorCode,
+			errorMessage: normalized.errorMessage,
+			recordedStatus: normalized.recordedStatus,
+			nextRefreshPath: normalized.nextRefreshPath ?? normalized.operation?.refreshPath ?? null,
+			retriedAfter: normalized.retriedAfter ?? normalized.operation?.retriedAfter ?? null
+		});
 		throw new MutationOutcomeError(entry.message, {
 			phase: 'ambiguous',
 			outcomeKey: entry.key,
-			code: normalized.errorCode,
+			code: entry.errorCode,
 			context
 		});
 	}
@@ -236,7 +276,10 @@ export async function mutateWithRefresh<T>(
 			requestKey
 		);
 		if (!opts.skipRefresh) {
-			await refreshAfterMutation(opts, context, null, entry?.key ?? requestKey);
+			const refresh = await refreshAfterMutation(opts, context, null, entry?.key ?? requestKey);
+			if (!refresh.refreshed && opts.throwOnRefreshFailure) {
+				throw refreshUnknownError(refresh.entry, context, null);
+			}
 		}
 		return result;
 	}
@@ -255,13 +298,16 @@ export async function mutateWithRefresh<T>(
 		}
 
 		if (!opts.skipRefresh) {
-			await refreshAfterMutation(
+			const refresh = await refreshAfterMutation(
 				opts,
 				context,
 				normalized.operation.operationId,
 				requestKey,
 				entry?.message
 			);
+			if (!refresh.refreshed && opts.throwOnRefreshFailure) {
+				throw refreshUnknownError(refresh.entry, context, normalized.operation.operationId);
+			}
 		}
 		return result;
 	}
@@ -269,8 +315,13 @@ export async function mutateWithRefresh<T>(
 	// Synchronous mutation: only show the configured success copy once any
 	// state refresh has succeeded, so refresh failures are never masked.
 	if (!opts.skipRefresh) {
-		const refreshed = await refreshAfterMutation(opts, context, null, requestKey);
-		if (!refreshed) return result;
+		const refresh = await refreshAfterMutation(opts, context, null, requestKey);
+		if (!refresh.refreshed) {
+			if (opts.throwOnRefreshFailure) {
+				throw refreshUnknownError(refresh.entry, context, null);
+			}
+			return result;
+		}
 	}
 
 	operationOutcomes.discard(requestKey);

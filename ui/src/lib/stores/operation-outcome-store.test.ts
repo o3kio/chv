@@ -361,6 +361,180 @@ describe('OperationOutcomeStore', () => {
 		});
 	});
 
+	it('merges late terminal cause into an already-notified terminal replay without duplicating the toast', () => {
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const normalized = normalizeMutationResponse(
+			{ accepted: true, task_id: 'op-late-cause', vm_id: 'vm-1', recorded_status: 'Failed' },
+			context
+		);
+		store.recordAccepted(context, normalized, { vm_id: 'vm-1' });
+		expect(store.byOperationId('op-late-cause')).toMatchObject({
+			phase: 'terminal-failure',
+			errorCode: null,
+			errorMessage: null
+		});
+
+		store.recordTerminalTask({
+			task_id: 'op-late-cause',
+			status: 'Failed',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			error_code: 'EGRESS_FAILED',
+			error_message: 'disk busy'
+		});
+
+		const entry = store.byOperationId('op-late-cause');
+		expect(entry).toMatchObject({
+			phase: 'terminal-failure',
+			recordedStatus: 'Failed',
+			errorCode: 'EGRESS_FAILED',
+			errorMessage: 'disk busy',
+			targetLabel: 'web-1'
+		});
+		expect(entry?.message).toContain('EGRESS_FAILED');
+		expect(entry?.message).toContain('disk busy');
+		const matchingToasts = toast.toasts.filter((t) => t.key === 'op:op-late-cause');
+		expect(matchingToasts).toHaveLength(1);
+		expect(matchingToasts[0]?.message).toContain('EGRESS_FAILED');
+		expect(matchingToasts[0]?.message).toContain('disk busy');
+	});
+
+	it('retains cause and idempotency details when terminal evidence arrives before the HTTP response', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const requestKey = store.begin(context);
+		store.recordTerminalTask({
+			task_id: 'op-race-detail',
+			status: 'Failed',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			error_code: 'ORIGINAL',
+			error_message: 'original cause'
+		});
+		const normalized = normalizeMutationResponse(
+			{
+				accepted: true,
+				task_id: 'op-race-detail',
+				vm_id: 'vm-1',
+				error_code: 'HTTP_REPLAY_CODE',
+				error_message: 'http replay cause',
+				next_refresh_path: '/api/v1/tasks/op-race-detail',
+				retried_after: 'op-previous'
+			},
+			context
+		);
+		const entry = store.recordAccepted(context, normalized, { vm_id: 'vm-1' }, requestKey);
+
+		expect(entry).toMatchObject({
+			phase: 'terminal-failure',
+			recordedStatus: 'Failed',
+			errorCode: 'HTTP_REPLAY_CODE',
+			errorMessage: 'http replay cause',
+			nextRefreshPath: '/api/v1/tasks/op-race-detail',
+			retriedAfter: 'op-previous',
+			targetLabel: 'web-1'
+		});
+		expect(entry?.message).toContain('HTTP_REPLAY_CODE');
+		expect(entry?.message).toContain('http replay cause');
+		expect(store.byKey(requestKey)).toBeUndefined();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('preserves nextRefreshPath and retriedAfter when refresh fails after acceptance', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const normalized = normalizeMutationResponse(
+			{
+				accepted: true,
+				task_id: 'op-refresh-keep',
+				vm_id: 'vm-1',
+				next_refresh_path: '/api/v1/tasks/op-refresh-keep',
+				retried_after: 'op-previous'
+			},
+			context
+		);
+		store.recordAccepted(context, normalized, { vm_id: 'vm-1' });
+		store.recordRefreshUnknown(context, 'op-refresh-keep', 'inventory 503');
+
+		expect(store.byOperationId('op-refresh-keep')).toMatchObject({
+			phase: 'refresh-unknown',
+			nextRefreshPath: '/api/v1/tasks/op-refresh-keep',
+			retriedAfter: 'op-previous',
+			refreshError: 'inventory 503'
+		});
+	});
+
+	it('merges existing and normalized metadata when recording ambiguity', () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const store = new OperationOutcomeStore();
+		const context = {
+			action: 'CreateVm',
+			actionLabel: 'Create VM',
+			targetKind: 'vm',
+			targetId: 'vm-1',
+			targetLabel: 'web-1',
+			expectOperationReference: true
+		};
+		const key = store.begin(context);
+		store.recordRefreshUnknown(context, null, 'refresh exploded', key);
+		store.recordAmbiguous(context, 'initial reason', key, undefined, {
+			errorCode: 'NET_TIMEOUT',
+			errorMessage: 'specific timeout detail',
+			recordedStatus: 'Accepted',
+			nextRefreshPath: '/api/v1/tasks/op-ambiguous',
+			retriedAfter: 'op-previous'
+		});
+		const entry = store.recordAmbiguous(context, 'generic ambiguity reason', key);
+
+		expect(entry).toMatchObject({
+			phase: 'ambiguous',
+			operationId: null,
+			refreshError: 'refresh exploded',
+			errorCode: 'NET_TIMEOUT',
+			errorMessage: 'specific timeout detail',
+			recordedStatus: 'Accepted',
+			nextRefreshPath: '/api/v1/tasks/op-ambiguous',
+			retriedAfter: 'op-previous',
+			targetId: 'vm-1',
+			targetLabel: 'web-1'
+		});
+		expect(entry.message).toContain('[NET_TIMEOUT]');
+		expect(entry.message).toContain('specific timeout detail');
+		expect(errorSpy).toHaveBeenLastCalledWith(
+			expect.stringContaining('[NET_TIMEOUT]'),
+			expect.objectContaining({ key })
+		);
+	});
+
 	it('reports refresh-unknown without dropping accepted operation reference', () => {
 		vi.spyOn(toast, 'info').mockImplementation(() => {});
 		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});

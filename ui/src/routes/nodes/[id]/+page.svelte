@@ -4,7 +4,9 @@
 	import { onMount } from 'svelte';
 	import { getStoredToken, getStoredRole } from '#lib/api/client.ts';
 	import { mutateNode } from '#lib/bff/nodes.ts';
-	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { mutateWithRefresh, isMutationOutcomeError } from '#lib/stores/mutation.svelte.ts';
+	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
+	import OperationOutcomeNotice from '#lib/components/vms/OperationOutcomeNotice.svelte';
 	import NodeLifecycleDialog from '#lib/components/nodes/NodeLifecycleDialog.svelte';
 	import type { NodeLifecycleAction } from '#lib/components/nodes/node-lifecycle.ts';
 	import NodeLifecycleActions from '#lib/components/nodes/NodeLifecycleActions.svelte';
@@ -28,6 +30,8 @@
 	let lifecycleAction = $state<NodeLifecycleAction | null>(null);
 	let lifecycleOpen = $state(false);
 	let isAdmin = $state(false);
+	let outcomeKey = $state<string | null>(null);
+	const outcome = $derived(operationOutcomes.byKey(outcomeKey));
 
 	onMount(() => {
 		isAdmin = getStoredRole() === 'admin';
@@ -54,12 +58,14 @@
 		const token = getStoredToken() ?? undefined;
 		const node_id = detail.summary.node_id;
 		let succeeded = true;
+		outcomeKey = null;
 		try {
 			await mutateWithRefresh(
 				() => mutateNode({ node_id, action, ...options }, token),
 				{
 					patterns: ['nodes:'],
 					successMessage: `Host action accepted`,
+					throwOnRefreshFailure: true,
 					errorMessage: 'Action failed',
 					operation: {
 						action,
@@ -70,9 +76,11 @@
 					}
 				}
 			);
-		} catch (err: any) {
+		} catch (err: unknown) {
 			succeeded = false;
-			// Error already toasted by mutateWithRefresh
+			if (isMutationOutcomeError(err) && err.outcomePhase !== 'rejected') {
+				outcomeKey = err.outcomeKey ?? null;
+			}
 		} finally {
 			pendingAction = null;
 		}
@@ -158,6 +166,10 @@
 				/>
 			{/snippet}
 		</ResourceDetailHeader>
+
+		{#if outcome}
+			<OperationOutcomeNotice entry={outcome} fallbackTarget={detail.summary.name} />
+		{/if}
 
 		<div class="inventory-metrics">
 			<CompactMetricCard label="CPU capacity" value={detail.summary.cpu} color="primary" />

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	formatAcceptedMessage,
+	formatAmbiguousMessage,
 	formatAcceptedWithoutReferenceMessage,
 	formatTerminalMessage,
 	normalizeMutationResponse,
@@ -116,6 +117,18 @@ describe('operation-outcome normalization', () => {
 		expect(message).toContain('accepted');
 		expect(message).toContain('vm-1/snap-1');
 		expect(message.toLowerCase()).not.toContain('deleted');
+	});
+
+	it('formats ambiguous outcomes with the code and specific cause while keeping reconcile guidance', () => {
+		const message = formatAmbiguousMessage(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'specific timeout detail',
+			'NET_TIMEOUT'
+		);
+		expect(message).toContain('[NET_TIMEOUT]');
+		expect(message).toContain('specific timeout detail');
+		expect(message).toContain('No success or failure is confirmed');
+		expect(message).toContain('reconcile before retrying');
 	});
 
 	it('formats terminal failures with recorded code, message and target', () => {

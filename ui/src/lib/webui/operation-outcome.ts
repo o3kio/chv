@@ -65,6 +65,8 @@ export interface NormalizedMutationResponse {
 	recordedStatus?: string | null;
 	errorCode?: string | null;
 	errorMessage?: string | null;
+	nextRefreshPath?: string | null;
+	retriedAfter?: string | null;
 	summary?: string | null;
 }
 
@@ -155,6 +157,8 @@ export function normalizeMutationResponse(
 		readNullableString(raw, 'error_message') ??
 		(explicitAccepted === false ? readNonEmptyString(raw, 'message') : null) ??
 		null;
+	const nextRefreshPath = readNonEmptyString(raw, 'next_refresh_path');
+	const retriedAfter = readNonEmptyString(raw, 'retried_after');
 
 	const hasRecordedStatus = hasOwn(raw, 'recorded_status');
 	let recordedStatus = readNonEmptyString(raw, 'recorded_status');
@@ -181,8 +185,8 @@ export function normalizeMutationResponse(
 				? {
 						operationId: id,
 						recordedStatus,
-						refreshPath: readNonEmptyString(raw, 'next_refresh_path'),
-						retriedAfter: readNonEmptyString(raw, 'retried_after'),
+						refreshPath: nextRefreshPath,
+						retriedAfter,
 						errorCode,
 						errorMessage
 					}
@@ -190,6 +194,8 @@ export function normalizeMutationResponse(
 			recordedStatus,
 			errorCode,
 			errorMessage,
+			nextRefreshPath,
+			retriedAfter,
 			summary
 		};
 	}
@@ -204,8 +210,8 @@ export function normalizeMutationResponse(
 			operation: {
 				operationId: id,
 				recordedStatus,
-				refreshPath: readNonEmptyString(raw, 'next_refresh_path'),
-				retriedAfter: readNonEmptyString(raw, 'retried_after'),
+				refreshPath: nextRefreshPath,
+				retriedAfter,
 				errorCode,
 				errorMessage
 			},
@@ -213,6 +219,8 @@ export function normalizeMutationResponse(
 			recordedStatus,
 			errorCode,
 			errorMessage,
+			nextRefreshPath,
+			retriedAfter,
 			summary
 		};
 	}
@@ -239,6 +247,8 @@ export function normalizeMutationResponse(
 			recordedStatus,
 			errorCode,
 			errorMessage,
+			nextRefreshPath,
+			retriedAfter,
 			summary
 		};
 	}
@@ -250,6 +260,8 @@ export function normalizeMutationResponse(
 			recordedStatus,
 			errorCode,
 			errorMessage,
+			nextRefreshPath,
+			retriedAfter,
 			summary
 		};
 	}
@@ -381,13 +393,17 @@ export function formatRefreshFailureMessage(
 
 export function formatAmbiguousMessage(
 	ctx: Partial<OperationContext>,
-	errorMessage: string
+	errorMessage: string,
+	errorCode?: string | null
 ): string {
 	const label = describeAction(ctx);
 	const target = describeTarget(ctx);
-	return `Request outcome unknown for ${label} (${target}): ${errorMessage}. No success or failure is confirmed; reconcile before retrying.`;
+	const parts: string[] = [];
+	if (errorCode) parts.push(`[${errorCode}]`);
+	if (errorMessage) parts.push(errorMessage);
+	const detail = parts.join(' ') || 'outcome could not be confirmed';
+	return `Request outcome unknown for ${label} (${target}): ${detail}. No success or failure is confirmed; reconcile before retrying.`;
 }
-
 
 export function formatAcceptedWithoutReferenceMessage(
 	ctx: Partial<OperationContext>

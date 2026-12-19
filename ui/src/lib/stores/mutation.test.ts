@@ -314,6 +314,50 @@ describe('mutateWithRefresh', () => {
 		expect(entry.targetLabel).toBe('web-1');
 	});
 
+	it('preserves normalized error and idempotency metadata when the task reference is missing', async () => {
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			vm_id: 'vm-1',
+			recorded_status: 'Accepted',
+			error_code: 'TASK_REF_MISSING',
+			error_message: 'missing task reference',
+			next_refresh_path: '/api/v1/tasks/unknown',
+			retried_after: 'op-previous'
+		});
+
+		let caught: unknown;
+		try {
+			await mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				operation: createContext
+			});
+		} catch (err) {
+			caught = err;
+		}
+
+		expect(isMutationOutcomeError(caught)).toBe(true);
+		expect((caught as any).outcomePhase).toBe('ambiguous');
+		expect((caught as any).code).toBe('TASK_REF_MISSING');
+		const entry = operationOutcomes.entries[0];
+		expect(entry).toMatchObject({
+			phase: 'ambiguous',
+			errorCode: 'TASK_REF_MISSING',
+			errorMessage: 'missing task reference',
+			recordedStatus: 'Accepted',
+			nextRefreshPath: '/api/v1/tasks/unknown',
+			retriedAfter: 'op-previous',
+			targetId: 'vm-1',
+			targetLabel: 'web-1'
+		});
+		expect(entry.message).toContain('[TASK_REF_MISSING]');
+		expect(entry.message).toContain('missing task reference');
+		expect(errorSpy).toHaveBeenCalledWith(
+			expect.stringContaining('[TASK_REF_MISSING]'),
+			expect.anything()
+		);
+	});
+
 	it('retains an operation reference included with an explicit accepted:false rejection', async () => {
 		vi.spyOn(toast, 'error').mockImplementation(() => {});
 		const mutator = vi.fn().mockResolvedValue({
@@ -465,6 +509,64 @@ describe('mutateWithRefresh', () => {
 		expect(operationOutcomes.entries[0]).toMatchObject({
 			phase: 'refresh-unknown',
 			refreshError: 'refresh exploded'
+		});
+	});
+
+	it('can reject with refresh-unknown so callers keep dialog/navigation context', async () => {
+		refreshSpy.mockRejectedValue(new Error('inventory unavailable'));
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-opt-in',
+			vm_id: 'vm-1',
+			summary: "Starting VM 'web-1'"
+		});
+
+		let caught: unknown;
+		try {
+			await mutateWithRefresh(mutator, {
+				patterns: ['vms:'],
+				throwOnRefreshFailure: true,
+				operation: createContext
+			});
+		} catch (err) {
+			caught = err;
+		}
+
+		expect(isMutationOutcomeError(caught)).toBe(true);
+		expect((caught as any).outcomePhase).toBe('refresh-unknown');
+		expect((caught as any).operationId).toBe('op-opt-in');
+		expect((caught as any).message).toContain('State refresh failed after operation op-opt-in');
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(errorSpy).toHaveBeenCalledTimes(1);
+		expect(operationOutcomes.byOperationId('op-opt-in')).toMatchObject({
+			phase: 'refresh-unknown',
+			operationId: 'op-opt-in',
+			refreshError: 'inventory unavailable'
+		});
+	});
+
+	it('rejects synchronous refresh-unknown only when the caller opts in', async () => {
+		refreshSpy.mockRejectedValue(new Error('refresh exploded'));
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({ id: 'vm-1' });
+
+		await expect(
+			mutateWithRefresh(mutator, {
+				successMessage: 'Quota updated successfully',
+				throwOnRefreshFailure: true,
+				operation: { action: 'UpdateQuota', targetLabel: 'quota-1' }
+			})
+		).rejects.toMatchObject({ outcomePhase: 'refresh-unknown', outcomeKey: 'request:1' });
+
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries[0]).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'refresh exploded',
+			targetLabel: 'quota-1'
 		});
 	});
 

@@ -24,6 +24,8 @@ import { refreshAll } from '$app/navigation';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
 import { liveState } from './live-state.svelte';
+import { operationOutcomes } from './operation-outcome.svelte';
+import { toast } from './toast.svelte';
 
 describe('liveState', () => {
 	beforeEach(() => {
@@ -191,6 +193,65 @@ describe('liveState', () => {
 		const r2 = await liveState.cachedFetch('key', fetcher);
 		expect(r2).toEqual({ data: 'fresh' });
 		vi.useRealTimers();
+	});
+
+	it('invalidates expected resource patterns for node, volume and network-policy terminal tasks', () => {
+		operationOutcomes.clear();
+		toast.clear();
+		const refreshSpy = vi
+			.spyOn(liveState, 'invalidateAndRefresh')
+			.mockResolvedValue(undefined);
+		const handle = (liveState as any).handleTaskCompleted.bind(liveState);
+
+		handle({
+			task_id: 'op-drain',
+			status: 'Succeeded',
+			summary: 'DrainNode',
+			resource_kind: 'node',
+			resource_id: 'node-1',
+			event_unix_ms: 1
+		});
+		handle({
+			task_id: 'op-attach',
+			status: 'Succeeded',
+			summary: 'AttachVolume',
+			resource_kind: 'volume',
+			resource_id: 'vol-1',
+			event_unix_ms: 2
+		});
+		handle({
+			task_id: 'op-policy',
+			status: 'Failed',
+			summary: 'UpdateNetworkPolicy',
+			resource_kind: 'network',
+			resource_id: 'net-1',
+			event_unix_ms: 3,
+			error_code: 'POLICY_FAILED',
+			error_message: 'rule apply failed'
+		});
+		handle({
+			task_id: 'op-kind-fallback',
+			status: 'Succeeded',
+			summary: 'FutureNodeOperation',
+			resource_kind: 'Node',
+			resource_id: 'node-2',
+			event_unix_ms: 4
+		});
+
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['nodes:'], detailId: 'node-1' })
+		);
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['volumes:'], detailId: 'vol-1' })
+		);
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['networks:'], detailId: 'net-1' })
+		);
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['nodes:'], detailId: 'node-2' })
+		);
+		expect(refreshSpy).toHaveBeenCalledTimes(4);
+		toast.clear();
 	});
 
 	describe('invalidateAndRefresh', () => {

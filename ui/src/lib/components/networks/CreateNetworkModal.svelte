@@ -71,6 +71,7 @@
 	// The L2 segment is immutable once stored, but a NULL stored segment may be
 	// set exactly once, so edit mode keeps that field editable only while unset.
 	const l2SegmentLocked = $derived(editMode && Boolean(network?.l2_segment_id));
+	const networkRefreshOpts = { patterns: ['networks:'], throwOnRefreshFailure: true };
 
 	function accessForm(): AccessForm {
 		return { accessMode, vlanId, uplink, mtu, dhcpMode, l2Segment, migratable, untagged, role };
@@ -148,7 +149,6 @@
 		submitting = true;
 		formError = '';
 		const access = accessForm();
-
 		try {
 			if (editMode && network) {
 				const data: UpdateNetworkInput = {
@@ -162,7 +162,7 @@
 					...updateL2Payload(access, !l2SegmentLocked)
 				};
 				await mutateWithRefresh(() => updateNetwork(data, getStoredToken() ?? undefined), {
-					patterns: ['networks:'],
+					...networkRefreshOpts,
 					errorMessage: 'Failed to update network',
 					operation: networkOperationContext('update', { id: data.network_id, name: name.trim() })
 				});
@@ -178,7 +178,7 @@
 					...createL2Payload(access)
 				};
 				await mutateWithRefresh(() => createNetwork(data, getStoredToken() ?? undefined), {
-					patterns: ['networks:'],
+					...networkRefreshOpts,
 					errorMessage: 'Failed to create network',
 					operation: networkOperationContext('create', { name: name.trim() })
 				});

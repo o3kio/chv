@@ -37,23 +37,49 @@ class LiveState {
 		RestoreSnapshot: 'vms:',
 		CreateNode: 'nodes:',
 		DeleteNode: 'nodes:',
+		DrainNode: 'nodes:',
+		EnterMaintenance: 'nodes:',
+		RemoveNode: 'nodes:',
+		PauseNodeScheduling: 'nodes:',
+		ResumeNodeScheduling: 'nodes:',
 		CreateNetwork: 'networks:',
 		DeleteNetwork: 'networks:',
+		UpdateNetworkPolicy: 'networks:',
 		CreateVolume: 'volumes:',
 		DeleteVolume: 'volumes:',
 		ResizeVolume: 'volumes:',
+		AttachVolume: 'volumes:',
+		DetachVolume: 'volumes:',
 		ImportImage: 'images:',
 		DeleteImage: 'images:',
 		CreateVmTemplate: 'templates:',
 		DeleteVmTemplate: 'templates:',
 	};
 
+	private readonly resourceKindPatternMap: Record<string, string> = {
+		vm: 'vms:',
+		snapshot: 'vms:',
+		node: 'nodes:',
+		network: 'networks:',
+		volume: 'volumes:',
+		image: 'images:',
+		template: 'templates:',
+		vmtemplate: 'templates:',
+	};
+
+	private patternForTask(task: TaskUpdate): string | undefined {
+		const byOperation = this.taskPatternMap[task.summary];
+		if (byOperation) return byOperation;
+		const kind = task.resource_kind?.trim().toLowerCase();
+		return kind ? this.resourceKindPatternMap[kind] : undefined;
+	}
+
 	private handleTaskCompleted(task: TaskUpdate) {
 		// Terminal evidence flows through the outcome store first so the
 		// operation reference retains its target across route changes and
 		// duplicate SSE/poll/reconnect events are ignored there too.
 		operationOutcomes.recordTerminalTask(task);
-		const pattern = this.taskPatternMap[task.summary];
+		const pattern = this.patternForTask(task);
 		if (!pattern) return;
 		this.invalidateAndRefresh({
 			patterns: [pattern],
