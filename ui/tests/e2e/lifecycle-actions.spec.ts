@@ -234,7 +234,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.getByRole('menuitem', { name: 'Migrate' }).click();
 
 		const dialog = page.getByRole('dialog');
-		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await expect(dialog.getByRole('heading', { name: 'Migrate instance' })).toBeVisible();
 		await expect(dialog).toContainText(/paused first and stays paused for\s+the full disk and memory transfer/i);
 		await expect(dialog).toContainText(/Full-transfer downtime/i);
 		await expect(dialog).toContainText(/live migration is not\s+available/i);
@@ -258,7 +258,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(dialog.getByRole('option', { name: /hv-01/ })).toHaveCount(0);
 		await expect(dialog.getByRole('option', { name: /hv-03/ })).toHaveCount(0);
 
-		const migrate = dialog.getByRole('button', { name: 'Migrate' });
+		const migrate = dialog.getByRole('button', { name: 'Migrate instance' });
 		await expect(migrate).toBeDisabled();
 		await expect(dialog.getByText(/Select a target host to enable Migrate/)).toBeVisible();
 		await dialog.locator('#migrate-target-node').selectOption('node-2');
@@ -323,7 +323,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(sidebarMenu.getByText('Power state not observed').first()).toBeVisible();
 	});
 
-	test('drain confirmation lists affected workloads and sends the graceful-stop opt-in', async ({
+	test('drain confirmation lists affected instances and sends the graceful-stop opt-in', async ({
 		page
 	}) => {
 		await baseMocks(page);
@@ -340,14 +340,14 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 		const dialog = page.getByRole('dialog');
 		await expect(dialog.getByRole('heading', { name: 'Drain host hv-01 (node-1)?' })).toBeVisible();
-		await expect(dialog.getByText('Affected workloads (2)')).toBeVisible();
+		await expect(dialog.getByText('Affected instances (2)')).toBeVisible();
 		await expect(dialog.getByText(/web-server \(vm-1\) — running/)).toBeVisible();
 		await expect(dialog.getByText(/db-server \(vm-2\) — stopped/)).toBeVisible();
 		await expect(
-			dialog.getByText(/Affected workloads may block drain until you allow stopping them/)
+			dialog.getByText(/Affected instances may block drain until you allow stopping them/)
 		).toBeVisible();
 		await expect(dialog.getByText(/Volumes are not deleted/)).toBeVisible();
-		await dialog.getByLabel(/Allow CHV to stop affected workloads/i).check();
+		await dialog.getByLabel(/Allow CHV to stop affected instances/i).check();
 		await dialog.getByRole('button', { name: 'Drain host', exact: true }).click();
 
 		await expect.poll(() => mutations.length).toBe(1);
@@ -360,7 +360,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		});
 	});
 
-	test('maintenance confirmation explains forcing does not stop workloads and requires a reason', async ({
+	test('maintenance confirmation explains forcing does not stop instances and requires a reason', async ({
 		page
 	}) => {
 		await baseMocks(page);
@@ -379,11 +379,11 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(
 			dialog.getByRole('heading', { name: 'Enter maintenance on hv-01 (node-1)?' })
 		).toBeVisible();
-		await expect(dialog.getByText(/Forcing does not stop workloads/i)).toBeVisible();
+		await expect(dialog.getByText(/Forcing does not stop instances/i)).toBeVisible();
 		await expect(
-			dialog.getByText(/Affected workloads may block maintenance unless you force it with a reason/)
+			dialog.getByText(/Affected instances may block maintenance unless you force it with a reason/)
 		).toBeVisible();
-		await dialog.getByLabel(/Force maintenance while workloads may still run/i).check();
+		await dialog.getByLabel(/Force maintenance while instances may still run/i).check();
 
 		const confirm = dialog.getByRole('button', { name: 'Enter maintenance', exact: true });
 		await expect(confirm).toBeDisabled();
@@ -402,7 +402,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		});
 	});
 
-	test('remove host requires reason and typed node ID and states supported stop behavior', async ({
+	test('remove host requires reason and typed host ID and states supported stop behavior', async ({
 		page
 	}) => {
 		await baseMocks(page);
@@ -419,20 +419,20 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 		const dialog = page.getByRole('dialog');
 		await expect(dialog.getByRole('heading', { name: 'Remove host hv-01 (node-1)?' })).toBeVisible();
-		await expect(dialog.getByText(/tombstones the node identity, and revokes its certificate/i)).toBeVisible();
-		await expect(dialog.getByText(/node ID cannot be reused/i).first()).toBeVisible();
+		await expect(dialog.getByText(/tombstones the host identity, and revokes its certificate/i)).toBeVisible();
+		await expect(dialog.getByText(/host ID cannot be reused/i).first()).toBeVisible();
 		await expect(
 			dialog.getByText(/legacy hosts\s+attempt a graceful stop and escalate to force-stop/i)
 		).toBeVisible();
 		await expect(dialog.getByText(/core-managed\s+hosts wait for graceful stops and never force-stop/i)).toBeVisible();
-		await expect(dialog.getByText('Affected workloads (2)')).toBeVisible();
+		await expect(dialog.getByText('Affected instances (2)')).toBeVisible();
 
 		const confirm = dialog.getByRole('button', { name: 'Remove host', exact: true });
 		await expect(confirm).toBeDisabled();
-		await expect(dialog.getByText('Type the node ID (node-1) to confirm.')).toBeVisible();
+		await expect(dialog.getByText('Type the host ID (node-1) to confirm.')).toBeVisible();
 		await dialog.getByPlaceholder(/hardware decommission/i).fill('hardware decommission');
 		await dialog.getByPlaceholder('node-1').fill('node-1');
-		await dialog.getByLabel(/Opt in to stopping affected workloads before removal/i).check();
+		await dialog.getByLabel(/Opt in to stopping affected instances before removal/i).check();
 		await expect(confirm).toBeEnabled();
 		await confirm.click();
 
@@ -469,7 +469,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(dialog.getByRole('heading', { name: 'Remove host hv-01 (node-1)?' })).toBeVisible();
 		const reason = dialog.getByPlaceholder(/hardware decommission/i);
 		const nodeId = dialog.getByPlaceholder('node-1');
-		const optIn = dialog.getByLabel(/Opt in to stopping affected workloads before removal/i);
+		const optIn = dialog.getByLabel(/Opt in to stopping affected instances before removal/i);
 		await reason.fill('hardware decommission');
 		await nodeId.fill('node-1');
 		await optIn.check();
@@ -567,7 +567,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(migrate).toBeFocused();
 		await page.keyboard.press('Enter');
 		const dialog = page.getByRole('dialog');
-		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await expect(dialog.getByRole('heading', { name: 'Migrate instance' })).toBeVisible();
 		await dialog.getByRole('button', { name: 'Cancel' }).click();
 		await expect(dialog).toHaveCount(0);
 	});
@@ -644,7 +644,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.goto('/vms/vm-1?migrate=1');
 		await waitForHydration(page);
 		const dialog = page.getByRole('dialog');
-		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await expect(dialog.getByRole('heading', { name: 'Migrate instance' })).toBeVisible();
 		await expect(page).toHaveURL(/migrate=1/);
 
 		await dialog.getByRole('button', { name: 'Cancel' }).click();
@@ -678,9 +678,9 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await menu.getByRole('menuitem', { name: /Migrate/ }).click();
 		await expect(page).toHaveURL(/\/vms\/vm-1\?migrate=1$/);
 		const dialog = page.getByRole('dialog');
-		await expect(dialog.getByRole('heading', { name: 'Migrate VM' })).toBeVisible();
+		await expect(dialog.getByRole('heading', { name: 'Migrate instance' })).toBeVisible();
 		await dialog.locator('#migrate-target-node').selectOption('node-2');
-		await dialog.getByRole('button', { name: 'Migrate' }).click();
+		await dialog.getByRole('button', { name: 'Migrate instance' }).click();
 
 		await expect.poll(() => mutations.length).toBe(1);
 		await expect(dialog).toHaveCount(0);

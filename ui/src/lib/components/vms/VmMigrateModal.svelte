@@ -87,8 +87,8 @@
 	<div class="form-fields">
 		<p class="description">
 			Migrate instance <strong>{vmName ? `${vmName} (${vmId})` : vmId}</strong> from host
-			<code>{currentNodeId}</code> to another host. The instance is paused first and stays paused
-			for the full disk and memory transfer, so it is unreachable until the transfer finishes.
+			<code>{currentNodeId}</code> to another host. The instance is paused first and stays paused for
+			the full disk and memory transfer, so it is unreachable until the transfer finishes.
 			Stop-the-world migration is the only mode available in this release; live migration is not
 			available.
 		</p>

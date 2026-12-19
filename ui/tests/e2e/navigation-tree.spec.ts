@@ -373,13 +373,17 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		await expect(kebab).toHaveAttribute('aria-expanded', 'true');
 		const openItem = menu.getByRole('menuitem', { name: 'Open' });
 		const consoleItem = menu.getByRole('menuitem', { name: 'Console' });
+		const startItem = menu.getByRole('menuitem', { name: /^Start/ });
 		const shutdownItem = menu.getByRole('menuitem', { name: 'Shutdown' });
 		const deleteItem = menu.getByRole('menuitem', { name: 'Delete' });
 		await expect(openItem).toBeFocused();
 
 		await page.keyboard.press('ArrowDown');
 		await expect(consoleItem).toBeFocused();
-		// Disabled actions are skipped.
+		// Disabled actions remain focusable so their reasons are discoverable.
+		await page.keyboard.press('ArrowDown');
+		await expect(startItem).toBeFocused();
+		await expect(startItem).toHaveAttribute('aria-disabled', 'true');
 		await page.keyboard.press('ArrowDown');
 		await expect(shutdownItem).toBeFocused();
 		await page.keyboard.press('End');

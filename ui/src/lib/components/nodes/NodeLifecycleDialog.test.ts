@@ -59,7 +59,7 @@ describe('NodeLifecycleDialog', () => {
 		return { onConfirm, onCancel };
 	}
 
-	it('drain confirms affected workloads and the currently supported stop opt-in behavior', async () => {
+	it('drain confirms affected instances and the currently supported stop opt-in behavior', async () => {
 		const { onConfirm } = renderDialog('drain');
 		expect(screen.getByText(/Drain host hv-01 \(node-1\)/)).toBeTruthy();
 		expect(screen.getByText('Affected instances (2)')).toBeTruthy();
@@ -78,7 +78,7 @@ describe('NodeLifecycleDialog', () => {
 		});
 	});
 
-	it('maintenance explains that forcing bypasses the workload check without stopping workloads', async () => {
+	it('maintenance explains that forcing bypasses the instance check without stopping instances', async () => {
 		const { onConfirm } = renderDialog('enter_maintenance');
 		expect(screen.getByText(/Forcing does not stop instances/i)).toBeTruthy();
 		expect(screen.getByText(/Affected instances may block maintenance unless you force it with a reason/i)).toBeTruthy();
@@ -99,7 +99,7 @@ describe('NodeLifecycleDialog', () => {
 		});
 	});
 
-	it('remove requires reason/typed node ID and states supported drain, stop, and identity behavior', async () => {
+	it('remove requires reason/typed host ID and states supported drain, stop, and identity behavior', async () => {
 		const { onConfirm } = renderDialog('remove');
 		expect(screen.getByText(/Remove host hv-01 \(node-1\)/)).toBeTruthy();
 		expect(screen.getByText(/tombstones the host identity, and revokes its certificate/i)).toBeTruthy();
@@ -138,7 +138,7 @@ describe('NodeLifecycleDialog', () => {
 		renderDialog('remove', { onConfirm: async () => false });
 		const reasonInput = screen.getByPlaceholderText(/hardware decommission/i) as HTMLInputElement;
 		const nodeIdInput = screen.getByPlaceholderText('node-1') as HTMLInputElement;
-		const optIn = screen.getByLabelText(/Opt in to stopping affected workloads before removal/i) as HTMLInputElement;
+		const optIn = screen.getByLabelText(/Opt in to stopping affected instances before removal/i) as HTMLInputElement;
 		await fireEvent.input(reasonInput, { target: { value: 'hardware refresh' } });
 		await fireEvent.input(nodeIdInput, { target: { value: 'node-1' } });
 		await fireEvent.click(optIn);
@@ -159,7 +159,7 @@ describe('NodeLifecycleDialog', () => {
 		});
 		const reasonInput = screen.getByPlaceholderText(/hardware decommission/i) as HTMLInputElement;
 		const nodeIdInput = screen.getByPlaceholderText('node-1') as HTMLInputElement;
-		const optIn = screen.getByLabelText(/Opt in to stopping affected workloads before removal/i) as HTMLInputElement;
+		const optIn = screen.getByLabelText(/Opt in to stopping affected instances before removal/i) as HTMLInputElement;
 		await fireEvent.input(reasonInput, { target: { value: 'hardware refresh' } });
 		await fireEvent.input(nodeIdInput, { target: { value: 'node-1' } });
 		await fireEvent.click(optIn);
