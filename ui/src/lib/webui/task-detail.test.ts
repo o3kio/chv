@@ -385,6 +385,61 @@ describe('task-get response normalization', () => {
 		expect(cli).toContain('request failed');
 	});
 
+	it('redacts sensitive keys after prefixes, separators, newlines, and quoted string text', () => {
+		const cases: Array<[string, string, string]> = [
+			['error: password=hunter2', 'hunter2', 'error: password=[redacted]'],
+			['login failed: password=secret', 'secret=', 'login failed: password=[redacted]'],
+			['config:\n  password: hunter2', 'hunter2', 'config:\n  password: [redacted]'],
+			['cause=secret=abc', 'abc', 'cause=secret=[redacted]'],
+			[
+				'{"msg":"failed: password=hunter2"}',
+				'hunter2',
+				'{"msg":"failed: password=[redacted]"}'
+			]
+		];
+		for (const [input, leaked, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain(leaked);
+			expect(cleaned).toBe(expected);
+		}
+	});
+
+	it('redacts quoted sensitive keys with spaces and CLI flags inside structured strings', () => {
+		expect(sanitizeDiagnosticText('{"client secret":"abc"}')).toBe('{"client secret":"[redacted]"}');
+		expect(sanitizeDiagnosticText('{"api key":"abc"}')).toBe('{"api key":"[redacted]"}');
+		expect(sanitizeDiagnosticText('{"command":"--token=abc --password=def"}')).toBe(
+			'{"command":"--token=[redacted] --password=[redacted]"}'
+		);
+		expect(sanitizeDiagnosticText('"--token=abc"')).toBe('"--token=[redacted]"');
+	});
+
+	it('preserves quotes, wrappers, adjacent params, and line boundaries while redacting values', () => {
+		expect(sanitizeDiagnosticText('{"error":"password=hunter2"}')).toBe(
+			'{"error":"password=[redacted]"}'
+		);
+		expect(sanitizeDiagnosticText('message="invalid token: abc"')).toBe(
+			'message="invalid token: [redacted]"'
+		);
+		expect(sanitizeDiagnosticText('token=abc&foo=bar')).toBe('token=[redacted]&foo=bar');
+		expect(sanitizeDiagnosticText('password:\nnext line')).toBe('password:\nnext line');
+		expect(sanitizeDiagnosticText('secret:\nfoo=bar')).toBe('secret:\nfoo=bar');
+	});
+
+	it('preserves uppercase diagnostic fields instead of treating them as env dumps', () => {
+		const uppercaseDiagnostics = 'CODE: ECONNREFUSED\nSTATUS: 503\nRETRY: yes';
+		expect(sanitizeDiagnosticText(uppercaseDiagnostics)).toBe(uppercaseDiagnostics);
+		expect(sanitizeDiagnosticText('STATUS: Failed')).toBe('STATUS: Failed');
+
+		const lowercaseDiagnostics = 'request failed\ncode=ECONNREFUSED\nstatus=503\nretry=yes\nnext line stays';
+		expect(sanitizeDiagnosticText(lowercaseDiagnostics)).toBe(lowercaseDiagnostics);
+		expect(sanitizeDiagnosticText('path=/v1/tasks failed 404')).toBe('path=/v1/tasks failed 404');
+		expect(sanitizeDiagnosticText('my-env: {a: b}')).toBe('my-env: {a: b}');
+
+		const envAssignments = sanitizeDiagnosticText('PATH=/usr/bin HOME=/root');
+		expect(envAssignments).not.toContain('/usr/bin');
+		expect(envAssignments).not.toContain('/root');
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

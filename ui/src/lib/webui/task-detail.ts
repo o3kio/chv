@@ -133,7 +133,7 @@ function findMatchingStructuredClose(text: string, openIndex: number): number {
  */
 function redactStructuredEnvAssignments(text: string): string {
 	const labelPattern =
-		/(^|[^A-Za-z0-9_.-])(["']?)(?:environment_variables|environment|env_vars|env)\2(?![A-Za-z0-9_.-])\s*[:=]\s*/gi;
+		/(^|[^A-Za-z0-9_.-])(["']?)(?:environment_variables|environment|env_vars|env)\2(?![A-Za-z0-9_.-])[ \t]*[:=][ \t]*/gi;
 	let result = '';
 	let lastIndex = 0;
 	let match: RegExpExecArray | null;
@@ -151,21 +151,94 @@ function redactStructuredEnvAssignments(text: string): string {
 	return result + text.slice(lastIndex);
 }
 
-// Explicit process-environment variable keys: uppercase env-style names plus
-// the lowercase proxy/path variables that commonly leak in diagnostics.
-const upperEnvKey = /^[A-Z][A-Z0-9_]*$/;
-const lowerEnvKey =
-	/^(?:(?:.*_)?(?:proxy|path)|home|user|username|shell|pwd|lang|term|hostname|tmpdir|ld_library_path)$/i;
+// Explicit process-environment variable keys: known shell/system variables
+// plus proxy/path variables that commonly leak in diagnostics. Unknown
+// uppercase diagnostic fields such as CODE/STATUS/RETRY are not env dumps.
+const knownEnvKeys = new Set([
+	'path',
+	'home',
+	'user',
+	'username',
+	'shell',
+	'pwd',
+	'lang',
+	'term',
+	'hostname',
+	'tmpdir',
+	'ld_library_path'
+]);
+const knownUpperEnvKeys = new Set(
+	Array.from(knownEnvKeys, (key) => key.toUpperCase())
+);
 
-function isEnvironmentAssignmentKey(key: string): boolean {
-	return upperEnvKey.test(key) || lowerEnvKey.test(key);
+function isEnvironmentAssignmentKey(key: string, value: string): boolean {
+	const lower = key.toLowerCase();
+	const upper = key.toUpperCase();
+	const isEnvNamed =
+		knownEnvKeys.has(lower) ||
+		lower === 'proxy' ||
+		lower.endsWith('_proxy') ||
+		lower.endsWith('_path');
+	if (!isEnvNamed) return false;
+	const isUpperKey = key === upper && /[A-Z]/.test(key);
+	if (isUpperKey) {
+		return (
+			knownUpperEnvKeys.has(upper) ||
+			upper === 'PROXY' ||
+			upper.endsWith('_PROXY') ||
+			upper.endsWith('_PATH')
+		);
+	}
+	// Lowercase/mixed env-style names must carry a single-token value; this
+	// preserves diagnostic paths such as `path=/v1/tasks failed 404`.
+	const trimmedValue = value.trim();
+	return trimmedValue.length > 0 && !/\s/.test(trimmedValue);
 }
 
-const sensitiveKey =
-	/(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|authorization|session)/i;
+const sensitiveKeyTokens = [
+	'password',
+	'passwd',
+	'secret',
+	'token',
+	'apikey',
+	'accesskey',
+	'privatekey',
+	'credential',
+	'cookie',
+	'authorization',
+	'session'
+];
 
 function isSensitiveDiagnosticKey(key: string): boolean {
-	return sensitiveKey.test(key);
+	const normalized = key.toLowerCase().replace(/[^a-z0-9]/g, '');
+	return sensitiveKeyTokens.some((token) => normalized.includes(token));
+}
+
+const cliSensitiveNameWords = new Set([
+	'password',
+	'passwd',
+	'secret',
+	'token',
+	'credential',
+	'credentials',
+	'cookie',
+	'authorization',
+	'session'
+]);
+
+function isSensitiveCliFlag(name: string): boolean {
+	const parts = name
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+	if (parts.length === 0) return false;
+	const last = parts[parts.length - 1];
+	if (cliSensitiveNameWords.has(last)) return true;
+	const previous = parts.length > 1 ? parts[parts.length - 2] : '';
+	return (
+		last === 'key' &&
+		['api', 'access', 'private', 'secret', 'auth'].includes(previous)
+	);
 }
 
 interface SensitiveValueRedaction {
@@ -173,13 +246,162 @@ interface SensitiveValueRedaction {
 	replacement: string;
 }
 
+interface KeyAssignmentMatch {
+	key: string;
+	valueStart: number;
+}
+
+interface CliFlagMatch {
+	valueStart: number;
+}
+
+function isDiagnosticKeyChar(ch: string | undefined): boolean {
+	return ch !== undefined && /[A-Za-z0-9_.-]/.test(ch);
+}
+
+function readQuotedStringAt(
+	text: string,
+	start: number
+): { content: string; end: number } | null {
+	const quote = text[start];
+	if (quote !== '"' && quote !== "'") return null;
+	let i = start + 1;
+	let content = '';
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === '\n') return null;
+		if (quote === '"' && ch === '\\') {
+			if (i + 1 >= text.length || text[i + 1] === '\n') return null;
+			content += text[i + 1];
+			i += 2;
+			continue;
+		}
+		if (ch === quote) {
+			if (quote === "'" && text[i + 1] === "'") {
+				content += "'";
+				i += 2;
+				continue;
+			}
+			return { content, end: i + 1 };
+		}
+		content += ch;
+		i += 1;
+	}
+	return null;
+}
+
+function matchKeyAssignmentAt(text: string, index: number): KeyAssignmentMatch | null {
+	const first = text[index];
+	let key: string;
+	let pos: number;
+	if (first === '"' || first === "'") {
+		if (index > 0 && isDiagnosticKeyChar(text[index - 1])) return null;
+		const quoted = readQuotedStringAt(text, index);
+		if (!quoted || quoted.content.length === 0 || quoted.content.length > 128) return null;
+		key = quoted.content;
+		pos = quoted.end;
+	} else {
+		if (first === '-' || !isDiagnosticKeyChar(first)) return null;
+		if (index > 0 && isDiagnosticKeyChar(text[index - 1])) return null;
+		let j = index + 1;
+		while (j < text.length && isDiagnosticKeyChar(text[j])) j += 1;
+		key = text.slice(index, j);
+		if (!/[A-Za-z0-9]/.test(key)) return null;
+		pos = j;
+	}
+	let separatorPos = pos;
+	while (
+		separatorPos < text.length &&
+		(text[separatorPos] === ' ' || text[separatorPos] === '\t')
+	) {
+		separatorPos += 1;
+	}
+	if (text[separatorPos] !== ':' && text[separatorPos] !== '=') return null;
+	separatorPos += 1;
+	while (
+		separatorPos < text.length &&
+		(text[separatorPos] === ' ' || text[separatorPos] === '\t')
+	) {
+		separatorPos += 1;
+	}
+	return { key, valueStart: separatorPos };
+}
+
+function matchCliFlagAt(text: string, index: number): CliFlagMatch | null {
+	if (text[index] !== '-') return null;
+	if (index > 0 && /[A-Za-z0-9_-]/.test(text[index - 1])) return null;
+	let pos = index + 1;
+	if (text[pos] === '-') pos += 1;
+	if (text[pos] === '-' || !/[A-Za-z]/.test(text[pos] ?? '')) return null;
+	const nameStart = pos;
+	while (pos < text.length && /[A-Za-z0-9_-]/.test(text[pos])) pos += 1;
+	const flagName = text.slice(nameStart, pos);
+	if (!isSensitiveCliFlag(flagName)) return null;
+	if (text[pos] === '=') {
+		pos += 1;
+	} else if (text[pos] === ' ' || text[pos] === '\t') {
+		// Fall through to consume horizontal whitespace separator.
+	} else {
+		return null;
+	}
+	while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos += 1;
+	return { valueStart: pos };
+}
+
+function findMatchingWrapperClose(
+	text: string,
+	openIndex: number,
+	openChar: string,
+	closeChar: string
+): number {
+	if (text[openIndex] !== openChar) return -1;
+	let depth = 1;
+	let quote: string | null = null;
+	let escaped = false;
+	for (let i = openIndex + 1; i < text.length; i += 1) {
+		const ch = text[i];
+		if (ch === '\n') return -1;
+		if (quote) {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\' && quote !== "'") {
+				escaped = true;
+				continue;
+			}
+			if (ch === quote) {
+				if (quote === "'" && text[i + 1] === "'") {
+					i += 1;
+					continue;
+				}
+				quote = null;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			continue;
+		}
+		if (ch === openChar) depth += 1;
+		else if (ch === closeChar) {
+			depth -= 1;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
 /**
- * Consume a sensitive assignment's value while preserving quotes and trailing
- * delimiters/punctuation (`password=(hunter2)` -> `password=([redacted])`).
+ * Consume a sensitive assignment's value while preserving quotes, wrappers,
+ * and trailing delimiters/punctuation (`password=(hunter2)` ->
+ * `password=([redacted])`). Scalar values stop at quotes, `&`, line breaks,
+ * whitespace, and structural punctuation so adjacent parameters survive.
  */
 function redactSensitiveValue(text: string, valueStart: number): SensitiveValueRedaction | null {
 	if (valueStart >= text.length) return null;
 	const first = text[valueStart];
+	if (first === '\n' || first === '\r' || first === ' ' || first === '\t') return null;
 
 	if (first === '"' || first === "'") {
 		const quote = first;
@@ -207,7 +429,7 @@ function redactSensitiveValue(text: string, valueStart: number): SensitiveValueR
 			if (ch === '\n') break;
 			i += 1;
 		}
-		return { end: i, replacement: `${quote}[redacted]${quote}` };
+		return { end: i, replacement: `${quote}[redacted]` };
 	}
 
 	if (first === '{' || first === '[') {
@@ -217,74 +439,76 @@ function redactSensitiveValue(text: string, valueStart: number): SensitiveValueR
 		}
 	}
 
+	if (first === '(') {
+		const closeIndex = findMatchingWrapperClose(text, valueStart, '(', ')');
+		if (closeIndex !== -1) {
+			return { end: closeIndex + 1, replacement: '([redacted])' };
+		}
+	}
+
 	let i = valueStart;
 	while (i < text.length) {
 		const ch = text[i];
-		if (/\s/.test(ch) || ch === ',' || ch === ';' || ch === ')' || ch === ']' || ch === '}') {
+		if (
+			ch === '\n' ||
+			ch === '\r' ||
+			/\s/.test(ch) ||
+			ch === ',' ||
+			ch === ';' ||
+			ch === ')' ||
+			ch === ']' ||
+			ch === '}' ||
+			ch === '&' ||
+			ch === '"' ||
+			ch === "'" ||
+			ch === '`'
+		) {
 			break;
 		}
 		i += 1;
 	}
 	if (i === valueStart) return null;
 	const token = text.slice(valueStart, i);
-	// Preserve leading opening delimiters such as `(` in `password=(hunter2)`.
+	// Preserve leading opening delimiters such as `(` in unmatched wrappers.
 	const leading = token.match(/^[([{]+/)?.[0] ?? '';
 	return { end: i, replacement: `${leading}[redacted]` };
 }
 
-function redactCliFlagSecrets(text: string): string {
-	const pattern =
-		/(^|\s)(--?(?:password|passwd|secret|token|api[-_]?key|authorization))(?:=|\s+)/gi;
-	let result = '';
-	let cursor = 0;
-	let match: RegExpExecArray | null;
-	while ((match = pattern.exec(text)) !== null) {
-		const valueStart = match.index + match[0].length;
-		const redaction = redactSensitiveValue(text, valueStart);
-		if (!redaction) continue;
-		result += text.slice(cursor, valueStart) + redaction.replacement;
-		cursor = redaction.end;
-		pattern.lastIndex = redaction.end;
-	}
-	return result + text.slice(cursor);
-}
-
 /**
- * Redact sensitive key/value assignments at any nesting depth in JSON/object/
- * list payloads without consuming opening `{`/`[` as a scalar value (which
- * would skip credentials nested under non-sensitive outer keys).
+ * Redact sensitive key/value assignments and CLI flags at any nesting depth
+ * in JSON/object/list payloads and free-form diagnostics. Scanning advances
+ * character by character so keys after separators, prefixes, newlines, and
+ * quoted string text are never skipped, while replacements never re-enter
+ * already-redacted values.
  */
-function redactKeyValueSecrets(text: string): string {
-	const pattern =
-		/(^|[^A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]+)\2(\s*[:=]\s*)/g;
+function redactAssignments(text: string): string {
 	let result = '';
-	let cursor = 0;
-	let searchIndex = 0;
-	let match: RegExpExecArray | null;
-	while (true) {
-		pattern.lastIndex = searchIndex;
-		match = pattern.exec(text);
-		if (!match) break;
-		const key = match[3];
-		const valueStart = match.index + match[0].length;
-		// CLI flags (`--password=...`, `--token=...`) are handled by
-		// redactCliFlagSecrets so values are not redacted twice.
-		if (key.startsWith('-') || !isSensitiveDiagnosticKey(key)) {
-			// Continue scanning inside non-sensitive structured values so nested
-			// credential keys are still found.
-			searchIndex = valueStart;
-			continue;
+	let lastEmit = 0;
+	let i = 0;
+	while (i < text.length) {
+		const cli = matchCliFlagAt(text, i);
+		if (cli) {
+			const redaction = redactSensitiveValue(text, cli.valueStart);
+			if (redaction) {
+				result += text.slice(lastEmit, cli.valueStart) + redaction.replacement;
+				lastEmit = redaction.end;
+				i = redaction.end;
+				continue;
+			}
 		}
-		const redaction = redactSensitiveValue(text, valueStart);
-		if (!redaction) {
-			searchIndex = valueStart;
-			continue;
+		const assignment = matchKeyAssignmentAt(text, i);
+		if (assignment && isSensitiveDiagnosticKey(assignment.key)) {
+			const redaction = redactSensitiveValue(text, assignment.valueStart);
+			if (redaction) {
+				result += text.slice(lastEmit, assignment.valueStart) + redaction.replacement;
+				lastEmit = redaction.end;
+				i = redaction.end;
+				continue;
+			}
 		}
-		result += text.slice(cursor, valueStart) + redaction.replacement;
-		cursor = redaction.end;
-		searchIndex = redaction.end;
+		i += 1;
 	}
-	return result + text.slice(cursor);
+	return result + text.slice(lastEmit);
 }
 
 /**
@@ -328,8 +552,10 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	const envPrefixedAssignment =
 		/^\s*(?:[-*]\s+)?(?:export\s+)?(?:environment_variables|environment|env_vars|env)\s*(?:[:=]\s*|\s+)(?:[-*]\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[:=]/i;
 	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]/;
-	const bulletAssignment = /^\s*[-*]\s+(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*[:=]/;
-	const plainAssignment = /^\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*[:=]/;
+	const bulletAssignment =
+		/^[ \t]*[-*][ \t]+(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*[:=][ \t]*(.*)$/;
+	const plainAssignment =
+		/^[ \t]*(["']?)([A-Za-z_][A-Za-z0-9_]*)\1[ \t]*[:=][ \t]*(.*)$/;
 	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
@@ -371,13 +597,14 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		// assignments whose key is an env-style/proxy/path variable (using `=`
 		// or YAML `:`). Ordinary diagnostic `code=... status=... retry=...` and
 		// `code: ... status: ... retry: ...` lines pass through.
-		const bulletKey = line.match(bulletAssignment)?.[2];
-		const plainKey = line.match(plainAssignment)?.[2];
+		const bulletMatch = line.match(bulletAssignment);
+		const plainMatch = line.match(plainAssignment);
 		const isEnvDumpLine =
 			envPrefixedAssignment.test(line) ||
 			exportAssignment.test(line) ||
-			(bulletKey !== undefined && isEnvironmentAssignmentKey(bulletKey)) ||
-			(plainKey !== undefined && isEnvironmentAssignmentKey(plainKey));
+			(bulletMatch !== null &&
+				isEnvironmentAssignmentKey(bulletMatch[2], bulletMatch[3])) ||
+			(plainMatch !== null && isEnvironmentAssignmentKey(plainMatch[2], plainMatch[3]));
 		if (isEnvDumpLine) {
 			sanitizedLines.push('[redacted environment entry]');
 			continue;
@@ -386,8 +613,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 		sanitizedLines.push(line);
 	}
 	text = sanitizedLines.join('\n');
-	text = redactCliFlagSecrets(text);
-	text = redactKeyValueSecrets(text);
+	text = redactAssignments(text);
 
 	// Collapse huge runs of redacted environment lines to keep a dump bounded
 	// while leaving the surrounding diagnostic intact.
