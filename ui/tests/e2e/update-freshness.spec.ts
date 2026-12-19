@@ -467,6 +467,50 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		await expect(page.getByText(/1 without an observation/)).toBeVisible();
 	});
 
+	test('active route failure stays stale through inventory success and clears off-route or on recovery', async ({ page }) => {
+		await installStreamControl(page, 'open');
+		let vmsListOffline = true;
+		await loginAsAdmin(page);
+		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/nodes', fleetNodes);
+		await page.route('**/v1/vms', async (route) => {
+			const body = route.request().postDataJSON() as { page_size?: number };
+			if (body?.page_size === 50 && vmsListOffline) {
+				await route.fulfill({
+					status: 503,
+					contentType: 'application/json',
+					body: JSON.stringify({ message: 'instances list offline' })
+				});
+				return;
+			}
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(fleetVms)
+			});
+		});
+
+		await page.goto('/vms');
+		await waitForHydration(page);
+		// Inventory (page_size 100) succeeds while the active route list
+		// (page_size 50) fails; the route failure must keep the stale marker.
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+
+		const nav = page.getByRole('navigation', { name: 'Primary' });
+		await nav.getByRole('link', { name: 'Overview' }).click();
+		await expect(page).toHaveURL(/\/$/);
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+
+		await nav.getByRole('link', { name: 'Instances' }).click();
+		await expect(page).toHaveURL(/\/vms$/);
+		await expect(page.getByTestId('update-stale')).toBeVisible();
+
+		vmsListOffline = false;
+		await page.getByTestId('refresh-data').click();
+		await expect(page.getByTestId('update-stale')).toHaveCount(0);
+		await expect(page.getByRole('row').filter({ hasText: 'web-01' })).toBeVisible();
+	});
+
 	test('auth expiry stops unauthorized updates and offers the re-login flow', async ({ page }) => {
 		await installStreamControl(page, '401');
 		let taskPolls = 0;

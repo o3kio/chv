@@ -12,7 +12,11 @@
 	import PropertyMesh from './PropertyMesh.svelte';
 	import MutationControls from './MutationControls.svelte';
 	import InspectorEmptyState from './InspectorEmptyState.svelte';
-	import { nodeStatusFromResource, normalizeNodeStatus } from '#lib/webui/node-state.ts';
+	import {
+		nodeObservationFromPlacement,
+		nodeStatusFromResource,
+		normalizeNodeStatus
+	} from '#lib/webui/node-state.ts';
 
 	interface Props {
 		onClose?: () => void;
@@ -24,6 +28,7 @@
 	let details = $state<any>(null);
 	let isLoading = $state(false);
 	let nowMs = $state(Date.now());
+	let detailRequestSeq = 0;
 
 	onMount(() => {
 		const timer = setInterval(() => {
@@ -63,29 +68,72 @@
 		);
 	});
 
-	$effect(() => {
-		if (active.id) {
-			fetchDetails(active.type, active.id);
-		} else {
-			details = null;
+	const displayedObservation = $derived.by(() => {
+		if (!details || active.type !== 'node') return null;
+		const detailReceivedAt = details.metadata_received_at_ms ?? null;
+		if (liveNode) {
+			const liveReceivedAt = liveNode.metadata_received_at_ms ?? null;
+			if (
+				detailReceivedAt === null ||
+				(liveReceivedAt !== null && liveReceivedAt >= detailReceivedAt)
+			) {
+				const placement =
+					liveNode.placement ??
+					(liveNode.observation_age_seconds !== undefined ||
+					liveNode.inventory_age_seconds !== undefined
+						? {
+								evidence_age_seconds: liveNode.observation_age_seconds ?? null,
+								inventory_age_seconds: liveNode.inventory_age_seconds ?? null
+							}
+						: null);
+				return nodeObservationFromPlacement(placement, nowMs, liveReceivedAt);
+			}
 		}
+		const placement =
+			details.placement ??
+			(details.observation_age_seconds !== undefined ||
+			details.inventory_age_seconds !== undefined
+				? {
+						evidence_age_seconds: details.observation_age_seconds ?? null,
+						inventory_age_seconds: details.inventory_age_seconds ?? null
+					}
+				: null);
+		return nodeObservationFromPlacement(placement, nowMs, detailReceivedAt);
+	});
+
+	$effect(() => {
+		const type = active.type;
+		const id = active.id;
+		const requestId = ++detailRequestSeq;
+		details = null;
+		if (!id) {
+			isLoading = false;
+			return;
+		}
+		isLoading = true;
+		void fetchDetails(type, id, requestId);
+		return () => {
+			// Invalidate this request when the selection changes or the drawer
+			// unmounts so late responses/finally blocks cannot mutate new state.
+			if (detailRequestSeq === requestId) detailRequestSeq += 1;
+		};
 	});
 
 	function normalizeVmState(state: string): string {
 		return state.toLowerCase();
 	}
 
-	async function fetchDetails(type: string, id: string) {
+	async function fetchDetails(type: string, id: string, requestId: number) {
 		// Browser sessions use HttpOnly cookies; getStoredToken() is always
 		// null there, so never gate detail loads on a bearer token.
-		isLoading = true;
-
 		try {
+			let nextDetails: any = null;
 			if (type === 'node') {
 				const res = await getNode({ node_id: id });
+				if (requestId !== detailRequestSeq) return;
 				const summary = res.summary;
 				const receivedAtMs = Date.now();
-				details = {
+				nextDetails = {
 					...summary,
 					id: summary.node_id,
 					metadata_received_at_ms: receivedAtMs,
@@ -93,6 +141,7 @@
 				};
 			} else if (type === 'vm') {
 				const res = await getVm({ vm_id: id });
+				if (requestId !== detailRequestSeq) return;
 				const summary = res.summary;
 				// #799: never present the CP desired projection as an
 				// observation. `observed_power_state` is null when the agent
@@ -100,20 +149,23 @@
 				const observed = summary.observed_power_state
 					? normalizeVmState(summary.observed_power_state)
 					: 'unknown';
-				details = {
+				nextDetails = {
 					...summary,
 					id: summary.vm_id,
 					actual_state: observed,
 					status: observed
 				};
 			}
+			if (requestId !== detailRequestSeq) return;
+			details = nextDetails;
 		} catch (err) {
+			if (requestId !== detailRequestSeq) return;
 			// TODO: integrate structured logger instead of console
 			// eslint-disable-next-line no-console
 			console.error('Failed to fetch inspector details:', err);
 			details = null;
 		} finally {
-			isLoading = false;
+			if (requestId === detailRequestSeq) isLoading = false;
 		}
 	}
 </script>
@@ -134,7 +186,11 @@
 				<div class="flex flex-col gap-6">
 					<div class="flex flex-col gap-2.5">
 						<div class="text-[9px] font-extrabold text-(--chv-color-neutral-500) uppercase tracking-widest">Status</div>
-						<PostureCard status={displayedStatus} actual_state={details.actual_state} />
+						<PostureCard
+							status={displayedStatus}
+							actual_state={details.actual_state}
+							observation={displayedObservation}
+						/>
 					</div>
 
 					{#if details.version}

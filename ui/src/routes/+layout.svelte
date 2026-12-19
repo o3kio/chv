@@ -42,7 +42,9 @@
 	}
 
 	$effect(() => {
-		setActiveContext(getContextFromPath(page.url.pathname));
+		const pathname = page.url.pathname;
+		setActiveContext(getContextFromPath(pathname));
+		untrack(() => liveState.setActiveRoutePath(pathname));
 	});
 
 	// Keep the unified search index in sync with the already authorized

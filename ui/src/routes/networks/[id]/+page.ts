@@ -3,6 +3,7 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { error } from '@sveltejs/kit';
 import { getNetwork } from '#lib/bff/networks.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
+import { liveState } from '#lib/stores/live-state.svelte.ts';
 
 export type NetworkDetailModel = {
 	network_id: string;
@@ -40,7 +41,8 @@ export type NetworkDetailModel = {
 	description?: string;
 };
 
-export const load: PageLoad = async ({ params }) => {
+export const load: PageLoad = async ({ params, url }) => {
+	liveState.setActiveRoutePath(url?.pathname ?? null);
 	const token = getStoredToken() ?? undefined;
 
 	try {
