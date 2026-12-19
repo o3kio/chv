@@ -12,7 +12,7 @@
 		description?: string;
 		ariaLabel?: string;
 		initialFocus?: string;
-		header?: Snippet;
+		header?: Snippet<[{ titleId: string }]>;
 		children?: Snippet;
 		footer?: Snippet;
 	}
@@ -37,10 +37,10 @@
 		wide: 'w-full max-w-[640px]'
 	};
 
-	let modalId = $state(`modal-${Math.random().toString(36).slice(2, 9)}`);
-	let titleId = $derived(`${modalId}-title`);
+	const modalId = $props.id();
+	const titleId = `${modalId}-title`;
 	let descId = $derived(description ? `${modalId}-description` : undefined);
-	let customHeaderLabel = $derived(ariaLabel ?? title ?? 'Dialog');
+	let fallbackLabel = $derived(ariaLabel ?? title ?? 'Dialog');
 
 	function handleClose() {
 		if (!open) return;
@@ -67,8 +67,8 @@
 			<div
 				role="dialog"
 				aria-modal="true"
-				aria-labelledby={header ? undefined : titleId}
-				aria-label={header ? customHeaderLabel : undefined}
+				aria-labelledby={header || title ? titleId : undefined}
+				aria-label={header || title ? undefined : fallbackLabel}
 				aria-describedby={descId}
 				tabindex="-1"
 				class="relative flex max-h-[calc(100dvh-2rem)] {widthClasses[width]} flex-col overflow-hidden rounded-lg bg-(--content-surface) shadow-[0_4px_16px_rgba(0,0,0,0.15)] transition-all duration-200 ease-out"
@@ -76,7 +76,7 @@
 				<div class="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-line px-6 py-2 max-[480px]:px-4">
 					{#if header}
 						<div class="min-w-0 flex-1">
-							{@render header()}
+							{@render header({ titleId })}
 						</div>
 					{:else if title}
 						<div class="min-w-0 flex-1">

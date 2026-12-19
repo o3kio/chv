@@ -92,7 +92,7 @@
           <button
             type="button"
             onclick={handleClose}
-            class="grid h-11 w-11 shrink-0 place-items-center rounded-sm text-(--content-muted) transition-colors hover:bg-(--content-hover) hover:text-(--content-text)"
+            class="grid h-11 w-11 shrink-0 place-items-center rounded-sm text-(--content-muted) transition-colors hover:bg-(--content-hover) hover:text-(--content-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-(--content-focus)"
             aria-label="Close"
           >
             <X size={18} aria-hidden="true" />

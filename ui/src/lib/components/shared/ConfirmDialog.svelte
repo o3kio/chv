@@ -41,12 +41,12 @@
 </script>
 
 <Modal bind:open title={title} closeOnBackdrop={true} onClose={handleCancel}>
-	{#snippet header()}
+	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			{#if variant === 'danger'}
 				<AlertTriangle class="h-5 w-5 text-warning" aria-hidden="true" />
 			{/if}
-			<h2 id="modal-title" class="text-base font-semibold text-ink">{title}</h2>
+			<h2 id={titleId} class="text-base font-semibold text-ink">{title}</h2>
 		</div>
 	{/snippet}
 

@@ -114,7 +114,7 @@
 </script>
 
 <Modal bind:open title={title} closeOnBackdrop={true} onClose={handleCancel}>
-  {#snippet header()}
+  {#snippet header({ titleId })}
     <div class="flex items-center gap-3">
       {#if actionType === 'delete'}
         <AlertTriangle class="h-5 w-5 text-danger" aria-hidden="true" />
@@ -123,7 +123,7 @@
       {:else}
         <config.icon class="h-5 w-5 text-primary" aria-hidden="true" />
       {/if}
-      <h2 id="modal-title" class="text-base font-semibold text-ink">{title}</h2>
+      <h2 id={titleId} class="text-base font-semibold text-ink">{title}</h2>
     </div>
   {/snippet}
 

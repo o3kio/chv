@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { isInteractiveEventTarget, restoreFocusIfConnected } from '#lib/components/shared/context-menu-focus.ts';
 	import type { InstanceActionDefinition } from '#lib/api/types.ts';
 	import {
 		ExternalLink,
@@ -59,11 +60,11 @@
 	}
 
 	export function close(options: { restoreFocus?: boolean } = {}) {
+		if (!menuOpen) return;
 		menuOpen = false;
-		if (options.restoreFocus && previouslyFocused?.isConnected) {
-			previouslyFocused.focus({ preventScroll: true });
-		}
+		const target = previouslyFocused;
 		previouslyFocused = null;
+		if (options.restoreFocus) restoreFocusIfConnected(target);
 	}
 
 	export function toggleAt(x: number, y: number) {
@@ -84,6 +85,7 @@
 		switch (event.key) {
 			case 'Escape':
 				event.preventDefault();
+				event.stopPropagation();
 				close({ restoreFocus: true });
 				break;
 			case 'ArrowDown': {
@@ -116,7 +118,7 @@
 
 	function handleClickOutside(event: MouseEvent) {
 		if (menuElement && !menuElement.contains(event.target as Node)) {
-			close();
+			close({ restoreFocus: !isInteractiveEventTarget(event.target) });
 		}
 	}
 

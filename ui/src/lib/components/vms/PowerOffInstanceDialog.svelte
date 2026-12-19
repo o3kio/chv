@@ -40,11 +40,11 @@
 	});
 </script>
 
-<Modal bind:open ariaLabel={`Power off instance "${instanceName}"?`} closeOnBackdrop={true} onClose={handleCancel}>
-	{#snippet header()}
+<Modal bind:open closeOnBackdrop={true} onClose={handleCancel}>
+	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			<AlertCircle class="h-5 w-5 text-warning" aria-hidden="true" />
-			<h2 id="modal-title" class="text-base font-semibold text-(--shell-text)">
+			<h2 id={titleId} class="text-base font-semibold text-(--shell-text)">
 				Power off instance "{instanceName}"?
 			</h2>
 		</div>

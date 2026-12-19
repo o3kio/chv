@@ -14,9 +14,21 @@
 	const currentPage = $derived(getPageDefinition(page.url.pathname));
 	const showInspector = $derived(Boolean(selection.active.id));
 	let inspectorOpen = $state(false);
+	let isDesktop = $state(false);
 
 	$effect(() => {
-		if (!showInspector) inspectorOpen = false;
+		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+		const media = window.matchMedia('(min-width: 1280px)');
+		isDesktop = media.matches;
+		const onChange = (event: MediaQueryListEvent) => {
+			isDesktop = event.matches;
+		};
+		media.addEventListener('change', onChange);
+		return () => media.removeEventListener('change', onChange);
+	});
+
+	$effect(() => {
+		if (!showInspector || isDesktop) inspectorOpen = false;
 	});
 
 	const documentTitle = $derived.by(() => {
@@ -70,8 +82,8 @@
 			<main id="shell-main" tabindex="-1" class="min-w-0 px-5 py-4 pb-6 overflow-y-auto max-[960px]:px-3.5 max-[960px]:py-3.5 max-[960px]:pb-5 focus:outline-hidden">
 				{@render children?.()}
 			</main>
-			{#if showInspector}
-				<aside class="border-l border-(--shell-line) bg-(--shell-surface) min-w-0 overflow-y-auto max-[1279px]:hidden">
+			{#if showInspector && isDesktop}
+				<aside class="border-l border-(--shell-line) bg-(--shell-surface) min-w-0 overflow-y-auto">
 					<InspectDrawer />
 				</aside>
 			{/if}
@@ -79,9 +91,9 @@
 	</div>
 </div>
 
-{#if showInspector}
-	<FocusTrap active={showInspector && inspectorOpen} onEscape={() => (inspectorOpen = false)}>
-		<div class="fixed inset-0 z-50 justify-end {inspectorOpen ? 'flex' : 'hidden'}">
+{#if showInspector && inspectorOpen && !isDesktop}
+	<FocusTrap onEscape={() => (inspectorOpen = false)}>
+		<div class="fixed inset-0 z-50 flex justify-end">
 			<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
 			<div class="absolute inset-0 bg-black/50" aria-hidden="true" onclick={() => (inspectorOpen = false)}></div>
 			<div
@@ -89,7 +101,6 @@
 				role="dialog"
 				aria-modal="true"
 				aria-label="Quick inspector"
-				hidden={!inspectorOpen}
 				class="relative h-full w-[min(22rem,100vw)] border-l border-(--shell-line) bg-(--shell-surface) shadow-xl"
 			>
 				<InspectDrawer onClose={() => (inspectorOpen = false)} />

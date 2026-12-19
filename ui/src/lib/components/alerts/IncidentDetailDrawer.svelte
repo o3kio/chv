@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { X, Check, BellOff } from 'lucide-svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
+	import FocusTrap from '#lib/components/shared/FocusTrap.svelte';
 	import Badge from '#lib/components/primitives/Badge.svelte';
 	import {
 		incidentDetail,
@@ -27,6 +28,9 @@
 	}
 
 	let { alertId, isOperator, onClose, onAcknowledge, onSilence }: Props = $props();
+
+	const uid = $props.id();
+	const headingId = `${uid}-incident-detail-title`;
 
 	let incident = $state<Incident | null>(null);
 	let transitions = $state<IncidentTransition[]>([]);
@@ -69,14 +73,10 @@
 		}
 	});
 
-	function onKeydown(event: KeyboardEvent) {
-		if (event.key === 'Escape') onClose();
-	}
 </script>
 
-<svelte:window onkeydown={onKeydown} />
-
 {#if alertId}
+	<FocusTrap active={Boolean(alertId)} onEscape={onClose}>
 	<!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
 	<div
 		class="fixed inset-0 z-40 bg-black/40 flex justify-end"
@@ -88,12 +88,13 @@
 		<div
 			class="h-full w-full max-w-136 bg-(--shell-surface) border-l border-(--shell-line) overflow-y-auto"
 			role="dialog"
-			aria-label="Incident detail"
+			aria-modal="true"
+			aria-labelledby={headingId}
 			tabindex="-1"
 		>
 			<header class="flex items-start justify-between gap-3 px-4 py-3 border-b border-(--shell-line) bg-(--shell-surface-muted) sticky top-0">
 				<div class="min-w-0">
-					<h3 class="text-(length:--chv-text-sm) font-bold text-(--shell-text) m-0">
+					<h3 id={headingId} class="text-(length:--chv-text-sm) font-bold text-(--shell-text) m-0">
 						Incident detail
 					</h3>
 					<p class="text-[10px] text-(--shell-text-muted) m-0 mt-0.5 break-all">
@@ -256,4 +257,5 @@
 			</div>
 		</div>
 	</div>
+	</FocusTrap>
 {/if}

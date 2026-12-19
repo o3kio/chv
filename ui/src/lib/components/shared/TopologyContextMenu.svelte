@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { fade } from 'svelte/transition';
+	import { isInteractiveEventTarget, restoreFocusIfConnected } from './context-menu-focus.ts';
 
 	interface MenuAction {
 		label: string;
@@ -27,6 +28,7 @@
 	let clampedY = $state(0);
 	let previouslyFocused: HTMLElement | null = null;
 	let menuWasOpen = false;
+	let closeHandledForOpen = false;
 
 	function menuItems(): HTMLButtonElement[] {
 		if (!menuElement) return [];
@@ -45,11 +47,17 @@
 		items[clamped]?.focus({ preventScroll: true });
 	}
 
-	function closeWithRestore() {
-		if (previouslyFocused?.isConnected) {
-			previouslyFocused.focus({ preventScroll: true });
-		}
+	function closeMenu(options: { restoreFocus?: boolean } = {}) {
+		if (closeHandledForOpen) return;
+		closeHandledForOpen = true;
+		menuWasOpen = false;
+		const target = previouslyFocused;
+		if (options.restoreFocus !== false) restoreFocusIfConnected(target);
 		onClose();
+	}
+
+	function closeWithRestore() {
+		closeMenu({ restoreFocus: true });
 	}
 
 	function handleMenuKeydown(event: KeyboardEvent) {
@@ -90,10 +98,12 @@
 	$effect(() => {
 		if (!contextMenu) {
 			menuWasOpen = false;
+			closeHandledForOpen = false;
 			return;
 		}
 		if (!menuWasOpen) {
 			menuWasOpen = true;
+			closeHandledForOpen = false;
 			previouslyFocused =
 				document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		}
@@ -113,12 +123,13 @@
 
 		function handleDocumentClick(event: MouseEvent) {
 			if (menuElement?.contains(event.target as Node)) return;
-			onClose();
+			closeMenu({ restoreFocus: !isInteractiveEventTarget(event.target) });
 		}
 
 		function handleDocumentKeydown(event: KeyboardEvent) {
 			if (event.key === 'Escape') {
 				event.preventDefault();
+				event.stopPropagation();
 				closeWithRestore();
 			}
 		}

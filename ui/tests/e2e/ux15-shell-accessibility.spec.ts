@@ -9,7 +9,8 @@ import {
 	mockVms,
 	mockNodeDetail,
 	mockImages,
-	mockNetworks
+	mockNetworks,
+	mockHypervisorSettings
 } from './helpers';
 
 /**
@@ -18,9 +19,11 @@ import {
  *
  * Scope:
  * - Real Playwright keyboard events and focus assertions for the shell,
- *   command palette, VM creation wizard, destructive confirmation, task
- *   view, mobile navigation drawer, and tablet/mobile inspector drawer.
- * - Axe WCAG A/AA scans, including WCAG 2.2 AA rules.
+ *   command palette, quick actions, VM creation wizard, destructive
+ *   confirmation, task view, incident detail drawer, mobile navigation
+ *   drawer, and tablet/mobile inspector drawer.
+ * - Axe WCAG A/AA scans, including WCAG 2.2 AA rules, in light and dark
+ *   themes (seeded through `localStorage['chv-theme']` before navigation).
  *
  * Deliberate exclusions / pending evidence:
  * - `color-contrast` is excluded from the axe baseline because contrast
@@ -30,6 +33,12 @@ import {
  *   JAWS, VoiceOver, Orca) or human keyboard/reflow testing. Manual
  *   screen-reader and human evidence remains pending and must be attached to
  *   the issue/PR separately.
+ * - `SearchModal.svelte` is not reachable from the running app: the layout
+ *   wires `onSearchOpen` but no global shortcut or visible control invokes it.
+ *   Its focus entry, Tab trap, Escape restore, inert background, and unique
+ *   accessible naming are covered by component tests in
+ *   `src/lib/components/shell/SearchModal.test.ts`; no shortcut behavior is
+ *   invented here.
  */
 
 const VM_DETAIL = {
@@ -100,6 +109,60 @@ const TASK_LIST = {
 	page: { page: 1, page_size: 50, total_items: 2 },
 	filters: { applied: {} }
 };
+
+const NOW = Date.now();
+const INCIDENT_ROW = {
+	alert_id: 'alert-1',
+	status: 'firing',
+	severity: 'critical',
+	rule_id: 'rule-1',
+	rule_revision: 2,
+	dedup_key: 'rule-1:vm:vm-1:-',
+	target_kind: 'vm',
+	target_id: 'vm-1',
+	node_id: 'node-1',
+	message: 'vm.cpu.capacity_ratio sustained above 0.9',
+	last_observed: '0.94 (vm.cpu.capacity_ratio)',
+	opened_at: new Date(NOW - 3_600_000).toISOString(),
+	acknowledged_at: null,
+	acknowledged_by: null,
+	silenced_until_ms: null,
+	silenced_by: null,
+	pending_since_ms: NOW - 3_900_000,
+	first_occurrence_ms: NOW - 3_900_000,
+	last_occurrence_ms: NOW - 15_000,
+	evidence_from_ms: NOW - 3_600_000,
+	evidence_to_ms: NOW - 15_000,
+	resolved_at: null
+};
+
+async function installAlertingMocks(page: Page) {
+	await mockApiResponse(page, '**/v1/monitoring/alerts', {
+		incidents: [INCIDENT_ROW],
+		total: 1
+	});
+	await mockApiResponse(page, '**/v1/monitoring/alerts/detail', {
+		incident: INCIDENT_ROW,
+		transitions: [
+			{
+				from_state: null,
+				to_state: 'pending',
+				occurred_at_ms: NOW - 3_900_000,
+				reason: 'condition observed',
+				measured: '0.93 (vm.cpu.capacity_ratio)'
+			},
+			{
+				from_state: 'pending',
+				to_state: 'firing',
+				occurred_at_ms: NOW - 3_600_000,
+				reason: 'hold met',
+				measured: '0.94 (vm.cpu.capacity_ratio)'
+			}
+		]
+	});
+	await mockApiResponse(page, '**/v1/monitoring/alert-rules', { rules: [], total: 0 });
+	await mockApiResponse(page, '**/v1/monitoring/notifications/deliveries', { deliveries: [] });
+}
 
 async function installBaseMocks(page: Page) {
 	await loginAsAdmin(page);
@@ -199,6 +262,22 @@ async function expectNoPageOverflow(page: Page, label: string) {
 		metrics.bodyScroll,
 		`${label}: body scrollWidth ${metrics.bodyScroll} exceeded viewport ${metrics.windowWidth}`
 	).toBeLessThanOrEqual(metrics.windowWidth + 1);
+}
+
+async function expectNoFocusTrapLocks(page: Page) {
+	await expect(page.locator('[data-focus-trap="true"]')).toHaveCount(0);
+	await expect(page.locator('[inert]')).toHaveCount(0);
+	const state = await page.evaluate(() => {
+		const main = document.querySelector<HTMLElement>('#shell-main');
+		return {
+			bodyOverflow: document.body.style.overflow,
+			mainInert: main?.hasAttribute('inert') ?? false,
+			mainAriaHidden: main?.getAttribute('aria-hidden') === 'true'
+		};
+	});
+	expect(state.bodyOverflow, 'body overflow should not remain locked').not.toBe('hidden');
+	expect(state.mainInert, 'shell main should not remain inert').toBe(false);
+	expect(state.mainAriaHidden, 'shell main should not remain aria-hidden').toBe(false);
 }
 
 test.describe('UX15 shell and dialogs', () => {
@@ -405,10 +484,15 @@ test.describe('UX15 shell and dialogs', () => {
 		await expect(page.getByText('Create VM').first()).toBeVisible();
 
 		// Mobile filter disclosure is a real button with a matching controlled region.
+		// IDs are generated per instance, so follow aria-controls rather than a
+		// hardcoded DOM id.
 		const filterToggle = page.getByRole('button', { name: /Filters/ });
-		const filterContent = page.locator('#filter-content');
 		await expect(filterToggle).toHaveAttribute('aria-expanded', 'false');
-		await expect(filterToggle).toHaveAttribute('aria-controls', 'filter-content');
+		const filterContentId = await filterToggle.getAttribute('aria-controls');
+		expect(filterContentId).toBeTruthy();
+		expect(filterContentId).not.toBe('filter-content');
+		const filterContent = page.locator(`[id="${filterContentId}"]`);
+		await expect(filterContent).toHaveCount(1);
 		await expect(filterContent).toBeHidden();
 		await filterToggle.focus();
 		await page.keyboard.press('Enter');
@@ -431,6 +515,137 @@ test.describe('UX15 shell and dialogs', () => {
 		await expectNoPageOverflow(page, '/tasks at 390px');
 		await expectNoAxeViolations(page, 'task view at 390px');
 	});
+
+	test('incident detail is a keyboard-operable modal with owned focus, Escape restore, inert background, and clean axe', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await installAlertingMocks(page);
+		await gotoReady(page, '/alerts');
+
+		const trigger = page.getByRole('button', {
+			name: /View incident details for vm\/vm-1 \(critical\): vm\.cpu\.capacity_ratio/
+		});
+		await expect(trigger).toBeVisible();
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+
+		const drawer = page.getByRole('dialog', { name: 'Incident detail' });
+		await expect(drawer).toBeVisible();
+		await expect(drawer).toHaveAttribute('aria-modal', 'true');
+		const labelledBy = await drawer.getAttribute('aria-labelledby');
+		expect(labelledBy).toBeTruthy();
+		await expect(page.locator(`[id="${labelledBy}"]`)).toHaveText('Incident detail');
+		await expect(drawer.getByText('pending → firing')).toBeVisible();
+
+		const closeButton = drawer.getByRole('button', { name: 'Close incident detail' });
+		await expect(closeButton).toBeFocused();
+		await expectNotUnderAriaHidden(page, '[role="dialog"][aria-labelledby]');
+		await expectBackgroundInert(page, '[role="region"][aria-label="Scrollable table"]');
+
+		const focusables = drawer.locator(
+			'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+		);
+		await page.keyboard.press('Shift+Tab');
+		await expect(focusables.last()).toBeFocused();
+		await page.keyboard.press('Tab');
+		await expect(focusables.first()).toBeFocused();
+
+		await expectNoAxeViolations(page, 'incident detail drawer open');
+
+		await page.keyboard.press('Escape');
+		await expect(drawer).toHaveCount(0);
+		await expect(trigger).toBeFocused();
+		await expectNoFocusTrapLocks(page);
+	});
+
+	test('ConfirmAction dialog owns focus, traps Tab, restores focus on Escape, marks background inert, and passes axe', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await mockApiResponse(page, '**/v1/settings/hypervisor', mockHypervisorSettings);
+		await mockApiResponse(page, '**/v1/settings/hypervisor/update', mockHypervisorSettings);
+		await gotoReady(page, '/settings/hypervisor');
+
+		const trigger = page.getByRole('button', { name: /RESET_DEFAULTS/i });
+		await expect(trigger).toBeVisible();
+		await trigger.focus();
+		await page.keyboard.press('Enter');
+
+		const dialog = page.getByRole('dialog', { name: 'Restore Defaults' });
+		await expect(dialog).toBeVisible();
+		const labelledBy = await dialog.getAttribute('aria-labelledby');
+		expect(labelledBy).toBeTruthy();
+		expect(labelledBy).not.toBe('modal-title');
+		await expect(page.locator(`[id="${labelledBy}"]`)).toHaveText('Restore Defaults');
+
+		const closeModal = dialog.getByRole('button', { name: 'Close modal' });
+		await expect(closeModal).toBeFocused();
+		await expectBackgroundInert(page, 'button:has-text("RESET_DEFAULTS")');
+		await page.keyboard.press('Shift+Tab');
+		await expect(dialog.getByRole('button', { name: 'Restore Registry' })).toBeFocused();
+		await page.keyboard.press('Tab');
+		await expect(closeModal).toBeFocused();
+
+		await expectNoAxeViolations(page, 'ConfirmAction restore defaults dialog');
+
+		await page.keyboard.press('Escape');
+		await expect(dialog).toHaveCount(0);
+		await expect(trigger).toBeFocused();
+		await expectNoFocusTrapLocks(page);
+	});
+
+	for (const theme of ['light', 'dark'] as const) {
+		test(`command palette and quick actions keep keyboard and axe behavior in ${theme} theme`, async ({
+			page
+		}) => {
+			await installBaseMocks(page);
+			await page.addInitScript((value) => {
+				window.localStorage.setItem('chv-theme', value);
+			}, theme);
+			await gotoReady(page, '/');
+			await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+			await expectNoAxeViolations(page, `dashboard shell (${theme})`);
+
+			const trigger = page.getByRole('button', {
+				name: /search commands or jump to a resource/i
+			});
+			await trigger.focus();
+			await page.keyboard.press('Control+k');
+			const palette = page.getByRole('dialog', { name: 'Command palette' });
+			await expect(palette).toBeVisible();
+			await expect(palette.getByRole('textbox', { name: 'Command search' })).toBeFocused();
+			await expectBackgroundInert(page, '#shell-main');
+			await expectNoAxeViolations(page, `command palette open (${theme})`);
+			await page.keyboard.press('Escape');
+			await expect(palette).toHaveCount(0);
+			await expect(trigger).toBeFocused();
+			await expectNoFocusTrapLocks(page);
+
+			// Quick actions (Ctrl/Cmd+Shift+P) owns focus, traps Tab, restores
+			// focus on Escape, and passes axe in the same theme.
+			await trigger.focus();
+			await page.keyboard.press('Control+Shift+P');
+			const quickActions = page.getByRole('dialog', { name: 'Quick actions' });
+			await expect(quickActions).toBeVisible();
+			const quickInput = quickActions.getByRole('textbox', { name: 'Quick action search' });
+			await expect(quickInput).toBeFocused();
+			await expectBackgroundInert(page, '#shell-main');
+			const quickFocusables = quickActions.locator(
+				'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+			);
+			await page.keyboard.press('Shift+Tab');
+			await expect(quickFocusables.last()).toBeFocused();
+			await page.keyboard.press('Tab');
+			await expect(quickInput).toBeFocused();
+			await expectNoAxeViolations(page, `quick actions palette open (${theme})`);
+
+			await page.keyboard.press('Escape');
+			await expect(quickActions).toHaveCount(0);
+			await expect(trigger).toBeFocused();
+			await expectNoFocusTrapLocks(page);
+		});
+	}
 });
 
 test.describe('UX15 responsive navigation, drawers, and reflow', () => {
@@ -498,6 +713,10 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 		await expect(page).toHaveURL('/vms/vm-1');
 		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
 
+		// The closed mobile inspector and hidden desktop aside must not mount
+		// duplicate InspectDrawer instances while no drawer is open.
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(0);
+
 		const openInspector = page.getByRole('button', { name: 'Open inspector' });
 		await expect(openInspector).toBeVisible();
 		await openInspector.focus();
@@ -505,6 +724,7 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 
 		const drawer = page.getByRole('dialog', { name: 'Quick inspector' });
 		await expect(drawer).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(1);
 		await expect(drawer.getByRole('button', { name: 'Close inspector' })).toBeFocused();
 		await expectNotUnderAriaHidden(page, '#mobile-inspector');
 		await expectBackgroundInert(page, 'main#shell-main');
@@ -516,6 +736,67 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 		// Closing the drawer does not discard the selected instance.
 		await expect(openInspector).toBeVisible();
 		await expect(page.locator('[inert]')).toHaveCount(0);
+	});
+
+	test('resizing an open mobile navigation drawer to desktop closes it and releases trap locks', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await gotoReady(page, '/');
+
+		const menuButton = page.getByRole('button', { name: 'Open menu' });
+		await menuButton.focus();
+		await page.keyboard.press('Enter');
+		const drawer = page.getByRole('dialog', { name: 'Navigation menu' });
+		await expect(drawer).toBeVisible();
+		await expectBackgroundInert(page, '#shell-main');
+
+		await page.setViewportSize({ width: 1024, height: 768 });
+		await expect(page.locator('#mobile-nav-menu')).toBeHidden();
+		await expectNoFocusTrapLocks(page);
+
+		// Returning below the mobile breakpoint must not silently reopen it.
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expect(page.locator('#mobile-nav-menu')).toBeHidden();
+		await expectNoFocusTrapLocks(page);
+	});
+
+	test('resizing at breakpoints closes the mobile inspector, leaves one desktop inspector, and releases trap locks', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1024, height: 768 });
+		await installBaseMocks(page);
+		await gotoReady(page, '/');
+
+		const vmLink = page
+			.getByRole('navigation', { name: 'Primary' })
+			.getByRole('link', { name: /web-server/ });
+		await vmLink.focus();
+		await page.keyboard.press('Enter');
+		await expect(page).toHaveURL('/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(0);
+
+		const openInspector = page.getByRole('button', { name: 'Open inspector' });
+		await openInspector.focus();
+		await page.keyboard.press('Enter');
+		const drawer = page.getByRole('dialog', { name: 'Quick inspector' });
+		await expect(drawer).toBeVisible();
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(1);
+		await expectBackgroundInert(page, 'main#shell-main');
+
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await expect(drawer).toHaveCount(0);
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(1);
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toBeVisible();
+		await expectNoFocusTrapLocks(page);
+
+		// Back below the desktop breakpoint, the mobile drawer stays closed
+		// rather than reopening from stale state.
+		await page.setViewportSize({ width: 1024, height: 768 });
+		await expect(page.getByRole('dialog', { name: 'Quick inspector' })).toHaveCount(0);
+		await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(0);
+		await expectNoFocusTrapLocks(page);
 	});
 
 	for (const path of ['/', '/vms', '/tasks', '/vms/vm-1']) {
@@ -556,11 +837,15 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 		});
 	}
 
-	test('reflows without page-level horizontal overflow at 200% zoom-equivalent width (640px)', async ({
+	test('reflows without page-level horizontal overflow at 200% zoom-equivalent width (640px) and 2x DPR', async ({
 		page
 	}) => {
 		// 640 CSS px is the layout viewport of a 1280px desktop window at 200%
-		// browser zoom; this is the reflow check for the supported widths.
+		// browser zoom. This viewport-size pass is a reflow-equivalence check
+		// (not a replacement for manual browser-zoom testing across engines and
+		// OSes); the CDP pass below additionally emulates 2x devicePixelRatio
+		// and a 640 CSS px layout viewport to catch zoom/DPR-specific layout
+		// regressions.
 		await page.setViewportSize({ width: 640, height: 800 });
 		await installBaseMocks(page);
 
@@ -574,5 +859,29 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 		await page.goto('/');
 		await waitForHydration(page);
 		await expectNoAxeViolations(page, 'dashboard at 200% zoom-equivalent 640px');
+
+		const client = await page.context().newCDPSession(page);
+		await client.send('Emulation.setDeviceMetricsOverride', {
+			width: 640,
+			height: 800,
+			deviceScaleFactor: 2,
+			mobile: false,
+			screenWidth: 1280,
+			screenHeight: 1600
+		});
+		const metrics = await page.evaluate(() => ({
+			innerWidth: window.innerWidth,
+			devicePixelRatio: window.devicePixelRatio
+		}));
+		expect(metrics).toEqual({ innerWidth: 640, devicePixelRatio: 2 });
+
+		for (const path of ['/', '/vms', '/vms/vm-1']) {
+			await page.goto(path);
+			await waitForHydration(page);
+			await expect(page.locator('main#shell-main')).toBeVisible();
+			await expectNoPageOverflow(page, `${path} at 200% zoom / 2x DPR`);
+		}
+		await expectNoAxeViolations(page, '/vms/vm-1 at 200% zoom / 2x DPR');
+		await client.send('Emulation.clearDeviceMetricsOverride');
 	});
 });

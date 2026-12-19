@@ -142,10 +142,7 @@
 						{@const state = incidentStateView(incident.status)}
 						{@const silenced =
 							incident.silenced_until_ms !== null && incident.silenced_until_ms > Date.now()}
-						<tr
-							class="border-b border-(--shell-line) last:border-b-0 cursor-pointer hover:bg-(--shell-surface-muted)"
-							onclick={() => (selectedAlertId = incident.alert_id)}
-						>
+						<tr class="border-b border-(--shell-line) last:border-b-0 hover:bg-(--shell-surface-muted)">
 							<td class="py-1.5 pr-3 whitespace-nowrap">
 								<span class="inline-flex items-center gap-1.5">
 									<Badge variant={state.tone} dot>{state.label}</Badge>
@@ -164,14 +161,20 @@
 								<a
 									href={targetHref(incident.target_kind, incident.target_id)}
 									class="text-(--shell-accent) no-underline hover:underline"
-									onclick={(event) => event.stopPropagation()}
 								>
 									{incident.target_kind}/{incident.target_id}
 								</a>
 							</td>
 							<!-- The message is the evaluator's rendered summary; plain text only. -->
 							<td class="py-1.5 pr-3 text-(--shell-text-secondary) max-w-88 truncate">
-								{incident.message}
+								<button
+									type="button"
+									class="block w-full truncate border-0 bg-transparent p-0 text-left text-inherit cursor-pointer hover:text-(--shell-text) hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									aria-label={`View incident details for ${incident.target_kind}/${incident.target_id} (${incident.severity}): ${incident.message}`}
+									onclick={() => (selectedAlertId = incident.alert_id)}
+								>
+									{incident.message}
+								</button>
 							</td>
 							<td class="py-1.5 pr-3 text-(--shell-text-secondary) whitespace-nowrap">
 								{incident.last_observed ?? '—'}
@@ -187,10 +190,7 @@
 										ariaLabel="Acknowledge incident"
 										title="Acknowledge"
 										disabled={busyAlertId === incident.alert_id || !!incident.acknowledged_at}
-										onclick={(event) => {
-											event.stopPropagation();
-											acknowledge(incident);
-										}}
+										onclick={() => acknowledge(incident)}
 									>
 										<Check size={13} />
 									</Button>
@@ -198,7 +198,6 @@
 										<summary
 											class="list-none cursor-pointer inline-flex items-center gap-1 px-2 h-8 rounded-xs text-(--chv-color-neutral-600) hover:bg-(--chv-color-neutral-100) hover:text-(--chv-color-neutral-900) text-sm font-medium"
 											title="Silence"
-											onclick={(event) => event.stopPropagation()}
 										>
 											<BellOff size={13} />
 											<ChevronRight size={11} />
@@ -209,10 +208,7 @@
 													type="button"
 													class="text-xs text-left px-2 py-1 rounded-xs bg-transparent border-none cursor-pointer text-(--chv-color-neutral-700) hover:bg-(--chv-color-neutral-100)"
 													disabled={busyAlertId === incident.alert_id}
-													onclick={(event) => {
-														event.stopPropagation();
-														silence(incident, pick.minutes);
-													}}
+													onclick={() => silence(incident, pick.minutes)}
 												>
 													Silence {pick.label}
 												</button>

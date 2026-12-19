@@ -19,6 +19,10 @@
 
 	let { filters, activeFilters, onFilterChange, onClearAll }: Props = $props();
 
+	const uid = $props.id();
+	const filterContentId = `${uid}-filter-content`;
+	const filterInputId = (key: string) => `${uid}-filter-${key}`;
+
 	// Track expanded state for mobile
 	let isExpanded = $state(false);
 
@@ -73,7 +77,7 @@
 		class="filter-toggle"
 		onclick={() => isExpanded = !isExpanded}
 		aria-expanded={isExpanded}
-		aria-controls="filter-content"
+		aria-controls={filterContentId}
 	>
 		<SlidersHorizontal size={16} />
 		<span>Filters</span>
@@ -86,7 +90,7 @@
 	</button>
 
 	<!-- Filter content -->
-	<div id="filter-content" class="filter-content" class:expanded={isExpanded}>
+	<div id={filterContentId} class="filter-content" class:expanded={isExpanded}>
 		<!-- Active filter chips -->
 		{#if activeCount > 0}
 			<div class="filter-chips" transition:slide={{ duration: 150 }}>
@@ -117,13 +121,13 @@
 		<div class="filter-inputs">
 			{#each filters as filter}
 				<div class="filter-field">
-					<label for={`filter-${filter.key}`} class="filter-label">
+					<label for={filterInputId(filter.key)} class="filter-label">
 						{filter.label}
 					</label>
 					
 					{#if filter.type === 'select'}
 						<select
-							id={`filter-${filter.key}`}
+							id={filterInputId(filter.key)}
 							class="filter-select"
 							value={activeFilters[filter.key] ?? ''}
 							onchange={(e) => handleFilterChange(filter.key, e)}
@@ -136,7 +140,7 @@
 					{:else if filter.type === 'text'}
 						<input
 							type="text"
-							id={`filter-${filter.key}`}
+							id={filterInputId(filter.key)}
 							class="filter-input"
 							placeholder={filter.placeholder ?? `Filter by ${filter.label}`}
 							value={activeFilters[filter.key] ?? ''}
@@ -145,7 +149,7 @@
 					{:else if filter.type === 'date'}
 						<input
 							type="date"
-							id={`filter-${filter.key}`}
+							id={filterInputId(filter.key)}
 							class="filter-input"
 							value={activeFilters[filter.key] ?? ''}
 							onchange={(e) => handleFilterChange(filter.key, e)}

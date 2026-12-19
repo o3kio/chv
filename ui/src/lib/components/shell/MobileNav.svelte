@@ -32,6 +32,17 @@
 
 	let isOpen = $state(false);
 
+	$effect(() => {
+		if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+		const media = window.matchMedia('(min-width: 960px)');
+		if (media.matches) isOpen = false;
+		const onChange = (event: MediaQueryListEvent) => {
+			if (event.matches) isOpen = false;
+		};
+		media.addEventListener('change', onChange);
+		return () => media.removeEventListener('change', onChange);
+	});
+
 	let currentPath = $derived(page.url.pathname);
 
 	const navItems = [

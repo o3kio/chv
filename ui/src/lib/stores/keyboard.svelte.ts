@@ -64,14 +64,38 @@ export function formatShortcut(shortcut: Shortcut): string {
   return parts.join(' + ');
 }
 
-// Check if an element (or an ancestor) is an editable field.
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit'
+]);
+
+// Check if an element (or an ancestor) is an editable field. Non-text inputs
+// such as checkboxes, radios, and buttons do not consume typed shortcuts.
 function isInputElement(element: Element | null): boolean {
   if (!element || typeof element.tagName !== 'string') return false;
   const tagName = element.tagName.toLowerCase();
-  if (tagName === 'input' || tagName === 'textarea' || tagName === 'select') return true;
+  if (tagName === 'textarea' || tagName === 'select') return true;
+  if (tagName === 'input') {
+    const type = ((element as HTMLInputElement).type || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
   if (typeof (element as HTMLElement).isContentEditable === 'boolean' && (element as HTMLElement).isContentEditable) return true;
   if (element.getAttribute('contenteditable') === 'true') return true;
-  return Boolean(element.closest?.('input, textarea, select, [contenteditable="true"]'));
+  if (element.closest?.('textarea, select, [contenteditable="true"]')) return true;
+  const input = element.closest?.('input');
+  if (input) {
+    const type = ((input as HTMLInputElement).type || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(type);
+  }
+  return false;
 }
 
 // Check if modifiers match
