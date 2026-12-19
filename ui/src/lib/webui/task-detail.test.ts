@@ -2161,6 +2161,137 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('tracks nested quotes inside command substitutions and command blocks', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'PROMPT_COMMAND="$(echo "one\nsecret")"\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo "$(printf \'%s\\n\' "one\n}\nsecret")";\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND="$(echo "$(echo "one\nsecret")")"\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=\'$(echo "one\nsecret")\'\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['secret', 'top-secret-value', 'echo "one', 'printf']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('distinguishes arithmetic shifts from heredocs and preserves following diagnostics', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'BASH_FUNC_foo%%=() {  echo $((1 << 3));\n status=0;\n echo top-secret-value\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'BASH_FUNC_foo%%=() {  echo $((1 << 3));\n status=0;\n echo top-secret-value\n}\nnext diagnostic line',
+				'[redacted environment entry]\nnext diagnostic line'
+			],
+			[
+				'BASH_FUNC_foo%%=() { echo $(( (1 << 3) + (1 << 2) ));\n echo secret;\n}\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				"BASH_FUNC_foo%%=() { echo $((1 << 3)); cat <<'EOF'\n}\n$(echo \"x\nsecret\")\nEOF\n echo tail\n}\nstatus=ok",
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['top-secret-value', 'secret', 'echo tail', 'status=0']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('tracks case patterns within command substitutions without closing early', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac)\n echo top-secret-value\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'declare -x PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac)\n echo top-secret-value\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(case $x in\n foo) echo $(bar) ;;\n *) echo hi ;;\nesac)\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(case $x in\n foo) echo hi ;;\nesac) status=ok',
+				'[redacted environment entry] status=ok'
+			],
+			[
+				'PROMPT_COMMAND=$(\ncase $x in\n foo) echo hi ;;\nesac\n)\nstatus=ok',
+				'[redacted environment entry]\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['foo) echo hi', 'top-secret-value', 'case $x', 'esac']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('supports ANSI-C quoting in multiline values and split-string parsing', () => {
+		const cases: Array<[string, string]> = [
+			[
+				"PS1=$'it\\'s\nsecret'\nstatus=ok",
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				"PS1=$'foo\\\\'\nstatus=ok",
+				'[redacted environment entry]\nstatus=ok'
+			],
+			[
+				"PROMPT_COMMAND=$'echo one\npassword reset failed\nstatus=ok",
+				'[redacted environment entry]\npassword reset failed\nstatus=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['secret', 'echo one', '$\\']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+		for (const input of [
+			"env -S $'HOME=/root'",
+			"env --split-string=$'HOME=/root'",
+			"env -S $'FOO=bar HOME=/root'",
+			"env -S $'FOO=bar\\nHOME=/root'",
+			"env $'HOME=/root'"
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain('/root');
+		}
+		for (const preserved of [
+			"env -S $'echo HOME=/root'",
+			"env -S $'echo hi'",
+			'password= status=ok',
+			'path=/v1/tasks status=404'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
