@@ -194,7 +194,58 @@ const knownEnvKeys = new Set([
 	'wayland_display',
 	'xauthority',
 	'userprofile',
-	'appdata'
+	'appdata',
+	'oldpwd',
+	'uid',
+	'euid',
+	'ppid',
+	'shlvl',
+	'hosttype',
+	'ostype',
+	'machtype',
+	'ifs',
+	'ps1',
+	'ps2',
+	'ps3',
+	'ps4',
+	'histfile',
+	'histcontrol',
+	'histsize',
+	'histfilesize',
+	'histignore',
+	'prompt_command',
+	'bash_env',
+	'bash_version',
+	'bash_versinfo',
+	'shellopts',
+	'bashopts',
+	'random',
+	'seconds',
+	'lineno',
+	'pipestatus',
+	'funcname',
+	'groups',
+	'optarg',
+	'optind',
+	'optstring',
+	'reply',
+	'columns',
+	'lines',
+	'editor',
+	'visual',
+	'pager',
+	'tz',
+	'logname',
+	'mail',
+	'mailpath',
+	'tmp',
+	'temp',
+	'colorterm',
+	'less',
+	'lessopen',
+	'lesscloseline',
+	'session_manager',
+	'desktop_session'
 ]);
 const knownUpperEnvKeys = new Set(
 	Array.from(knownEnvKeys, (key) => key.toUpperCase())
@@ -220,7 +271,17 @@ const knownEnvPrefixes = [
 	'MAVEN_',
 	'GRADLE_',
 	'CARGO_',
-	'RUSTUP_'
+	'RUSTUP_',
+	'BASH_',
+	'ZSH_',
+	'HIST',
+	'LC_',
+	'LESS_',
+	'LS_',
+	'GPG_',
+	'DBUS_',
+	'DESKTOP_',
+	'PROMPT_'
 ];
 
 const diagnosticFieldWords = new Set([
@@ -411,6 +472,7 @@ const filesystemPathSegments = new Set([
 	'certs',
 	'certificates',
 	'config',
+	'current',
 	'data',
 	'deploy',
 	'deployments',
@@ -421,6 +483,7 @@ const filesystemPathSegments = new Set([
 	'home',
 	'key',
 	'keys',
+	'latest',
 	'lib',
 	'lib64',
 	'log',
@@ -428,6 +491,10 @@ const filesystemPathSegments = new Set([
 	'media',
 	'mnt',
 	'opt',
+	'pkg',
+	'pkgs',
+	'package',
+	'packages',
 	'pki',
 	'private',
 	'proc',
@@ -442,6 +509,8 @@ const filesystemPathSegments = new Set([
 	'ssh',
 	'ssl',
 	'storage',
+	'store',
+	'stores',
 	'sys',
 	'temp',
 	'tmp',
@@ -547,13 +616,47 @@ function pathHasCapitalizedSegment(pathValue: string): boolean {
 	return pathSegmentsWithCase(pathValue).some((segment) => /^[A-Z]/.test(segment));
 }
 
-function pathHasRouteParameterSegment(pathValue: string): boolean {
+function pathHasCollectionContext(pathValue: string): boolean {
+	return pathSegmentsWithCase(pathValue).some((segment) => {
+		const lower = segment.toLowerCase();
+		return (
+			/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*s$/i.test(segment) &&
+			!/ss$/i.test(lower) &&
+			!filesystemPathSegments.has(lower)
+		);
+	});
+}
+
+function pathHasIdLikeSegment(pathValue: string): boolean {
 	return pathSegmentsWithCase(pathValue).some(
 		(segment) =>
 			/^\d+$/.test(segment) ||
 			/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(segment) ||
 			/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)*[-_]\d+$/i.test(segment)
 	);
+}
+
+function pathHasRouteParameterSegment(pathValue: string): boolean {
+	return pathHasCollectionContext(pathValue) && pathHasIdLikeSegment(pathValue);
+}
+
+const probeRouteSegments = new Set([
+	'health',
+	'healthz',
+	'healthcheck',
+	'live',
+	'liveness',
+	'ready',
+	'readiness',
+	'startup',
+	'status',
+	'ping',
+	'alive'
+]);
+
+function pathHasProbeRouteShape(pathValue: string): boolean {
+	const segments = pathSegments(pathValue);
+	return segments.length > 0 && segments.every((segment) => probeRouteSegments.has(segment));
 }
 
 function pathHasApiNamespace(pathValue: string): boolean {
@@ -616,21 +719,31 @@ function looksLikeRequestRoutePath(value: string, contextText = ''): boolean {
 	if (pathHasSensitiveFilesystemWords(segments)) return false;
 	if (/^\/(?:api\/)?v\d+(?:\.\d+)?(?:\/|$)/i.test(pathname)) return true;
 	if (segments.some((segment) => /^v\d+(?:\.\d+)?$/.test(segment))) return true;
-	// Filesystem roots/segments and non-web extensions remain filesystem
-	// evidence unless a versioned route above explicitly claimed the path.
+	// An explicit API namespace is route evidence even when later segments
+	// share names with filesystem directories (`/api/config/settings`,
+	// `/api/data/export`, `/api/files/list`, ...); sensitive segments above
+	// still take precedence.
+	if (pathHasApiNamespace(pathname)) return true;
 	if (pathHasStrongFilesystemIndicators(pathname)) return false;
 	if (pathHasCapitalizedSegment(pathname)) return false;
 	if (hasQueryOrFragment) return true;
+	if (pathHasRouteParameterSegment(pathname)) return true;
 	if (pathHasFilesystemIndicators(pathname)) return false;
-	// Deep routes carry structural route evidence: an API namespace or a
-	// path-parameter segment (numeric/UUID/prefixed IDs such as `42` or
-	// `vm-1`). Unlisted-root filesystem paths without such evidence
-	// (`/snap/pkg/current`) stay filesystem-like even when shallow status
-	// context is present on the line.
-	if (pathHasApiNamespace(pathname) || pathHasRouteParameterSegment(pathname)) return true;
-	if (segments.length >= 3 && !pathHasWebAssetExtension(segments)) return false;
-	// Remaining shallow absolute paths without filesystem indicators are
-	// route-like (`/login`, `/tasks/123`, `/oauth/token`, `/ws/events`, ...).
+	// Deep lowercase routes carry route shape: a plural collection/resource
+	// segment (`/users/alice/profile`), a probe chain
+	// (`/health/live/ready`), or a web asset extension. Unlisted-root
+	// filesystem paths (including ID-like suffixes such as `node-1` or
+	// `abc-123` without a collection context) remain filesystem evidence.
+	if (
+		segments.length >= 3 &&
+		!pathHasCollectionContext(pathname) &&
+		!pathHasProbeRouteShape(pathname) &&
+		!pathHasWebAssetExtension(segments)
+	) {
+		return false;
+	}
+	// Remaining absolute paths without filesystem indicators are route-like
+	// (`/login`, `/oauth/token`, `/ws/events`, ...).
 	return true;
 }
 
@@ -1387,16 +1500,22 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 					p += 1;
 				}
 			}
-			let nextLine = '';
-			if (nextLineStart !== -1) {
-				let nextLineEnd = text.indexOf('\n', nextLineStart);
-				if (nextLineEnd === -1) nextLineEnd = text.length;
-				nextLine = text.slice(nextLineStart, nextLineEnd);
+			let nextNonBlankLine = '';
+			let lookahead = nextLineStart;
+			while (lookahead !== -1) {
+				let lookaheadEnd = text.indexOf('\n', lookahead);
+				if (lookaheadEnd === -1) lookaheadEnd = text.length;
+				const candidateLine = text.slice(lookahead, lookaheadEnd);
+				if (candidateLine.trim().length > 0) {
+					nextNonBlankLine = candidateLine;
+					break;
+				}
+				if (lookaheadEnd >= text.length) break;
+				lookahead = lookaheadEnd + 1;
 			}
 			const nextLineContinues =
-				nextLineStart !== -1 &&
-				nextLine.trim().length > 0 &&
-				!startsWithKnownDiagnosticAssignment(nextLine);
+				nextNonBlankLine.length > 0 &&
+				!startsWithKnownDiagnosticAssignment(nextNonBlankLine);
 			// Multi-word credentials (`correct horse battery staple"`,
 			// `it is user's secret'`, `secret with "quote" pair`) are valid
 			// continuations. A balanced inline quoted term after prose

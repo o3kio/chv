@@ -1671,6 +1671,145 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('keeps cross-line quoted credentials open across blank and whitespace-only lines', () => {
+		const cases: Array<[string, string]> = [
+			[
+				'password="abc\nfoo "one" "two"\n\nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				'password="abc\nfoo "one" "two"\n   \nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				"password='abc\nfoo 'one' 'two'\n\nmore secret' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				"password='abc\nfoo 'one' 'two'\n   \nmore secret' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				'password=`abc\nfoo `one` `two`\n\nmore secret` status=ok',
+				'password=`[redacted]` status=ok'
+			],
+			[
+				'password=`abc\nfoo `one` `two`\n   \nmore secret` status=ok',
+				'password=`[redacted]` status=ok'
+			],
+			[
+				'password="abc\nfoo "one" "two" "three"\n\nmore secret" status=ok',
+				'password="[redacted]" status=ok'
+			],
+			[
+				"password='abc\nfoo 'one' 'two' 'three'\n   \nmore secret' status=ok",
+				"password='[redacted]' status=ok"
+			],
+			[
+				'password=`abc\nfoo `one` `two` `three`\n\nmore secret` status=ok',
+				'password=`[redacted]` status=ok'
+			],
+			[
+				'password="abc\nfoo "one" "two"\n\nstatus=ok',
+				'password="[redacted]"\n\nstatus=ok'
+			],
+			[
+				'password="abc\nfailed to parse "vm" status=ok',
+				'password="[redacted]\nfailed to parse "vm" status=ok'
+			]
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			for (const leaked of ['more secret', 'one', 'two', 'three']) {
+				expect(cleaned).not.toContain(leaked);
+			}
+		}
+	});
+
+	it('preserves API and deep routes with filesystem-like segment names', () => {
+		for (const preserved of [
+			'path=/api/config/settings status=200',
+			'path=/api/data/export status=200',
+			'path=/api/files/list status=200',
+			'path=/api/logs/tail status=200',
+			'path=/api/home/users status=200',
+			'path=/health/live/ready status=200',
+			'path=/users/alice/profile status=200',
+			'path=/api/health/file status=200',
+			'path: /api/config/settings\nstatus: 200'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('classifies unlisted filesystem roots with ID-like segments as env paths', () => {
+		for (const input of [
+			'path=/snap/pkg/node-1 status=200',
+			'path=/nix/store/abc-123 status=200',
+			'path=/snap/other/app_12 status=200',
+			'path=/data/secret status=ok',
+			'path=/app/config status=ok',
+			'path=/workspace/data status=ok',
+			'path=/Users/alice/customer-list status=404',
+			'path=/snap/pkg/current status=200',
+			'path=/nix/store/abc-secret status=200',
+			'path=/api/secrets/file status=ok',
+			'path=/v1/secrets/file status=ok',
+			'path=/metrics/data/file status=ok',
+			'path=/usr/bin status=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+		}
+		for (const preserved of [
+			'path=/vms/vm-1/snapshots status=200',
+			'path=/users/42/profile status=200',
+			'path=/tasks/123/events status=200',
+			'path=/users/alice/profile status=200',
+			'path=/health/live/ready status=200',
+			'path=/api/health/live/ready status=200',
+			'path=/swagger-ui/index.html status=200',
+			'path=/assets/app.js status=200'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts common shell environment variables while preserving uppercase diagnostics', () => {
+		for (const input of [
+			'OLDPWD=/root',
+			'HISTFILE=/home/u/.bash_history',
+			'UID=0',
+			'PPID=1',
+			'SHLVL=1',
+			'HOSTTYPE=x86_64',
+			'OSTYPE=linux-gnu',
+			'BASH_VERSION=5.2',
+			'IFS=:',
+			'PS1=\\u@\\h',
+			'LOGNAME=root',
+			'TMP=/tmp',
+			'LS_COLORS=di=1;34'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment entry]');
+		}
+		for (const preserved of [
+			'REGION=us-east-1 status=ok',
+			'ACTION: StartVm',
+			'PHASE=Ready status=ok',
+			'VERSION=v1.2.3',
+			'TARGET=vm-1',
+			'ZONE=eu-west-1',
+			'CLUSTER=prod',
+			'STAGE=Apply',
+			'CODE: ECONNREFUSED\nSTATUS: 503\nRETRY: yes',
+			'DURATION_MS=123 ERROR_TYPE=timeout HTTP_STATUS=500 LEVEL=error HOST=example.test'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
