@@ -635,6 +635,131 @@ describe('task-get response normalization', () => {
 		expect(nested).toContain('next: keep');
 	});
 
+	it('keeps credentials containing separators redacted while preserving genuine spaced/quoted siblings', () => {
+		expect(sanitizeDiagnosticText('password = admin:hunter2')).toBe('password = [redacted]');
+		expect(sanitizeDiagnosticText('password = dXNlcjpwYXNz==')).toBe('password = [redacted]');
+		expect(sanitizeDiagnosticText('password = abc=def')).toBe('password = [redacted]');
+		expect(sanitizeDiagnosticText('tool --token admin:hunter2 --host x')).toBe(
+			'tool --token [redacted] --host x'
+		);
+		expect(sanitizeDiagnosticText('tool --token dXNlcjpwYXNz== --host x')).toBe(
+			'tool --token [redacted] --host x'
+		);
+		expect(sanitizeDiagnosticText('password= status : ok')).toBe('password= status : ok');
+		expect(sanitizeDiagnosticText('password = "status": "ok"')).toBe(
+			'password = "status": "ok"'
+		);
+	});
+
+	it('consumes embedded quoted/backtick segments containing spaces and separators', () => {
+		const cases: Array<[string, string]> = [
+			['password=abc"def ghi" status=ok', 'password=[redacted] status=ok'],
+			["password=abc'def ghi' status=ok", 'password=[redacted] status=ok'],
+			['password=abc`def ghi` status=ok', 'password=[redacted] status=ok'],
+			['password=abc"def,ghi" status=ok', 'password=[redacted] status=ok'],
+			['password=abc"def&ghi" status=ok', 'password=[redacted] status=ok'],
+			['password=abc" def" status=ok', 'password=[redacted] status=ok']
+		];
+		for (const [input, expected] of cases) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('def');
+			expect(cleaned).not.toContain('ghi');
+		}
+	});
+
+	it('redacts YAML block-scalar list items and anchored/tagged headers using key-column indentation', () => {
+		expect(sanitizeDiagnosticText('- password: |\n    hunter2\n  status: ok\n- next: keep')).toBe(
+			'- password: [redacted]\n  status: ok\n- next: keep'
+		);
+		const indentedList = sanitizeDiagnosticText(
+			'  - password: >-\n      hunter2\n    status: ok\n  - next: keep'
+		);
+		expect(indentedList).not.toContain('hunter2');
+		expect(indentedList).toContain('status: ok');
+		expect(indentedList).toContain('  - next: keep');
+		expect(indentedList).toContain('password: [redacted]');
+		expect(sanitizeDiagnosticText('password: &pw |\n  hunter2\nstatus: ok')).toBe(
+			'password: [redacted]\nstatus: ok'
+		);
+		expect(sanitizeDiagnosticText('password: !!str |\n  hunter2\nstatus: ok')).toBe(
+			'password: [redacted]\nstatus: ok'
+		);
+	});
+
+	it('redacts mixed env/diagnostic lines and diagnostic-looking env names while preserving request diagnostics', () => {
+		for (const [input, leaked] of [
+			['PATH=/usr/bin status=ok', '/usr/bin'],
+			['KUBECONFIG=/root/.kube/config status=ok', '/root/.kube/config'],
+			['HOME=/root code=0 status=ok', '/root'],
+			['PATH_TO_STATUS_FILE=/tmp/status', '/tmp/status'],
+			['STATUS_PATH=/tmp/status', '/tmp/status']
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment entry]');
+			expect(cleaned).not.toContain(leaked);
+		}
+
+		for (const diagnostic of [
+			'path=/v1/tasks method=GET host=example.test',
+			'path=/v1/tasks request_id=abc123',
+			'path=/v1/tasks level=error',
+			'LEVEL=ERROR HOST=example.test'
+		]) {
+			expect(sanitizeDiagnosticText(diagnostic)).toBe(diagnostic);
+		}
+	});
+
+	it('preserves generic plural key/token metrics while redacting credential-qualified plurals', () => {
+		for (const preserved of [
+			'public_keys=3 status=ok',
+			'foreign_keys=3 status=ok',
+			'hot_keys=ctrl status=ok',
+			'prompt_tokens=120 completion_tokens=45 status=ok',
+			'tokens_used=200 status=ok',
+			'input_tokens=5 output_tokens=10 status=ok',
+			'max_api_keys=3',
+			'count_api_keys=3',
+			'api_keys_max=3'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+
+		expect(sanitizeDiagnosticText('api_keys=key access_keys=key')).toBe(
+			'api_keys=[redacted] access_keys=[redacted]'
+		);
+		expect(sanitizeDiagnosticText('secret_keys=key private_keys=key')).toBe(
+			'secret_keys=[redacted] private_keys=[redacted]'
+		);
+	});
+
+	it('redacts cross-line quoted continuations that look like assignments, flags, or contain extra quotes', () => {
+		for (const input of [
+			'password="abc\ns3cr3t:part" status=ok',
+			'password="abc\ns3cr3t=part" status=ok',
+			'password="abc\n--s3cr3t" status=ok',
+			'password="abc\nsec"ret" status=ok'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('password="[redacted]" status=ok');
+			expect(cleaned).not.toContain('abc');
+			expect(cleaned).not.toContain('s3cr3t');
+			expect(cleaned).not.toContain('sec');
+		}
+	});
+
+	it('decodes unicode escapes in single-quoted keys and YAML block-scalar headers', () => {
+		expect(sanitizeDiagnosticText("{'pass\\u0077ord':'abc'}")).toBe(
+			"{'pass\\u0077ord':'[redacted]'}"
+		);
+		expect(sanitizeDiagnosticText('"\\u0070assword": |\n  hunter2\nstatus: ok')).toBe(
+			'"\\u0070assword": [redacted]\nstatus: ok'
+		);
+		expect(sanitizeDiagnosticText("'pass\\u0077ord': >-\n  hunter2\nstatus: ok")).toBe(
+			"'pass\\u0077ord': [redacted]\nstatus: ok"
+		);
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 

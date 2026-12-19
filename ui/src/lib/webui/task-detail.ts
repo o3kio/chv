@@ -190,11 +190,24 @@ const diagnosticFieldWords = new Set([
 	'duration',
 	'timeout',
 	'result',
-	'state'
+	'state',
+	'level',
+	'host',
+	'method',
+	'request',
+	'id'
 ]);
 
+/**
+ * A diagnostic/logfmt field is a single field name (`status`, `status_code`,
+ * `request_id`) rather than merely containing a diagnostic word. This keeps
+ * real environment variables such as `STATUS_PATH`, `PATH_TO_STATUS_FILE`,
+ * `DOCKER_HOST`, or `HOSTNAME` classified as environment keys.
+ */
 function isDiagnosticFieldKey(key: string): boolean {
-	return splitIdentifierWords(key).some((word) => diagnosticFieldWords.has(word));
+	const words = splitIdentifierWords(key);
+	if (words.length === 0) return false;
+	return words.every((word) => diagnosticFieldWords.has(word));
 }
 
 function isEnvKeyName(key: string, allowArbitraryUpper: boolean): boolean {
@@ -207,14 +220,18 @@ function isEnvKeyName(key: string, allowArbitraryUpper: boolean): boolean {
 		return (
 			knownUpperEnvKeys.has(upper) ||
 			upper === 'PROXY' ||
+			upper.startsWith('PROXY_') ||
 			upper.endsWith('_PROXY') ||
+			upper.startsWith('PATH_') ||
 			upper.endsWith('_PATH')
 		);
 	}
 	return (
 		knownEnvKeys.has(lower) ||
 		lower === 'proxy' ||
+		lower.startsWith('proxy_') ||
 		lower.endsWith('_proxy') ||
+		lower.startsWith('path_') ||
 		lower.endsWith('_path')
 	);
 }
@@ -307,18 +324,31 @@ function isEnvAssignmentSequence(text: string): boolean {
 	if (!cleaned) return false;
 	const tokens = splitAssignmentTokens(cleaned);
 	if (tokens.length === 0) return false;
-	let hasEnvKey = false;
+	let hasStrongEnvKey = false;
+	let hasAmbiguousLowerPath = false;
 	let hasDiagnosticKey = false;
 	for (const token of tokens) {
 		const match = token.match(/^(["']?)([A-Za-z_][A-Za-z0-9_]*)\1=(.*)$/);
 		if (!match) return false;
-		if (isDiagnosticFieldKey(match[2])) {
+		const key = match[2];
+		if (isDiagnosticFieldKey(key)) {
 			hasDiagnosticKey = true;
 			continue;
 		}
-		if (isEnvKeyName(match[2], true)) hasEnvKey = true;
+		if (!isEnvKeyName(key, true)) continue;
+		const isUpperKey = key === key.toUpperCase() && /[A-Z]/.test(key);
+		// Lowercase `path` is ambiguous with request diagnostics
+		// (`path=/v1/tasks status=404`). It is only an env dump when no
+		// diagnostic sibling establishes request context, unless another
+		// strong env variable (e.g. `HOME=/root`) is on the same line.
+		if (!isUpperKey && key.toLowerCase() === 'path') {
+			hasAmbiguousLowerPath = true;
+		} else {
+			hasStrongEnvKey = true;
+		}
 	}
-	return hasEnvKey && !hasDiagnosticKey;
+	if (hasStrongEnvKey) return true;
+	return hasAmbiguousLowerPath && !hasDiagnosticKey;
 }
 
 function isColonEnvAssignment(text: string): boolean {
@@ -345,7 +375,6 @@ const sensitiveIdentifierWords = new Set([
 	'secrets',
 	'token',
 	'tokens',
-	'keys',
 	'credential',
 	'credentials',
 	'cookie',
@@ -384,7 +413,17 @@ const counterMetricWords = new Set([
 	'max',
 	'min',
 	'remaining',
-	'ttl'
+	'ttl',
+	'used',
+	'input',
+	'output',
+	'prompt',
+	'completion',
+	'metric',
+	'metrics',
+	'rate',
+	'average',
+	'avg'
 ]);
 
 function splitIdentifierWords(value: string): string[] {
@@ -411,7 +450,12 @@ function isSensitiveIdentifier(name: string): boolean {
 			([first, second]) => words[i] === first && words[i + 1] === second
 		);
 		if (!isPair) continue;
-		if (counterMetricWords.has(words[i + 2] ?? '')) continue;
+		if (
+			counterMetricWords.has(words[i - 1] ?? '') ||
+			counterMetricWords.has(words[i + 2] ?? '')
+		) {
+			continue;
+		}
 		return true;
 	}
 	return false;
@@ -474,7 +518,7 @@ function readQuotedStringAt(
 	while (i < text.length) {
 		const ch = text[i];
 		if (ch === '\n') return null;
-		if (quote === '"' && ch === '\\') {
+		if (ch === '\\') {
 			if (i + 1 >= text.length || text[i + 1] === '\n') return null;
 			const next = text[i + 1];
 			if (next === 'u') {
@@ -566,12 +610,51 @@ function looksLikeCliFlagAt(text: string, index: number): boolean {
 	return /[A-Za-z]/.test(text[pos] ?? '');
 }
 
-function looksLikeSiblingAssignmentAt(text: string, index: number): boolean {
-	const match = /^[A-Za-z_][A-Za-z0-9_.-]*([:=])/.exec(text.slice(index));
-	if (!match) return false;
-	if (match[1] === '=') return true;
+function readKeyTokenAt(text: string, index: number): { key: string; end: number } | null {
+	const first = text[index];
+	if (first === '"' || first === "'") {
+		const quoted = readQuotedStringAt(text, index);
+		if (!quoted) return null;
+		return { key: quoted.content, end: quoted.end };
+	}
+	const match = /^[A-Za-z_][A-Za-z0-9_.-]*/.exec(text.slice(index));
+	if (!match) return null;
+	return { key: match[0], end: index + match[0].length };
+}
+
+function readAssignmentSeparatorAfter(
+	text: string,
+	index: number
+): { separator: ':' | '='; separatorIndex: number } | null {
+	let pos = index;
+	while (text[pos] === ' ' || text[pos] === '\t') pos += 1;
+	const separator = text[pos];
+	if (separator !== '=' && separator !== ':') return null;
 	// Avoid mistaking URL schemes (`http://...`) for `key:` diagnostic siblings.
-	return text[index + match[0].length] !== '/';
+	if (separator === ':' && text[pos + 1] === '/') return null;
+	return { separator, separatorIndex: pos };
+}
+
+function startsWithKnownDiagnosticAssignment(text: string): boolean {
+	const trimmed = text.trimStart();
+	const keyToken = readKeyTokenAt(trimmed, 0);
+	if (!keyToken) return false;
+	const separator = readAssignmentSeparatorAfter(trimmed, keyToken.end);
+	if (!separator) return false;
+	return isDiagnosticFieldKey(keyToken.key);
+}
+
+/**
+ * Absent-value sibling protection only recognizes a diagnostic assignment
+ * (`status=ok`, `status : ok`, `"status": "ok"`) or CLI flag. Unknown keys
+ * such as `admin:hunter2` or `dXNlcjpwYXNz==` are credential material, not
+ * siblings.
+ */
+function looksLikeSiblingAssignmentAt(text: string, index: number): boolean {
+	const keyToken = readKeyTokenAt(text, index);
+	if (!keyToken) return false;
+	if (!readAssignmentSeparatorAfter(text, keyToken.end)) return false;
+	return isDiagnosticFieldKey(keyToken.key);
 }
 
 function matchCliFlagAt(text: string, index: number): CliFlagMatch | null {
@@ -684,11 +767,37 @@ function findQuotePositionsOnLine(
 	return positions;
 }
 
+function isPlausibleClosingQuoteAfter(
+	text: string,
+	closeIndex: number,
+	lineEnd: number
+): boolean {
+	let pos = closeIndex + 1;
+	if (pos >= lineEnd) return true;
+	const ch = text[pos];
+	if (ch === ' ' || ch === '\t' || ch === '\r') {
+		while (pos < lineEnd && (text[pos] === ' ' || text[pos] === '\t' || text[pos] === '\r')) {
+			pos += 1;
+		}
+		if (pos >= lineEnd) return true;
+		const rest = text.slice(pos, lineEnd);
+		if (rest.startsWith('#')) return true;
+		if (looksLikeCliFlagAt(rest, 0)) return true;
+		// A sibling assignment after the closing delimiter is strong evidence
+		// that the quote terminated the credential token.
+		const keyToken = readKeyTokenAt(rest, 0);
+		if (keyToken && readAssignmentSeparatorAfter(rest, keyToken.end)) return true;
+		return false;
+	}
+	return '&,;)}].:!?'.includes(ch);
+}
+
 /**
  * Find a plausible closing quote for a credential value. A same-line close is
- * always accepted. Cross-line continuation is only accepted when the closing
- * line has exactly one unescaped quote and that quote plausibly terminates the
- * value; unterminated or multi-quote diagnostic text stops at the line break.
+ * always accepted. Cross-line continuation is accepted only when a continuation
+ * line contains a quote that plausibly ends the token (end of line or before a
+ * sibling assignment/CLI flag/delimiter). Diagnostic assignments and prose with
+ * non-terminating quotes stop the scan so following lines are preserved.
  */
 function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: string): number {
 	let escaped = false;
@@ -718,23 +827,17 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 	while (lineStart <= text.length) {
 		let lineEnd = text.indexOf('\n', lineStart);
 		if (lineEnd === -1) lineEnd = text.length;
-		const trimmedLine = text.slice(lineStart, lineEnd).trim();
-		if (
-			trimmedLine.length > 0 &&
-			(/^[A-Za-z_][A-Za-z0-9_.-]*[ \t]*[:=]/.test(trimmedLine) ||
-				/^--?[A-Za-z]/.test(trimmedLine))
-		) {
+		const line = text.slice(lineStart, lineEnd);
+		if (line.trim().length > 0 && startsWithKnownDiagnosticAssignment(line)) {
 			return -1;
 		}
 		const positions = findQuotePositionsOnLine(text, lineStart, lineEnd, quote);
 		if (positions.length > 0) {
-			if (positions.length !== 1) return -1;
-			const closeIndex = positions[0];
-			if (closeIndex + 1 >= lineEnd) return closeIndex;
-			const next = text[closeIndex + 1];
-			if (next === ' ' || next === '\t' || next === '\r' || ',;)}]&.:!?'.includes(next)) {
-				return closeIndex;
+			for (const closeIndex of positions) {
+				if (isPlausibleClosingQuoteAfter(text, closeIndex, lineEnd)) return closeIndex;
 			}
+			// A continuation line with quotes that do not terminate the value
+			// (e.g. `failed to parse "vm" config`) is diagnostic text.
 			return -1;
 		}
 		if (lineEnd >= text.length) break;
@@ -743,46 +846,55 @@ function findSafeClosingQuoteIndex(text: string, openIndex: number, quote: strin
 	return -1;
 }
 
-function findValueTokenEnd(text: string, start: number): number {
-	let i = start;
-	let quote: string | null = null;
-	const closers: string[] = [];
-	while (i < text.length) {
+function findEmbeddedQuoteEnd(text: string, openIndex: number, quote: string): number {
+	let escaped = false;
+	for (let i = openIndex + 1; i < text.length; i += 1) {
 		const ch = text[i];
-		if (quote) {
-			if (ch === '\\' && quote !== "'") {
-				i += 2;
-				continue;
-			}
-			if (ch === quote) {
-				if (quote === "'" && text[i + 1] === "'") {
-					i += 2;
-					continue;
-				}
-				quote = null;
+		if (ch === '\n' || ch === '\r') return -1;
+		if (escaped) {
+			escaped = false;
+			continue;
+		}
+		if (ch === '\\' && quote !== "'") {
+			escaped = true;
+			continue;
+		}
+		if (ch === quote) {
+			if (quote === "'" && text[i + 1] === "'") {
 				i += 1;
 				continue;
 			}
-			if (/\s/.test(ch) || ch === '&' || ch === ',' || ch === ';') break;
-			i += 1;
-			continue;
+			return i;
 		}
+	}
+	return -1;
+}
+
+function findValueTokenEnd(text: string, start: number): number {
+	let i = start;
+	const closers: string[] = [];
+	while (i < text.length) {
+		const ch = text[i];
 		if (/\s/.test(ch) || ch === '&' || ch === ',' || ch === ';') break;
 		if (ch === '"' || ch === "'" || ch === '`') {
+			// Embedded quoted/backtick segments ignore spaces and separators
+			// until their closing delimiter, then continue consuming any
+			// trailing suffix in the same credential token.
+			const closeIndex = findEmbeddedQuoteEnd(text, i, ch);
+			if (closeIndex !== -1) {
+				i = closeIndex + 1;
+				continue;
+			}
+			// An unmatched quote at a token boundary closes an enclosing
+			// string/object (`"secret"`, `{"k":"v"}`) and must be preserved.
 			const next = text[i + 1];
 			if (
 				next === undefined ||
 				/\s/.test(next) ||
-				next === '&' ||
-				next === ',' ||
-				next === ';' ||
-				next === ')' ||
-				next === ']' ||
-				next === '}'
+				'&,;)}].:!?'.includes(next)
 			) {
 				break;
 			}
-			quote = ch;
 			i += 1;
 			continue;
 		}
@@ -913,8 +1025,10 @@ function redactAssignments(text: string): string {
  */
 export function sanitizeDiagnosticText(value: unknown): string | null {
 	if (typeof value !== 'string') return null;
-	let text = value.replace(/\u0000/g, '').replace(/\r\n/g, '\n').trim();
-	if (!text) return null;
+	// Preserve leading indentation during line-based YAML/env processing; the
+	// final result is trimmed at the end like before.
+	let text = value.replace(/\u0000/g, '').replace(/\r\n/g, '\n');
+	if (!text.trim()) return null;
 
 	// Secret blocks and inline authorization material.
 	text = text.replace(
@@ -949,7 +1063,7 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	const exportAssignment = /^\s*export\s+[A-Za-z_][A-Za-z0-9_]*\s*[:=]/;
 	const yamlSequenceLine = /^\s*[-*](?:\s|$)/;
 	const blockScalarHeader =
-		/^([ \t]*)(?:[-*][ \t]+)?(?:"([^"\n]+)"|'([^'\n]+)'|([A-Za-z_][A-Za-z0-9_.-]*))[ \t]*:[ \t]*([|>][0-9+-]*)[ \t]*(?:#.*)?$/;
+		/^(([ \t]*(?:[-*][ \t]+)?)("(?:[^"\\\n]|\\.)*"|'(?:''|\\.|[^'\n])*'|[A-Za-z_][A-Za-z0-9_.-]*)[ \t]*:)[ \t]*(?:(?:&[^ \t#]+|![^ \t#]+)[ \t]+)*([|>][0-9+-]*)[ \t]*(?:#.*)?$/;
 	const lines = text.split('\n');
 	const sanitizedLines: string[] = [];
 	let envBlockIndent: number | null = null;
@@ -993,14 +1107,22 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 			continue;
 		}
 
-		// YAML block scalars (`password: |`, `password: >-`) carry their value
-		// on subsequent indented lines.
+		// YAML block scalars (`password: |`, `password: >-`, with optional
+		// anchors/tags) carry their value on subsequent indented lines. Decode
+		// quoted keys (including `\uXXXX` escapes) before sensitivity checks.
 		const blockHeader = line.match(blockScalarHeader);
 		if (blockHeader) {
-			const key = blockHeader[2] ?? blockHeader[3] ?? blockHeader[4] ?? '';
+			const rawKey = blockHeader[3];
+			let key = rawKey;
+			if (rawKey.startsWith('"') || rawKey.startsWith("'")) {
+				const quoted = readQuotedStringAt(rawKey, 0);
+				key = quoted ? quoted.content : rawKey.slice(1, -1);
+			}
 			if (key && isSensitiveDiagnosticKey(key)) {
-				secretBlockIndent = indent;
-				sanitizedLines.push(line);
+				// Use the key-column indent (including any leading list dash)
+				// so list-item siblings at the key indent end the block.
+				secretBlockIndent = blockHeader[2].length;
+				sanitizedLines.push(`${blockHeader[1]} [redacted]`);
 				continue;
 			}
 		}
