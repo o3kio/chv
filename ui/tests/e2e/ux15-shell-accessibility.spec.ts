@@ -761,6 +761,70 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 		await expectNoFocusTrapLocks(page);
 	});
 
+	test('inspector breakpoint switches cleanly at 1279px and 1280px with no empty inspector column', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1279, height: 800 });
+		await installBaseMocks(page);
+		await gotoReady(page, '/');
+
+		const vmLink = page
+			.getByRole('navigation', { name: 'Primary' })
+			.getByRole('link', { name: /web-server/ });
+		await vmLink.focus();
+		await page.keyboard.press('Enter');
+		await expect(page).toHaveURL('/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+
+		const openInspector = page.getByRole('button', { name: 'Open inspector' });
+		const desktopAside = page.locator('main#shell-main + aside');
+		const readLayout = () =>
+			page.evaluate(() => {
+				const main = document.querySelector<HTMLElement>('#shell-main')!;
+				const grid = main.parentElement!;
+				const aside = main.nextElementSibling instanceof HTMLElement ? main.nextElementSibling : null;
+				return {
+					columns: getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/),
+					gridWidth: grid.getBoundingClientRect().width,
+					mainWidth: main.getBoundingClientRect().width,
+					asideWidth: aside?.getBoundingClientRect().width ?? 0
+				};
+			});
+
+		// 1279px is still the mobile/tablet inspector path: the trigger is
+		// available and the grid collapses to one column (no empty aside).
+		await expect(openInspector).toBeVisible();
+		await expect(desktopAside).toHaveCount(0);
+		const mobileLayout = await readLayout();
+		expect(mobileLayout.columns).toHaveLength(1);
+		expect(Math.abs(mobileLayout.mainWidth - mobileLayout.gridWidth)).toBeLessThanOrEqual(1);
+
+		await openInspector.focus();
+		await page.keyboard.press('Enter');
+		const mobileDrawer = page.getByRole('dialog', { name: 'Quick inspector' });
+		await expect(mobileDrawer).toBeVisible();
+		await expect(desktopAside).toHaveCount(0);
+		await page.keyboard.press('Escape');
+		await expect(mobileDrawer).toHaveCount(0);
+		await expect(openInspector).toBeFocused();
+
+		// At exactly 1280px the desktop inspector path takes over: the mobile
+		// trigger is hidden, one aside is mounted, and both columns are filled.
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await expect(openInspector).toBeHidden();
+		await expect(mobileDrawer).toHaveCount(0);
+		await expect(desktopAside).toHaveCount(1);
+		await expect(desktopAside).toBeVisible();
+		await expect(desktopAside.getByRole('button', { name: 'Close inspector' })).toHaveCount(1);
+		const desktopLayout = await readLayout();
+		expect(desktopLayout.columns).toHaveLength(2);
+		expect(desktopLayout.asideWidth).toBeGreaterThan(0);
+		expect(
+			Math.abs(desktopLayout.mainWidth + desktopLayout.asideWidth - desktopLayout.gridWidth)
+		).toBeLessThanOrEqual(2);
+		await expectNoFocusTrapLocks(page);
+	});
+
 	test('resizing at breakpoints closes the mobile inspector, leaves one desktop inspector, and releases trap locks', async ({
 		page
 	}) => {

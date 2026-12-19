@@ -62,7 +62,7 @@
 	<div class="flex flex-col min-w-0 max-[960px]:pt-[56px]">
 		<TopCommandBar page={currentPage} />
 		{#if showInspector}
-			<div class="hidden max-[1279px]:flex items-center justify-between gap-3 border-b border-(--shell-line) bg-(--shell-surface) px-5 py-2 max-[960px]:px-3.5">
+			<div class="hidden max-[1280px]:flex items-center justify-between gap-3 border-b border-(--shell-line) bg-(--shell-surface) px-5 py-2 max-[960px]:px-3.5">
 				<span class="min-w-0 truncate text-(length:--chv-text-sm) text-(--shell-text-secondary)">
 					Inspecting <strong class="text-(--shell-text)">{selection.active.label ?? selection.active.id}</strong>
 				</span>
@@ -77,7 +77,7 @@
 				</button>
 			</div>
 		{/if}
-		<div class="flex-1 grid min-h-0 {showInspector ? 'max-[1279px]:grid-cols-1!' : ''}" style="grid-template-columns: {showInspector ? 'minmax(0, 1fr) minmax(18rem, var(--inspector-width, 320px))' : 'minmax(0, 1fr)'};">
+		<div class="flex-1 grid min-h-0 {showInspector ? 'max-[1280px]:grid-cols-1!' : ''}" style="grid-template-columns: {showInspector ? 'minmax(0, 1fr) minmax(18rem, var(--inspector-width, 320px))' : 'minmax(0, 1fr)'};">
 			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<main id="shell-main" tabindex="-1" class="min-w-0 px-5 py-4 pb-6 overflow-y-auto max-[960px]:px-3.5 max-[960px]:py-3.5 max-[960px]:pb-5 focus:outline-hidden">
 				{@render children?.()}
