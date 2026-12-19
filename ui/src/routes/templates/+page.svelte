@@ -96,7 +96,7 @@ import Button from '#lib/components/primitives/Button.svelte';
   onMount(() => void library.loadAll());
 
   async function refreshTemplates() {
-    await library.loadTemplates();
+    await library.loadAll();
   }
 
   function cloneTemplate(template: VMTemplate) {
@@ -162,14 +162,18 @@ import Button from '#lib/components/primitives/Button.svelte';
     <div id="panel-templates" role="tabpanel" aria-labelledby="tab-{activeTab}" class="contents">
       <TemplatesTable
         {activeTab}
-        loading={library.loading}
-        error={library.error}
+        vmTemplatesStatus={library.vmTemplatesStatus}
+        vmTemplatesError={library.vmTemplatesError}
+        cloudInitTemplatesStatus={library.cloudInitTemplatesStatus}
+        cloudInitTemplatesError={library.cloudInitTemplatesError}
         vmTemplates={library.vmTemplates}
         cloudInitTemplates={library.cloudInitTemplates}
         images={library.images}
         {vmColumns}
         {ciColumns}
         {cloneTemplate}
+        onRetryVMTemplates={() => void library.loadVMTemplates()}
+        onRetryCloudInitTemplates={() => void library.loadCloudInitTemplates()}
       />
       <TemplatesSidebar />
     </div>
@@ -215,6 +219,9 @@ import Button from '#lib/components/primitives/Button.svelte';
   bind:selectedCloudInitId
   {creatingTemplate}
   vms={library.vms}
+  vmsStatus={library.vmsStatus}
+  vmsError={library.vmsError}
+  onRetryVms={() => void library.loadVms()}
   cloudInitTemplates={library.cloudInitTemplates}
   {handleCreateVMTemplate}
 />

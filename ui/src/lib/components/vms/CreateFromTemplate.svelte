@@ -87,7 +87,6 @@
 			useCustomUserData,
 			customUserData,
 			cloudInitTemplateId,
-			cloudInitVars,
 			renderedPreview,
 			previewLoading,
 			previewError,

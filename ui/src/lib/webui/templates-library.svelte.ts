@@ -15,10 +15,11 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 /**
- * Loads the templates library without letting a failed prerequisite fetch
- * (images, networks, or the source VM list) destroy the template workflow.
- * Each prerequisite keeps its own loading/error/ready state so the clone modal
- * can explain exactly what is unavailable and retry only that fetch.
+ * Loads the templates library without letting a failed fetch destroy the rest
+ * of the workflow. Instance templates, cloud-init templates, images, networks
+ * and source instances each keep their own loading/error/ready state so each
+ * surface can explain what is unavailable and retry only that fetch while
+ * preserving data that already loaded.
  */
 export class TemplatesLibraryController {
 	vmTemplates = $state<VMTemplate[]>([]);
@@ -26,12 +27,16 @@ export class TemplatesLibraryController {
 	images = $state<Image[]>([]);
 	networks = $state<Network[]>([]);
 	vms = $state<VM[]>([]);
-	loading = $state(true);
-	error = $state('');
+	vmTemplatesStatus = $state<PrerequisiteStatus>('idle');
+	vmTemplatesError = $state('');
+	cloudInitTemplatesStatus = $state<PrerequisiteStatus>('idle');
+	cloudInitTemplatesError = $state('');
 	imagesStatus = $state<PrerequisiteStatus>('idle');
 	imagesError = $state('');
 	networksStatus = $state<PrerequisiteStatus>('idle');
 	networksError = $state('');
+	vmsStatus = $state<PrerequisiteStatus>('idle');
+	vmsError = $state('');
 
 	private readonly deps: TemplatesLibraryDeps;
 
@@ -49,19 +54,30 @@ export class TemplatesLibraryController {
 	}
 
 	async loadTemplates(): Promise<void> {
-		this.loading = true;
-		this.error = '';
+		await Promise.all([this.loadVMTemplates(), this.loadCloudInitTemplates()]);
+	}
+
+	async loadVMTemplates(): Promise<void> {
+		this.vmTemplatesStatus = 'loading';
+		this.vmTemplatesError = '';
 		try {
-			const [vmTemps, cloudTemps] = await Promise.all([
-				this.deps.listVMTemplates(),
-				this.deps.listCloudInitTemplates()
-			]);
-			this.vmTemplates = vmTemps ?? [];
-			this.cloudInitTemplates = cloudTemps ?? [];
+			this.vmTemplates = (await this.deps.listVMTemplates()) ?? [];
+			this.vmTemplatesStatus = 'ready';
 		} catch (error) {
-			this.error = errorMessage(error, 'Could not load templates and images');
-		} finally {
-			this.loading = false;
+			this.vmTemplatesError = errorMessage(error, 'Could not load instance templates');
+			this.vmTemplatesStatus = 'error';
+		}
+	}
+
+	async loadCloudInitTemplates(): Promise<void> {
+		this.cloudInitTemplatesStatus = 'loading';
+		this.cloudInitTemplatesError = '';
+		try {
+			this.cloudInitTemplates = (await this.deps.listCloudInitTemplates()) ?? [];
+			this.cloudInitTemplatesStatus = 'ready';
+		} catch (error) {
+			this.cloudInitTemplatesError = errorMessage(error, 'Could not load cloud-init templates');
+			this.cloudInitTemplatesStatus = 'error';
 		}
 	}
 
@@ -92,10 +108,14 @@ export class TemplatesLibraryController {
 	}
 
 	async loadVms(): Promise<void> {
+		this.vmsStatus = 'loading';
+		this.vmsError = '';
 		try {
 			this.vms = (await this.deps.loadVms()) ?? [];
-		} catch {
-			this.vms = [];
+			this.vmsStatus = 'ready';
+		} catch (error) {
+			this.vmsError = errorMessage(error, 'Could not load instances');
+			this.vmsStatus = 'error';
 		}
 	}
 }

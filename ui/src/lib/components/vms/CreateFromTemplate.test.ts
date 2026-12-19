@@ -132,6 +132,44 @@ describe('CreateFromTemplate cloud-init payload', () => {
 		});
 	});
 
+	it('clears template variables and submits the raw default when the selector returns to none', async () => {
+		renderModal();
+		await waitForCloudInitTemplates();
+		await enterName('fallback-01');
+
+		const selector = screen.getByLabelText('Cloud-init template');
+		await fireEvent.change(selector, { target: { value: 'ci-1' } });
+		await waitFor(() =>
+			expect(api.renderCloudInitTemplate).toHaveBeenCalledWith('ci-1', { variables: {} })
+		);
+		await fireEvent.input(screen.getByLabelText('hostname'), {
+			target: { value: 'web-01' }
+		});
+		await waitFor(() =>
+			expect(screen.getByTestId('exact-cloud-init-payload').textContent).toContain(
+				'hostname: web-01'
+			)
+		);
+
+		await fireEvent.change(selector, { target: { value: '' } });
+		await waitFor(() => expect(screen.queryByLabelText('hostname')).toBeNull());
+		expect(screen.queryByText(/hostname: web-01/)).toBeNull();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Show preview' }));
+		expect(screen.getByText(/hostname: template-default/)).toBeTruthy();
+
+		const submit = screen.getByRole('button', { name: 'Create instance' });
+		await waitFor(() => expect((submit as HTMLButtonElement).disabled).toBe(false));
+		await fireEvent.click(submit);
+
+		await waitFor(() => expect(api.cloneFromTemplate).toHaveBeenCalledTimes(1));
+		expect(api.cloneFromTemplate).toHaveBeenCalledWith('tpl-1', {
+			name: 'fallback-01',
+			variables: {},
+			custom_user_data: undefined
+		});
+	});
+
 	it('blocks submission when rendering fails and recovers through the retry control', async () => {
 		vi.mocked(api.renderCloudInitTemplate).mockRejectedValueOnce(
 			new Error('renderer unavailable')

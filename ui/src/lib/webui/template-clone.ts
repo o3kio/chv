@@ -7,13 +7,17 @@
  * its exact rendered text must travel as `custom_user_data` with no template
  * variables — otherwise the selected script is silently dropped and any
  * literal placeholder in the rendered text could be substituted twice.
+ *
+ * With no cloud-init template selected, the VM template's default cloud-init
+ * is submitted verbatim with no variables. The UI does not expose editable
+ * variables for that default, so sending leftover variables would make the
+ * BFF substitute placeholders that the review pane never showed.
  */
 
 export interface TemplateCloneCloudInitInput {
 	useCustomUserData: boolean;
 	customUserData: string;
 	cloudInitTemplateId: string;
-	cloudInitVars: Record<string, string>;
 	renderedPreview: string;
 	previewLoading: boolean;
 	previewError: string;
@@ -62,7 +66,7 @@ export function buildTemplateCloneCloudInitPayload(
 	}
 	const defaultUserData = input.templateDefaultUserData ?? '';
 	return {
-		variables: { ...input.cloudInitVars },
+		variables: {},
 		reviewedUserData: defaultUserData
 	};
 }

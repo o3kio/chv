@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { CloudInitTemplate, VM } from '#lib/api/types.ts';
+  import type { PrerequisiteStatus } from '#lib/webui/vm-provisioning.ts';
 
   interface Props {
     open: boolean;
@@ -9,6 +10,9 @@
     selectedCloudInitId: string;
     creatingTemplate: boolean;
     vms: VM[];
+    vmsStatus?: PrerequisiteStatus;
+    vmsError?: string;
+    onRetryVms?: () => void;
     cloudInitTemplates: CloudInitTemplate[];
     handleCreateVMTemplate: () => void;
   }
@@ -21,6 +25,9 @@
     selectedCloudInitId = $bindable(),
     creatingTemplate,
     vms,
+    vmsStatus = 'ready',
+    vmsError = '',
+    onRetryVms,
     cloudInitTemplates,
     handleCreateVMTemplate
   }: Props = $props();
@@ -94,7 +101,16 @@
               <option value={vm.id}>{vm.name} ({vm.vcpu} vCPUs, {vm.memory_mb} MB allocated memory)</option>
             {/each}
           </select>
-          {#if vms.length === 0}
+          {#if vmsStatus === 'idle' || vmsStatus === 'loading'}
+            <p class="text-xs text-muted mt-1" role="status">Loading instances…</p>
+          {:else if vmsStatus === 'error'}
+            <div class="mt-1 rounded-sm border border-danger/30 bg-danger/10 px-2 py-1.5 text-xs text-danger" role="alert">
+              <p>Source instances could not be loaded: {vmsError || 'request failed'}</p>
+              {#if onRetryVms}
+                <button type="button" class="mt-1 underline" onclick={onRetryVms}>Retry instances</button>
+              {/if}
+            </div>
+          {:else if vms.length === 0}
             <p class="text-xs text-muted mt-1">No instances available. Create an instance first to use as a template.</p>
           {/if}
         </div>

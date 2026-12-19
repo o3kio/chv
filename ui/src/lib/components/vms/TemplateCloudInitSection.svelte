@@ -66,6 +66,12 @@
 	);
 
 	$effect(() => {
+		if (!cloudInitTemplateId && Object.keys(cloudInitVars).length > 0) {
+			cloudInitVars = {};
+		}
+	});
+
+	$effect(() => {
 		if (useCustomUserData || !cloudInitTemplateId) {
 			previewRequest += 1;
 			previewLoading = false;

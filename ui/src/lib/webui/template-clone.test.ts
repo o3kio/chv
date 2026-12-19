@@ -8,7 +8,6 @@ const baseInput = {
 	useCustomUserData: false,
 	customUserData: '',
 	cloudInitTemplateId: '',
-	cloudInitVars: {},
 	renderedPreview: '',
 	previewLoading: false,
 	previewError: '',
@@ -22,7 +21,6 @@ describe('template clone cloud-init payload', () => {
 		const payload = buildTemplateCloneCloudInitPayload({
 			...baseInput,
 			cloudInitTemplateId: 'ci-1',
-			cloudInitVars: { hostname: 'web-01' },
 			renderedPreview: rendered
 		});
 		expect(payload.error).toBeUndefined();
@@ -54,7 +52,6 @@ describe('template clone cloud-init payload', () => {
 			useCustomUserData: true,
 			customUserData: custom,
 			cloudInitTemplateId: 'ci-1',
-			cloudInitVars: { hostname: 'ignored' },
 			renderedPreview: '#cloud-config\nignored\n'
 		});
 		expect(payload).toEqual({
@@ -64,16 +61,15 @@ describe('template clone cloud-init payload', () => {
 		});
 	});
 
-	it('preserves template-default variables when no cloud-init template is selected', () => {
-		const vars = { hostname: 'web-01' };
+	it('submits no variables and reviews the raw default when no cloud-init template is selected', () => {
 		const payload = buildTemplateCloneCloudInitPayload({
 			...baseInput,
-			cloudInitVars: vars
+			templateDefaultUserData: '#cloud-config\nhostname: {{hostname}}\n'
 		});
 		expect(payload.error).toBeUndefined();
-		expect(payload.variables).toEqual(vars);
+		expect(payload.variables).toEqual({});
 		expect(payload.custom_user_data).toBeUndefined();
-		expect(payload.reviewedUserData).toBe(baseInput.templateDefaultUserData);
+		expect(payload.reviewedUserData).toBe('#cloud-config\nhostname: {{hostname}}\n');
 	});
 });
 
