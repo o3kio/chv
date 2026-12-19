@@ -16,6 +16,7 @@ type StreamController = {
 	pushEmpty: () => void;
 	setTaskDetail: (detail: Record<string, unknown> | null) => void;
 	setTaskGetFailure: (fail: boolean) => void;
+	setInventoryFailure: (fail: boolean) => void;
 };
 
 async function setupOutcomeHarness(
@@ -136,6 +137,9 @@ async function setupOutcomeHarness(
 		},
 		setTaskGetFailure(fail) {
 			failTaskGet = fail;
+		},
+		setInventoryFailure(fail) {
+			failInventory = fail;
 		}
 	};
 	return controller;
@@ -300,6 +304,7 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		// Authoritative task evidence from the GET endpoint resolves the
 		// unknown state to terminal success.
 		stream.setTaskGetFailure(false);
+		stream.setInventoryFailure(false);
 		stream.setTaskDetail({
 			task_id: 'task-create-refresh',
 			status: 'Succeeded',
@@ -315,8 +320,52 @@ test.describe('Accepted vs terminal operation outcomes', () => {
 		await expect(notice).toContainText(/Completed/i);
 		await expect(page.getByTestId('operation-reference')).toHaveText('task-create-refresh');
 		await expect(page.locator('.toast--success')).toContainText(/task-create-refresh/i);
+		await expect(page.getByTestId('operation-reconcile-error')).toHaveCount(0);
+		await expect(page.getByTestId('operation-refresh-error')).toHaveCount(0);
+		await expect(page.locator('.toast--error')).toHaveCount(0);
 
 		stream.pushEmpty();
+	});
+
+	test('terminal confirmation with failed state refresh offers retry refresh and clears stale view when it recovers', async ({ page }) => {
+		const stream = await setupOutcomeHarness(page, {
+			accepted: true,
+			task_id: 'task-create-stale-refresh',
+			vm_id: 'vm-new-stale-refresh',
+			summary: "Creating VM 'demo-stale-refresh'",
+			next_refresh_path: '/api/v1/tasks/task-create-stale-refresh'
+		});
+
+		await page.goto('/vms');
+		await waitForHydration(page);
+		await submitCreateVm(page, 'demo-stale-refresh');
+
+		const notice = page.getByTestId('operation-outcome');
+		await expect(notice).toHaveAttribute('data-phase', 'accepted-running');
+		stream.setInventoryFailure(true);
+		stream.pushTerminal({
+			task_id: 'task-create-stale-refresh',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-new-stale-refresh',
+			event_unix_ms: Date.now()
+		});
+
+		await expect(notice).toHaveAttribute('data-phase', 'terminal-success');
+		await expect(notice).toContainText(/Completed/i);
+		await expect(page.getByTestId('operation-refresh-error')).toContainText(/inventory unavailable/i);
+		await expect(page.getByTestId('operation-refresh-error')).toContainText(/retry the state refresh/i);
+		await expect(page.getByTestId('operation-refresh')).toBeVisible();
+		await expect(page.getByTestId('operation-reconcile')).toHaveCount(0);
+		await expect(page.locator('.toast--error')).toContainText(/inventory unavailable/i);
+
+		stream.setInventoryFailure(false);
+		await page.getByTestId('operation-refresh').click();
+		await expect(page.getByTestId('operation-refresh-error')).toHaveCount(0);
+		await expect(page.getByTestId('operation-refresh')).toHaveCount(0);
+		await expect(page.locator('.toast--error')).toHaveCount(0);
+		await expect(notice).toHaveAttribute('data-phase', 'terminal-success');
 	});
 
 	test('accepted delete never claims the instance is deleted and retains the operation reference', async ({ page }) => {

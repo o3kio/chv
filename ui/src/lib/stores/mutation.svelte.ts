@@ -165,6 +165,7 @@ async function refreshAfterMutation<T>(
 	}
 	try {
 		await liveState.invalidateAndRefresh(refreshOpts);
+		operationOutcomes.recordRefreshSuccess();
 		return { refreshed: true, entry: null };
 	} catch (refreshErr) {
 		const entry = operationOutcomes.recordRefreshUnknown(

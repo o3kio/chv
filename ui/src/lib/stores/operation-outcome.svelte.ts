@@ -52,6 +52,9 @@ export interface OperationOutcomeEntry {
 	errorCode?: string | null;
 	errorMessage?: string | null;
 	refreshError?: string | null;
+	/** Phase/message to restore once a failed state refresh recovers. */
+	previousPhase?: OperationPhase | null;
+	previousMessage?: string | null;
 	nextRefreshPath?: string | null;
 	retriedAfter?: string | null;
 	createdAt: number;
@@ -497,6 +500,14 @@ export class OperationOutcomeStore {
 			targetLabel: target.targetLabel ?? existing?.targetLabel,
 			message: existingMessage ? `${message} (${existingMessage})` : message,
 			refreshError: reason,
+			previousPhase:
+				existing?.phase === 'refresh-unknown'
+					? (existing.previousPhase ?? null)
+					: (existing?.phase ?? null),
+			previousMessage:
+				existing?.phase === 'refresh-unknown'
+					? (existing.previousMessage ?? null)
+					: (existing?.message ?? null),
 			recordedStatus: existing?.recordedStatus ?? null,
 			errorCode: existing?.errorCode ?? null,
 			errorMessage: existing?.errorMessage ?? null,
@@ -515,6 +526,73 @@ export class OperationOutcomeStore {
 			duration: undefined
 		});
 		return entry;
+	}
+
+	/**
+	 * Resolve stale-view refresh failures once a state refresh succeeds. A
+	 * terminal outcome stays confirmed; refresh-unknown entries return to the
+	 * accepted/ambiguous phase they had before the refresh failure.
+	 */
+	recordRefreshSuccess(): void {
+		let changed = false;
+		const now = Date.now();
+		const next = this.entries.map((entry) => {
+			if (!entry.refreshError) return entry;
+			changed = true;
+			toast.dismissByKey(`${entry.key}:refresh`);
+			const terminal = isTerminalPhase(entry.phase);
+			if (!terminal) toast.dismissByKey(entry.key);
+			if (entry.phase === 'refresh-unknown') {
+				const fallbackPhase: OperationPhase = entry.operationId
+					? 'accepted-running'
+					: entry.phase;
+				const phase = entry.previousPhase ?? fallbackPhase;
+				const message =
+					entry.previousMessage ??
+					(entry.operationId
+						? formatAcceptedMessage(
+								{
+									action: entry.action,
+									actionLabel: entry.actionLabel,
+									targetKind: entry.targetKind,
+									targetId: entry.targetId,
+									targetLabel: entry.targetLabel
+								},
+								entry.operationId
+							)
+						: entry.message);
+				return {
+					...entry,
+					phase,
+					message,
+					refreshError: null,
+					previousPhase: null,
+					previousMessage: null,
+					updatedAt: now
+				};
+			}
+			return {
+				...entry,
+				refreshError: null,
+				previousPhase: null,
+				previousMessage: null,
+				updatedAt: now
+			};
+		});
+		if (changed) this.entries = next;
+	}
+
+	private clearRefreshError(key: string): OperationOutcomeEntry | undefined {
+		const existing = this.byKey(key);
+		if (!existing) return undefined;
+		if (!existing.refreshError) return existing;
+		toast.dismissByKey(`${key}:refresh`);
+		if (existing.phase === 'refresh-unknown') toast.dismissByKey(key);
+		return this.update(key, {
+			refreshError: null,
+			previousPhase: null,
+			previousMessage: null
+		});
 	}
 
 	private recordTerminalOutcome(
@@ -587,6 +665,8 @@ export class OperationOutcomeStore {
 			errorCode,
 			errorMessage,
 			refreshError: existing?.refreshError ?? null,
+			previousPhase: null,
+			previousMessage: null,
 			nextRefreshPath,
 			retriedAfter,
 			createdAt: existing?.createdAt ?? now,
@@ -680,10 +760,12 @@ export class OperationOutcomeStore {
 			error_message: detail.error_message,
 			finished_unix_ms: detail.finished_unix_ms
 		});
-		if (terminal) return terminal;
+		if (terminal) {
+			return this.clearRefreshError(terminal.key) ?? terminal;
+		}
 		const existing = this.byOperationId(operationId);
 		if (!existing) return null;
-		if (isTerminalPhase(existing.phase)) return existing;
+		if (isTerminalPhase(existing.phase)) return this.clearRefreshError(existing.key) ?? existing;
 		const state = normalizeRecordedStatus(detail.status);
 		if (!isTerminalOutcomeState(state) && state !== 'accepted-running') {
 			return this.update(existing.key, { recordedStatus: detail.status }) ?? existing;
@@ -691,6 +773,8 @@ export class OperationOutcomeStore {
 		const updated = this.update(existing.key, {
 			phase: 'accepted-running',
 			recordedStatus: detail.status,
+			previousPhase: null,
+			previousMessage: null,
 			message: formatAcceptedMessage(
 				{
 					action: existing.action,

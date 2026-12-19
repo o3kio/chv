@@ -677,4 +677,33 @@ describe('mutateWithRefresh', () => {
 
 		expect(errorSpy).toHaveBeenCalledWith('Could not start VM');
 	});
+
+	it('clears a prior refresh-unknown outcome after a subsequent successful state refresh', async () => {
+		refreshSpy.mockRejectedValueOnce(new Error('inventory unavailable'));
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const mutator = vi.fn().mockResolvedValue({
+			accepted: true,
+			task_id: 'op-recover',
+			vm_id: 'vm-1',
+			summary: "Creating VM 'web-1'"
+		});
+
+		await mutateWithRefresh(mutator, {
+			patterns: ['vms:'],
+			operation: createContext
+		});
+		expect(operationOutcomes.byOperationId('op-recover')).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'inventory unavailable'
+		});
+
+		refreshSpy.mockResolvedValue(undefined);
+		await mutateWithRefresh(async () => ({ id: 'vm-1' }), { patterns: ['vms:'] });
+
+		expect(operationOutcomes.byOperationId('op-recover')).toMatchObject({
+			phase: 'accepted-running',
+			refreshError: null
+		});
+	});
 });

@@ -85,6 +85,8 @@ class LiveState {
 			patterns: [pattern],
 			sidebar: true,
 			detailId: task.resource_id,
+		}).then(() => {
+			operationOutcomes.recordRefreshSuccess();
 		}).catch((err) => {
 			const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
 			operationOutcomes.recordRefreshUnknown(
@@ -298,6 +300,7 @@ class LiveState {
 		}
 
 		await refreshAll();
+		operationOutcomes.recordRefreshSuccess();
 
 		if (opts.delayMs && opts.delayMs > 0) {
 			setTimeout(() => {
@@ -314,20 +317,24 @@ class LiveState {
 					tasks.push(this.fetchInventory());
 				}
 				tasks.push(refreshAll());
-				Promise.all(tasks).catch((err) => {
-					if (opts.onDeferredRefreshError) {
-						opts.onDeferredRefreshError(err);
-					} else {
-						const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
-						toast.error(
-							`State refresh failed: ${message}. Displayed data may be stale; reconcile before retrying.`,
-							{ action: { label: 'Inspect tasks', href: '/tasks', ariaLabel: 'Inspect task history before retrying' }, duration: undefined }
-						);
-					}
-					// TODO: integrate structured logger instead of console
-					// eslint-disable-next-line no-console
-					console.warn('[liveState] deferred invalidateAndRefresh failed:', err);
-				});
+				Promise.all(tasks)
+					.then(() => {
+						operationOutcomes.recordRefreshSuccess();
+					})
+					.catch((err) => {
+						if (opts.onDeferredRefreshError) {
+							opts.onDeferredRefreshError(err);
+						} else {
+							const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
+							toast.error(
+								`State refresh failed: ${message}. Displayed data may be stale; reconcile before retrying.`,
+								{ action: { label: 'Inspect tasks', href: '/tasks', ariaLabel: 'Inspect task history before retrying' }, duration: undefined }
+							);
+						}
+						// TODO: integrate structured logger instead of console
+						// eslint-disable-next-line no-console
+						console.warn('[liveState] deferred invalidateAndRefresh failed:', err);
+					});
 			}, opts.delayMs);
 		}
 	}

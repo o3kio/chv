@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { operationOutcomes, type OperationOutcomeEntry } from '#lib/stores/operation-outcome.svelte.ts';
+	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
 
 	interface Props {
@@ -9,7 +10,27 @@
 
 	let { entry, fallbackTarget = '' }: Props = $props();
 	let reconciling = $state(false);
+	let refreshing = $state(false);
 	let reconcileError = $state('');
+	const entryIdentity = $derived(`${entry.key}:${entry.operationId ?? ''}:${entry.phase}`);
+	const entryRevision = $derived(`${entryIdentity}:${entry.updatedAt}`);
+
+	// A local reconcile error belongs to the entry phase that produced it. Clear
+	// it when an external terminal update (for example SSE) advances the entry.
+	$effect(() => {
+		if (entryRevision) reconcileError = '';
+	});
+
+	const targetPatterns: Record<string, string> = {
+		vm: 'vms:',
+		snapshot: 'vms:',
+		node: 'nodes:',
+		network: 'networks:',
+		volume: 'volumes:',
+		image: 'images:',
+		template: 'templates:',
+		vmtemplate: 'templates:'
+	};
 
 	const labels: Record<OperationOutcomeEntry['phase'], string> = {
 		submitting: 'Submitting',
@@ -46,6 +67,8 @@
 
 	async function reconcile() {
 		if (!entry.operationId || reconciling) return;
+		const startedIdentity = entryIdentity;
+		const hadRefreshError = Boolean(entry.refreshError);
 		reconciling = true;
 		reconcileError = '';
 		try {
@@ -54,13 +77,51 @@
 				getStoredToken() ?? undefined
 			);
 			if (!updated) {
-				reconcileError = `Task ${entry.operationId} was not found; inspect task history before retrying.`;
+				if (entryIdentity === startedIdentity) {
+					reconcileError = `Task ${entry.operationId} was not found; inspect task history before retrying.`;
+				}
+				return;
 			}
+			reconcileError = '';
+			if (hadRefreshError) await refreshState();
 		} catch (err) {
+			if (entryIdentity !== startedIdentity) return;
 			const reason = err instanceof Error && err.message ? err.message : 'request failed';
 			reconcileError = `Could not reconcile operation ${entry.operationId}: ${reason}.`;
 		} finally {
 			reconciling = false;
+		}
+	}
+
+	async function refreshState() {
+		if (refreshing) return;
+		refreshing = true;
+		try {
+			const patterns = entry.targetKind
+				? targetPatterns[entry.targetKind.toLowerCase()]
+				: undefined;
+			await liveState.invalidateAndRefresh({
+				...(patterns ? { patterns: [patterns] } : {}),
+				sidebar: true,
+				...(entry.targetId ? { detailId: entry.targetId } : {})
+			});
+			operationOutcomes.recordRefreshSuccess();
+		} catch (err) {
+			const reason = err instanceof Error && err.message ? err.message : 'refresh failed';
+			operationOutcomes.recordRefreshUnknown(
+				{
+					action: entry.action,
+					actionLabel: entry.actionLabel,
+					targetKind: entry.targetKind,
+					targetId: entry.targetId,
+					targetLabel: entry.targetLabel
+				},
+				entry.operationId,
+				reason,
+				entry.key
+			);
+		} finally {
+			refreshing = false;
 		}
 	}
 </script>
@@ -95,7 +156,7 @@
 	{/if}
 	{#if entry.refreshError && entry.phase !== 'refresh-unknown'}
 		<p class="outcome-target" data-testid="operation-refresh-error">
-			Last state refresh failed: {entry.refreshError}. Displayed data may be stale; reconcile before retrying.
+			Last state refresh failed: {entry.refreshError}. Displayed data may be stale; retry the state refresh before relying on it.
 		</p>
 	{/if}
 	{#if reconcileError}
@@ -118,6 +179,11 @@
 		{#if canReconcile}
 			<button type="button" onclick={reconcile} disabled={reconciling} data-testid="operation-reconcile">
 				{reconciling ? 'Reconciling…' : 'Reconcile status'}
+			</button>
+		{/if}
+		{#if entry.refreshError}
+			<button type="button" onclick={refreshState} disabled={refreshing} data-testid="operation-refresh">
+				{refreshing ? 'Refreshing…' : 'Retry state refresh'}
 			</button>
 		{/if}
 	</div>

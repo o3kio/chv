@@ -251,7 +251,10 @@ describe('OperationOutcomeStore', () => {
 		});
 
 		await store.reconcile('op-1', 'token');
-		expect(store.byOperationId('op-1')?.phase).toBe('terminal-success');
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'terminal-success',
+			refreshError: null
+		});
 		expect(successSpy).toHaveBeenCalledTimes(1);
 		expect(errorSpy).toHaveBeenCalledTimes(1);
 
@@ -714,5 +717,98 @@ describe('OperationOutcomeStore', () => {
 			refreshError: 'inventory 503'
 		});
 		expect((errorSpy.mock.calls[0]?.[1] as any)?.action.href).toBe('/tasks?query=op-1');
+	});
+
+	it('clears terminal refresh errors and the keyed refresh toast after a successful state refresh', () => {
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordTerminalTask({
+			task_id: 'op-1',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1'
+		});
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'terminal-success',
+			refreshError: 'inventory 503'
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-1:refresh')).toBeTruthy();
+
+		store.recordRefreshSuccess();
+
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'terminal-success',
+			refreshError: null
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-1:refresh')).toBeUndefined();
+		expect(toast.toasts.find((t) => t.key === 'op:op-1')?.type).toBe('success');
+	});
+
+	it('clears refresh-error state and keyed toast when reconciliation confirms a terminal outcome', async () => {
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'inventory 503'
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-1')?.type).toBe('error');
+		vi.mocked(getTask).mockResolvedValue({
+			detail: {
+				task_id: 'op-1',
+				status: 'Succeeded',
+				operation: 'CreateVm',
+				resource_kind: 'vm',
+				resource_id: 'vm-1',
+				actor: 'webui',
+				started_unix_ms: 1,
+				finished_unix_ms: 2
+			}
+		});
+
+		await store.reconcile('op-1', 'token');
+
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'terminal-success',
+			refreshError: null
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-1:refresh')).toBeUndefined();
+		expect(toast.toasts.find((t) => t.key === 'op:op-1')?.type).toBe('success');
+	});
+
+	it('restores accepted-running state and dismisses the refresh toast after a later state refresh succeeds', () => {
+		const store = new OperationOutcomeStore();
+		accept(store, 'op-1');
+		store.recordRefreshUnknown(
+			{ action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' },
+			'op-1',
+			'inventory 503'
+		);
+		expect(store.byOperationId('op-1')).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'inventory 503'
+		});
+		expect(toast.toasts.find((t) => t.key === 'op:op-1')?.type).toBe('error');
+
+		store.recordRefreshSuccess();
+
+		const entry = store.byOperationId('op-1');
+		expect(entry).toMatchObject({
+			phase: 'accepted-running',
+			refreshError: null
+		});
+		expect(entry?.message).toContain('Create VM accepted');
+		expect(toast.toasts.find((t) => t.key === 'op:op-1')).toBeUndefined();
 	});
 });

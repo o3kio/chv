@@ -348,6 +348,23 @@ describe('liveState', () => {
 			}
 		});
 
+		it('clears prior refresh failures after invalidateAndRefresh succeeds', async () => {
+			operationOutcomes.clear();
+			toast.clear();
+			operationOutcomes.recordRefreshUnknown(
+				{ action: 'CreateVm', targetLabel: 'web-1' },
+				null,
+				'inventory 503',
+				'request:refresh-recover'
+			);
+			expect(operationOutcomes.byKey('request:refresh-recover')?.refreshError).toBe('inventory 503');
+			vi.spyOn(liveState, 'fetchInventory').mockResolvedValue(undefined);
+
+			await liveState.invalidateAndRefresh({ patterns: ['vms:'] });
+
+			expect(operationOutcomes.byKey('request:refresh-recover')?.refreshError).toBeNull();
+		});
+
 		it('propagates fetchInventory failure from invalidateAndRefresh so callers can report refresh-unknown', async () => {
 			vi.spyOn(liveState, 'fetchInventory').mockRejectedValue(new Error('sidebar refresh failed'));
 
