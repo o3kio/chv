@@ -85,7 +85,10 @@ through the node's legacy per-node `node_nfs_mounts` row; for a linked volume
 the same shape is populated from the node row selected by canonical
 `(server, export_path)` identity. `volumes.export_ref` is the only new linkage.
 
-The following is the **E08 target and is not implemented**:
+The offline E08 copy/commit flow uses this E07 portable `export_ref` linkage
+and the existing absolute per-node `{mount}/{volume_id}.img` locator. It does
+not add `storage_pool_ref`, a relative locator, or dataset/fsid lineage. The
+following sketch remains **future work, not implemented**:
 
 ```text
 BackendLocator { backend_class: "nfs",
@@ -93,10 +96,8 @@ BackendLocator { backend_class: "nfs",
                  options: { size_bytes, migratable, … } }
 ```
 
-`storage_pool_ref` will name the export (`export_id`) and the locator will be
-the path **relative to the export root**, so the absolute path becomes
-`mount_path(export_id) + "/" + locator`. That locator, the copy/commit flow,
-and `storage_pool_ref` must not be inferred from the E07 `export_ref`.
+A future relative locator design may add `storage_pool_ref` and a path relative
+to the export root, but it must not be inferred from the E07 `export_ref`.
 
 ### 5.3 Mount validation (per host)
 
@@ -110,7 +111,7 @@ failure marks the export `Degraded` and blocks attach of its volumes.
 | Read-write | `mountinfo` `rw` + create/delete probe in `.chv/probe` | `NFS_READ_ONLY` |
 | Reachable | `statfs` within timeout; `ESTALE`/`EIO` fail | `NFS_EXPORT_UNREACHABLE` |
 | Same export identity | `statfs` `f_fsid` + source + configured `(server, path)` match the CP record | `NFS_EXPORT_IDENTITY_MISMATCH` |
-| Same mount path | Legacy/unlinked CP record vs local, normalized. The E07 linked-export resolver does **not** require equality with the registry's informational `mount_path`; migration preflight keeps its own destination-path gate. | `MIGRATION_DEST_PATH_MISMATCH` |
+| Same mount path | Legacy/unlinked CP record vs local, normalized. The E07 linked-export resolver and E08 migration preflight do **not** require equality with the registry's informational `mount_path`; migration accept/start re-resolve the portable `export_ref` and compare the observed mount identity, selected mount path, and fsid against the journaled values. | `MIGRATION_DEST_PATH_MISMATCH` |
 | Free space | `statfs` free > `export.min_free_bytes` | `NFS_LOW_SPACE` (degrades) |
 
 This stord/migration identity check prevents "same export" with one host on a
@@ -409,26 +410,127 @@ holder keeps writing until its renewal path fails, then pauses/stops per the
 enforcement rule. This is deliberately availability-negative and
 safety-positive.
 
-### 5.7 Offline local→NFS copy tool
+### 5.7 Offline local→NFS copy (`MigrateVolume`)
 
-`chvctl volume copy --to nfs:<export_id>/…` (Proposed); downtime is explicit.
+`chvctl volume migrate <volume_id> --to-class nfs --expected-generation N
+[--wait]` (Proposed). **Offline**: the volume must be detached, not merely have
+a stopped VM (a stop does not release the lease; detach does). The copy is
+executed by stord, which serves both classes in one process, and orchestrated
+and journaled by the CP.
 
-1. **Preflight:** VM stopped (refuse otherwise); source healthy; target export
-   validated; free ≥ allocated source bytes + 10 %; destination absent or
-   `--force` (audited).
-2. **Reserve:** sparse-create the destination and acquire lease epoch 1 under a
-   `copy` holder.
-3. **Copy:** `copy_file_range`/`sendfile` with periodic `fsync`; preserve
-   sparseness where supported, else full allocation (reported).
-4. **Verify:** SHA-256 of allocated extents + `st_size`; mismatch aborts.
-5. **Swap:** update locator + `storage_pool_ref` in one CP transaction; release
-   the destination lease with a new epoch; source file untouched.
-6. **Cleanup:** the source is not deleted automatically; the operator deletes
-   after the VM boots from the target.
+1. **Preflight (read-only, before journaling).** Volume exists, is
+   `local`/`local-file`/`localdisk`, `raw`, not tombstoned; it is
+   `volume_desired_state.attached_vm_id IS NULL` and its VM is not Running; the
+   volume's `node_id` is the copying node and that node resolves a fresh,
+   enabled, writable `nfs` export through the E07 registry. An explicit
+   `export_ref` is validated; when omitted, the canonical `(server, export_path)`
+   identity observed in fresh node mount facts must match exactly one registry
+   row. Unknown, disabled, ambiguous, stale, mismatched, and UID/GID-divergent
+   exports fail closed before journaling; free bytes ≥ `capacity_bytes` **fully
+   allocated** plus headroom (a sparse source is materialised, §5.7.1).
+   Refusals are typed: `VOLUME_MIGRATION_SOURCE_BUSY`,
+   `VOLUME_MIGRATION_UNSUPPORTED`, `NFS_CAPACITY_EXHAUSTED`,
+   `NFS_EXPORT_UNKNOWN`, `NFS_EXPORT_DISABLED`,
+   `NFS_EXPORT_IDENTITY_MISMATCH`, `NFS_UID_MISMATCH`, and `NFS_FACTS_STALE`.
+2. **Journal.** One `MigrateVolume` operation and one `volume_migrations` row in
+   `BEGIN IMMEDIATE`, idempotency key
+   `migrate-volume-{volume_id}-{expected_generation}` (a terminal attempt reuses
+   the generation with an `:attempt-{short-id}` suffix), carrying the caller's
+   `expected_generation` and the resolved portable `export_ref` plus canonical
+   `export_identity`. The accept transaction revalidates the registry linkage
+   before writing. A second non-terminal `MigrateVolume` for the volume is
+   `VOLUME_MIGRATION_IN_PROGRESS`; a replay with a different generation is 409.
+3. **Reserve.** The CP acquires a `held` write lease for the copying node at the
+   next epoch (D-CL1: the CP row is the sole arbiter, the export record is a
+   fence witness). There is **no** `handoff_prepared` ticket: nothing boots on
+   the destination. If accept crashes after the journal commit and before the
+   lease is acquired/recorded, `start`/`advance` deterministically converge the
+   same operation's lease through the serialized `acquire` authority, persist
+   the epoch, and refuse a foreign live holder or a fenced/suspect row rather
+   than creating a second live copy. The CP does **not** build the path: it has
+   no mount and no datapath (ADR-004), so the wire request names the volume,
+   operation, target class, export id, and lease, and the agent derives
+   `{mount}/{volume_id}.migr-{op8}.img` from its own export configuration. The
+   CP journals the temp/final locators the agent reports back, for the reaper
+   and for evidence.
+4. **Copy (stord).** `CopyVolume` re-proves the export identity (`fstype` +
+   `fsid`) before writing anything through the mount, opens the source
+   read-only **with create-on-missing disabled** (a vanished source must fail,
+   never be reseeded as zeros), creates the temp with `O_EXCL`, sizes it to
+   `capacity_bytes`, copies in bounded chunks, and **fsyncs the file and the
+   parent directory before any digest is computed**. A missing `fsync` would
+   let a digest be computed from page cache and a power loss truncate an
+   apparently "verified" volume. The fence is re-run before the destination
+   digest: CP preflight runs on another host at another time and cannot prove
+   this mount is still the expected export.
+5. **Verify.** SHA-256 (`"sha256:" || 32 bytes`) over the full logical range,
+   computed by stord for the source and the temp and compared by the CP. Equal
+   size is not evidence. A mismatch is `VOLUME_MIGRATION_CHECKSUM_MISMATCH`: the
+   temp is quarantined, never renamed, the source stays authoritative. The trust
+   model is node-attested — the same posture as live migration (§9.10 of the
+   contract); the CP records both digests rather than claiming it verified bytes
+   itself.
+6. **Commit.** The CP compares the two digests and journals `committing` plus
+   both digests and the agent-reported temp locator before calling stord's
+   `CommitVolumeCopy` (which carries `volume_id`, `temp_locator`, and
+   `expected_digest`). stord re-runs the export fence, renames the temp to
+   `{mount}/{volume_id}.img` in the same parent with an **atomic no-replace**
+   operation (`renameat2(RENAME_NOREPLACE)`, `link(2)` fallback) and fsyncs the
+   directory; it records the renamed path before the fsync so a post-rename
+   fsync failure is finished on retry rather than refused as an unrelated file.
+   If a stord restart loses the in-memory copy task, commit recovery is narrow:
+   it validates the temp/final shapes in the same directory, re-proves the
+   export, and checks the journaled SHA-256 digest. A matching final is adopted
+   read-only (never rewritten or deleted); a mismatching final is refused and
+   preserved with the temp; a matching temp is renamed after directory fsync.
+   A `metadata`-then-`rename` check would let two commits both observe the final
+   path absent and the second silently replace the first volume manifest. The CP
+   never mounts the export (ADR-004). Only then does one CP transaction switch
+   `storage_class`/`image_type = raw`/`migratable`/`export_ref` (the E07
+   portable linkage; no `storage_pool_ref` or dataset/fsid lineage is added) and
+   bump `volume_desired_state.desired_generation`. The `volume_id` does not
+   change: VM specs, snapshots, and lease rows key on it. The destination lease
+   stays `held` by the copying node; `direct=true` is set at the next attach, not
+   here (there is no guest during the copy, so buffered I/O is correct and
+   `O_DIRECT` would only slow it). The copy session stays live until the CP
+   closes it after the locator switch, so an attach in that window fails closed.
+   If a crash/restart occurs between stord's rename and the CP swap, the
+   `committing` journal replays idempotently through commit recovery and the
+   swap; a refused swap preserves and journals the committed final and closes
+   the copy fence without temp-destroy cleanup.
+7. **Rollback.** Before commit, cancel or error destroys the temp and releases
+   the lease (`RolledBack`), except a checksum refusal which quarantines the
+   temp and retains both artifacts. Only the operation's own lease epoch is
+   released; a foreign holder is never touched. After commit the source locator
+   and bytes are retained, so rollback is a reverse locator swap performed by the
+   operator while the volume is detached. `VOLUME_MIGRATION_ROLLBACK_INCOMPLETE`
+   is terminal and surfaced for an operator, never retried.
+8. **No attach during the operation.** Accept-time (BFF/CP) and dispatch-time
+   guards reject attach/start while a `MigrateVolume` for the volume is
+   non-terminal, including the synchronous `StartVm` accept guard, and stord's
+   live copy session refuses a second `OpenVolume`, so a racing attach fails
+   closed even if a CP guard is bypassed. The copy session is closed only after
+   the CP commit, so the window between rename and locator switch is covered.
+9. **Reaper.** A dedicated `VolumeCopyReaper` (not the VM-shaped
+   `MigrationReaper`) terminalises stale rows and destroys every temp named by a
+   terminal or missing operation after a grace window, through stord's
+   `DestroyVolumeCopy(copy_id, temp locator)`. stord validates the basename
+   (`{volume_id}.migr-{8hex}.img`) and export identity before unlinking, so a
+   stale or corrupt journal entry cannot delete an unrelated file; destroy is
+   idempotent and refuses a live, un-cancelled copy. The absolute temp/final
+   paths are journaled and used on the node side, but owner-facing status and
+   operation errors redact them to basenames; the CP composes no path and still
+   reports the portable `export_ref`.
 
-Abort before step 5 deletes the destination and releases the lease; after step
-5 rollback is a reverse locator swap (source still present). The tool prints the
-measured duration and does not claim zero downtime.
+**5.7.1 Sparse sources.** The local backend has no `SEEK_HOLE`/`FIEMAP` fast path
+and writes zeros for holes, so a copy materialises them. Capacity is therefore
+budgeted on `capacity_bytes`, never on `st_blocks`, and the digest is over the
+full logical range on both sides (comparing "allocated extents" would make the
+digest copy-dependent). Hole-preserving copy is a follow-up that must keep the
+digest over the logical volume.
+
+The tool prints the measured duration and does not claim zero downtime, live
+migration, or that the source may be deleted automatically.
 
 ## 6. State machines
 
@@ -471,6 +573,7 @@ stord `StorageService` additions (numbering in the storage-profile contract):
 | `ValidateExport(export_id)` | §5.3 + identity, options, capacity, findings. |
 | `AcquireVolumeLease` / `RenewVolumeLease` / `ReleaseVolumeLease` | §5.6; returns/uses `lease_epoch`; release idempotent. |
 | `GetExportHealth(export_id)` | capacity, latency probe, last error, degraded reason. |
+| `CopyVolume` / `GetVolumeCopyStatus` / `CancelVolumeCopy` / `CommitVolumeCopy` / `DestroyVolumeCopy` | §5.7 offline class-to-class copy on one node: source class+locator, **temp** destination path, the destination lease grant, digest options, progress, cooperative cancel, and the commit rename to the final path. Additive: `TriggerDiskMigration` remains the #394 online path and MUST NOT be reused — its receiver creates a file at a runtime path with no locator on the wire and its phases assume a running guest. |
 | `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
 
 stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;
@@ -532,11 +635,15 @@ Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
   not make `mount_path` a cluster-wide invariant.
 - Volume row: `storage_class = 'nfs'`, `storage_owner = 'legacy-stord'`,
   nullable `export_ref` (implemented), and the existing
-  `{mount_path}/{volume_id}.img` dispatch locator. The E08
-  `storage_pool_ref = export_id` / `nfs:<export_id>/<relative>` locator and
-  copy/commit flow are **not implemented** and must not be inferred from
-  `export_ref`. A NULL `export_ref` keeps the legacy per-node resolution and
-  row shape.
+  `{mount_path}/{volume_id}.img` dispatch locator. The E08 offline
+  copy/commit flow is implemented on top of `export_ref` and the
+  `volume_migrations` journal (which records `export_ref` and canonical
+  `export_identity`); its swap writes `volumes.export_ref` so the committed
+  volume can resolve on another node holding the same canonical export. The
+  separate `storage_pool_ref = export_id` / `nfs:<export_id>/<relative>`
+  relative-locator design is **not implemented** and must not be inferred from
+  `export_ref`; no dataset/fsid lineage is claimed. A NULL `export_ref` keeps
+  the legacy per-node resolution and row shape.
 - `volume_lease_observed(volume_id, export_id, epoch, holder_node_id, state,
   expires_at, observed_at)` — the CP's projection; the lease file is
   authoritative.
@@ -665,9 +772,11 @@ never transfers authority.
   lineage. Disabling an export does not permit cleanup to skip identity,
   freshness, eligibility, UID/GID, or advertised-class validation: it only
   waives the `enabled` placement gate for detach/delete of existing durable
-  linkage. The E08 `storage_pool_ref` / `nfs:<export_id>/<relative>` locator
-  and copy/commit flow remain future work; they must not be inferred from the
-  E07 linkage.
+  linkage. E08 reuses this portable `export_ref` linkage for the offline
+  copy/commit flow (committed volumes carry `export_ref`), without adding a
+  `storage_pool_ref`, relative `nfs:<export_id>/<relative>` locator, or
+  dataset/fsid lineage; that relative-locator design remains future work and
+  must not be inferred from the E07 linkage.
 - **Attach/detach is wired through the Core journal in `core-managed` mode.**
   The CP attach carrier already supplies the validated `nfs` block; the agent
   now translates `AttachVolume`/`DetachVolume` into durable Core mutations, the

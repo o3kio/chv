@@ -1528,6 +1528,14 @@ mod tests {
             Ok(())
         }
 
+        async fn sync_volume(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn verify_export(&self, _locator: &BackendLocator) -> Result<(), ChvError> {
+            Ok(())
+        }
+
         async fn volume_size(&self, _volume_id: &str, _handle: &str) -> Result<u64, ChvError> {
             Ok(1024 * 1024) // 1 MB
         }

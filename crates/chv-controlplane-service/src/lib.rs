@@ -37,6 +37,8 @@ mod server;
 mod telemetry;
 pub mod tls_identity;
 mod volume_lease;
+pub mod volume_migration;
+pub use volume_migration::VolumeCopyReaper;
 
 pub mod monitoring_agent;
 pub mod monitoring_ingest;

@@ -168,6 +168,29 @@ pub enum ExportResolveMode {
     Cleanup,
 }
 
+/// Typed reason a linked export is not usable on the target node right now.
+///
+/// Callers map this directly to their HTTP/gRPC carrier instead of splitting
+/// the display message on `:` (the message also contains identities such as
+/// `server:/path`, so string parsing was both brittle and wrong on errors
+/// whose prose happened to contain a colon).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportUnavailableCode {
+    NfsFactsStale,
+    NfsExportUnmounted,
+    NfsUidMismatch,
+}
+
+impl ExportUnavailableCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NfsFactsStale => "NFS_FACTS_STALE",
+            Self::NfsExportUnmounted => "NFS_EXPORT_UNMOUNTED",
+            Self::NfsUidMismatch => "NFS_UID_MISMATCH",
+        }
+    }
+}
+
 /// Why a linked export could not be resolved for a node.
 #[derive(Debug, Error)]
 pub enum ExportResolveError {
@@ -182,25 +205,33 @@ pub enum ExportResolveError {
         export_ref: String,
         identity: String,
     },
-    #[error("{0}")]
-    Unavailable(String),
+    #[error("{message}")]
+    Unavailable {
+        code: ExportUnavailableCode,
+        message: String,
+    },
     #[error(transparent)]
     Store(#[from] StoreError),
 }
 
 impl ExportResolveError {
-    /// The greppable refusal prefix carried on the wire.
+    /// The greppable refusal code carried on the wire.
     pub fn code(&self) -> &str {
         match self {
             Self::UnknownExport(_) => "NFS_EXPORT_UNKNOWN",
             Self::DisabledExport(_) => "NFS_EXPORT_DISABLED",
             Self::AmbiguousIdentity { .. } => "NFS_EXPORT_IDENTITY_MISMATCH",
-            Self::Unavailable(reason) => reason
-                .split(':')
-                .next()
-                .unwrap_or("NFS_EXPORT_UNMOUNTED")
-                .trim(),
+            Self::Unavailable { code, .. } => code.as_str(),
             Self::Store(_) => "STORE_ERROR",
+        }
+    }
+
+    /// Typed refusal code for an unavailable export. `None` for the other
+    /// variants, which have their own distinct semantics.
+    pub fn unavailable_code(&self) -> Option<ExportUnavailableCode> {
+        match self {
+            Self::Unavailable { code, .. } => Some(*code),
+            _ => None,
         }
     }
 }
@@ -654,17 +685,23 @@ impl StorageExportRepository {
         // the registry's informational mount path.
         let node_row = NfsMountRepository::get_on(conn, node_id).await?;
         let Some(mount) = node_row else {
-            return Err(ExportResolveError::Unavailable(format!(
-                "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface} \
-                 (export_ref '{export_ref}' = {identity})"
-            )));
+            return Err(ExportResolveError::Unavailable {
+                code: ExportUnavailableCode::NfsFactsStale,
+                message: format!(
+                    "NFS_FACTS_STALE: node {node_id} has no NFS mount report for {surface} \
+                     (export_ref '{export_ref}' = {identity})"
+                ),
+            });
         };
         if ExportIdentity::parse_source(&mount.export_source).as_ref() != Some(&identity) {
-            return Err(ExportResolveError::Unavailable(format!(
-                "NFS_EXPORT_UNMOUNTED: node {node_id} does not mount export_ref \
-                 '{export_ref}' ({identity}) for {surface}: observed {}",
-                mount.export_source
-            )));
+            return Err(ExportResolveError::Unavailable {
+                code: ExportUnavailableCode::NfsExportUnmounted,
+                message: format!(
+                    "NFS_EXPORT_UNMOUNTED: node {node_id} does not mount export_ref \
+                     '{export_ref}' ({identity}) for {surface}: observed {}",
+                    mount.export_source
+                ),
+            });
         }
 
         if !mount.is_fresh(now_ms, NFS_MOUNT_STALE_AFTER_MS) {
@@ -676,20 +713,26 @@ impl StorageExportRepository {
             } else {
                 format!("last validated {} ms ago", now_ms - mount.validated_unix_ms)
             };
-            return Err(ExportResolveError::Unavailable(format!(
-                "NFS_FACTS_STALE: node {node_id} NFS facts are stale for {surface}: {age} \
-                 (bound {NFS_MOUNT_STALE_AFTER_MS} ms; export_ref '{export_ref}' = {identity})"
-            )));
+            return Err(ExportResolveError::Unavailable {
+                code: ExportUnavailableCode::NfsFactsStale,
+                message: format!(
+                    "NFS_FACTS_STALE: node {node_id} NFS facts are stale for {surface}: {age} \
+                     (bound {NFS_MOUNT_STALE_AFTER_MS} ms; export_ref '{export_ref}' = {identity})"
+                ),
+            });
         }
         if !mount.is_eligible() {
-            return Err(ExportResolveError::Unavailable(format!(
-                "NFS_EXPORT_UNMOUNTED: node {node_id} NFS export is not usable for \
-                 {surface}: status={} writable={} sparse_capable={} (export_ref \
-                 '{export_ref}' = {identity})",
-                mount.status.as_str(),
-                mount.writable,
-                mount.sparse_capable,
-            )));
+            return Err(ExportResolveError::Unavailable {
+                code: ExportUnavailableCode::NfsExportUnmounted,
+                message: format!(
+                    "NFS_EXPORT_UNMOUNTED: node {node_id} NFS export is not usable for \
+                     {surface}: status={} writable={} sparse_capable={} (export_ref \
+                     '{export_ref}' = {identity})",
+                    mount.status.as_str(),
+                    mount.writable,
+                    mount.sparse_capable,
+                ),
+            });
         }
 
         // The linked gate deliberately compares UID/GID by canonical export
@@ -703,16 +746,22 @@ impl StorageExportRepository {
             now_ms,
             NFS_MOUNT_STALE_AFTER_MS,
         ) {
-            return Err(ExportResolveError::Unavailable(reason));
+            return Err(ExportResolveError::Unavailable {
+                code: ExportUnavailableCode::NfsUidMismatch,
+                message: reason,
+            });
         }
 
         let advertised = crate::NodeRepository::get_storage_classes_on(conn, node_id).await?;
         if !advertised.iter().any(|class| class == "nfs") {
-            return Err(ExportResolveError::Unavailable(format!(
-                "NFS_FACTS_STALE: node {node_id} does not advertise storage class nfs for \
-                 {surface} (advertised: {})",
-                advertised.join(", ")
-            )));
+            return Err(ExportResolveError::Unavailable {
+                code: ExportUnavailableCode::NfsFactsStale,
+                message: format!(
+                    "NFS_FACTS_STALE: node {node_id} does not advertise storage class nfs for \
+                     {surface} (advertised: {})",
+                    advertised.join(", ")
+                ),
+            });
         }
 
         Ok(ResolvedExportMount { export, mount })

@@ -729,6 +729,110 @@ impl AttachOpenError {
     }
 }
 
+/// E08 D-E08-10: derive stord's copy request from the control plane's
+/// export-identity carrier. The CP never sends a volume/temp/final locator;
+/// the agent composes them from the export it already advertises.
+fn build_volume_copy_request(
+    req: &proto::MigrateVolumeRequest,
+    operation_id: &str,
+) -> Result<chv_stord_api::chv_stord_api::CopyVolumeRequest, Status> {
+    let source_class = if req.source_class.is_empty() {
+        "local"
+    } else {
+        req.source_class.as_str()
+    };
+    if !matches!(source_class, "local" | "local-file" | "localdisk") {
+        return Err(Status::invalid_argument(format!(
+            "source class '{source_class}' is not a local class"
+        )));
+    }
+    let target_class = if req.target_class.is_empty() {
+        "nfs"
+    } else {
+        req.target_class.as_str()
+    };
+    if target_class != "nfs" {
+        return Err(Status::invalid_argument(format!(
+            "target class '{target_class}' is not nfs"
+        )));
+    }
+    if req.nfs_mount_path.is_empty() || req.nfs_fsid.is_empty() {
+        return Err(Status::invalid_argument(
+            "class nfs copy requires the export identity (nfs_mount_path, nfs_fsid)",
+        ));
+    }
+    if req.lease.as_ref().map(|l| l.lease_epoch).unwrap_or(0) == 0 {
+        return Err(Status::invalid_argument(
+            "class nfs copy requires the committed volume lease grant",
+        ));
+    }
+    let nfs = crate::spec::NfsVolumeSpec {
+        mount_path: req.nfs_mount_path.clone(),
+        fsid: req.nfs_fsid.clone(),
+        image_type: "raw".to_string(),
+        migratable: true,
+    };
+    let dest_options = nfs.locator_options().map_err(Status::invalid_argument)?;
+    // The temp name is derived from the operation, never from the control
+    // plane's idea of a path: `{volume_id}.migr-{op8}.img`.
+    let op8 = &chv_common::sha256_hex(operation_id)[..8];
+    let temp_volume_id = format!("{}.migr-{op8}", req.volume_id);
+    let temp_path = nfs
+        .volume_locator(&temp_volume_id)
+        .map_err(Status::invalid_argument)?;
+    let lease = req
+        .lease
+        .as_ref()
+        .map(|lease| chv_stord_api::chv_stord_api::VolumeLeaseGrant {
+            lease_epoch: lease.lease_epoch,
+            lease_holder_node_id: lease.lease_holder_node_id.clone(),
+            lease_operation_id: lease.lease_operation_id.clone(),
+            lease_expires_unix_ms: lease.lease_expires_unix_ms,
+        });
+    Ok(chv_stord_api::chv_stord_api::CopyVolumeRequest {
+        meta: Some(chv_stord_api::chv_stord_api::Meta {
+            operation_id: operation_id.to_string(),
+            request_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+        }),
+        volume_id: req.volume_id.clone(),
+        copy_id: operation_id.to_string(),
+        source: Some(chv_stord_api::chv_stord_api::BackendLocator {
+            backend_class: source_class.to_string(),
+            locator: format!("{}.img", req.volume_id),
+            options: std::collections::HashMap::new(),
+        }),
+        dest: Some(chv_stord_api::chv_stord_api::BackendLocator {
+            backend_class: "nfs".to_string(),
+            locator: temp_path.to_string_lossy().into_owned(),
+            options: dest_options,
+        }),
+        dest_lease: lease,
+        options: Some(chv_stord_api::chv_stord_api::CopyOptions {
+            digest_algo: req.digest_algo.clone(),
+            fsync: true,
+            chunk_bytes: req.chunk_bytes,
+        }),
+    })
+}
+
+/// E08: stable phase name for the control plane's journal.
+fn volume_copy_phase_name(phase: chv_stord_api::chv_stord_api::VolumeCopyPhase) -> &'static str {
+    use chv_stord_api::chv_stord_api::VolumeCopyPhase as P;
+    match phase {
+        P::Unspecified => "Unknown",
+        P::Precheck => "Pending",
+        P::Copying => "Copying",
+        P::Verifying => "Verifying",
+        P::Committing => "Committing",
+        P::Completed => "Completed",
+        P::Failed => "Failed",
+        P::RolledBack => "RolledBack",
+    }
+}
+
 impl AgentServer {
     pub fn new(
         cache: Arc<tokio::sync::Mutex<NodeCache>>,
@@ -8329,6 +8433,354 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }))
     }
 
+    /// E08: relay the offline local→nfs copy to stord. The agent is a
+    /// carrier (D-E08-1): it resolves the export identity it already
+    /// advertises, derives the temp locator from the operation, and never
+    /// accepts a volume path from the control plane (D-E08-10).
+    async fn migrate_volume(
+        &self,
+        req: Request<proto::MigrateVolumeRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_volume")
+            .await?;
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if !chv_common::is_safe_id(&inner.volume_id) {
+            return Err(Status::invalid_argument(format!(
+                "'{}' is not a safe volume id (must be a single path component)",
+                inner.volume_id
+            )));
+        }
+        let operation_id = if inner.operation_id.is_empty() {
+            meta.operation_id.clone()
+        } else {
+            inner.operation_id.clone()
+        };
+        if !chv_common::is_safe_id(&operation_id) {
+            return Err(Status::invalid_argument(format!(
+                "'{operation_id}' is not a safe operation id"
+            )));
+        }
+        let request = build_volume_copy_request(&inner, &operation_id)?;
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        stord.copy_volume(request).await.map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: String::new(),
+                human_summary: "volume copy accepted".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn get_volume_migration_status(
+        &self,
+        req: Request<proto::GetVolumeMigrationStatusRequest>,
+    ) -> Result<Response<proto::VolumeMigrationStatusResponse>, Status> {
+        self.ensure_request_targets_this_node(
+            &req.get_ref().node_id,
+            "get_volume_migration_status",
+        )
+        .await?;
+        let inner = req.into_inner();
+        let operation_id = if inner.operation_id.is_empty() {
+            inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default()
+        } else {
+            inner.operation_id.clone()
+        };
+        if operation_id.is_empty() {
+            return Err(Status::invalid_argument("missing operation_id"));
+        }
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        let status = stord
+            .get_volume_copy_status(&operation_id)
+            .await
+            .map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        let Some(status) = status else {
+            return Ok(Response::new(proto::VolumeMigrationStatusResponse {
+                meta: Some(proto::ResultMeta {
+                    operation_id,
+                    status: "error".to_string(),
+                    node_observed_generation: observed_generation,
+                    error_code: "VOLUME_MIGRATION_NOT_FOUND".to_string(),
+                    human_summary: "no copy is known for this operation (stord restarted?)"
+                        .to_string(),
+                    receiver_url: String::new(),
+                }),
+                volume_id: inner.volume_id,
+                phase: String::new(),
+                bytes_copied: 0,
+                total_bytes: 0,
+                source_digest: String::new(),
+                dest_digest: String::new(),
+                temp_locator: String::new(),
+                error_code: "VOLUME_MIGRATION_NOT_FOUND".to_string(),
+                error_message: "no copy is known for this operation (stord restarted?)".to_string(),
+            }));
+        };
+        let phase = chv_stord_api::chv_stord_api::VolumeCopyPhase::try_from(status.phase)
+            .map(volume_copy_phase_name)
+            .unwrap_or("Unknown")
+            .to_string();
+        Ok(Response::new(proto::VolumeMigrationStatusResponse {
+            meta: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: status.error_code.clone(),
+                human_summary: status.error_message.clone(),
+                receiver_url: String::new(),
+            }),
+            volume_id: inner.volume_id,
+            phase,
+            bytes_copied: status.bytes_copied,
+            total_bytes: status.total_bytes,
+            source_digest: status.source_digest,
+            dest_digest: status.dest_digest,
+            temp_locator: status.temp_locator,
+            error_code: status.error_code,
+            error_message: status.error_message,
+        }))
+    }
+
+    async fn cancel_volume_migration(
+        &self,
+        req: Request<proto::CancelVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "cancel_volume_migration")
+            .await?;
+        let inner = req.into_inner();
+        let operation_id = if inner.operation_id.is_empty() {
+            inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default()
+        } else {
+            inner.operation_id.clone()
+        };
+        if operation_id.is_empty() {
+            return Err(Status::invalid_argument("missing operation_id"));
+        }
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        stord
+            .cancel_volume_copy(&operation_id, Some(&operation_id))
+            .await
+            .map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: String::new(),
+                human_summary: "volume copy cancellation requested".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn commit_volume_migration(
+        &self,
+        req: Request<proto::CommitVolumeMigrationRequest>,
+    ) -> Result<Response<proto::CommitVolumeMigrationResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "commit_volume_migration")
+            .await?;
+        let inner = req.into_inner();
+        let operation_id = if inner.operation_id.is_empty() {
+            inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default()
+        } else {
+            inner.operation_id.clone()
+        };
+        if operation_id.is_empty() {
+            return Err(Status::invalid_argument("missing operation_id"));
+        }
+        if !chv_common::is_safe_id(&inner.volume_id) {
+            return Err(Status::invalid_argument(format!(
+                "'{}' is not a safe volume id",
+                inner.volume_id
+            )));
+        }
+        if inner.nfs_mount_path.is_empty() || inner.nfs_fsid.is_empty() {
+            return Err(Status::invalid_argument(
+                "class nfs commit requires the export identity (nfs_mount_path, nfs_fsid)",
+            ));
+        }
+        let nfs = crate::spec::NfsVolumeSpec {
+            mount_path: inner.nfs_mount_path.clone(),
+            fsid: inner.nfs_fsid.clone(),
+            image_type: "raw".to_string(),
+            migratable: true,
+        };
+        let options = nfs.locator_options().map_err(Status::invalid_argument)?;
+        let final_path = nfs
+            .volume_locator(&inner.volume_id)
+            .map_err(Status::invalid_argument)?;
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        let response = stord
+            .commit_volume_copy(
+                &operation_id,
+                chv_stord_api::chv_stord_api::BackendLocator {
+                    backend_class: "nfs".to_string(),
+                    locator: final_path.to_string_lossy().into_owned(),
+                    options,
+                },
+                &inner.volume_id,
+                &inner.temp_locator,
+                &inner.expected_digest,
+                Some(&operation_id),
+            )
+            .await
+            .map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::CommitVolumeMigrationResponse {
+            meta: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: String::new(),
+                human_summary: "volume copy committed".to_string(),
+                receiver_url: String::new(),
+            }),
+            volume_id: inner.volume_id,
+            final_locator: response.absolute_path,
+        }))
+    }
+
+    async fn close_volume_migration(
+        &self,
+        req: Request<proto::CloseVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "close_volume_migration")
+            .await?;
+        let inner = req.into_inner();
+        let operation_id = if inner.operation_id.is_empty() {
+            inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default()
+        } else {
+            inner.operation_id.clone()
+        };
+        if operation_id.is_empty() {
+            return Err(Status::invalid_argument("missing operation_id"));
+        }
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        stord
+            .close_volume_copy_session(&inner.volume_id, Some(&operation_id))
+            .await
+            .map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: String::new(),
+                human_summary: "volume copy session closed".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
+    async fn destroy_volume_migration(
+        &self,
+        req: Request<proto::DestroyVolumeMigrationRequest>,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "destroy_volume_migration")
+            .await?;
+        let inner = req.into_inner();
+        let operation_id = if inner.operation_id.is_empty() {
+            inner
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.clone())
+                .unwrap_or_default()
+        } else {
+            inner.operation_id.clone()
+        };
+        if operation_id.is_empty() {
+            return Err(Status::invalid_argument("missing operation_id"));
+        }
+        if !chv_common::is_safe_id(&inner.volume_id) {
+            return Err(Status::invalid_argument(format!(
+                "'{}' is not a safe volume id",
+                inner.volume_id
+            )));
+        }
+        if inner.nfs_mount_path.is_empty() || inner.nfs_fsid.is_empty() {
+            return Err(Status::invalid_argument(
+                "class nfs destroy requires the export identity (nfs_mount_path, nfs_fsid)",
+            ));
+        }
+        if inner.temp_locator.is_empty() {
+            return Err(Status::invalid_argument(
+                "class nfs destroy requires the reported temp locator",
+            ));
+        }
+        let nfs = crate::spec::NfsVolumeSpec {
+            mount_path: inner.nfs_mount_path.clone(),
+            fsid: inner.nfs_fsid.clone(),
+            image_type: "raw".to_string(),
+            migratable: true,
+        };
+        let options = nfs.locator_options().map_err(Status::invalid_argument)?;
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        stord
+            .destroy_volume_copy(
+                &inner.volume_id,
+                &operation_id,
+                chv_stord_api::chv_stord_api::BackendLocator {
+                    backend_class: "nfs".to_string(),
+                    locator: inner.temp_locator,
+                    options,
+                },
+                Some(&operation_id),
+            )
+            .await
+            .map_err(Status::from)?;
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id,
+                status: "ok".to_string(),
+                node_observed_generation: observed_generation,
+                error_code: String::new(),
+                human_summary: "volume copy temp destroyed".to_string(),
+                receiver_url: String::new(),
+            }),
+        }))
+    }
+
     async fn update_overlay(
         &self,
         req: Request<proto::UpdateOverlayRequest>,
@@ -9001,7 +9453,7 @@ mod tests {
     /// `AddDiskParams` the handler built (#985). The temp dir keeps the
     /// runtime/stord paths inside the test's lifetime; no stord connection is
     /// made by `add_disk`.
-    fn test_server_with_mock_runtime() -> (
+    pub(super) fn test_server_with_mock_runtime() -> (
         AgentServer,
         Arc<MockCloudHypervisorAdapter>,
         tempfile::TempDir,
@@ -9171,7 +9623,7 @@ mod tests {
         );
     }
 
-    fn test_meta(desired_state_version: &str) -> proto::RequestMeta {
+    pub(super) fn test_meta(desired_state_version: &str) -> proto::RequestMeta {
         proto::RequestMeta {
             operation_id: "op-1".to_string(),
             requested_by: "cp".to_string(),
@@ -11753,6 +12205,45 @@ mod tests {
 
     #[tonic::async_trait]
     impl chv_stord_api::chv_stord_api::storage_service_server::StorageService for MockStord {
+        // E08: the offline copy RPCs are not exercised by these mocks; the
+        // agent carrier has its own suite.
+        async fn copy_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CopyVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CopyVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_volume_copy_status(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::GetVolumeCopyStatusRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::GetVolumeCopyStatusResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn cancel_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CancelVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn commit_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CommitVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CommitVolumeCopyResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn destroy_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::DestroyVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,
@@ -12206,6 +12697,45 @@ mod tests {
 
     #[tonic::async_trait]
     impl chv_stord_api::chv_stord_api::storage_service_server::StorageService for MockCleanupStord {
+        // E08: the offline copy RPCs are not exercised by these mocks; the
+        // agent carrier has its own suite.
+        async fn copy_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CopyVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CopyVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn get_volume_copy_status(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::GetVolumeCopyStatusRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::GetVolumeCopyStatusResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn cancel_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CancelVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn commit_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CommitVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CommitVolumeCopyResponse>, Status>
+        {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn destroy_volume_copy(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::DestroyVolumeCopyRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
         async fn list_volume_sessions(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,
@@ -19987,8 +20517,20 @@ mod tests {
         AttachNetworkCommand => ("AttachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
         DetachNetworkCommand => ("DetachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
 
-        // Shared carve-out, inverse gate, observation surface, and control-plane-only action.
+        // Shared carve-outs, inverse gate, observation surface, and control-plane-only action.
         ApplyNetworkPolicy => ("apply_network_policy", "8", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as shared firewall-policy carrier (#355 M2.2b carve-out); retain", "apply_network_policy_accepted_in_core_managed_mode"),
+        // E08 (6): core-managed CP-journaled storage carriers. The CP owns the
+        // MigrateVolume operation + volume_migrations journal and volume_lease;
+        // the agent relays stord copy/commit/close/reap under that lease and
+        // Core models no byte-copy operation kind. NFS is core-managed-only
+        // (storage.nfs.enabled is fenced on legacy), so these RPCs must remain
+        // reachable in core-managed mode, like the network-policy carrier.
+        MigrateVolume => ("migrate_volume", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-journaled offline local->nfs storage carrier (D-E08-1); CP owns the operation row, volume_migrations journal and volume_lease; legacy byte-copy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        GetVolumeMigrationStatus => ("get_volume_migration_status", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the read-only status/progress carrier for the CP-journaled migration; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        CancelVolumeMigration => ("cancel_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-orchestrated copy-cancel carrier; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        CommitVolumeMigration => ("commit_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-orchestrated verified-rename carrier (CP compares digests first); legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        CloseVolumeMigration => ("close_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-orchestrated copy-session close carrier; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        DestroyVolumeMigration => ("destroy_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-reaper temp-destroy carrier; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
         ResolveInspectRequiredOperation => ("resolve_inspect_required_operation", "gate", "grpc-lifecycle", CoreOnlyInverseGate, "core-managed only; legacy fails closed gRPC unimplemented", "legacy_mode_resolve_inspect_required_fails_closed"),
         GetOperationStatus => ("get_operation_status", "gate", "grpc-lifecycle", ObservationSurface, "legacy succeeds with typed ObservationUnsupported; core reads journal read-only; never gRPC unimplemented", "core_operation_status_legacy_mode_reports_observation_unsupported"),
         RemoveNode => ("remove_node", "gate", "grpc-lifecycle", ControlPlaneOnly, "control-plane lifecycle action; agent always refuses gRPC unimplemented in both modes", "remove_node_is_control_plane_only_in_both_authority_modes"),
@@ -20070,6 +20612,27 @@ mod tests {
                     .await
                     .map(|_| ())
                 }
+                Self::MigrateVolume => lifecycle!(migrate_volume, proto::MigrateVolumeRequest),
+                Self::GetVolumeMigrationStatus => lifecycle!(
+                    get_volume_migration_status,
+                    proto::GetVolumeMigrationStatusRequest
+                ),
+                Self::CancelVolumeMigration => lifecycle!(
+                    cancel_volume_migration,
+                    proto::CancelVolumeMigrationRequest
+                ),
+                Self::CommitVolumeMigration => lifecycle!(
+                    commit_volume_migration,
+                    proto::CommitVolumeMigrationRequest
+                ),
+                Self::CloseVolumeMigration => lifecycle!(
+                    close_volume_migration,
+                    proto::CloseVolumeMigrationRequest
+                ),
+                Self::DestroyVolumeMigration => lifecycle!(
+                    destroy_volume_migration,
+                    proto::DestroyVolumeMigrationRequest
+                ),
                 Self::CreateVm => lifecycle!(create_vm, proto::CreateVmRequest),
                 Self::CreateVolume => lifecycle!(create_volume, proto::CreateVolumeRequest),
                 Self::DeleteVolume => lifecycle!(delete_volume, proto::DeleteVolumeRequest),
@@ -20287,12 +20850,12 @@ mod tests {
         assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 16);
         assert_eq!(count(EffectorClass::CoreRouted), 20);
         assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 2);
-        assert_eq!(count(EffectorClass::SharedCarveOut), 1);
+        assert_eq!(count(EffectorClass::SharedCarveOut), 7);
         assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
         assert_eq!(count(EffectorClass::ObservationSurface), 1);
         assert_eq!(count(EffectorClass::ControlPlaneOnly), 1);
-        assert_eq!(Row89Effector::ALL.len(), 42);
-        assert_eq!(table_grpc_names.len(), 40);
+        assert_eq!(Row89Effector::ALL.len(), 48);
+        assert_eq!(table_grpc_names.len(), 46);
 
         let out_of_scope: std::collections::BTreeSet<&str> = OUT_OF_SCOPE_AGENT_RPCS
             .iter()
@@ -20702,6 +21265,44 @@ mod tests {
             .expect_err("disconnected authority is a read failure");
         assert_eq!(err.code(), tonic::Code::Unavailable);
         assert_ne!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    /// E08 is a shared core-managed carrier, not a core-managed-refused
+    /// legacy effector: `storage.nfs.enabled` is fenced on legacy, so the CP
+    /// can only reach these six RPCs on a core-managed node. With an
+    /// authority attached each handler must pass the gate into request
+    /// validation (`InvalidArgument`), never `Unimplemented`.
+    #[tokio::test]
+    async fn core_managed_e08_volume_migration_carrier_is_reachable() {
+        let mut core = test_server();
+        core.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let e08 = [
+            Row89Effector::MigrateVolume,
+            Row89Effector::GetVolumeMigrationStatus,
+            Row89Effector::CancelVolumeMigration,
+            Row89Effector::CommitVolumeMigration,
+            Row89Effector::CloseVolumeMigration,
+            Row89Effector::DestroyVolumeMigration,
+        ];
+        for effector in e08 {
+            assert_eq!(effector.class(), EffectorClass::SharedCarveOut);
+            let err = effector
+                .invoke(&core)
+                .await
+                .expect_err("a degenerate request reaches request validation");
+            assert_eq!(
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "{} must stay reachable in core-managed mode",
+                effector.name()
+            );
+            assert_ne!(
+                err.code(),
+                tonic::Code::Unimplemented,
+                "{} must not be gated in core-managed mode",
+                effector.name()
+            );
+        }
     }
 
     /// `remove_node` is a control-plane lifecycle action, never an agent
@@ -26668,5 +27269,141 @@ mod tests {
         assert_eq!(built.volume_authorizations.len(), 1);
         assert_eq!(built.dest_stord_endpoint, "https://10.0.0.2:50052");
         assert!(built.pause_first);
+    }
+}
+
+#[cfg(test)]
+mod e08_volume_copy_tests {
+    use super::{build_volume_copy_request, volume_copy_phase_name};
+    use crate::agent_server::tests::{test_meta, test_server_with_mock_runtime};
+    use control_plane_node_api::control_plane_node_api as proto;
+
+    fn request() -> proto::MigrateVolumeRequest {
+        proto::MigrateVolumeRequest {
+            volume_id: "vol-1".to_string(),
+            operation_id: "op_0123456789abcdef".to_string(),
+            source_class: "local".to_string(),
+            target_class: "nfs".to_string(),
+            nfs_mount_path: "/mnt/chv-shared".to_string(),
+            nfs_fsid: "0x5f3a1c2b0000000a".to_string(),
+            lease: Some(proto::VolumeMigrationLease {
+                lease_epoch: 7,
+                lease_holder_node_id: "node-a".to_string(),
+                lease_operation_id: "op_0123456789abcdef".to_string(),
+                lease_expires_unix_ms: 1_800_000_000_000,
+            }),
+            digest_algo: "sha256".to_string(),
+            chunk_bytes: 1024,
+            ..Default::default()
+        }
+    }
+
+    /// The composition gate: a valid E08 copy request on a node with a Core
+    /// authority attached passes the carrier gate and reaches the stord relay
+    /// (here the test socket is absent, so it fails `Unavailable`, never the
+    /// old `Unimplemented` core-managed refusal).
+    #[tokio::test]
+    async fn core_managed_migrate_volume_passes_the_gate_into_stord_relay() {
+        let (mut server, _mock, _dir) = test_server_with_mock_runtime();
+        server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let mut req = request();
+        req.meta = Some(test_meta("1"));
+        req.node_id = "node-1".to_string();
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_volume(
+            &server,
+            tonic::Request::new(req),
+        )
+        .await
+        .expect_err("the absent test stord socket must fail the relay");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_ne!(err.code(), tonic::Code::Unimplemented);
+        assert!(
+            err.message().contains("stord unavailable"),
+            "the request must reach the stord relay: {}",
+            err.message()
+        );
+    }
+
+    /// D-E08-10: the agent derives both locators; the CP never supplies one.
+    #[test]
+    fn derives_the_temp_and_source_locators_from_the_export_identity() {
+        let built = build_volume_copy_request(&request(), "op_0123456789abcdef").unwrap();
+        assert_eq!(built.volume_id, "vol-1");
+        assert_eq!(built.copy_id, "op_0123456789abcdef");
+        assert_eq!(built.source.as_ref().unwrap().locator, "vol-1.img");
+        assert_eq!(built.source.as_ref().unwrap().backend_class, "local");
+        let dest = built.dest.as_ref().unwrap();
+        assert_eq!(dest.backend_class, "nfs");
+        assert!(
+            dest.locator.starts_with("/mnt/chv-shared/vol-1.migr-"),
+            "{}",
+            dest.locator
+        );
+        assert!(dest.locator.ends_with(".img"), "{}", dest.locator);
+        assert_ne!(
+            dest.locator, "/mnt/chv-shared/vol-1.img",
+            "the copy must never write the final path"
+        );
+        assert_eq!(
+            dest.options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            dest.options.get("image_type").map(String::as_str),
+            Some("raw")
+        );
+        let lease = built.dest_lease.as_ref().expect("lease forwarded");
+        assert_eq!(lease.lease_epoch, 7);
+        assert_eq!(lease.lease_holder_node_id, "node-a");
+    }
+
+    /// The temp tag is stable across retries of the same operation, so the
+    /// replay/destroy contract can address the same file.
+    #[test]
+    fn the_temp_tag_is_deterministic_for_one_operation() {
+        let first = build_volume_copy_request(&request(), "op_0123456789abcdef").unwrap();
+        let second = build_volume_copy_request(&request(), "op_0123456789abcdef").unwrap();
+        assert_eq!(
+            first.dest.as_ref().unwrap().locator,
+            second.dest.as_ref().unwrap().locator
+        );
+    }
+
+    #[test]
+    fn refuses_an_unpermitted_target_or_source_class() {
+        let mut nfs = request();
+        nfs.target_class = "lvm".to_string();
+        assert!(build_volume_copy_request(&nfs, "op_0123456789abcdef").is_err());
+
+        let mut local = request();
+        local.source_class = "nfs".to_string();
+        assert!(build_volume_copy_request(&local, "op_0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn refuses_a_copy_without_the_export_identity_or_a_lease() {
+        let mut no_mount = request();
+        no_mount.nfs_mount_path.clear();
+        assert!(build_volume_copy_request(&no_mount, "op_0123456789abcdef").is_err());
+
+        let mut no_lease = request();
+        no_lease.lease = None;
+        assert!(build_volume_copy_request(&no_lease, "op_0123456789abcdef").is_err());
+
+        let mut zero_epoch = request();
+        zero_epoch.lease.as_mut().unwrap().lease_epoch = 0;
+        assert!(build_volume_copy_request(&zero_epoch, "op_0123456789abcdef").is_err());
+    }
+
+    #[test]
+    fn phase_names_are_stable_for_the_journal() {
+        use chv_stord_api::chv_stord_api::VolumeCopyPhase as P;
+        assert_eq!(volume_copy_phase_name(P::Unspecified), "Unknown");
+        assert_eq!(volume_copy_phase_name(P::Precheck), "Pending");
+        assert_eq!(volume_copy_phase_name(P::Copying), "Copying");
+        assert_eq!(volume_copy_phase_name(P::Verifying), "Verifying");
+        assert_eq!(volume_copy_phase_name(P::Completed), "Completed");
+        assert_eq!(volume_copy_phase_name(P::Failed), "Failed");
+        assert_eq!(volume_copy_phase_name(P::RolledBack), "RolledBack");
     }
 }
