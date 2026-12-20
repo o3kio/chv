@@ -150,6 +150,10 @@ and the [operations runbook](docs/OPERATIONS.md). Report vulnerabilities through
   boundaries.
 - [Architecture Decision Records](docs/specs/adr/) — the invariants behind the
   agent, storage, network, and control-plane split.
+- [WebUI UX qualification gallery](docs/evidence/webui-ux/gallery.md) — actual
+  light/dark and desktop/mobile captures from the mocked deterministic
+  qualification fixture; not production, human-usability, WCAG, or
+  color-contrast qualification.
 
 **Contribute**
 

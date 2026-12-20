@@ -1,13 +1,17 @@
 # P4-UX16 / #1133 WebUI Operator Qualification Evidence
 
+> **Curated screenshot gallery:** [`gallery.md`](gallery.md) presents selected
+> actual captures from this run with the same mocked-fixture and non-claim
+> caveats.
+
 > **Scope caveat:** these are mocked browser tests and deterministic route assertions. They are **not production proof** and do not exercise a live control plane, agent, or Cloud Hypervisor host. Automated route-click counts and wall-clock test durations are also **not** human usability, comprehension, or time-on-task measurements. Role journeys exercise client-side `chv_role` cookie UI gating only against identical mocked responses; server-side authorization is not tested.
 
 ## Status
 
 | Item | Result |
 |---|---|
-| Implementation / tested commit | `e2b9ab7f9d1b345922de07df880267f090ba5924` — `fix(ux16): capture clean worktree state before regenerating outputs` (branch `test/ux16-operator-evidence`, base `df87b1daa76dcbf74789c914798cca881a3732f3`; includes `64e82dc6b1fcd1125eaf65a5154309452af0e5ff`, which hardens evidence verification and failure redaction) |
-| Automated qualification | **12/12 journeys passed**; Playwright 48.58 s, full runner 63.28 s |
+| Implementation / tested commit | `21905dc72b57abb266b09f48c15a499d6c2343f4` — `Merge pull request #1163 from o3kio/fix/p5-l1-node-control-truth` (clean worktree on `docs/p6-ui-qualification-gallery`; base `origin/main` at the same commit; includes the UX16 implementation and the `e2b9ab7f` / `64e82dc6` verification and failure-redaction fixes) |
+| Automated qualification | **12/12 journeys passed**; Playwright 49.54 s, full runner 68.25 s |
 | Consequence checklist | 22 passed, 0 observed-unresolved, 0 blocked, 1 pending (23 total) |
 | Screenshot inventory | **42/42 expected actual PNG files verified on disk by signature + IHDR dimensions**, 0 blockers, 0 missing, 0 invalid, 0 dimension mismatches |
 | Baseline `14606b13ee6d` | Attempted in an isolated checkout with the updated harness: **0 passed / 12 failed**; only 6/42 captures verified, 36 explicit blockers; screenshot-matrix failed and its checklist item is blocked |
@@ -18,39 +22,33 @@
 
 ## Tested commit and reproduction
 
-The recorded run started from a clean worktree at `e2b9ab7f9d1b345922de07df880267f090ba5924` (`worktreeCleanAtStart: true`, no dirty entries). The gitignored local dependency directory `ui/node_modules` is not committed.
+The refreshed run started from a clean worktree at `21905dc72b57abb266b09f48c15a499d6c2343f4` (`worktreeCleanAtStart: true`, no dirty entries). The gitignored local dependency directory `ui/node_modules` is not committed.
 
 ```bash
 export PATH=/tmp/opencode/node22/bin:$PATH
-node ui/scripts/ux16-qualification.mjs --baseline=/tmp/opencode/ux16-baseline-attempt.json
-```
-
-After this evidence directory is committed, the runner can be re-run with the defaults:
-
-```bash
 node ui/scripts/ux16-qualification.mjs
 ```
 
-The runner snapshots repository cleanliness before touching output directories, builds the UI, starts an isolated preview server on port 4650 (failing if the port is occupied), runs only `tests/e2e/ux16-operator-qualification.spec.ts` with the Playwright JSON reporter (`--workers=1`), verifies every reported PNG on disk by signature and IHDR dimensions, and writes `results.json`, `journeys/*.json`, and `screenshots/*.png`. Missing, blocked, invalid, or dimension-mismatched required screenshots fail the screenshot-matrix test and make the runner exit nonzero.
+The runner reads the existing `baseline-attempt.json` in the output directory, snapshots repository cleanliness before touching output directories, builds the UI, starts an isolated preview server on port 4650 (failing if the port is occupied), runs only `tests/e2e/ux16-operator-qualification.spec.ts` with the Playwright JSON reporter (`--workers=1`), verifies every reported PNG on disk by signature and IHDR dimensions, and writes `results.json`, `journeys/*.json`, and `screenshots/*.png`. Missing, blocked, invalid, or dimension-mismatched required screenshots fail the screenshot-matrix test and make the runner exit nonzero.
 
-Recorded commands (Node `v22.24.0`, Linux x64):
+Recorded commands (Node `v22.24.0`, npm `10.9.9`, Playwright `1.66.0` / Chrome for Testing `160.0.8195.19`, Linux x64):
 
 | Step | Command | Result | Duration |
 |---|---|---|---|
-| Build | `npm --prefix ui run build` | exit 0 | 13,378 ms |
-| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 819 ms |
-| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 49,011 ms |
+| Build | `npm --prefix ui run build` | exit 0 | 17,292 ms |
+| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 836 ms |
+| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 50,056 ms |
 
-Additional validation performed on the tested implementation (real non-symlinked `ui/node_modules`):
+Additional validation performed on the refreshed tested tree (real non-symlinked `ui/node_modules`):
 
 - `npm --prefix ui run check` — exit 0, 0 errors / 0 warnings; Svelte size guard passed (301 components, 23 ratcheting legacy entries).
-- `npm --prefix ui test` — 154 test files / 1,362 tests passed, including VM/volume/host technical-details sanitizer component tests and UX16 PNG/blocker verification helper tests.
-- `npm --prefix ui run build` — exit 0.
-- Targeted Playwright regressions — 121 passed (`ux11`, `ux12`, `ux13`, `ux15`, unified search/commands, inventory pagination, update freshness, task tray/detail, bulk actions, architecture drift, `vms.spec.ts`, `nodes.spec.ts`; `--workers=4`), plus UX16 12/12 through the qualification runner.
+- `npm --prefix ui test` — 156 test files / 1,382 tests passed.
+- `npm --prefix ui run build` — exit 0 (run by the qualification harness).
 - `make docs-check` — exit 0; `git diff --check` — exit 0.
 
 Artifacts:
 
+- `docs/evidence/webui-ux/gallery.md` — curated gallery of selected actual captures with scope, fixture, reproduction, and non-claim caveats.
 - `docs/evidence/webui-ux/results.json` — machine-derived run record, journey results, commands, checklist, screenshot verification, baseline record, human-study pending status.
 - `docs/evidence/webui-ux/journeys/*.json` — one metric file per journey (checks, assertions, consequence checklist, browser instrumentation, observed mutations).
 - `docs/evidence/webui-ux/screenshots/` — 42 actual PNG captures.
@@ -73,18 +71,18 @@ All tests run against a deterministic Playwright-routed BFF/API fixture with fix
 
 | Journey | Persona / role | Status | Metric ms | Playwright ms | Clicks | Key activations | History navigations |
 |---|---|---|---:|---:|---:|---:|---:|
-| `search-single-entry` | novice-infrastructure / admin | passed | 615 | 702 | 1 | 3 | 2 |
-| `inventory-pagination-120` | novice-infrastructure / admin | passed | 557 | 605 | 2 | 0 | 4 |
-| `stale-unknown-offline` | novice-infrastructure / admin | passed | 1,243 | 1,294 | 4 | 0 | 5 |
-| `failed-task-diagnosis` | expert-operator / admin | passed | 679 | 729 | 4 | 4 | 4 |
-| `technical-details-migrate-delete` | expert-operator / operator | passed | 11,327 | 11,374 | 14 | 2 | 1 |
-| `guided-create-from-image` | novice-infrastructure / operator | passed | 743 | 796 | 5 | 1 | 1 |
-| `bulk-bounded-concurrency` | expert-operator / operator | passed | 6,066 | 6,115 | 9 | 1 | 1 |
-| `bulk-partial-failure-shutdown` | expert-operator / admin | passed | 969 | 1,018 | 12 | 0 | 1 |
-| `architecture-drift` | expert-operator / operator | passed | 460 | 514 | 2 | 0 | 1 |
-| `viewer-authorization` | cross-role / viewer | passed | 709 | 757 | 2 | 2 | 2 |
-| `keyboard-axe-reflow` | cross-role / admin | passed | 11,881 | 11,944 | 4 | 4 | 16 |
-| `screenshot-matrix` | cross-role / admin | passed | 11,897 | 11,965 | 20 | 0 | 42 |
+| `search-single-entry` | novice-infrastructure / admin | passed | 617 | 760 | 1 | 3 | 2 |
+| `inventory-pagination-120` | novice-infrastructure / admin | passed | 569 | 618 | 2 | 0 | 4 |
+| `stale-unknown-offline` | novice-infrastructure / admin | passed | 1,304 | 1,361 | 4 | 0 | 5 |
+| `failed-task-diagnosis` | expert-operator / admin | passed | 667 | 715 | 4 | 4 | 4 |
+| `technical-details-migrate-delete` | expert-operator / operator | passed | 11,325 | 11,373 | 14 | 2 | 1 |
+| `guided-create-from-image` | novice-infrastructure / operator | passed | 761 | 813 | 5 | 1 | 1 |
+| `bulk-bounded-concurrency` | expert-operator / operator | passed | 6,068 | 6,116 | 9 | 1 | 1 |
+| `bulk-partial-failure-shutdown` | expert-operator / admin | passed | 1,002 | 1,053 | 12 | 0 | 1 |
+| `architecture-drift` | expert-operator / operator | passed | 492 | 545 | 2 | 0 | 1 |
+| `viewer-authorization` | cross-role / viewer | passed | 673 | 718 | 2 | 2 | 2 |
+| `keyboard-axe-reflow` | cross-role / admin | passed | 11,954 | 12,011 | 4 | 4 | 16 |
+| `screenshot-matrix` | cross-role / admin | passed | 12,271 | 12,338 | 20 | 0 | 42 |
 
 > Click, key-activation, and history-navigation counts are machine instrumentation from automated route-click journeys (`sessionStorage['__ux16_metrics']`). They are **not** human usability, effort, or task-time measurements and must not be cited as such.
 

@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 709,
-  "startedAt": "2026-12-20T11:01:07.466Z",
-  "finishedAt": "2026-12-20T11:01:08.175Z",
+  "durationMs": 673,
+  "startedAt": "2026-12-20T17:16:45.997Z",
+  "finishedAt": "2026-12-20T17:16:46.670Z",
   "checks": [
     {
       "name": "viewer-bulk-disabled",

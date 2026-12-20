@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 460,
-  "startedAt": "2026-12-20T11:01:06.954Z",
-  "finishedAt": "2026-12-20T11:01:07.414Z",
+  "durationMs": 492,
+  "startedAt": "2026-12-20T17:16:45.456Z",
+  "finishedAt": "2026-12-20T17:16:45.948Z",
   "checks": [
     {
       "name": "drift-guidance",
