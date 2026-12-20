@@ -21,7 +21,7 @@ export type OverviewAlert = {
 	alert_id?: string;
 	summary: string;
 	scope: string;
-	severity: 'critical' | 'warning' | 'info';
+	severity?: string | null;
 	source?: string;
 	target_kind?: string | null;
 	target_id?: string | null;
@@ -118,7 +118,7 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 			...(alert.alert_id ? { alert_id: alert.alert_id } : {}),
 			summary: alert.summary,
 			scope: alert.scope,
-			severity: alert.severity as OverviewAlert['severity'],
+			severity: alert.severity ?? undefined,
 			...(alert.source ? { source: alert.source } : {}),
 			...(alert.target_kind ? { target_kind: alert.target_kind } : {}),
 			...(alert.target_id ? { target_id: alert.target_id } : {})
@@ -873,9 +873,24 @@ function resourceLabel(kind: string): string {
 	return normalized || 'resource';
 }
 
-function alertSeverity(severity: string): AttentionSeverity {
+function alertSeverity(severity: string | null | undefined): AttentionSeverity {
 	if (severity === 'critical' || severity === 'warning' || severity === 'info') return severity;
 	return 'warning';
+}
+
+/**
+ * Normalize a raw alert severity for identity comparison only. Unknown,
+ * missing, or non-canonical values return null so they never collapse into
+ * the rendering fallback severity (`warning`).
+ */
+function normalizeAlertSeverityIdentity(
+	severity: string | null | undefined
+): 'critical' | 'warning' | 'info' | null {
+	const normalized = (severity ?? '').trim().toLowerCase();
+	if (normalized === 'critical' || normalized === 'warning' || normalized === 'info') {
+		return normalized;
+	}
+	return null;
 }
 
 export function failedTaskFilterHref(status: string | null | undefined): string {
@@ -952,16 +967,18 @@ function addAlertItems(
 		if (!targetKind || !targetId) return false;
 		const text = normalizeAlertText(alert.summary);
 		if (!text) return false;
-		const severity = alertSeverity(alert.severity);
+		const severity = normalizeAlertSeverityIdentity(alert.severity);
+		if (!severity) return false;
 		return activeIncidents.some((incident) => {
 			const incidentKind = incident.target_kind?.trim();
 			const incidentId = incident.target_id?.trim();
 			if (!incidentKind || !incidentId) return false;
+			const incidentSeverity = normalizeAlertSeverityIdentity(incident.severity);
+			if (!incidentSeverity || incidentSeverity !== severity) return false;
 			return (
 				incidentKind.toLowerCase() === targetKind.toLowerCase() &&
 				incidentId === targetId &&
-				normalizeAlertText(incident.message) === text &&
-				alertSeverity(incident.severity) === severity
+				normalizeAlertText(incident.message) === text
 			);
 		});
 	};
@@ -1002,10 +1019,20 @@ function addAlertItems(
 	const grouped = new Map<string, OverviewAlert[]>();
 	for (const alert of nonRepresented) {
 		const source = (alert.source ?? '').trim().toLowerCase() || 'overview';
-		const id = alert.alert_id?.trim();
-		const key = id
-			? `${source}:id:${id}`
-			: `${source}:${alert.severity}:${alert.scope}:${alert.summary}`;
+		// Group only genuinely identical rows: the same alert_id with
+		// conflicting targets, summaries, severities, or scopes stays
+		// independent so no target link or provenance is lost.
+		const key = [
+			source,
+			alert.alert_id?.trim() ?? '',
+			alert.target_kind?.trim().toLowerCase() ?? '',
+			alert.target_id?.trim() ?? '',
+			normalizeAlertText(alert.summary),
+			(alert.severity ?? '').trim().toLowerCase(),
+			(alert.scope ?? '').trim().toLowerCase()
+		]
+			.map((part) => encodeURIComponent(part))
+			.join(':');
 		const existing = grouped.get(key);
 		if (existing) existing.push(alert);
 		else grouped.set(key, [alert]);

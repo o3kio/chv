@@ -1049,6 +1049,123 @@ describe('merged monitoring incidents and overview operational alerts', () => {
 		expect(items.some((item) => item.id === 'incident:rule-1:vm:vm-1')).toBe(true);
 	});
 
+	it('requires raw normalized severity agreement for content fallback merges', () => {
+		const buildWithSeverities = (
+			overviewSeverity: string | null | undefined,
+			incidentSeverity: Incident['severity'] | undefined
+		) =>
+			buildAttentionItems({
+				overview: {
+					...createOverview('ready'),
+					unresolved_alerts: 1,
+					alerts: [
+						{
+							summary: 'CPU pressure',
+							scope: 'Cluster',
+							severity: overviewSeverity,
+							source: 'monitoring',
+							target_kind: 'vm',
+							target_id: 'vm-1'
+						}
+					]
+				},
+				nodes: [],
+				incidents: [
+					incident({
+						alert_id: 'alert-1',
+						message: 'CPU pressure',
+						severity: incidentSeverity as Incident['severity']
+					})
+				]
+			});
+
+		for (const severity of [undefined, '', '   ', 'CRITICAL', 'unknown', 'fatal']) {
+			const items = buildWithSeverities(severity, 'warning');
+			expect(items.filter((item) => item.kind === 'incident')).toHaveLength(2);
+			expect(items.some((item) => item.id.startsWith('alert:'))).toBe(true);
+		}
+
+		for (const severity of ['warning', 'WARNING', 'Warning', '  warning  ']) {
+			const items = buildWithSeverities(severity, 'warning');
+			expect(items.filter((item) => item.kind === 'incident')).toHaveLength(1);
+			expect(items.some((item) => item.id.startsWith('alert:'))).toBe(false);
+		}
+
+		const uppercaseCriticalMatches = buildWithSeverities(' CRITICAL ', 'critical');
+		expect(uppercaseCriticalMatches.filter((item) => item.kind === 'incident')).toHaveLength(1);
+
+		for (const incidentSeverity of [undefined, '', 'CRITICAL'] as Array<
+			Incident['severity'] | undefined
+		>) {
+			const items = buildWithSeverities('warning', incidentSeverity);
+			expect(items.filter((item) => item.kind === 'incident')).toHaveLength(2);
+		}
+	});
+
+	it('keeps duplicate alert_id rows with conflicting metadata independent and groups genuine duplicates', () => {
+		const baseAlert = {
+			alert_id: 'dup',
+			summary: 'CPU pressure',
+			scope: 'Cluster',
+			severity: 'warning',
+			source: 'monitoring',
+			target_kind: 'vm',
+			target_id: 'vm-1'
+		};
+		const buildWithSecond = (second: Record<string, unknown>) =>
+			buildAttentionItems({
+				overview: {
+					...createOverview('ready'),
+					unresolved_alerts: 2,
+					alerts: [baseAlert, { ...baseAlert, ...second }]
+				},
+				nodes: [],
+				incidents: []
+			});
+
+		const distinctTargets = buildWithSecond({ target_id: 'vm-2' });
+		const alertItems = distinctTargets.filter(
+			(item) => item.kind === 'incident' && item.id.startsWith('alert:')
+		);
+		expect(alertItems).toHaveLength(2);
+		const vm1 = alertItems.find((item) => item.targetId === 'vm-1')!;
+		const vm2 = alertItems.find((item) => item.targetId === 'vm-2')!;
+		expect(vm1.count).toBe(1);
+		expect(vm2.count).toBe(1);
+		expect(vm1.grouped).toBe(false);
+		expect(vm2.grouped).toBe(false);
+		expect(vm1.incidentId).toBe('dup');
+		expect(vm2.incidentId).toBe('dup');
+		expect(vm1.links.map((link) => link.href)).toContain('/vms/vm-1');
+		expect(vm2.links.map((link) => link.href)).toContain('/vms/vm-2');
+		expect(vm1.meta).toContain('Source: monitoring alert');
+		expect(vm2.meta).toContain('Source: monitoring alert');
+		expect(vm1.meta).not.toContain('duplicate signals grouped');
+		expect(vm2.meta).not.toContain('duplicate signals grouped');
+
+		for (const second of [
+			{ summary: 'Memory pressure' },
+			{ severity: 'critical' },
+			{ scope: 'node-1' },
+			{ source: 'operational' }
+		]) {
+			const items = buildWithSecond(second);
+			expect(items.filter((item) => item.kind !== 'capacity')).toHaveLength(2);
+		}
+
+		const identical = buildWithSecond({});
+		const grouped = identical.filter(
+			(item) => item.kind === 'incident' && item.id.startsWith('alert:')
+		);
+		expect(grouped).toHaveLength(1);
+		expect(grouped[0].count).toBe(2);
+		expect(grouped[0].grouped).toBe(true);
+		expect(grouped[0].meta).toContain('2 duplicate signals grouped');
+		expect(grouped[0].meta).toContain('Source: monitoring alert');
+		expect(grouped[0].targetId).toBe('vm-1');
+		expect(grouped[0].links.map((link) => link.href)).toContain('/vms/vm-1');
+	});
+
 	it('discloses an overview unresolved total that differs from loaded monitoring incidents', () => {
 		const items = buildAttentionItems({
 			overview: { ...createOverview('ready'), unresolved_alerts: 2, alerts: [] },
