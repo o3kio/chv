@@ -1260,6 +1260,99 @@ async fn vm_get_row() {
     .expect("chvctl vm get against POST /v1/vms/get");
 }
 
+/// P5-L4: `chvctl vm get`/`vm list` carry VM `desired_generation` additively:
+/// positive generation from `vm_desired_state`, `0` when the desired-state
+/// row is missing, anonymous reads are refused, and internal ownership fields
+/// are not leaked.
+#[tokio::test]
+async fn vm_generation_exposure_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-gen-42").await;
+    h.seed_vm_desired_state("vm-gen-42").await;
+    sqlx::query("UPDATE vm_desired_state SET desired_generation = 42 WHERE vm_id = 'vm-gen-42'")
+        .execute(&h.pool)
+        .await
+        .expect("set vm desired generation");
+    h.seed_vm("vm-no-desired").await;
+    let token = h.seed_jwt_as("viewer").await;
+    let client = h.client(Some(token));
+
+    vm::execute(&client, vm::VmCommands::List, &OutputFormat::Json)
+        .await
+        .expect("chvctl vm list succeeds with generation exposure");
+    let items = list_items(&client, "/v1/vms").await;
+    let generated = items
+        .iter()
+        .find(|item| item["vm_id"] == "vm-gen-42")
+        .expect("generated VM in vm list");
+    assert_eq!(generated["desired_generation"], serde_json::json!(42));
+    let missing = items
+        .iter()
+        .find(|item| item["vm_id"] == "vm-no-desired")
+        .expect("bare VM in vm list");
+    assert_eq!(missing["desired_generation"], serde_json::json!(0));
+
+    for (vm_id, expected) in [("vm-gen-42", 42), ("vm-no-desired", 0)] {
+        vm::execute(
+            &client,
+            vm::VmCommands::Get {
+                vm_id: vm_id.to_string(),
+            },
+            &OutputFormat::Json,
+        )
+        .await
+        .expect("chvctl vm get succeeds with generation exposure");
+        let detail = client
+            .post("/v1/vms/get", &serde_json::json!({"vm_id": vm_id}))
+            .await
+            .expect("GET vm detail through CLI client");
+        let summary = &detail["summary"];
+        assert_eq!(summary["desired_generation"], serde_json::json!(expected));
+        for forbidden in [
+            "owner_id",
+            "requested_by",
+            "updated_by",
+            "password_hash",
+            "snapshot_path",
+        ] {
+            assert!(
+                summary.get(forbidden).is_none(),
+                "vm get must not leak {forbidden}: {summary}"
+            );
+        }
+    }
+    for item in &items {
+        for forbidden in [
+            "owner_id",
+            "requested_by",
+            "updated_by",
+            "password_hash",
+            "snapshot_path",
+        ] {
+            assert!(
+                item.get(forbidden).is_none(),
+                "vm list must not leak {forbidden}: {item}"
+            );
+        }
+    }
+
+    let anonymous = h.client(None);
+    for (path, body) in [
+        ("/v1/vms", serde_json::json!({"page": 1, "page_size": 50})),
+        ("/v1/vms/get", serde_json::json!({"vm_id": "vm-gen-42"})),
+    ] {
+        let err = anonymous
+            .post(path, &body)
+            .await
+            .expect_err("anonymous VM read must fail");
+        assert!(
+            matches!(err, CliError::Api { status: 401, .. }),
+            "{path}: expected HTTP 401, got {err:?}"
+        );
+    }
+}
+
 /// `chvctl vm create` — GREEN. Field names (`name`, `cpu_count`,
 /// `memory_bytes`, `image_ref`, `network_id`) are the BFF create_vm
 /// contract; the create needs an enrolled node (the handler's

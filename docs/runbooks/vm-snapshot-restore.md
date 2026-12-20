@@ -1,12 +1,12 @@
 # Runbook: VM Snapshot Restore
 
 **Severity:** SEV-2 (data unavailability) / SEV-3 (planned rollback)  
-**Automation Level:** API automated on legacy; Core-managed requires an API
-caller to supply `expected_generation` from an independent authoritative
-source. The shipped Web UI and `chvctl` do not supply it, and no supported
-BFF/CLI read endpoint currently exposes a VM's `desired_generation`, so
-Core-managed restore is not operator-usable through the shipped UI/CLI in this
-slice. Core-managed UI restore fails closed. See
+**Automation Level:** API automated on legacy; on Core-managed nodes the Web
+UI supplies `expected_generation` from the VM's observed read-only
+`desired_generation` and fails closed if it is missing, zero, or invalid. A
+direct API caller can read `desired_generation` from `/v1/vms`,
+`/v1/vms/get`, or `chvctl vm get` before calling restore; there is no
+`chvctl` restore command. See
 [Authority Modes and Qualification](#authority-modes-and-qualification).
 **Estimated Time:** 2–5 minutes  
 **Prerequisites:**
@@ -18,12 +18,13 @@ slice. Core-managed UI restore fails closed. See
   requires desired power `Stopped`/`Created` and observed runtime absent or
   `Stopped`/`Created`/`Shutdown`; the BFF also rejects `health_status =
   "Unknown"` and `Running`/`Starting`/`Resuming`)
-- On **Core-managed** nodes, API callers must supply a positive
-  `expected_generation` matching the VM's current desired generation. The Web
-  UI sends none and fails closed; no supported BFF/CLI endpoint currently
-  exposes VM `desired_generation`, so do not guess or scrape it. Only a caller
-  with an authoritative value (for example an internal automation client that
-  already tracks it) can use the Core-managed path in this slice
+- On **Core-managed** nodes, callers must supply a positive
+  `expected_generation` matching the VM's current desired generation. Read the
+  current value from `/v1/vms/get` (`summary.desired_generation`), `/v1/vms`
+  (`items[].desired_generation`), or `chvctl vm get` (structured output); the
+  Web UI does this automatically and fails closed when the value is missing,
+  zero, or invalid. A missing desired-state row is reported as `0`; do not
+  guess or derive the value from stale operation rows
 
 ---
 
@@ -57,11 +58,14 @@ placement:
 **Qualification caveat:** Row 4 is **Open — narrow stopped-VM artifact
 qualification**. Artifact validation is structural/config cross-check only; no
 snapshot-integrity, guest-memory, device, or firmware compatibility
-qualification is claimed, and no KVM/lab/release qualification is claimed. A
-Core-managed fresh restore must leave the restored VM exactly `Paused`;
-`Created` or any other state is refused and torn down. The controlled
-resume/start path is required before the guest runs. Do not assume a restored
-guest boots successfully until you verify it.
+qualification is claimed, and no KVM/lab/release qualification is claimed.
+Running-VM restore, changed/unmatched attached-disk or device configurations,
+and broader snapshot-restore cases are explicitly unsupported/unqualified:
+running VMs and config mismatches fail closed, and the remaining cases are not
+claimed until implemented and qualified. A Core-managed fresh restore must
+leave the restored VM exactly `Paused`; `Created` or any other state is refused
+and torn down. The controlled resume/start path is required before the guest
+runs. Do not assume a restored guest boots successfully until you verify it.
 
 ---
 
@@ -111,13 +115,13 @@ curl -s -X POST https://controlplane.example.com/v1/vms/snapshots \
   | jq '.items[] | {snapshot_id, created_at, name}'
 ```
 
-Note the `snapshot_id` you want to restore. For a Core-managed restore the
-caller must already know the VM's current `desired_generation` from an
-authoritative source: `/v1/vms`, `/v1/vms/get`, `/v1/tasks`, `/v1/tasks/get`,
-and `chvctl` do not expose VM `desired_generation` (only volume summaries
-expose a volume's `desired_generation`). Do not guess it or derive it from
-stale operation rows. If you cannot obtain the authoritative value, leave the
-VM on the legacy path and do not attempt a Core-managed restore.
+Note the `snapshot_id` you want to restore. Before a Core-managed restore,
+read the VM's current `desired_generation` from `/v1/vms/get`
+(`summary.desired_generation`), `/v1/vms` (`items[].desired_generation`), or
+`chvctl vm get` (JSON/YAML output). A missing desired-state row is reported as
+`0`; a Core-managed restore needs a positive matching value. Do not guess or
+derive the generation from stale operation rows. The Web UI reads the same
+detail field and fails closed when it is missing, zero, or invalid.
 
 ---
 
@@ -145,9 +149,8 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
 - On a **Core-managed** node, `expected_generation` is required to be a
   positive integer matching the VM's current desired generation. Absent/null
   is forwarded as zero and the Core accept fails closed; malformed or
-  out-of-range values are `BadRequest`. Because no supported BFF/CLI read
-  endpoint exposes VM `desired_generation` in this slice, only callers with an
-  independently authoritative value can execute this path; the Web UI cannot.
+  out-of-range values are `BadRequest`. Read the observed value from
+  `/v1/vms/get`, `/v1/vms`, or `chvctl vm get`; do not fabricate it.
 - On a **legacy** node the field is optional and ignored by the legacy
   direct-CH path.
 - A final artifact symlink is refused for restore.
@@ -159,11 +162,14 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
 3. Find the target snapshot and click **Restore**
 4. Confirm the warning: the current VM state will be replaced
 
-> **Caveat:** the Web UI currently sends only `vm_id` and `snapshot_id`, with
-> no `expected_generation`. **On a Core-managed node the UI restore therefore
-> fails closed**; use the API call above with the positive matching
-> `expected_generation`. The UI path works only where the unchanged legacy
-> authority path is selected.
+> **Caveat:** the Web UI sends the VM detail's observed `desired_generation`
+> as `expected_generation`. If the detail did not report a positive safe
+> integer (for example missing or `0`), the UI refuses locally and sends no
+> restore request. A stale generation is rejected by the control plane as a
+> `409 CONFLICT` and surfaced truthfully without reporting success. Core-managed
+> restore remains limited to the narrow stopped-VM structural qualification
+> above; the UI path preserves the unchanged legacy path behavior where legacy
+> authority is selected.
 
 ---
 

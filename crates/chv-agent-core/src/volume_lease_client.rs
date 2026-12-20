@@ -2654,6 +2654,10 @@ pub fn status_to_chv_error(status: tonic::Status, volume_id: &str) -> ChvError {
         "NFS_LEASE_NOT_DESTINATION",
         "NFS_LEASE_SOURCE_RUNNING",
         "NFS_LEASE_UNAVAILABLE",
+        // Defensive/legacy label only: the implemented CP path never emits a
+        // wire `NFS_LEASE_UNFENCED` refusal. A holder that reports
+        // `write_unfenced` closes the row as `suspect`, and later lease calls
+        // refuse `NFS_LEASE_SUSPECT`.
         "NFS_LEASE_UNFENCED",
         // Agent-local: the same volume is already open at a different
         // committed epoch in this process (see `VolumeLeaseManager`).

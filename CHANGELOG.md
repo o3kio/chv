@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **VM `desired_generation` read exposure and snapshot-restore fence.**
+  Post-cut work on `main` after rc.23 (not in `v0.4.0-rc.22` or
+  `v0.4.0-rc.23`): `/v1/vms` and `/v1/vms/get` now expose read-only
+  `vm_desired_state.desired_generation` (as `0` when no desired-state row
+  exists) on the additive BFF/proto/CLI JSON contract, and the VM detail/UI
+  snapshot-restore flow displays it and sends it as `expected_generation`,
+  failing closed before any API call when the generation is missing, zero, or
+  invalid and surfacing stale `409 CONFLICT` outcomes truthfully. Row 4 remains
+  narrow stopped-VM artifact qualification only; running/attached restore,
+  snapshot integrity, memory, device/firmware compatibility, and broader
+  restore cases remain unsupported/unqualified.
 - **Core-managed running-VM snapshot hardening (E04, #866).** Post-cut work
   on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`): the
   Core-managed `SnapshotVm` path now validates journal kind/VM subject before

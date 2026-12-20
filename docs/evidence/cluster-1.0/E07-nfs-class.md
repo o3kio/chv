@@ -12,8 +12,9 @@ different-mount-path runtime lane for the portable `export_ref` resolver were
 **Contract:** [`chv-cluster-storage-profile-v1`](../../specs/contracts/chv-cluster-storage-profile-v1.md)
 **ADRs:** [ADR-031](../../specs/adr/031-shared-storage-migration-substrate.md)
 (interim class), ADR-028 (time-boxed deviation)
-**Capability claim:** none. `nfs` remains interim and `legacy-stord`-owned;
-no multi-export support or production qualification is claimed. The
+**Capability claim:** `[CODE-SUPPORTED, UNQUALIFIED]` — none. `nfs` remains
+interim and `legacy-stord`-owned; no multi-export support or production
+qualification is claimed. The
 control-plane lease **grant/epoch authority**
 (E07.3/E07.4), the **stord export witness** (E07.3), the **agent
 acquire-before-open / release-after-close wiring** (E07.3), and the **agent
@@ -348,7 +349,8 @@ never reissued; an aborted handoff ticket's epoch is never reissued either
 | `handoff_prepared` | `Activate` (store, CP-internal) | E09 orchestrator, destination + ticket epoch + its own source-stopped verification | `handoff_active`, owner = destination, epoch = ticket epoch, ticket cleared. No agent RPC exposes this. |
 | `held`/`handoff_prepared`/`handoff_active` | `Renew` | owner + current epoch | TTL extended; no epoch change |
 | any live | `Release(owner epoch)` | owner + current epoch | row marked released; history retained; replay is success |
-| `fenced`/`suspect` | any transition | — | refused; no v1 operator override |
+| `fenced`/`suspect` | Acquire/Renew/Release/Activate | — | refused (`NFS_LEASE_FENCED`/`NFS_LEASE_SUSPECT`); no automatic transition |
+| `fenced`/`suspect` | admin force-release | observed holder + epoch, `confirm="force-release"`, re-typed holder (and `suspect` `violation_reason` echo), non-empty reason | row marked released with `operator-force-release` evidence + audit row; healthy `held`/handoff row refused `NFS_FORCE_RELEASE_REFUSED` |
 
 Expiry alone never frees a volume: `expires_unix_ms` is recorded, but a second
 node is still refused while the live row exists. `GetVolumeLease` returns an
@@ -673,10 +675,12 @@ cached session and sweeps unattached sessions, then releases its own claim; it
 destroys only after confirming all three conditions: the CP accepted the
 release, no local live open remains, and no cached lease hint survives. When any
 condition is unconfirmed it aborts before `destroy_volume` with a retryable
-`NFS_LEASE_RELEASE_UNCONFIRMED`/`UNAVAILABLE` naming the volume. Attach and
-detach remain ungated (a running writer is the agent's pause/stop path, D-CL1).
-These gates are unit/integration-tested only; no multi-host lab run was made for
-this review wave.
+`NFS_LEASE_RELEASE_UNCONFIRMED`/`UNAVAILABLE` naming the volume. Attach
+acquires the write lease before opening the volume and detach closes then
+releases that same epoch, so a conflicting live writer is refused before the
+volume is opened; the holder's renewal pause/stop path still bounds an expired
+or partitioned writer (D-CL1). These gates are unit/integration-tested only; no
+multi-host lab run was made for this review wave.
 
 Residual, stated honestly: the CP sees a cross-host live session only through
 `volume_lease`. A holder that keeps renewing blocks destroy until it stops and
@@ -1011,9 +1015,15 @@ nothing.
 **Refusal matrix after a recorded report.** `acquire` (any node, including the
 owner), `renew`, `release`, and the CP-internal `activate` all refuse
 `NFS_LEASE_SUSPECT`; `get` returns `state=SUSPECT` plus the reason. Expiry does
-not clear the row. A different volume still acquires normally. v1 has **no
-operator reconciliation tool** for the resulting `suspect` row: it stays closed
-until one is added or the row is manually reconciled with recorded evidence.
+not clear the row. A different volume still acquires normally. The resulting
+`suspect` row (and a `fenced` row) can be cleared only through the admin-only,
+evidence-recording `POST /admin/volumes/:id/lease/force-release` route: the
+operator must present the inspected holder + epoch, re-type the holder (and,
+for `suspect`, echo its durable `violation_reason`), and supply a non-empty
+reason; the route records `operator-force-release: <admin>: <reason>` and an
+audit row, and refuses a healthy `held`/handoff row
+(`NFS_FORCE_RELEASE_REFUSED`). It is an operator attestation, not a proof the
+old holder is dead, and there is no automatic or bulk reconciliation.
 
 **Service and auth.** `server.rs` implements the RPC and calls
 `enforce_peer_node_id` exactly like acquire/renew/release, so a peer certificate
@@ -1123,9 +1133,12 @@ Proved by:
 
 | Code | Condition | Status in this slice |
 |---|---|---|
-| `NFS_EXPORT_UNMOUNTED` | path is not a mountpoint or the export is gone | implemented: probe status, placement gate, stord open/destroy fence |
-| `NFS_FACTS_STALE` | no report, older than the inventory bound, future-skewed, or class unadvertised | implemented at create/delete/VM dispatch |
-| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs | implemented as a typed reason at the stord export fence (`BackendUnavailable`), and as `Conflict` when the witness record's `export_fsid` differs from the locator |
+| `NFS_EXPORT_UNMOUNTED` | path is not a mountpoint, the export is gone, or a linked node reports a different canonical export identity | implemented: probe status, placement gate, stord open/destroy fence, linked resolver wrong-export refusal |
+| `NFS_FACTS_STALE` | no report, older than the inventory bound, future-skewed, or class unadvertised | implemented at create/delete/VM dispatch and linked resolver |
+| `NFS_EXPORT_UNKNOWN` | linked `export_ref` is not registered | implemented: registry resolver fails closed (400 at BFF/lifecycle) |
+| `NFS_EXPORT_DISABLED` | linked placement resolves a disabled export | implemented: placement-only refusal (400); cleanup (detach/delete) still resolves existing linkage |
+| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source`/`fsid` differs, or a linked `export_ref` has an ambiguous canonical `(server, export_path)` identity | implemented as a typed reason at the stord export fence (`BackendUnavailable`), as `Conflict` when the witness record's `export_fsid` differs from the locator, and as linked-surface 409 when the registry canonical identity is ambiguous |
+| `NFS_PATH_MISMATCH` (migration wire alias `MIGRATION_DEST_PATH_MISMATCH`) | legacy/unlinked or migration preflight local path differs; the linked E07 resolver ignores the registry's informational `mount_path` | implemented at legacy/migration path preflight; not required for E07 linked resolution |
 | `NFS_LEASE_HELD` | another node holds a live lease | implemented: CP grant/epoch authority, witness held record, agent acquire-before-open (no stord open on refusal) |
 | `NFS_LEASE_STALE` | recorded epoch behind the CP grant | implemented: CP renew/release epoch check (and CP-internal activation checks its ticket epoch); stord witness refuses equal-epoch/different-holder, replay-of-released-epoch, and release epoch mismatches; agent logs and keeps the hint |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true` | implemented at create and open seam (`InvalidArgument`) |
@@ -1133,7 +1146,11 @@ Proved by:
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` (wire `MIGRATION_DISK_BUFFERED_IO`) | migratable disk not opened with `direct=true` | implemented (#869 W2): the applied spec is inspected; an absent/malformed fragment is refused `MIGRATION_DISK_SPEC_UNRESOLVED` rather than admitted |
 | `NFS_LEASE_FENCED` | caller presents a stale epoch | implemented: CP refusal of a fenced claim, stord refuses a witness epoch higher than the grant and an `nfs` open with no grant, agent fail-closed acquire |
 | `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, `ENOSPC` at create/open, or a copy-time `ENOSPC`/`EDQUOT` on an `nfs`-class volume (restore is the reachable copy path until the #968 source fence is lifted for snapshot/clone, E11) | implemented in CP create dispatch, stord create/open, and the stord copy path (`ResourceExhausted`) |
-| `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | implemented (#869 W2): every fresh eligible node's probe `uid`/`gid` must match; divergence is `AccessDenied` (403 at the BFF) and the row stays eligible |
+| `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | implemented (#869 W2): every fresh eligible node's probe `uid`/`gid` must match on the same canonical export identity; divergence is `AccessDenied` (403 at the BFF) and the row stays eligible |
+| `NFS_LEASE_SUSPECT` | `write_unfenced` report or suspect row; all transitions refused | implemented: CP `report_write_unfenced` closes the row as `suspect` with durable `violation_reason`; acquire/renew/release/activate refuse until admin force-release |
+| `NFS_LEASE_UNFENCED` | conceptual/legacy label for holder unable to pause or stop after renewal failure; **not emitted as a wire code** | represented by the implemented agent pause -> stop -> `write_unfenced` report (including active-grant TTL expiry and restored-hint paths), CP closing the volume as `suspect`, and subsequent `NFS_LEASE_SUSPECT` refusals; agent client keeps a defensive/legacy classification only. Unit/integration only; no real-VMM lane |
+| `NFS_FORCE_RELEASE_CONFIRMATION_REQUIRED` / `NFS_FORCE_RELEASE_HOLDER_CONFIRMATION_REQUIRED` / `NFS_FORCE_RELEASE_VIOLATION_CONFIRMATION_REQUIRED` | admin force-release `confirm`, holder re-type, or `suspect` violation-reason echo missing/wrong | implemented: admin route refuses 400 before mutation |
+| `NFS_FORCE_RELEASE_REFUSED` | admin force-release targets a healthy `held`/handoff row | implemented: admin route/store refuse 409; only `suspect`/`fenced` rows may be cleared |
 
 ## Commands and results
 
@@ -1977,7 +1994,10 @@ on every host.
   ineligible/unadvertised-`nfs` facts, a different observed identity
   (`NFS_EXPORT_UNMOUNTED`), and UID/GID divergence (`NFS_UID_MISMATCH`).
   `export_ref` proves canonical `(server, export_path)` identity linkage
-  only, not dataset/fsid lineage.
+  only, not dataset/fsid lineage. The resolver deliberately ignores the
+  registry's informational `mount_path` and each node's observed `fsid`; a
+  per-node fsid change or `fsid=0` remains a stord/witness exact-fsid fence
+  concern, and zero fsid cannot distinguish a same-zero rebuild (§9.6/§9.8).
 - **Admin API** (under the router's admin middleware):
   `GET`/`POST /admin/storage/exports` and
   `GET`/`PUT`/`PATCH`/`DELETE /admin/storage/exports/:export_id`. It validates
@@ -2009,7 +2029,7 @@ on every host.
 | `chv-controlplane-store::storage_exports::tests::registry_crud_normalizes_canonical_identity` | canonical normalization, create/get/list/replace/delete |
 | `chv-controlplane-store::storage_exports::tests::replace_refuses_canonical_identity_change_while_referenced` | immutable canonical identity; conflict does not mutate |
 | `chv-controlplane-store::storage_exports::tests::registry_audit_rows_are_coupled_to_the_mutation` / `registry_audit_commit_failure_rolls_back_the_mutation` | audit outbox commits/rolls back with registry changes |
-| `chv-controlplane-store::storage_exports::tests::resolver_uses_canonical_identity_not_mount_path` / `resolver_preserves_uid_mismatch_across_mount_paths` | identity resolution ignores mount path and preserves UID isolation |
+| `chv-controlplane-store::storage_exports::tests::resolver_uses_canonical_identity_not_mount_path` / `resolver_ignores_fsid_and_does_not_claim_dataset_lineage` / `resolver_preserves_uid_mismatch_across_mount_paths` | identity resolution ignores mount path and per-node fsid, preserves UID isolation, and does not claim dataset lineage |
 | `chv-controlplane-store::storage_exports::tests::resolver_refuses_unknown_disabled_wrong_and_ambiguous_exports` / `resolver_fails_closed_on_ambiguous_canonical_identity` | registry/identity fail-closed gates |
 | `chv-controlplane-store::storage_exports::tests::resolver_refuses_missing_mount_report` / `resolver_refuses_stale_facts` / `resolver_refuses_ineligible_mount_status` / `resolver_refuses_missing_advertised_nfs_class` | freshness, eligibility, and advertised-class gates |
 | `chv-controlplane-store::storage_exports::tests::delete_refuses_a_still_referenced_export` | live volume reference refuses delete |
@@ -2041,6 +2061,42 @@ on every host.
 | `cargo test -p chv-webui-bff --test volume_create_route` | 27 passed |
 | `cargo test -p chv-webui-bff --test volume_delete_route` | 31 passed |
 | `cargo clippy -p chv-controlplane-store -p chv-controlplane-service -p chv-webui-bff --all-targets -- -D warnings` | clean |
+
+### P5-C1 audit completion (2026-12-20)
+
+Audited the #1099 registry/resolver integration across attach/detach/placement/
+cleanup (store resolver, BFF volume/VM routes, lifecycle accept, orchestrator
+dispatch, and the linked WebUI tests) against the P5-C1 acceptance criteria.
+The integration was already present end-to-end; no functional integration gap
+was found. This audit added deterministic coverage for the remaining
+identity/expiry boundaries and fixed stale docs/comments (operator
+force-release, attach/detach lease gating, new registry/force-release refusal
+names, and the resolver fsid/dataset-lineage boundary). This is
+unit/integration/hermetic verification only; no nested-KVM 3-host,
+cross-host/different-mount-path runtime, 5-node, real multi-host lease race, or
+real-VMM `write_unfenced` lane was run, and no qualification or production
+claim is made.
+
+| Test | Proves |
+|---|---|
+| `chv-controlplane-store::storage_exports::tests::resolver_ignores_fsid_and_does_not_claim_dataset_lineage` | two hosts with different absolute mount paths and different nonzero fsids resolve the same canonical `(server, export_path)`; a different canonical export is still `NFS_EXPORT_UNMOUNTED`; the resolver does not claim fsid/dataset lineage |
+| `chv-stord-backends::local::tests::zero_fsid_is_accepted_but_only_fences_exact_equality` | `0000000000000000` is syntactically accepted and matches only exact zero; a different observation is `NFS_EXPORT_IDENTITY_MISMATCH`; zero cannot detect a same-zero rebuild |
+| `chv-stord-core::lease_witness::tests::zero_fsid_matches_only_zero_and_cannot_detect_a_same_zero_rebuild` | a zero-fsid witness matches zero at a newer epoch and refuses a nonzero locator; pins the zero-fsid rebuild limitation |
+| `chv-agent-core::volume_lease_renewal::tests::active_grant_past_ttl_with_unconfirmed_pause_and_stop_reports_write_unfenced` | a confirmed local open fails renewal past TTL, pause hangs, stop fails -> `write_unfenced` report, grant/hint retained, next tick retries the unfenced VM including stop timeout |
+| `chv-controlplane-store::volume_lease::tests::two_nodes_race_and_exactly_one_wins` / `expiry_alone_never_transfers_authority` (existing) | SQLite two-node acquire race has exactly one winner; expiry alone transfers no authority |
+| `chv-controlplane-store::volume_lease::tests::operator_force_release_clears_only_suspect_or_fenced_rows_with_evidence` / `chv-controlplane-service::tests::force_release_route_commits_outbox_replays_and_dispatches_exactly_once` / `force_release_route_rolls_back_when_outbox_enqueue_fails` / `chv-controlplane-service::api::leases::tests::force_release_requires_the_holder_to_be_retyped` / `suspect_force_release_requires_the_violation_reason_echo` (existing) | operator reconciliation clears only `suspect`/`fenced` with holder/epoch/confirmation/reason evidence, refuses healthy rows, and couples audit/outbox replay/rollback |
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `git diff --check` | clean |
+| `python3 -B scripts/check-docs-links.py` | OK (16 files) |
+| `cargo test -p chv-controlplane-store` | 507 passed, 0 failed |
+| `cargo test -p chv-stord-backends` | 188 passed + 3 ignored (unit); 11 ignored (root-gated `lvm_real`) |
+| `cargo test -p chv-stord-core` | 237 lib + 64 integration passed, 0 failed |
+| `cargo test -p chv-agent-core` | 915 lib + 1 integration passed, 1 ignored (pre-existing real-NFS probe), 0 failed |
+| `cargo test -p chv-controlplane-service` | 1260 lib + 28 integration passed, 6 ignored (pre-existing real-NetBox qualification tests), 0 failed |
+| `cargo clippy -p chv-controlplane-store -p chv-stord-backends -p chv-stord-core -p chv-agent-core -p chv-controlplane-service --all-targets -- -D warnings` | clean |
 
 ## Not run
 

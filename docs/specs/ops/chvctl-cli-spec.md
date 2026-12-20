@@ -27,8 +27,8 @@ spellings the binary never accepted.
 - `chvctl login --username <username> --password <password>` — authenticate against the control-plane API-only token endpoint (`POST /api/v1/auth/login`) and store the token locally. The browser login (`POST /v1/auth/login`) deliberately returns no token (#660): it sets an HttpOnly session cookie instead, so `chvctl` must use the `/api/v1` surface.
 
 ### Virtual Machines
-- `chvctl vm list` — List all VMs
-- `chvctl vm get <vm_id>` — Show VM details
+- `chvctl vm list` — List all VMs. Table columns are unchanged; JSON/YAML output carries each API item's additive read-only `desired_generation` (`0` when no desired-state row exists).
+- `chvctl vm get <vm_id>` — Show VM details. JSON/YAML output carries the VM summary's additive read-only `desired_generation` (`0` when no desired-state row exists), which is the control-plane generation fence used by Core-managed snapshot restore; there is no `chvctl` restore command.
 - `chvctl vm create <name> [--cpu <n>] [--memory <size>] [--image <ref>] [--network <id>] [--node <node_id>] [--storage-class <local|iscsi|ceph|lvm>] [--disk-size-gb <n>] [--cloud-init <userdata|@file>]` — Create a new VM. `--memory` takes a size string ("512M", "2G"); `--node` overrides default placement; `--storage-class` is validated against the same vocabulary the BFF enforces (the create is rejected if the node does not offer the class); `--cloud-init` takes the userdata inline or reads it from a file with the `@file` form. `--disk-size-gb` is a capacity request: `size_bytes` is `disk_size_gb × 1024^3` and must be at least the selected image's materialized size (raw on-disk length or qcow2 virtual size), so the minimum whole-GiB value is `ceil(materialized_bytes / 1024^3)`. Only the 1..=65536 GiB range is checked synchronously; an undersized value is accepted and then refused by the agent during dispatch with an in-band `CreateVm Failed` / `INVALID_ARGUMENT` instead of creating a VM that can never boot
 - `chvctl vm start <vm_id>` — Start a VM
 - `chvctl vm stop <vm_id>` — Stop a VM

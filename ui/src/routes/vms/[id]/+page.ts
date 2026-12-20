@@ -67,6 +67,15 @@ function buildConfiguration(
 			)
 		},
 		{
+			label: 'Desired generation',
+			...valueOrNotAvailable(
+				summary.desired_generation === undefined || summary.desired_generation === null
+					? undefined
+					: String(summary.desired_generation),
+				'No desired-state generation was reported by the control plane.'
+			)
+		},
+		{
 			label: 'Observed power state',
 			...valueOrNotObserved(
 				summary.observed_power_state,
@@ -129,6 +138,7 @@ function buildDetailModel(summary: VmSummary | null, currentTab: string, console
 			node_id: summary.node_id,
 			power_state: summary.power_state,
 			desired_power_state: summary.desired_power_state,
+			desired_generation: summary.desired_generation,
 			observed_power_state: summary.observed_power_state,
 			power_state_source: summary.power_state_source,
 			health: summary.health,

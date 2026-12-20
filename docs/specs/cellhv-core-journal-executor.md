@@ -341,9 +341,11 @@ derived from Core execution** — never an independent authority.
   while journaling `expected_generation = NULL`; missing/NULL/`core-native`/
   unknown authority fails closed. The BFF
   route reads `snapshot_id` and optional `expected_generation` (not `vm_id`),
-  rejects malformed/out-of-range values and final artifact symlinks, and the
-  **Web UI sends no `expected_generation`, so Core-managed UI restore fails
-  closed while API callers supply it**. The runtime uses durable
+  rejects malformed/out-of-range values and final artifact symlinks; P5-L4
+  exposes read-only VM `desired_generation` on `/v1/vms`/`/v1/vms/get`,
+  `chvctl vm get`, and UI detail, and the **Web UI sends the observed positive
+  safe-integer value as `expected_generation` or fails closed when it is
+  missing/zero/invalid**. The runtime uses durable
   `restore_intent`/`restored_paused`/`resuming` markers around a fresh VMM
   restore (`--no-shutdown`, no `/vm.create`, private staging copy,
   `vm.restore` `resume: false`, exact `Paused`) and controlled resume; failure

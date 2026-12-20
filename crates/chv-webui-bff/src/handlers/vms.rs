@@ -180,6 +180,9 @@ pub async fn list_vms(
             -- #799: desired and observed/authority are surfaced separately
             -- so the projection is never presented as an observation.
             COALESCE(vds.desired_power_state, 'Unknown') AS desired_power_state,
+            -- P5-L4: expose the control-plane generation that Core-managed
+            -- snapshot restore fences on. Missing desired-state row reads as 0.
+            COALESCE(vds.desired_generation, 0) AS desired_generation,
             CASE
                 WHEN vos.health_status IS NOT NULL
                      AND TRIM(vos.health_status) != ''
@@ -239,6 +242,7 @@ pub async fn list_vms(
                 "node_id": r.node_id,
                 "power_state": r.power_state,
                 "desired_power_state": r.desired_power_state,
+                "desired_generation": r.desired_generation,
                 "observed_power_state": r.observed_power_state,
                 "power_state_source": r.power_state_source,
                 "last_error": r.last_error,
@@ -338,6 +342,8 @@ pub async fn get_vm(
             -- #799: same qualified desired/observed/authority fields as the
             -- list view.
             COALESCE(vds.desired_power_state, 'Unknown') AS desired_power_state,
+            -- P5-L4: same generation exposure as the list view.
+            COALESCE(vds.desired_generation, 0) AS desired_generation,
             CASE
                 WHEN vos.health_status IS NOT NULL
                      AND TRIM(vos.health_status) != ''
@@ -503,6 +509,7 @@ pub async fn get_vm(
                     "node_id": r.node_id,
                     "power_state": r.power_state,
                     "desired_power_state": r.desired_power_state,
+                    "desired_generation": r.desired_generation,
                     "observed_power_state": r.observed_power_state,
                     "power_state_source": r.power_state_source,
                     "last_error": r.last_error,
@@ -2438,6 +2445,7 @@ struct VmRow {
     node_id: Option<String>,
     power_state: String,
     desired_power_state: String,
+    desired_generation: i64,
     observed_power_state: Option<String>,
     power_state_source: String,
     last_error: Option<String>,
@@ -2456,6 +2464,7 @@ struct VmSummaryRow {
     node_id: Option<String>,
     power_state: String,
     desired_power_state: String,
+    desired_generation: i64,
     observed_power_state: Option<String>,
     power_state_source: String,
     last_error: Option<String>,
