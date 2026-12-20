@@ -150,7 +150,40 @@ function seedSessionScopedState() {
 	architectureRunsStore.state.loading = true;
 }
 
-function assertSessionScopedStateCleared() {
+function assertArchitectureStoresCleared() {
+	expect(architectureCanvasStore.nodes).toEqual([]);
+	expect(architectureCanvasStore.edges).toEqual([]);
+	expect(architectureCanvasStore.selectedNodeId).toBeNull();
+	expect(architectureCanvasStore.dirty).toBe(false);
+	expect(architectureNetboxStore.config).toBeNull();
+	expect(architectureNetboxStore.runs).toEqual([]);
+	expect(architectureNetboxStore.runsError).toBeNull();
+	expect(architectureNetboxStore.state.lastArchitectureId).toBeNull();
+	expect(architectureDriftStore.report).toBeNull();
+	expect(architectureDriftStore.error).toBeNull();
+	expect(architectureDriftStore.state.lastArchitectureId).toBeNull();
+	expect(architectureRunsStore.currentRun).toBeNull();
+	expect(architectureRunsStore.error).toBeNull();
+	expect(architectureRunsStore.loading).toBe(false);
+}
+
+function assertArchitectureStoresPreserved() {
+	expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-host-old']);
+	expect(architectureCanvasStore.selectedNodeId).toBe('node-host-old');
+	expect(architectureCanvasStore.dirty).toBe(true);
+	expect(architectureNetboxStore.config?.architecture_id).toBe('arch-1');
+	expect(architectureNetboxStore.runs.map((r) => r.id)).toEqual(['netrun-1']);
+	expect(architectureNetboxStore.runsError).toBe('old netbox error');
+	expect(architectureNetboxStore.state.lastArchitectureId).toBe('arch-1');
+	expect(architectureDriftStore.report?.drift_report_id).toBe('drift-1');
+	expect(architectureDriftStore.error).toBe('old drift error');
+	expect(architectureDriftStore.state.lastArchitectureId).toBe('arch-1');
+	expect(architectureRunsStore.currentRun?.id).toBe('run-1');
+	expect(architectureRunsStore.error).toBe('old run error');
+	expect(architectureRunsStore.loading).toBe(true);
+}
+
+function assertSessionScopedStateCleared(options: { preserveArchitecture?: boolean } = {}) {
 	expect(getIsOpen()).toBe(false);
 	expect(getRecentSearches()).toEqual([]);
 	expect(localStorage.getItem('chv-recent-searches')).toBeNull();
@@ -175,20 +208,11 @@ function assertSessionScopedStateCleared() {
 	expect(taskTray.updateState).toBe('idle');
 	expect(operationOutcomes.entries).toEqual([]);
 	expect(taskStream.status).toBe('idle');
-	expect(architectureCanvasStore.nodes).toEqual([]);
-	expect(architectureCanvasStore.edges).toEqual([]);
-	expect(architectureCanvasStore.selectedNodeId).toBeNull();
-	expect(architectureCanvasStore.dirty).toBe(false);
-	expect(architectureNetboxStore.config).toBeNull();
-	expect(architectureNetboxStore.runs).toEqual([]);
-	expect(architectureNetboxStore.runsError).toBeNull();
-	expect(architectureNetboxStore.state.lastArchitectureId).toBeNull();
-	expect(architectureDriftStore.report).toBeNull();
-	expect(architectureDriftStore.error).toBeNull();
-	expect(architectureDriftStore.state.lastArchitectureId).toBeNull();
-	expect(architectureRunsStore.currentRun).toBeNull();
-	expect(architectureRunsStore.error).toBeNull();
-	expect(architectureRunsStore.loading).toBe(false);
+	if (options.preserveArchitecture) {
+		assertArchitectureStoresPreserved();
+	} else {
+		assertArchitectureStoresCleared();
+	}
 }
 
 describe('clearSessionScopedState', () => {
@@ -345,7 +369,7 @@ describe('clearSessionScopedState', () => {
 			status: 403
 		});
 
-		assertSessionScopedStateCleared();
+		assertSessionScopedStateCleared({ preserveArchitecture: true });
 
 		const staleCache = expect(pendingCache).rejects.toMatchObject({
 			name: 'StaleSessionError',
@@ -370,13 +394,37 @@ describe('clearSessionScopedState', () => {
 		resolveCached({ items: ['old-account'] });
 		await Promise.all([pendingInventory, staleCache]);
 
-		assertSessionScopedStateCleared();
+		assertSessionScopedStateCleared({ preserveArchitecture: true });
 
 		const newFetcher = vi.fn().mockResolvedValue({ items: ['new-account'] });
 		expect(await liveState.cachedFetch('vms:list', newFetcher)).toEqual({
 			items: ['new-account']
 		});
 		expect(newFetcher).toHaveBeenCalledTimes(1);
+	});
+
+	it('preserves mounted architecture stores on a per-action 403 but clears them on termination', async () => {
+		seedSessionScopedState();
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue({
+				ok: false,
+				status: 403,
+				headers: new Headers({ 'content-type': 'application/json' }),
+				json: async () => ({
+					message: 'Production export requires admin',
+					code: 'PRODUCTION_REQUIRES_ADMIN'
+				})
+			} as Response)
+		);
+
+		await expect(bffFetch('/v1/architectures/netbox/export', { method: 'POST' })).rejects.toMatchObject({
+			status: 403
+		});
+		assertArchitectureStoresPreserved();
+
+		await clearSessionScopedState();
+		assertArchitectureStoresCleared();
 	});
 
 	it('keeps inventory polling and the task stream alive after an ordinary 403 reset', async () => {

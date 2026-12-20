@@ -24,6 +24,7 @@ vi.mock('#lib/stores/architecture-store.svelte.ts', () => {
 });
 
 import { architectureStore } from '#lib/stores/architecture-store.svelte.ts';
+import { notifySessionReset } from './session-reset.ts';
 import {
 	architectureCanvasStore,
 	type GraphPayload
@@ -34,6 +35,26 @@ const updateMock = architectureStore.update as unknown as ReturnType<typeof vi.f
 beforeEach(() => {
 	architectureCanvasStore.load(null);
 	updateMock.mockReset();
+});
+
+describe('architectureCanvasStore — session reset semantics', () => {
+	it('preserves canvas edits on a non-terminating 403 reset and clears on termination', () => {
+		architectureCanvasStore.addNode('host', { x: 0, y: 0 }, 'draft-host');
+		architectureCanvasStore.selectedNodeId = 'node-host-draft-host';
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: false });
+
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-host-draft-host']);
+		expect(architectureCanvasStore.selectedNodeId).toBe('node-host-draft-host');
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: true });
+
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureCanvasStore.selectedNodeId).toBeNull();
+		expect(architectureCanvasStore.dirty).toBe(false);
+	});
 });
 
 describe('architectureCanvasStore — reset', () => {

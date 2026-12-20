@@ -12,7 +12,10 @@ import {
 	type PlanMode
 } from '#lib/bff/architectures.ts';
 import { mutateWithRefresh } from './mutation.svelte';
-import { registerSessionResetListener } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 
 /**
  * Reactive Svelte 5 runes-based store for Phase 5 apply runs.
@@ -55,7 +58,8 @@ class ArchitectureRunsStore {
 	});
 
 	private pollTimer: ReturnType<typeof setTimeout> | null = null;
-	private pollAbort = false;
+	/** Monotonic token bumped by every pollRun/stopPolling so older ticks are inert. */
+	private pollGeneration = 0;
 	/** Generation token incremented by reset() so late writes are dropped. */
 	private session = 0;
 
@@ -177,16 +181,17 @@ class ArchitectureRunsStore {
 	 */
 	pollRun(architectureId: string, runId: string, intervalMs = DEFAULT_POLL_INTERVAL_MS): void {
 		this.stopPolling();
-		this.pollAbort = false;
 		const session = this.session;
+		const generation = this.pollGeneration;
+		const isCurrent = () => session === this.session && generation === this.pollGeneration;
 		this.state.polling = true;
 
 		const tick = async () => {
-			if (this.pollAbort || session !== this.session) return;
+			if (!isCurrent()) return;
 			try {
 				const token = getStoredToken() ?? undefined;
 				const run = await getApplyRun(architectureId, runId, token);
-				if (this.pollAbort || session !== this.session) return;
+				if (!isCurrent()) return;
 				this.state.currentRun = run;
 				this.state.error = null;
 				if (isTerminalRunStatus(run.status)) {
@@ -194,14 +199,14 @@ class ArchitectureRunsStore {
 					return;
 				}
 			} catch (err) {
-				if (this.pollAbort || session !== this.session) return;
+				if (!isCurrent()) return;
 				// Soft-fail: keep the prior currentRun so the user does not
 				// lose context on a transient network blip; surface the
 				// error message so the page can banner it. We keep polling
 				// to recover automatically.
 				this.state.error = err instanceof Error ? err.message : 'Failed to refresh run';
 			}
-			if (!this.pollAbort && session === this.session) {
+			if (isCurrent()) {
 				this.pollTimer = setTimeout(tick, intervalMs);
 			}
 		};
@@ -213,7 +218,7 @@ class ArchitectureRunsStore {
 	 * Cancel any in-flight polling loop. Idempotent.
 	 */
 	stopPolling(): void {
-		this.pollAbort = true;
+		this.pollGeneration += 1;
 		if (this.pollTimer !== null) {
 			clearTimeout(this.pollTimer);
 			this.pollTimer = null;
@@ -236,4 +241,8 @@ class ArchitectureRunsStore {
 
 export const architectureRunsStore = new ArchitectureRunsStore();
 
-registerSessionResetListener(() => architectureRunsStore.reset());
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureRunsStore.reset();
+});

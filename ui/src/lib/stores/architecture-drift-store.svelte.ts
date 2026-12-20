@@ -5,7 +5,10 @@ import {
 } from '#lib/bff/architectures.ts';
 import { getStoredToken } from '#lib/api/client.ts';
 import { mutateWithRefresh } from './mutation.svelte';
-import { registerSessionResetListener } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 
 /**
  * Reactive Svelte 5 runes-based store for Phase 6 drift detection.
@@ -142,4 +145,8 @@ class ArchitectureDriftStore {
 
 export const architectureDriftStore = new ArchitectureDriftStore();
 
-registerSessionResetListener(() => architectureDriftStore.reset());
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureDriftStore.reset();
+});

@@ -872,4 +872,65 @@ test.describe('Architecture Designer — NetBox projection tab', () => {
 		await expect(page.getByTestId('netbox-endpoint-input')).toHaveValue(ENDPOINT_B);
 		await expect(page.getByTestId('netbox-config-expected-version')).toContainText('(expected version 5)');
 	});
+
+	test('netbox per-action 403 keeps detail and drafts mounted with inline errors', async ({ page }) => {
+		const backend = new FakeNetboxBackend(
+			[
+				{
+					status: 403,
+					body: {
+						message: 'Production export requires admin',
+						code: 'PRODUCTION_REQUIRES_ADMIN'
+					}
+				}
+			],
+			[]
+		);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+		await installNetboxMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'netbox-forbidden');
+		await page.getByTestId('tab-netbox').click();
+		const endpoint = page.getByTestId('netbox-endpoint-input');
+		await expect(endpoint).toHaveValue('https://netbox.example.internal');
+
+		const EXPORT_DRAFT = 'https://draft-after-export-403.example.internal';
+		await endpoint.fill(EXPORT_DRAFT);
+		await page.getByTestId('netbox-export-button').click();
+
+		const exportBanner = page.getByTestId('netbox-export-error');
+		await expect(exportBanner).toBeVisible();
+		await expect(exportBanner).toHaveAttribute(
+			'data-netbox-error-code',
+			'PRODUCTION_REQUIRES_ADMIN'
+		);
+		await expect(exportBanner).toContainText(/require an admin/i);
+		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
+		await expect(page.getByText('Could not load architecture')).toHaveCount(0);
+		await expect(page.getByTestId('netbox-config-form')).toBeVisible();
+		await expect(endpoint).toHaveValue(EXPORT_DRAFT);
+
+		backend.upsertOverrides.push({
+			status: 403,
+			body: { message: 'delete retention policy requires admin', code: 'FORBIDDEN' }
+		});
+		const SAVE_DRAFT = 'https://draft-after-save-403.example.internal';
+		await endpoint.fill(SAVE_DRAFT);
+		await page.getByTestId('netbox-retention-input').selectOption('delete');
+		await page.getByTestId('netbox-config-save-button').click();
+
+		const saveBanner = page.getByTestId('netbox-save-error');
+		await expect(saveBanner).toBeVisible();
+		await expect(saveBanner).toHaveAttribute('data-netbox-error-code', 'FORBIDDEN');
+		await expect(saveBanner).toContainText('delete retention policy requires admin');
+		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
+		await expect(page.getByText('Could not load architecture')).toHaveCount(0);
+		await expect(page.getByTestId('netbox-config-form')).toBeVisible();
+		await expect(endpoint).toHaveValue(SAVE_DRAFT);
+		await expect(page.getByTestId('netbox-retention-input')).toHaveValue('delete');
+		await expect(page.getByTestId('netbox-config-expected-version')).toContainText(
+			'(expected version 1)'
+		);
+	});
 });

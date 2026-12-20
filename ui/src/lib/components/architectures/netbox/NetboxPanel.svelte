@@ -67,6 +67,7 @@
 	const config = $derived(currentForId ? architectureNetboxStore.config : null);
 	const configLoading = $derived(!currentForId || architectureNetboxStore.configLoading);
 	const configError = $derived(currentForId ? architectureNetboxStore.configError : null);
+	const saveError = $derived(currentForId ? architectureNetboxStore.saveError : null);
 	const dryRunPlan = $derived(currentForId ? architectureNetboxStore.dryRunPlan : null);
 	const dryRunLoading = $derived(currentForId && architectureNetboxStore.dryRunLoading);
 	const dryRunError = $derived(currentForId ? architectureNetboxStore.dryRunError : null);
@@ -183,6 +184,14 @@
 					heading="Could not load NetBox config."
 					message={configError}
 					testId="netbox-config-error-banner"
+				/>
+			{/if}
+			{#if saveError}
+				<NetboxErrorBanner
+					heading="Could not save NetBox config."
+					message={saveError.message}
+					testId="netbox-save-error"
+					code={saveError.code}
 				/>
 			{/if}
 			{#key architecture.id}

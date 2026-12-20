@@ -29,6 +29,7 @@ import {
 	type DriftReport
 } from '#lib/bff/architectures.ts';
 import { liveState } from './live-state.svelte';
+import { notifySessionReset } from './session-reset.ts';
 import { architectureDriftStore } from './architecture-drift-store.svelte';
 import { toast } from './toast.svelte';
 
@@ -110,6 +111,24 @@ describe('architectureDriftStore', () => {
 
 		expect(architectureDriftStore.error).toBeNull();
 		expect(architectureDriftStore.loading).toBe(false);
+	});
+
+	it('keeps the report on a non-terminating 403 reset and clears on termination', async () => {
+		architectureDriftStore.state.report = REPORT;
+		architectureDriftStore.state.error = 'transient';
+		architectureDriftStore.state.lastArchitectureId = 'arch-1';
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: false });
+
+		expect(architectureDriftStore.report).toEqual(REPORT);
+		expect(architectureDriftStore.error).toBe('transient');
+		expect(architectureDriftStore.state.lastArchitectureId).toBe('arch-1');
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: true });
+
+		expect(architectureDriftStore.report).toBeNull();
+		expect(architectureDriftStore.error).toBeNull();
+		expect(architectureDriftStore.state.lastArchitectureId).toBeNull();
 	});
 
 	it('clears report, loading, error, and id on reset', async () => {

@@ -35,6 +35,7 @@ vi.mock('#lib/bff/architectures.ts', async () => {
 
 import NetboxPanel from './NetboxPanel.svelte';
 import {
+	exportNetbox,
 	getNetboxConfig,
 	listNetboxRuns,
 	upsertNetboxConfig,
@@ -43,8 +44,10 @@ import {
 	type NetboxConfig,
 	type NetboxRunSummary
 } from '#lib/bff/architectures.ts';
+import { BFFError } from '#lib/bff/client.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import { architectureNetboxStore } from '#lib/stores/architecture-netbox-store.svelte.ts';
+import { notifySessionReset } from '#lib/stores/session-reset.ts';
 import { toast } from '#lib/stores/toast.svelte.ts';
 
 function arch(id: string, version = 1): Architecture {
@@ -310,5 +313,85 @@ describe('NetboxPanel architecture isolation', () => {
 			CONFIG_B.endpoint
 		);
 		expect(onStaleVersion).not.toHaveBeenCalled();
+	});
+
+	it('keeps panel, config, and form draft intact and shows inline export error after a per-action 403 reset', async () => {
+		vi.mocked(getNetboxConfig).mockResolvedValue(CONFIG_A);
+		vi.mocked(listNetboxRuns).mockResolvedValue([RUN_A]);
+		vi.mocked(exportNetbox).mockImplementation(async () => {
+			notifySessionReset({ reason: 'auth', sessionTerminated: false });
+			throw new BFFError(
+				'Production export requires admin',
+				403,
+				'PRODUCTION_REQUIRES_ADMIN'
+			);
+		});
+		const { getByTestId, queryByText } = render(NetboxPanel, {
+			props: { architecture: arch('arch-1', 3), onStaleVersion: vi.fn() }
+		});
+		await waitFor(() =>
+			expect((getByTestId('netbox-endpoint-input') as HTMLInputElement).value).toBe(
+				CONFIG_A.endpoint
+			)
+		);
+		await fireEvent.input(getByTestId('netbox-endpoint-input'), {
+			target: { value: 'https://draft-after-403.example.internal' }
+		});
+
+		await fireEvent.click(getByTestId('netbox-export-button'));
+
+		await waitFor(() => expect(getByTestId('netbox-export-error')).toBeTruthy());
+		const banner = getByTestId('netbox-export-error');
+		expect(banner.getAttribute('data-netbox-error-code')).toBe('PRODUCTION_REQUIRES_ADMIN');
+		expect(banner.textContent).toContain('require an admin');
+		expect(queryByText(CONFIG_A.endpoint)).toBeNull();
+		expect((getByTestId('netbox-endpoint-input') as HTMLInputElement).value).toBe(
+			'https://draft-after-403.example.internal'
+		);
+		expect(architectureNetboxStore.config).toEqual(CONFIG_A);
+		expect(architectureNetboxStore.runs).toEqual([RUN_A]);
+		expect(architectureNetboxStore.exportError).toEqual({
+			code: 'PRODUCTION_REQUIRES_ADMIN',
+			message: 'Production export requires admin'
+		});
+		expect(architectureNetboxStore.exporting).toBe(false);
+	});
+
+	it('keeps config and form draft intact and shows inline save error after a per-action 403 reset', async () => {
+		vi.mocked(getNetboxConfig).mockResolvedValue(CONFIG_A);
+		vi.mocked(listNetboxRuns).mockResolvedValue([]);
+		vi.mocked(upsertNetboxConfig).mockImplementation(async () => {
+			notifySessionReset({ reason: 'auth', sessionTerminated: false });
+			throw new BFFError('delete retention policy requires admin', 403, 'FORBIDDEN');
+		});
+		const { getByTestId } = render(NetboxPanel, {
+			props: { architecture: arch('arch-1', 3), onStaleVersion: vi.fn() }
+		});
+		await waitFor(() =>
+			expect((getByTestId('netbox-endpoint-input') as HTMLInputElement).value).toBe(
+				CONFIG_A.endpoint
+			)
+		);
+		await fireEvent.input(getByTestId('netbox-endpoint-input'), {
+			target: { value: 'https://draft-save.example.internal' }
+		});
+		await fireEvent.change(getByTestId('netbox-retention-input'), {
+			target: { value: 'delete' }
+		});
+		await fireEvent.submit(getByTestId('netbox-config-form'));
+
+		await waitFor(() => expect(getByTestId('netbox-save-error')).toBeTruthy());
+		const banner = getByTestId('netbox-save-error');
+		expect(banner.getAttribute('data-netbox-error-code')).toBe('FORBIDDEN');
+		expect(banner.textContent).toContain('delete retention policy requires admin');
+		expect((getByTestId('netbox-endpoint-input') as HTMLInputElement).value).toBe(
+			'https://draft-save.example.internal'
+		);
+		expect((getByTestId('netbox-retention-input') as HTMLSelectElement).value).toBe('delete');
+		expect(architectureNetboxStore.config).toEqual(CONFIG_A);
+		expect(architectureNetboxStore.saveError).toEqual({
+			code: 'FORBIDDEN',
+			message: 'delete retention policy requires admin'
+		});
 	});
 });

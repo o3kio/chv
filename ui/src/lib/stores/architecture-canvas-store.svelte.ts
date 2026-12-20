@@ -1,7 +1,10 @@
 import { dump as yamlDump } from 'js-yaml';
 
 import { architectureStore, type Architecture } from './architecture-store.svelte';
-import { registerSessionResetListener } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 import {
 	inferEdgeType,
 	isEdgeAllowed,
@@ -331,4 +334,8 @@ class ArchitectureCanvasStore {
 
 export const architectureCanvasStore = new ArchitectureCanvasStore();
 
-registerSessionResetListener(() => architectureCanvasStore.reset());
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureCanvasStore.reset();
+});

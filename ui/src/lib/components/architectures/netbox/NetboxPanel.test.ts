@@ -27,6 +27,7 @@ vi.mock('#lib/stores/architecture-netbox-store.svelte.ts', () => ({
 		config: null,
 		configLoading: false,
 		configError: null,
+		saveError: null,
 		dryRunPlan: null,
 		dryRunLoading: false,
 		dryRunError: null,
@@ -105,6 +106,7 @@ describe('NetboxPanel', () => {
 		store.config = null;
 		store.configLoading = false;
 		store.configError = null;
+		store.saveError = null;
 		store.dryRunPlan = null;
 		store.dryRunLoading = false;
 		store.dryRunError = null;

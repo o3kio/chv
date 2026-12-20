@@ -42,6 +42,7 @@ vi.mock('#lib/stores/architecture-netbox-store.svelte.ts', () => ({
 	architectureNetboxStore: { reset: vi.fn() }
 }));
 
+import { goto } from '$app/navigation';
 import DetailControllerHarness from '../../../tests/support/DetailControllerHarness.svelte';
 import { architectureCanvasStore } from '#lib/stores/architecture-canvas-store.svelte.ts';
 import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
@@ -489,6 +490,161 @@ describe('ArchitectureDetailController architecture-id transitions', () => {
 		expect(controller.current?.display_name).toBe('B renamed');
 		controller.handleStaleVersion('arch-2');
 		expect(controller.staleVersion).toBe(true);
+	});
+
+	it('preserves detail, drafts, and architecture stores on a non-terminating per-action 403 reset', async () => {
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const first = readyDetail('arch-1', { nodeName: 'old' });
+		const { getByTestId } = render(DetailControllerHarness, {
+			props: { detail: first, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-1'));
+
+		controller.activeTab = 'yaml';
+		controller.yamlEditor.open('kind: CHVArchitecture\n# old\n');
+		controller.yamlEditor.setDraft('kind: CHVArchitecture\n# unsaved draft\n');
+		controller.validationResult = INVALID_VALIDATION;
+		controller.fleetResult = FLEET;
+		controller.planResult = PLAN;
+		controller.linkedFinding = {
+			path: 'instances[0].memory_mb',
+			resourceRef: 'instances/old',
+			sourceTab: 'yaml'
+		};
+		controller.staleVersion = true;
+		controller.canvasDirty = true;
+		architectureCanvasStore.addNode('host', { x: 1, y: 2 }, 'draft-node');
+		architectureCanvasStore.selectedNodeId = 'node-host-draft-node';
+		vi.mocked(architectureNetboxStore.reset).mockClear();
+		vi.mocked(architectureDriftStore.reset).mockClear();
+		vi.mocked(architectureRunsStore.reset).mockClear();
+
+		// Ordinary per-action 403 (e.g. NetBox export admin gate) passes
+		// sessionTerminated:false: the mounted detail page and all drafts stay.
+		notifySessionReset({ reason: 'auth', sessionTerminated: false });
+
+		expect(controller.current?.id).toBe('arch-1');
+		expect(controller.activeTab).toBe('yaml');
+		expect(controller.yamlEditor.editing).toBe(true);
+		expect(controller.yamlEditor.draft).toBe('kind: CHVArchitecture\n# unsaved draft\n');
+		expect(controller.validationResult).toEqual(INVALID_VALIDATION);
+		expect(controller.fleetResult).toEqual(FLEET);
+		expect(controller.planResult).toEqual(PLAN);
+		expect(controller.linkedFinding).toMatchObject({ resourceRef: 'instances/old' });
+		expect(controller.staleVersion).toBe(true);
+		expect(controller.canvasDirty).toBe(true);
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toContain('node-host-draft-node');
+		expect(architectureCanvasStore.selectedNodeId).toBe('node-host-draft-node');
+		expect(architectureNetboxStore.reset).not.toHaveBeenCalled();
+		expect(architectureDriftStore.reset).not.toHaveBeenCalled();
+		expect(architectureRunsStore.reset).not.toHaveBeenCalled();
+
+		// A real logout/401/password-change termination still clears everything.
+		notifySessionReset({ reason: 'auth', sessionTerminated: true });
+		expect(controller.current).toBeNull();
+		expect(controller.yamlEditor.editing).toBe(false);
+		expect(controller.yamlEditor.draft).toBe('');
+		expect(controller.validationResult).toBeNull();
+		expect(controller.fleetResult).toBeNull();
+		expect(controller.planResult).toBeNull();
+		expect(controller.linkedFinding).toBeNull();
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureNetboxStore.reset).toHaveBeenCalled();
+		expect(architectureDriftStore.reset).toHaveBeenCalled();
+		expect(architectureRunsStore.reset).toHaveBeenCalled();
+	});
+
+	it('discards late clone success after a session reset without navigating', async () => {
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const starter = readyDetail('arch-starter', {
+			architecture: {
+				name: 'starter-01-single-vm',
+				owner_user_id: null
+			}
+		});
+		const { getByTestId } = render(DetailControllerHarness, {
+			props: { detail: starter, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-starter'));
+
+		let resolveCreate!: (value: Architecture) => void;
+		vi.mocked(architectureStore.create).mockReturnValueOnce(
+			new Promise((resolve) => (resolveCreate = resolve))
+		);
+		const pending = controller.handleClone();
+		expect(controller.cloning).toBe(true);
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: true });
+		expect(controller.current).toBeNull();
+		expect(controller.cloning).toBe(false);
+
+		resolveCreate(arch('arch-clone-1', { name: '01-single-vm-clone-abc12345' }));
+		await pending;
+		await tick();
+
+		expect(goto).not.toHaveBeenCalled();
+		expect(controller.current).toBeNull();
+		expect(controller.cloneError).toBeNull();
+		expect(controller.cloning).toBe(false);
+	});
+
+	it('discards late clone success after switching architecture without navigating', async () => {
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const starter = readyDetail('arch-starter', {
+			architecture: {
+				name: 'starter-01-single-vm',
+				owner_user_id: null
+			}
+		});
+		const { rerender, getByTestId } = render(DetailControllerHarness, {
+			props: { detail: starter, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-starter'));
+
+		let resolveCreate!: (value: Architecture) => void;
+		vi.mocked(architectureStore.create).mockReturnValueOnce(
+			new Promise((resolve) => (resolveCreate = resolve))
+		);
+		const pending = controller.handleClone();
+		expect(controller.cloning).toBe(true);
+
+		const second = readyDetail('arch-2', { nodeName: 'b-node' });
+		await rerender({ detail: second, onReady });
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-2'));
+		await tick();
+
+		// A fresh clone on the new architecture is now in flight; the old
+		// clone settling must not navigate, surface its error, or clear the
+		// new clone's busy state in its finally block.
+		let resolveNewCreate!: (value: Architecture) => void;
+		vi.mocked(architectureStore.create).mockReturnValueOnce(
+			new Promise((resolve) => (resolveNewCreate = resolve))
+		);
+		const newPending = controller.handleClone();
+		expect(controller.cloning).toBe(true);
+
+		resolveCreate(arch('arch-clone-1', { name: '01-single-vm-clone-abc12345' }));
+		await pending;
+		await tick();
+
+		expect(goto).not.toHaveBeenCalled();
+		expect(controller.current?.id).toBe('arch-2');
+		expect(controller.cloneError).toBeNull();
+		expect(controller.cloning).toBe(true);
+
+		resolveNewCreate(arch('arch-clone-2', { name: 'b-node-clone-def67890' }));
+		await newPending;
+		expect(goto).toHaveBeenCalledWith('/architectures/arch-clone-2');
+		expect(controller.cloning).toBe(false);
 	});
 
 	it('clears controller-local and architecture-scoped store state on session reset', async () => {

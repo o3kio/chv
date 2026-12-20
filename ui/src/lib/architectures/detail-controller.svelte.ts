@@ -31,7 +31,10 @@ import {
 import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
 import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
 import { architectureNetboxStore } from '#lib/stores/architecture-netbox-store.svelte.ts';
-import { registerSessionResetListener } from '#lib/stores/session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from '#lib/stores/session-reset.ts';
 import { architectureStore, StaleVersionError } from '#lib/stores/architecture-store.svelte.ts';
 import { YamlEditorState } from '#lib/architectures/yaml-editor-state.svelte.ts';
 import { architectureDesignerCanvasEnabled } from '#lib/feature-flags.ts';
@@ -135,7 +138,14 @@ export class ArchitectureDetailController {
 			}, 1000);
 			return () => clearInterval(interval);
 		});
-		$effect(() => registerSessionResetListener(() => this.resetForSession()));
+		$effect(() =>
+			registerSessionResetListener((options) => {
+				// A per-action 403 is not a logout: keep the mounted detail page,
+				// drafts, and architecture stores intact so the action can surface
+				// its inline/toast error. Only a terminating reset tears them down.
+				if (isSessionTerminatingReset(options)) this.resetForSession();
+			})
+		);
 		$effect(() => {
 			const detail = this.getDetail();
 			if (detail.state === 'ready') {
@@ -545,6 +555,7 @@ export class ArchitectureDetailController {
 
 	async handleClone() {
 		if (!this.current || this.cloning) return;
+		const sourceId = this.current.id;
 		const gen = this.generation;
 		this.cloning = true;
 		this.cloneError = null;
@@ -568,13 +579,16 @@ export class ArchitectureDetailController {
 				design_graph_json: designGraphJson,
 				latest_yaml: latestYaml
 			});
+			// A late clone success must not navigate a logged-out/new session or
+			// a different architecture to the previous architecture's clone.
+			if (gen !== this.generation || this.current?.id !== sourceId) return;
 			await goto(`/architectures/${created.id}`);
 		} catch (err) {
-			if (gen === this.generation) {
+			if (gen === this.generation && this.current?.id === sourceId) {
 				this.cloneError = err instanceof Error ? err.message : 'Failed to clone starter';
 			}
 		} finally {
-			if (gen === this.generation) this.cloning = false;
+			if (gen === this.generation && this.current?.id === sourceId) this.cloning = false;
 		}
 	}
 

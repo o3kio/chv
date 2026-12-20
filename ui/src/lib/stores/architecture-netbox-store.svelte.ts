@@ -16,7 +16,10 @@ import {
 } from '#lib/bff/architectures.ts';
 import { BFFError } from '#lib/bff/client.ts';
 import { mutateWithRefresh } from './mutation.svelte';
-import { registerSessionResetListener } from './session-reset.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 
 /**
  * Reactive Svelte 5 runes-based store for the NetBox projection panel
@@ -87,6 +90,8 @@ interface NetboxState {
 	config: NetboxConfig | null;
 	configLoading: boolean;
 	configError: string | null;
+	/** Code+message of the last failed config save attempt (banner source). */
+	saveError: NetboxActionError | null;
 	dryRunPlan: NetboxProjectionPlan | null;
 	dryRunLoading: boolean;
 	dryRunError: NetboxActionError | null;
@@ -110,6 +115,7 @@ class ArchitectureNetboxStore {
 		config: null,
 		configLoading: false,
 		configError: null,
+		saveError: null,
 		dryRunPlan: null,
 		dryRunLoading: false,
 		dryRunError: null,
@@ -136,6 +142,10 @@ class ArchitectureNetboxStore {
 
 	get configError(): string | null {
 		return this.state.configError;
+	}
+
+	get saveError(): NetboxActionError | null {
+		return this.state.saveError;
 	}
 
 	get dryRunPlan(): NetboxProjectionPlan | null {
@@ -252,24 +262,33 @@ class ArchitectureNetboxStore {
 	 */
 	async saveConfig(id: string, expectedVersion: number, draft: NetboxConfigDraft): Promise<NetboxConfig> {
 		const session = this.begin(id);
+		this.state.saveError = null;
 		const token = getStoredToken() ?? undefined;
-		const config = await mutateWithRefresh<NetboxConfig>(
-			// Flat request — no wrapper; `id` + `expected_version` live at
-			// the top level alongside the config fields (mirrors
-			// architectureStore.update).
-			async () => upsertNetboxConfig({ id, expected_version: expectedVersion, ...draft }, token),
-			{
-				patterns: REFRESH_PATTERNS,
-				detailId: id,
-				successMessage: 'NetBox projection config saved',
-				errorMessage: 'Failed to save NetBox config'
+		try {
+			const config = await mutateWithRefresh<NetboxConfig>(
+				// Flat request — no wrapper; `id` + `expected_version` live at
+				// the top level alongside the config fields (mirrors
+				// architectureStore.update).
+				async () => upsertNetboxConfig({ id, expected_version: expectedVersion, ...draft }, token),
+				{
+					patterns: REFRESH_PATTERNS,
+					detailId: id,
+					successMessage: 'NetBox projection config saved',
+					errorMessage: 'Failed to save NetBox config'
+				}
+			);
+			if (this.isCurrent(id, session)) {
+				this.state.config = config;
+				this.state.configError = null;
+				this.state.saveError = null;
 			}
-		);
-		if (this.isCurrent(id, session)) {
-			this.state.config = config;
-			this.state.configError = null;
+			return config;
+		} catch (err) {
+			if (this.isCurrent(id, session)) {
+				this.state.saveError = toActionError(err, 'Failed to save NetBox config');
+			}
+			throw err;
 		}
-		return config;
 	}
 
 	/**
@@ -481,6 +500,7 @@ class ArchitectureNetboxStore {
 		this.state.config = null;
 		this.state.configLoading = false;
 		this.state.configError = null;
+		this.state.saveError = null;
 		this.state.dryRunPlan = null;
 		this.state.dryRunLoading = false;
 		this.state.dryRunError = null;
@@ -500,4 +520,8 @@ class ArchitectureNetboxStore {
 
 export const architectureNetboxStore = new ArchitectureNetboxStore();
 
-registerSessionResetListener(() => architectureNetboxStore.reset());
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureNetboxStore.reset();
+});
