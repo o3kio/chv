@@ -137,12 +137,12 @@ pub use operations::{
     volume_attachment_established, volume_attachment_established_in, volume_topology_revert_target,
     AdoptedAcceptance, AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey,
     CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion,
-    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
-    ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, RecordedControlPlaneOperation,
-    ResizeVolumeReplayRecord, RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord,
-    SnapshotDeleteReplayRecord, SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard,
-    VmTeardownOperation, VolumePlacementGuard, VolumeTopologyRevert,
-    BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    NodeControlFailureReconciliation, OperationCreateInput, OperationRepository,
+    OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetCandidate,
+    ReclaimCloneTargetOutcome, RecordedControlPlaneOperation, ResizeVolumeReplayRecord,
+    RestoreSnapshotReplayRecord, RestoreVolumeReplayRecord, SnapshotDeleteReplayRecord,
+    SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard, VmTeardownOperation,
+    VolumePlacementGuard, VolumeTopologyRevert, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

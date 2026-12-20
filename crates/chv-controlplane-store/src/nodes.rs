@@ -639,7 +639,28 @@ WHERE operation_id != $1
   -- already caused the caller to refuse this transaction (see the in-flight
   -- check). A `Running` stop intent is part of the removal itself and is
   -- safe to terminalize because removal confirmed the VM stopped.
-  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  --
+  -- Legacy retryable `Failed` rows for the five synchronous node controls
+  -- are also terminalized here: they remain retryable in the node-control
+  -- reuse/failure guards, so removal must win over their old failure code
+  -- instead of leaving them eligible for a later rewrite (for example to
+  -- `DRAIN_BLOCKED`). Strict terminal failures, in particular
+  -- `Failed/NODE_REMOVED`, stay untouched.
+  AND (
+      status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') != 'NODE_REMOVED'
+          AND resource_kind = 'node'
+          AND operation_type IN (
+              'PauseNodeScheduling',
+              'ResumeNodeScheduling',
+              'DrainNode',
+              'EnterMaintenance',
+              'ExitMaintenance'
+          )
+      )
+  )
   AND (
       (resource_kind = 'node' AND resource_id = $2)
       OR (

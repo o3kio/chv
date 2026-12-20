@@ -480,8 +480,11 @@ WHERE operation_id = $1
 /// Guarded failure for a synchronous control-plane-only node control. Only an
 /// active row or a legacy retryable failure (anything except `NODE_REMOVED`)
 /// may transition to the requested failure code; a completed/strict terminal
-/// row is never overwritten. Returns whether the row transitioned so callers
-/// append exactly one `OperationFailed` event for a real transition.
+/// row is never overwritten. A legacy retryable `Failed` row on an already
+/// tombstoned node is also refused here so a late unguarded failure write can
+/// never rewrite removal's authoritative outcome. Returns whether the row
+/// transitioned so callers append exactly one `OperationFailed` event for a
+/// real transition.
 const FAIL_NODE_CONTROL_RETRYABLE_SQL: &str = r#"
 UPDATE operations
 SET
@@ -497,9 +500,53 @@ WHERE operation_id = $1
       OR (
           status = 'Failed'
           AND COALESCE(error_code, '') != 'NODE_REMOVED'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM nodes
+              WHERE operations.resource_kind = 'node'
+                AND nodes.node_id = operations.resource_id
+                AND nodes.removed_at IS NOT NULL
+          )
       )
   )
 "#;
+
+/// Terminalize every retryable node-control row for one node as
+/// `Failed/NODE_REMOVED` under the removal-aware fence. Strict terminal rows
+/// (`Succeeded`, `Rejected`, `Cancelled`, `Stale`, `Conflict`,
+/// `Failed/NODE_REMOVED`) stay untouched.
+const FAIL_NODE_CONTROL_OPERATIONS_NODE_REMOVED_SQL: &str = r#"
+UPDATE operations
+SET
+    status = 'Failed',
+    error_code = 'NODE_REMOVED',
+    error_message = $3,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch')
+WHERE operation_type = $1
+  AND resource_kind = 'node'
+  AND resource_id = $2
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') != 'NODE_REMOVED'
+      )
+  )
+"#;
+
+/// Outcome of a node-liveness-fenced node-control failure reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeControlFailureReconciliation {
+    /// Rows that actually transitioned to the requested failure code while
+    /// the node was live, in scan order. Callers append one `OperationFailed`
+    /// event per id.
+    pub failed_operation_ids: Vec<String>,
+    /// Whether removal was observed inside the store fence. When true the
+    /// caller must report the removed-node refusal even if no row was listed;
+    /// no row was transitioned to the requested failure code.
+    pub node_removed: bool,
+}
 
 const SELECT_OPERATION_SQL: &str = r#"
 SELECT
@@ -1732,6 +1779,15 @@ fn ensure_restore_snapshot_replay_identity(
         }
     }
     Ok(())
+}
+
+async fn node_is_live_on(conn: &mut SqliteConnection, node_id: &str) -> Result<bool, StoreError> {
+    let removed_at: Option<Option<String>> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(matches!(removed_at, Some(None)))
 }
 
 impl OperationRepository {
@@ -4345,7 +4401,8 @@ impl OperationRepository {
 
     /// Guarded failure transition for a synchronous node-control row. See
     /// [`FAIL_NODE_CONTROL_RETRYABLE_SQL`]; returns `false` when the row is
-    /// already strict terminal (`Succeeded`, `NODE_REMOVED`, etc.).
+    /// already strict terminal (`Succeeded`, `NODE_REMOVED`, etc.) or is a
+    /// legacy retryable failure whose node is already tombstoned.
     pub async fn fail_node_control_retryable(
         &self,
         operation_id: &OperationId,
@@ -4363,6 +4420,103 @@ impl OperationRepository {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Fail every retryable node-control row for one node under a single
+    /// `BEGIN IMMEDIATE` node-liveness fence.
+    ///
+    /// The write transaction serializes the reconciliation against the node
+    /// removal transaction. If removal won before or during the scan (or the
+    /// node row disappeared), every retryable row is terminalized
+    /// `Failed/NODE_REMOVED` — never rewritten to the caller's failure code —
+    /// and `node_removed` is reported even when the operation-id scan is
+    /// empty. If the node stays live, each retryable row gets the guarded
+    /// failure transition and its id is returned so the caller emits exactly
+    /// one `OperationFailed` event for each real transition. Strict terminal
+    /// rows stay untouched in both outcomes.
+    pub async fn fail_node_control_operations_fenced(
+        &self,
+        operation_type: &str,
+        node_id: &str,
+        error_code: &str,
+        error_message: &str,
+        updated_by: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<NodeControlFailureReconciliation, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let mut node_removed = !node_is_live_on(&mut tx, node_id).await?;
+        let mut failed_operation_ids = Vec::new();
+
+        if !node_removed {
+            let ids = sqlx::query_scalar::<_, String>(
+                r#"
+                SELECT operation_id
+                FROM operations
+                WHERE operation_type = $1
+                  AND resource_kind = 'node'
+                  AND resource_id = $2
+                  AND (
+                      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+                      OR (
+                          status = 'Failed'
+                          AND COALESCE(error_code, '') != 'NODE_REMOVED'
+                      )
+                  )
+                ORDER BY rowid ASC
+                "#,
+            )
+            .bind(operation_type)
+            .bind(node_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            for id in ids {
+                // Recheck under the fence before every row write so a removal
+                // observed between the scan and this update wins instead of
+                // rewriting a tombstoned row to DRAIN_BLOCKED.
+                if !node_is_live_on(&mut tx, node_id).await? {
+                    node_removed = true;
+                    break;
+                }
+                let result = sqlx::query(FAIL_NODE_CONTROL_RETRYABLE_SQL)
+                    .bind(&id)
+                    .bind(error_code)
+                    .bind(error_message)
+                    .bind(updated_by)
+                    .bind(updated_unix_ms)
+                    .execute(&mut *tx)
+                    .await?;
+                if result.rows_affected() > 0 {
+                    failed_operation_ids.push(id);
+                }
+                if !node_is_live_on(&mut tx, node_id).await? {
+                    node_removed = true;
+                    break;
+                }
+            }
+        }
+
+        if node_removed {
+            let removed_message = format!("node {node_id} was removed");
+            sqlx::query(FAIL_NODE_CONTROL_OPERATIONS_NODE_REMOVED_SQL)
+                .bind(operation_type)
+                .bind(node_id)
+                .bind(&removed_message)
+                .bind(updated_unix_ms)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(NodeControlFailureReconciliation {
+                failed_operation_ids: Vec::new(),
+                node_removed: true,
+            });
+        }
+
+        tx.commit().await?;
+        Ok(NodeControlFailureReconciliation {
+            failed_operation_ids,
+            node_removed: false,
+        })
     }
 
     /// Every node-control row for one resource that is still eligible for

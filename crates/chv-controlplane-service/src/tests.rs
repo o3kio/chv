@@ -21906,6 +21906,429 @@ async fn test_drain_already_draining_stop_journal_failure_fails_recorded_operati
 }
 
 #[tokio::test]
+async fn test_drain_stop_journal_failure_removal_before_scan_active_rows_returns_node_not_found() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-dr-rm-active";
+    let vm_id = "vm-dr-rm-active";
+    seed_e02_node(&pool, node_id, "TenantReady", Some(1), Some(1), None).await;
+    seed_e02_vm(&pool, vm_id, node_id, "Running", Some("Running")).await;
+
+    // Simulate node removal committing after the Drain handler checked
+    // liveness and journaled its Pending row, but before the StopVm journal
+    // failure reconciliation scans rows. RAISE(FAIL) keeps the trigger's
+    // tombstone writes while still failing the StopVm insert.
+    sqlx::query(
+        r#"CREATE TRIGGER remove_node_before_drain_failure_scan
+         BEFORE INSERT ON operations
+         WHEN NEW.operation_type = 'StopVm'
+              AND NEW.resource_id = 'vm-dr-rm-active'
+         BEGIN
+             UPDATE nodes SET removed_at = '2026-03-01T00:00:00Z',
+                              membership_state = 'removed'
+             WHERE node_id = 'node-dr-rm-active';
+             UPDATE operations SET status = 'Failed', error_code = 'NODE_REMOVED',
+                     error_message = 'node removed',
+                     completed_at = '2026-03-01T00:00:00Z',
+                     updated_at = '2026-03-01T00:00:00Z'
+             WHERE resource_kind = 'node'
+               AND resource_id = 'node-dr-rm-active'
+               AND operation_type = 'DrainNode'
+               AND status NOT IN ('Succeeded', 'Failed', 'Rejected',
+                                  'Cancelled', 'Stale', 'Conflict');
+             SELECT RAISE(FAIL, 'simulated StopVm journal failure after removal');
+         END"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let service = e02_service(&pool);
+    let error = service
+        .drain_node(
+            proto::DrainNodeRequest {
+                meta: Some(e02_meta("op-dr-rm-active", node_id)),
+                node_id: node_id.into(),
+                allow_workload_stop: true,
+            },
+            None,
+        )
+        .await
+        .expect_err("removal must win over DRAIN_BLOCKED");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 404, ref code, .. }
+                if code == "NODE_NOT_FOUND"
+        ),
+        "expected NODE_NOT_FOUND, got {error:?}"
+    );
+
+    let operation_id: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations \
+         WHERE operation_type = 'DrainNode' AND resource_id = ?",
+    )
+    .bind(node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let (status, error_code, error_message, completed_at, dispatch_attempts) =
+        read_node_control_operation(&pool, &operation_id).await;
+    assert_eq!(status, "Failed");
+    assert_eq!(error_code.as_deref(), Some("NODE_REMOVED"));
+    assert_ne!(
+        error_message.as_deref(),
+        Some("simulated StopVm journal failure after removal")
+    );
+    assert!(completed_at.is_some());
+    assert_eq!(dispatch_attempts, 0);
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_events, 0,
+        "removal terminalized the row; no DRAIN_BLOCKED failure event may be emitted"
+    );
+    let claimable: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'DrainNode' AND resource_kind = 'node' \
+           AND resource_id = ? \
+           AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')",
+    )
+    .bind(node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(claimable, 0);
+    let desired_state: String =
+        sqlx::query_scalar("SELECT desired_state FROM node_desired_state WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        desired_state, "TenantReady",
+        "failed StopVm journal must not apply drain intent"
+    );
+}
+
+#[tokio::test]
+async fn test_drain_stop_journal_failure_removal_before_scan_legacy_failed_row_returns_node_not_found(
+) {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-dr-rm-legacy";
+    let vm_id = "vm-dr-rm-legacy";
+    NodeControlUnderTest::Drain
+        .seed_applied(&pool, node_id)
+        .await;
+    seed_e02_vm(&pool, vm_id, node_id, "Running", Some("Running")).await;
+    let legacy_id = "DrainNode-dr-rm-legacy-fail";
+    seed_legacy_node_control_operation(
+        &pool,
+        legacy_id,
+        "DrainNode",
+        node_id,
+        "Failed",
+        Some("DISPATCH_FAILED"),
+        None,
+    )
+    .await;
+    let strict_id = "DrainNode-dr-rm-legacy-done";
+    seed_legacy_node_control_operation(
+        &pool,
+        strict_id,
+        "DrainNode",
+        node_id,
+        "Succeeded",
+        None,
+        None,
+    )
+    .await;
+    let strict_before: (String, Option<String>, Option<String>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(strict_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Removal commits before the failure reconciliation scan and only
+    // terminalizes active rows (the legacy Failed row is left untouched, as
+    // a raw removal path could do).
+    sqlx::query(
+        r#"CREATE TRIGGER remove_node_before_legacy_drain_scan
+         BEFORE INSERT ON operations
+         WHEN NEW.operation_type = 'StopVm'
+              AND NEW.resource_id = 'vm-dr-rm-legacy'
+         BEGIN
+             UPDATE nodes SET removed_at = '2026-03-01T00:00:00Z',
+                              membership_state = 'removed'
+             WHERE node_id = 'node-dr-rm-legacy';
+             UPDATE operations SET status = 'Failed', error_code = 'NODE_REMOVED',
+                     error_message = 'node removed',
+                     completed_at = '2026-03-01T00:00:00Z',
+                     updated_at = '2026-03-01T00:00:00Z'
+             WHERE resource_kind = 'node'
+               AND resource_id = 'node-dr-rm-legacy'
+               AND operation_type = 'DrainNode'
+               AND status NOT IN ('Succeeded', 'Failed', 'Rejected',
+                                  'Cancelled', 'Stale', 'Conflict');
+             SELECT RAISE(FAIL, 'simulated StopVm journal failure after removal');
+         END"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let service = e02_service(&pool);
+    let error = NodeControlUnderTest::Drain
+        .call(&service, node_id, "retry-dr-rm-legacy")
+        .await
+        .expect_err("removal must win over DRAIN_BLOCKED for legacy rows");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 404, ref code, .. }
+                if code == "NODE_NOT_FOUND"
+        ),
+        "expected NODE_NOT_FOUND, got {error:?}"
+    );
+
+    let (status, error_code, error_message, completed_at, dispatch_attempts) =
+        read_node_control_operation(&pool, legacy_id).await;
+    assert_eq!(status, "Failed");
+    assert_eq!(
+        error_code.as_deref(),
+        Some("NODE_REMOVED"),
+        "a tombstoned legacy Failed row must be terminalized NODE_REMOVED, not DRAIN_BLOCKED"
+    );
+    assert!(
+        error_message
+            .as_deref()
+            .is_some_and(|message| message.contains("removed")),
+        "removal outcome message must be preserved: {error_message:?}"
+    );
+    assert!(completed_at.is_some());
+    assert_eq!(dispatch_attempts, 0);
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+    )
+    .bind(legacy_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_events, 0,
+        "legacy row terminalized by removal must not gain a DRAIN_BLOCKED event"
+    );
+    let strict_after: (String, Option<String>, Option<String>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(strict_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        strict_after, strict_before,
+        "strict terminal rows must stay immutable"
+    );
+    let strict_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+    )
+    .bind(strict_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(strict_events, 0);
+    let claimable: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'DrainNode' AND resource_kind = 'node' \
+           AND resource_id = ? \
+           AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')",
+    )
+    .bind(node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(claimable, 0);
+}
+
+#[tokio::test]
+async fn test_drain_stop_journal_failure_removal_between_scan_and_row_update_returns_node_not_found(
+) {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-dr-rm-mid";
+    let vm_id = "vm-dr-rm-mid";
+    NodeControlUnderTest::Drain
+        .seed_applied(&pool, node_id)
+        .await;
+    seed_e02_vm(&pool, vm_id, node_id, "Running", Some("Running")).await;
+    let pending_id = "DrainNode-dr-rm-mid-pending";
+    seed_legacy_node_control_operation(
+        &pool,
+        pending_id,
+        "DrainNode",
+        node_id,
+        "Pending",
+        None,
+        None,
+    )
+    .await;
+    let legacy_id = "DrainNode-dr-rm-mid-legacy";
+    seed_legacy_node_control_operation(
+        &pool,
+        legacy_id,
+        "DrainNode",
+        node_id,
+        "Failed",
+        Some("DISPATCH_FAILED"),
+        None,
+    )
+    .await;
+    let strict_id = "DrainNode-dr-rm-mid-strict";
+    seed_legacy_node_control_operation(
+        &pool,
+        strict_id,
+        "DrainNode",
+        node_id,
+        "Rejected",
+        Some("AGENT_REJECTED"),
+        None,
+    )
+    .await;
+    let strict_before: (String, Option<String>, Option<String>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(strict_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        r#"CREATE TRIGGER fail_drain_stop_journal_between_scan_update
+         BEFORE INSERT ON operations
+         WHEN NEW.operation_type = 'StopVm'
+              AND NEW.resource_id = 'vm-dr-rm-mid'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated StopVm journal failure');
+         END"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Simulate removal committing right before the first retryable row is
+    // rewritten to DRAIN_BLOCKED. The update proceeds in SQLite's trigger
+    // semantics; the store fence must re-observe the tombstone and override
+    // the rewrite with NODE_REMOVED instead of returning DRAIN_BLOCKED.
+    sqlx::query(
+        r#"CREATE TRIGGER remove_node_between_drain_scan_and_update
+         BEFORE UPDATE ON operations
+         WHEN OLD.operation_type = 'DrainNode'
+          AND OLD.resource_id = 'node-dr-rm-mid'
+          AND NEW.error_code = 'DRAIN_BLOCKED'
+         BEGIN
+             UPDATE nodes SET removed_at = '2026-03-01T00:00:00Z',
+                              membership_state = 'removed'
+             WHERE node_id = 'node-dr-rm-mid';
+         END"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let service = e02_service(&pool);
+    let error = NodeControlUnderTest::Drain
+        .call_auto(&service, node_id)
+        .await
+        .expect_err("removal between scan and update must win");
+    assert!(
+        matches!(
+            error,
+            ControlPlaneServiceError::ClusterApi { status: 404, ref code, .. }
+                if code == "NODE_NOT_FOUND"
+        ),
+        "expected NODE_NOT_FOUND, got {error:?}"
+    );
+
+    for id in [pending_id, legacy_id] {
+        let (status, error_code, error_message, completed_at, dispatch_attempts) =
+            read_node_control_operation(&pool, id).await;
+        assert_eq!(status, "Failed", "{id}");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("NODE_REMOVED"),
+            "{id}: tombstoned row must not carry DRAIN_BLOCKED"
+        );
+        assert_ne!(error_message.as_deref(), Some("DRAIN_BLOCKED"), "{id}");
+        assert!(completed_at.is_some(), "{id}");
+        assert_eq!(dispatch_attempts, 0, "{id}");
+        let failed_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events \
+             WHERE operation_id = ? AND event_type = 'OperationFailed'",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            failed_events, 0,
+            "{id}: no DRAIN_BLOCKED failure event may follow removal"
+        );
+    }
+    let strict_after: (String, Option<String>, Option<String>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(strict_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        strict_after, strict_before,
+        "strict terminal rows must stay immutable when removal commits mid-reconciliation"
+    );
+    let strict_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+    )
+    .bind(strict_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(strict_events, 0);
+    let claimable: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'DrainNode' AND resource_kind = 'node' \
+           AND resource_id = ? \
+           AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')",
+    )
+    .bind(node_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(claimable, 0);
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(removed_at.as_deref(), Some("2026-03-01T00:00:00Z"));
+}
+
+#[tokio::test]
 async fn test_already_applied_retry_prefers_newest_recorded_id_including_strict_terminal() {
     for rpc in [
         NodeControlUnderTest::Drain,

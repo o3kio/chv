@@ -669,17 +669,27 @@ after the rc.23 cut, not in rc.22/rc.23):
   `Succeeded` on retry only after the control's state is applied, while
   `Failed/NODE_REMOVED` stays terminal. `EnterMaintenance` on an
   already-Maintenance node re-applies/verifies the membership projection
-  before terminalizing; an already-draining `DrainNode` retry whose
-  `allow_workload_stop=true` `StopVm` journal fails fails every retryable row
-  for that node/control truthfully as `Failed/DRAIN_BLOCKED` (per-row guarded
-  updates and events; strict terminal rows unchanged; no claimable row) and
-  returns 409 instead of leaving an orphaned claimable row. Already-applied
-  acks return the newest recorded operation id (including strict terminal
+  before terminalizing; a `DrainNode` request or already-draining retry
+  whose `allow_workload_stop=true` `StopVm` journal fails reconciles every
+  retryable row for that node/control under one `BEGIN IMMEDIATE`
+  node-liveness fence. When the node stays live each transitioned row gets a
+  guarded `Failed/DRAIN_BLOCKED` update and one `OperationFailed` event
+  (strict terminal rows unchanged; no claimable row) and the call returns
+  409. When removal is observed — before the scan, for an empty scan, or
+  between the scan and a row update — `Failed/NODE_REMOVED` takes precedence:
+  retryable rows including legacy `Failed` rows are terminalized
+  `Failed/NODE_REMOVED` rather than `DRAIN_BLOCKED`, no `DRAIN_BLOCKED` event
+  is emitted, and the removed-node refusal (404 `NODE_NOT_FOUND`) is returned.
+  `RemoveNode` also terminalizes legacy retryable `Failed` node-control rows
+  `Failed/NODE_REMOVED` in its tombstone transaction. Already-applied acks
+  return the newest recorded operation id (including strict terminal
   history) over a synthetic id. Intent or required membership-write failure
   fails the active or requested row truthfully; `RemoveNode` remains on its
   own removal/tombstone terminalization. Evidence:
   `complete_node_control_succeeded_is_truthful_and_retry_safe`,
   `fail_node_control_retryable_is_guarded_and_retry_safe`,
+  `fail_node_control_operations_fenced_prefers_node_removed_over_drain_blocked`,
+  `tombstone_node_terminalizes_legacy_node_control_failed_row_node_removed`,
   `create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_terminal`,
   `create_or_reuse_auto_node_control_reactivates_failed_row_and_refuses_removed_node`,
   `node_desired_state_patches_refuse_lowering_generation_and_removed_nodes`,
@@ -700,6 +710,9 @@ after the rc.23 cut, not in rc.22/rc.23):
   `test_enter_maintenance_already_maintenance_membership_failure_fails_recorded_rows_truthfully`,
   `test_drain_stop_journal_failure_terminalizes_drain_blocked_and_retry_succeeds`,
   `test_drain_already_draining_stop_journal_failure_fails_recorded_operation`,
+  `test_drain_stop_journal_failure_removal_before_scan_active_rows_returns_node_not_found`,
+  `test_drain_stop_journal_failure_removal_before_scan_legacy_failed_row_returns_node_not_found`,
+  `test_drain_stop_journal_failure_removal_between_scan_and_row_update_returns_node_not_found`,
   `test_drain_legacy_failed_dispatch_already_draining_retry_returns_recorded_operation`,
   `test_already_applied_retry_prefers_newest_recorded_id_including_strict_terminal`,
   `test_node_control_auto_retry_waits_for_in_flight_handler_before_completing_pending`,

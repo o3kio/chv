@@ -10355,6 +10355,202 @@ async fn fail_node_control_retryable_is_guarded_and_retry_safe() {
 }
 
 #[tokio::test]
+async fn fail_node_control_operations_fenced_prefers_node_removed_over_drain_blocked() {
+    use chv_controlplane_types::domain::OperationId;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name, removed_at, membership_state) \
+         VALUES ('node-fenced', 'host', 'host', '2026-03-01T00:00:00Z', 'removed')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let insert = |id: &str, status: &str, code: Option<&str>| {
+        let pool = pool.clone();
+        let id = id.to_string();
+        let status = status.to_string();
+        let code = code.map(str::to_string);
+        async move {
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, error_code, error_message, completed_at) \
+                 VALUES (?, ?, 'node', 'node-fenced', 'DrainNode', ?, ?, \
+                         CASE WHEN ? IS NULL THEN NULL ELSE 'legacy failure' END, \
+                         CASE WHEN ? IN ('Pending', 'Accepted') THEN NULL \
+                              ELSE '2026-01-01T00:00:00Z' END)",
+            )
+            .bind(&id)
+            .bind(&id)
+            .bind(&status)
+            .bind(&code)
+            .bind(&code)
+            .bind(&status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    insert("op-fenced-pending", "Pending", None).await;
+    insert("op-fenced-legacy", "Failed", Some("DISPATCH_FAILED")).await;
+    insert("op-fenced-direct", "Failed", Some("DISPATCH_FAILED")).await;
+    insert("op-fenced-succeeded", "Succeeded", None).await;
+    insert("op-fenced-removed", "Failed", Some("NODE_REMOVED")).await;
+
+    // A direct legacy-row failure write is refused once the node is
+    // tombstoned; the fenced reconciliation then terminalizes it NODE_REMOVED.
+    assert!(
+        !repo
+            .fail_node_control_retryable(
+                &OperationId::new("op-fenced-direct").unwrap(),
+                "DRAIN_BLOCKED",
+                "stop journal failed",
+                None,
+                2_000,
+            )
+            .await
+            .unwrap(),
+        "tombstoned legacy Failed row must not be rewritten to DRAIN_BLOCKED"
+    );
+
+    let outcome = repo
+        .fail_node_control_operations_fenced(
+            "DrainNode",
+            "node-fenced",
+            "DRAIN_BLOCKED",
+            "stop journal failed",
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.node_removed);
+    assert!(
+        outcome.failed_operation_ids.is_empty(),
+        "removal wins without listing any DRAIN_BLOCKED transition"
+    );
+
+    for id in ["op-fenced-pending", "op-fenced-legacy", "op-fenced-direct"] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Failed", "{id}");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"), "{id}");
+    }
+    for (id, expected_status, expected_code) in [
+        ("op-fenced-succeeded", "Succeeded", None),
+        ("op-fenced-removed", "Failed", Some("NODE_REMOVED")),
+    ] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, expected_status, "{id}: strict terminal immutable");
+        assert_eq!(
+            code.as_deref(),
+            expected_code,
+            "{id}: strict terminal immutable"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tombstone_node_terminalizes_legacy_node_control_failed_row_node_removed() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-legacy-rm', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-rm-legacy").unwrap(),
+            idempotency_key: "remove:node-legacy-rm".into(),
+            resource_kind: ResourceKind::Node,
+            resource_id: Some(ResourceId::new("node-legacy-rm").unwrap()),
+            operation_type: "RemoveNode".into(),
+            status: OperationStatus::Pending,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: None,
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1_000,
+        })
+        .await
+        .unwrap();
+    for (id, status, code) in [
+        ("op-legacy-drain-failed", "Failed", Some("DISPATCH_FAILED")),
+        ("op-legacy-drain-pending", "Pending", None),
+        ("op-legacy-drain-succeeded", "Succeeded", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, error_message, completed_at) \
+             VALUES (?, ?, 'node', 'node-legacy-rm', 'DrainNode', ?, ?, 'legacy', \
+                     CASE WHEN ? IN ('Pending', 'Accepted') THEN NULL \
+                          ELSE '2026-01-01T00:00:00Z' END)",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(status)
+        .bind(code)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-legacy-rm").unwrap(),
+                operation_id: "op-rm-legacy".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    for id in ["op-legacy-drain-failed", "op-legacy-drain-pending"] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Failed", "{id}");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"), "{id}");
+    }
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-legacy-drain-succeeded'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Succeeded");
+    assert_eq!(code, None);
+}
+
+#[tokio::test]
 async fn create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_terminal() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

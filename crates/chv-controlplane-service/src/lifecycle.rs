@@ -3106,24 +3106,35 @@ impl LifecycleServiceImplementation {
             .fail_node_control_retryable(operation_id, code, message, None, Self::now_ms())
             .await?;
         if changed {
-            self.event_repo
-                .append(&EventAppendInput {
-                    occurred_unix_ms: Self::now_ms(),
-                    event_type: EventType::OperationFailed,
-                    severity: EventSeverity::Error,
-                    resource_kind: None,
-                    resource_id: None,
-                    node_id: None,
-                    operation_id: Some(operation_id.clone()),
-                    actor_id: None,
-                    requested_by: None,
-                    correlation_id: None,
-                    message: format!("operation failed ({}): {}", code, message),
-                    details: None,
-                })
+            self.append_node_control_failure_event(operation_id, code, message)
                 .await?;
         }
         Ok(changed)
+    }
+
+    async fn append_node_control_failure_event(
+        &self,
+        operation_id: &OperationId,
+        code: &str,
+        message: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        self.event_repo
+            .append(&EventAppendInput {
+                occurred_unix_ms: Self::now_ms(),
+                event_type: EventType::OperationFailed,
+                severity: EventSeverity::Error,
+                resource_kind: None,
+                resource_id: None,
+                node_id: None,
+                operation_id: Some(operation_id.clone()),
+                actor_id: None,
+                requested_by: None,
+                correlation_id: None,
+                message: format!("operation failed ({}): {}", code, message),
+                details: None,
+            })
+            .await?;
+        Ok(())
     }
 
     /// Create (or, for an auto-generation no-caller-id request, reuse) the
@@ -4530,12 +4541,16 @@ impl LifecycleServiceImplementation {
     }
 
     /// Fail every retryable row for one node control after a Drain StopVm
-    /// journal failure. Strict terminal rows (`Succeeded`, `Rejected`,
-    /// `Cancelled`, `Stale`, `Conflict`, `Failed/NODE_REMOVED`) are never
-    /// listed or rewritten; each row that actually transitions gets its own
-    /// guarded failure update and `OperationFailed` event, leaving zero
-    /// claimable rows. A concurrent removal outcome (`NODE_REMOVED`) wins and
-    /// is reported as the removed-node refusal.
+    /// journal failure under a store-level node-liveness fence. Strict
+    /// terminal rows (`Succeeded`, `Rejected`, `Cancelled`, `Stale`,
+    /// `Conflict`, `Failed/NODE_REMOVED`) are never rewritten. If the node is
+    /// live, each row that actually transitions gets its own guarded failure
+    /// update and `OperationFailed` event, leaving zero claimable rows. If
+    /// removal is observed — before the scan, for an empty scan, or between
+    /// the scan and a row update — NODE_REMOVED wins, retryable rows
+    /// (including legacy `Failed` rows) are terminalized `Failed/NODE_REMOVED`
+    /// rather than `DRAIN_BLOCKED`, no DRAIN_BLOCKED event is emitted, and the
+    /// removed-node refusal (404 `NODE_NOT_FOUND`) is returned.
     async fn fail_all_retryable_node_control_operations(
         &self,
         operation_type: &str,
@@ -4543,27 +4558,24 @@ impl LifecycleServiceImplementation {
         code: &str,
         message: &str,
     ) -> Result<(), ControlPlaneServiceError> {
-        let ids = self
+        let outcome = self
             .operation_repo
-            .completable_node_control_operation_ids(operation_type, "node", node_id.as_str())
+            .fail_node_control_operations_fenced(
+                operation_type,
+                node_id.as_str(),
+                code,
+                message,
+                None,
+                Self::now_ms(),
+            )
             .await?;
-        let mut node_removed = false;
-        for id in ids {
-            let operation_id = Self::parse_recorded_node_control_operation_id(operation_type, id)?;
-            self.fail_node_control_operation(&operation_id, code, message)
-                .await?;
-            if self
-                .operation_failed_with_code(&operation_id, "NODE_REMOVED")
-                .await?
-            {
-                // Keep processing the remaining siblings so a concurrent
-                // removal cannot leave another claimable row behind; report
-                // the removed-node outcome after reconciliation finishes.
-                node_removed = true;
-            }
-        }
-        if node_removed {
+        if outcome.node_removed {
             return Err(Self::node_removed_during_admission());
+        }
+        for id in outcome.failed_operation_ids {
+            let operation_id = Self::parse_recorded_node_control_operation_id(operation_type, id)?;
+            self.append_node_control_failure_event(&operation_id, code, message)
+                .await?;
         }
         Ok(())
     }

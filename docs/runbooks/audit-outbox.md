@@ -168,14 +168,20 @@ direct failed row; no pending row appears. A required follow-up
 membership write failure fails an active/requested operation truthfully
 (`Failed/INTENT_PERSISTENCE_FAILED`) and patches the committed outbox row
 to `failed` with the error's non-2xx status; the applied intent state and
-its evidence remain. An already-draining `DrainNode` retry whose
-`allow_workload_stop=true` path fails to journal a `StopVm` fails every
-retryable row for that node/control truthfully as `Failed/DRAIN_BLOCKED`
-(each row gets a guarded update with its own `OperationFailed` event,
-strict terminal rows stay unchanged, no claimable row is left behind) and
-returns 409; that branch changes no node state, so it enqueues no outbox
-row and the adapter records the one direct failed audit row (gRPC
-FailedPrecondition maps to 412).
+its evidence remain. A `DrainNode` request or already-draining retry whose
+`allow_workload_stop=true` path fails to journal a `StopVm` reconciles every
+retryable row for that node/control under one store transaction fenced on
+durable node liveness. On a live node each transitioned row gets a guarded
+`Failed/DRAIN_BLOCKED` update with its own `OperationFailed` event (strict
+terminal rows unchanged, no claimable row left behind) and the call returns
+409. If removal is observed before the scan, for an empty scan, or between
+the scan and a row update, `Failed/NODE_REMOVED` wins: retryable rows
+including legacy `Failed` rows become `Failed/NODE_REMOVED`, no
+`DRAIN_BLOCKED` event is emitted, no claimable row is left behind, and the
+call returns 404 `NODE_NOT_FOUND`. Either failure branch changes no node
+state, so it enqueues no outbox row and the adapter records the one direct
+failed audit row (live-node `DRAIN_BLOCKED` gRPC FailedPrecondition maps to
+412; removed-node `NODE_NOT_FOUND` maps to 404).
 
 **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot` commit the row with the **intent write**

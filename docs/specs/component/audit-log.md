@@ -687,12 +687,19 @@ service clones so an in-process retry cannot complete another handler's
 in-flight `Pending` row before its required writes are known committed;
 this lock is not cross-process, so a second control-plane process writing
 the same database remains outside the guarantee (single-writer
-control-plane deployment assumption). `DrainNode` on an already-draining
-node with `allow_workload_stop=true` fails every retryable row for that
-node/control truthfully as `Failed/DRAIN_BLOCKED` when a `StopVm` journal
-write fails (guarded per-row updates with one `OperationFailed` event per
-transition, strict terminal rows left unchanged, zero claimable rows), and
-its audit is one direct failed row (no state changed).
+control-plane deployment assumption). A `DrainNode` request or
+already-draining retry with `allow_workload_stop=true` whose `StopVm` journal
+write fails reconciles every retryable row for that node/control under a
+single store transaction fenced on durable node liveness. When the node is
+live, each transitioned row gets a guarded `Failed/DRAIN_BLOCKED` update
+with one `OperationFailed` event (strict terminal rows left unchanged, zero
+claimable rows) and the call returns 409. When removal is observed — before
+the scan, with an empty scan, or between the scan and a row update —
+`Failed/NODE_REMOVED` wins: retryable rows including legacy `Failed` rows
+are terminalized `Failed/NODE_REMOVED` rather than `DRAIN_BLOCKED`, no
+`DRAIN_BLOCKED` event is emitted, and the call returns 404 `NODE_NOT_FOUND`;
+that removal-failed outcome and the live-node failure each leave the audit
+shape as one direct failed row (no state changed).
 
 Journal-anchoring these five (putting the outbox row in the operation
 INSERT) was **rejected** for this slice: that row commits before the
