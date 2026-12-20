@@ -4,27 +4,30 @@ import { getVm, getVmConsoleUrl } from '#lib/bff/vms.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
 import type { VmSummary } from '#lib/bff/types.ts';
 import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
+import {
+	resolveDetailTab,
+	valueOrNotAvailable,
+	valueOrNotObserved
+} from '#lib/webui/detail-presentation.ts';
 
 export type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 
-const VALID_TABS = new Set(['summary', 'console', 'boot-log', 'events', 'metrics', 'snapshots']);
+const VALID_TABS = ['summary', 'configuration', 'console', 'boot-log', 'metrics', 'tasks', 'events', 'snapshots'] as const;
 
 function resolveTab(tab: string | null): string {
-	// Removed tabs (volumes, networks, tasks, configuration) still exist in
-	// bookmarks; fall back to Summary instead of rendering a blank panel.
-	return tab && VALID_TABS.has(tab) ? tab : 'summary';
+	return resolveDetailTab(tab, VALID_TABS);
 }
 
 function buildSections(summary: VmSummary | null): { id: string; label: string; count?: number }[] {
-	// Only list tabs the page actually renders. Volumes, networks, and related
-	// tasks are shown on Summary; the full configuration grid lives in the
-	// support rail. Declaring extra ids here produced blank panels on click.
+	const taskCount = summary?.recent_tasks?.length ?? 0;
 	return [
 		{ id: 'summary', label: 'Summary' },
+		{ id: 'configuration', label: 'Configuration' },
 		{ id: 'console', label: 'Console' },
 		{ id: 'boot-log', label: 'Boot log' },
+		{ id: 'metrics', label: 'Monitoring' },
+		{ id: 'tasks', label: 'Tasks', count: taskCount },
 		{ id: 'events', label: 'Events' },
-		{ id: 'metrics', label: 'Metrics' },
 		{ id: 'snapshots', label: 'Snapshots', count: summary?.snapshot_count ?? 0 }
 	];
 }
@@ -39,18 +42,56 @@ function qualifyPowerState(summary: VmSummary): string {
 	return summary.power_state;
 }
 
-function buildConfiguration(summary: VmSummary): Array<{ label: string; value: string }> {
+function buildConfiguration(
+	summary: VmSummary
+): Array<{ label: string; value: string; subtext?: string }> {
 	return [
-		{ label: 'Instance ID', value: summary.vm_id },
-		{ label: 'Name', value: summary.name },
-		{ label: 'Host ID', value: summary.node_id },
-		{ label: 'Power state', value: qualifyPowerState(summary) },
-		{ label: 'Desired power state', value: summary.desired_power_state ?? 'Unknown' },
-		{ label: 'Observed power state', value: summary.observed_power_state ?? 'Not observed' },
-		{ label: 'State source', value: summary.power_state_source ?? 'unknown' },
-		{ label: 'Health', value: summary.health },
-		{ label: 'vCPUs', value: summary.cpu },
-		{ label: 'Allocated memory', value: summary.memory }
+		{ label: 'Instance ID', ...valueOrNotAvailable(summary.vm_id, 'Instance ID was not supplied.') },
+		{ label: 'Name', ...valueOrNotAvailable(summary.name, 'Instance name was not supplied.') },
+		{
+			label: 'Host ID',
+			...valueOrNotAvailable(summary.node_id, 'Host placement was not supplied for this instance.')
+		},
+		{
+			label: 'Power state',
+			...valueOrNotObserved(
+				qualifyPowerState(summary),
+				'No agent observation of runtime power state was recorded.'
+			)
+		},
+		{
+			label: 'Desired power state',
+			...valueOrNotAvailable(
+				summary.desired_power_state,
+				'No desired power state was supplied by the control plane.'
+			)
+		},
+		{
+			label: 'Observed power state',
+			...valueOrNotObserved(
+				summary.observed_power_state,
+				'No agent observation of runtime power state was recorded.'
+			)
+		},
+		{
+			label: 'State source',
+			...valueOrNotAvailable(
+				summary.power_state_source,
+				'The control plane did not report a state source.'
+			)
+		},
+		{
+			label: 'Health',
+			...valueOrNotObserved(
+				summary.health,
+				'No health signal was supplied; health is not inferred from power state.'
+			)
+		},
+		{ label: 'vCPUs', ...valueOrNotAvailable(summary.cpu, 'Configured vCPU allocation was not supplied.') },
+		{
+			label: 'Allocated memory',
+			...valueOrNotAvailable(summary.memory, 'Configured memory allocation was not supplied.')
+		}
 	];
 }
 

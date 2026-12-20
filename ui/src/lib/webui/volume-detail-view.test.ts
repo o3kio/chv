@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RelatedTask } from '#lib/bff/types.ts';
-import { buildVolumeDetailView, normalizeTone } from './volume-detail-view.ts';
+import { buildVolumeDetailView, normalizeTone, VALID_VOLUME_TABS } from './volume-detail-view.ts';
 
 const summary = {
 	status: 'Attached',
@@ -24,7 +24,17 @@ describe('volume-detail-view', () => {
 		expect(normalizeTone('unrecognized')).toBe('unknown');
 	});
 
-	it('builds posture, attachment, configuration, and timeline views', () => {
+	it('exposes canonical detail tabs including monitoring and events', () => {
+		expect(VALID_VOLUME_TABS).toEqual([
+			'summary',
+			'configuration',
+			'monitoring',
+			'tasks',
+			'events'
+		]);
+	});
+
+	it('builds posture, attachment, configuration, and timeline views with real links', () => {
 		const tasks: RelatedTask[] = [
 			{
 				task_id: 'task-1',
@@ -36,45 +46,112 @@ describe('volume-detail-view', () => {
 		];
 		const view = buildVolumeDetailView(
 			summary,
-			[{ label: 'Volume ID', value: 'vol-1' }],
+			[
+				{ label: 'Volume ID', value: 'vol-1' },
+				{ label: 'Host ID', value: 'node-1' },
+				{ label: 'Attached instance', value: 'db-1' }
+			],
 			tasks
 		);
 
 		expect(view.postureProps).toEqual([
 			{ label: 'Status', value: 'Attached', tone: 'healthy' },
-			{ label: 'Health', value: 'healthy', tone: 'healthy' },
-			{ label: 'Size', value: '20 GiB' },
-			{ label: 'Host', value: 'node-1' }
+			{
+				label: 'Health',
+				value: 'healthy',
+				tone: 'healthy',
+				subtext: 'Reported volume health signal; never inferred from attachment state.'
+			},
+			{
+				label: 'Size (allocated)',
+				value: '20 GiB',
+				subtext: 'Configured allocation; utilization is not supplied for volumes.'
+			},
+			{ label: 'Host', value: 'node-1', href: '/nodes/node-1', copyLabel: 'Host ID' }
 		]);
 		expect(view.attachmentProps).toEqual([
-			{ label: 'Attached instance', value: 'db-1', subtext: 'vm-1' },
+			{
+				label: 'Attached instance',
+				value: 'db-1',
+				href: '/vms/vm-1',
+				copyLabel: 'Instance ID',
+				copyValue: 'vm-1'
+			},
 			{ label: 'Device', value: '/dev/vdb' },
 			{ label: 'Read only', value: 'Yes' },
 			{ label: 'Storage class', value: 'fast' }
 		]);
-		expect(view.configProps).toEqual([{ label: 'Volume ID', value: 'vol-1' }]);
+		expect(view.configProps).toEqual([
+			{ label: 'Volume ID', value: 'vol-1', copyLabel: 'Volume ID' },
+			{ label: 'Host ID', value: 'node-1', subtext: undefined, href: '/nodes/node-1', copyLabel: 'Host ID' },
+			{ label: 'Attached instance', value: 'db-1', subtext: undefined, href: '/vms/vm-1' }
+		]);
 		expect(view.timelineTasks[0]).toMatchObject({ task_id: 'task-1', tone: 'failed' });
 	});
 
-	it('keeps the existing fallback placeholders', () => {
+	it('labels missing volume fields honestly with source explanations', () => {
 		const view = buildVolumeDetailView(
 			{
 				...summary,
+				status: '',
+				health: '',
+				size: '',
+				node_id: '',
 				attached_vm_name: '',
 				attached_vm_id: '',
 				device_name: '',
 				read_only: false,
 				storage_class: ''
 			},
-			[],
+			[{ label: 'Volume ID', value: '' }],
 			[]
 		);
 
+		expect(view.postureProps).toEqual([
+			{
+				label: 'Status',
+				value: 'Not observed',
+				tone: 'neutral',
+				subtext: 'No lifecycle status was supplied by the control plane.'
+			},
+			{
+				label: 'Health',
+				value: 'Not observed',
+				tone: 'neutral',
+				subtext:
+					'No volume health signal was supplied; health is not inferred from attachment or lifecycle status.'
+			},
+			{
+				label: 'Size (allocated)',
+				value: 'Not available',
+				subtext: 'Configured volume size was not supplied.'
+			},
+			{
+				label: 'Host',
+				value: 'Not available',
+				subtext: 'Host placement was not supplied for this volume.'
+			}
+		]);
 		expect(view.attachmentProps).toEqual([
-			{ label: 'Attached instance', value: '-', subtext: 'None' },
-			{ label: 'Device', value: 'N/A' },
+			{
+				label: 'Attached instance',
+				value: 'Not attached',
+				subtext: 'No instance attachment is reported for this volume.'
+			},
+			{
+				label: 'Device',
+				value: 'Not observed',
+				subtext: 'No device assignment is reported while the volume is unattached.'
+			},
 			{ label: 'Read only', value: 'No' },
-			{ label: 'Storage class', value: '—' }
+			{
+				label: 'Storage class',
+				value: 'Not available',
+				subtext: 'Storage class was not supplied for this volume.'
+			}
+		]);
+		expect(view.configProps).toEqual([
+			{ label: 'Volume ID', value: 'Not available', subtext: 'Not supplied by the control plane.' }
 		]);
 	});
 });

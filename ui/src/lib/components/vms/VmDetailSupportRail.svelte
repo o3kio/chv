@@ -2,10 +2,12 @@
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import { ChevronRight, Info, ChevronLeft } from 'lucide-svelte';
+	import { valueOrNotAvailable } from '#lib/webui/detail-presentation.ts';
 
 	interface ConfigProp {
 		label: string;
 		value: string;
+		subtext?: string;
 	}
 
 	interface Props {
@@ -15,15 +17,38 @@
 		onToggle: () => void;
 	}
 
-	let {
-		nodeId,
-		configProps,
-		open,
-		onToggle
-	}: Props = $props();
+	let { nodeId, configProps, open, onToggle }: Props = $props();
+
+	const host = $derived(valueOrNotAvailable(nodeId, 'Host placement was not supplied for this instance.'));
+	const placementProps = $derived([
+		{
+			label: 'Host',
+			value: host.value,
+			...(nodeId
+				? { href: `/nodes/${nodeId}`, copyLabel: 'Host ID', copyValue: nodeId }
+				: { subtext: host.subtext })
+		}
+	]);
+
+	const detailProps = $derived(
+		configProps.map((prop) => {
+			if (prop.label === 'Instance ID') {
+				return { ...prop, ...(prop.value !== 'Not available' ? { copyLabel: 'Instance ID' } : {}) };
+			}
+			if (prop.label === 'Host ID') {
+				return {
+					...prop,
+					...(nodeId
+						? { href: `/nodes/${nodeId}`, copyLabel: 'Host ID' }
+						: {})
+				};
+			}
+			return { ...prop };
+		})
+	);
 </script>
 
-<aside class="support-area" class:support-area--collapsed={!open}>
+<aside class="support-area" class:support-area--collapsed={!open} aria-label="Instance details and placement">
 	<div class="support-rail-control">
 		<button
 			class="support-toggle"
@@ -31,37 +56,36 @@
 			onclick={onToggle}
 			title={open ? 'Minimize details' : 'Expand details'}
 			aria-label={open ? 'Minimize details' : 'Expand details'}
+			aria-expanded={open}
+			aria-controls="vm-support-rail-content"
 		>
 			{#if open}
-				<ChevronRight size={14} />
+				<ChevronRight size={14} aria-hidden="true" />
 			{:else}
-				<ChevronLeft size={14} />
+				<ChevronLeft size={14} aria-hidden="true" />
 			{/if}
 		</button>
 
 		{#if !open}
 			<button class="support-rail-tab" type="button" onclick={onToggle} title="Placement" aria-label="Expand placement details">
-				<ChevronRight size={13} />
+				<ChevronRight size={13} aria-hidden="true" />
 			</button>
 			<button class="support-rail-tab" type="button" onclick={onToggle} title="Instance details" aria-label="Expand instance details">
-				<Info size={13} />
+				<Info size={13} aria-hidden="true" />
 			</button>
 		{/if}
 	</div>
 
 	{#if open}
-		<SectionCard title="Placement" icon={ChevronRight}>
-			<PropertyGrid
-				columns={1}
-				properties={[
-					{ label: 'Host ID', value: nodeId }
-				]}
-			/>
-		</SectionCard>
+		<div id="vm-support-rail-content" class="support-content">
+			<SectionCard title="Placement" icon={ChevronRight}>
+				<PropertyGrid columns={1} properties={placementProps} />
+			</SectionCard>
 
-		<SectionCard title="Instance details" icon={Info}>
-			<PropertyGrid properties={configProps} columns={1} />
-		</SectionCard>
+			<SectionCard title="Instance details" icon={Info}>
+				<PropertyGrid properties={detailProps} columns={1} />
+			</SectionCard>
+		</div>
 	{/if}
 </aside>
 
@@ -78,6 +102,13 @@
 	.support-area--collapsed {
 		align-items: stretch;
 		gap: 0.35rem;
+	}
+
+	.support-content {
+		display: flex;
+		flex-direction: column;
+		gap: 1rem;
+		min-width: 0;
 	}
 
 	.support-rail-control {
@@ -114,6 +145,10 @@
 
 		.support-rail-control {
 			flex-direction: row;
+		}
+
+		.support-content {
+			width: 100%;
 		}
 	}
 </style>

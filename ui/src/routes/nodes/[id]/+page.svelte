@@ -11,19 +11,14 @@
 	import NodeLifecycleDialog from '#lib/components/nodes/NodeLifecycleDialog.svelte';
 	import type { NodeLifecycleAction } from '#lib/components/nodes/node-lifecycle.ts';
 	import NodeLifecycleActions from '#lib/components/nodes/NodeLifecycleActions.svelte';
+	import HostDetailContent from '#lib/components/nodes/HostDetailContent.svelte';
+	import HostDetailAside from '#lib/components/nodes/HostDetailAside.svelte';
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
-	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
-	import SectionCard from '#lib/components/shell/SectionCard.svelte';
+	import DetailTabs from '#lib/components/shared/DetailTabs.svelte';
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
-	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
-	import InventoryTable from '#lib/components/shell/InventoryTable.svelte';
-	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
-	import { Activity, Box, Info, AlertTriangle, ShieldCheck } from 'lucide-svelte';
-	import TargetMonitoringPanel from '#lib/components/monitoring/TargetMonitoringPanel.svelte';
-	import { nodeDetailTone, nodeVmColumns } from '#lib/webui/node-detail-view.ts';
-	import { nodeObservationFromPlacement, nodeObservationLabel, nodeObservationStateLabel, nodeStateLabel, nodeStateTone } from '#lib/webui/node-state.ts';
+	import { nodeStateLabel, nodeStateTone } from '#lib/webui/node-state.ts';
 
 	let { data }: { data: PageData } = $props();
 
@@ -105,30 +100,16 @@
 		return succeeded;
 	}
 
-	const observation = $derived(nodeObservationFromPlacement(detail.summary.placement, nowMs, receivedAtMs));
-	const stateTone = $derived(nodeStateTone(detail.summary.state, detail.summary.health, detail.summary.placement, nowMs, receivedAtMs, detail.summary.maintenance));
-	const healthConfirmedHealthy = $derived(stateTone === 'healthy');
-	const postureProps = $derived([
-		{ label: 'Lifecycle state', value: detail.summary.state || 'Unknown' },
-		{ label: 'Health', value: detail.summary.health || 'unknown' },
-		{ label: 'Last observed', value: nodeObservationLabel(detail.summary.placement, nowMs, receivedAtMs) },
-		{ label: 'Observation state', value: nodeObservationStateLabel(detail.summary.placement, nowMs, receivedAtMs) },
-		{ label: 'Storage capacity', value: detail.summary.storage },
-		{ label: 'Network', value: detail.summary.network },
-		{ label: 'KVM', value: detail.summary.hypervisor_capabilities?.includes('kvm') ? 'Enabled' : 'Unavailable' }
-	]);
-
-	const configProps = $derived(detail.configuration.map(c => ({ label: c.label, value: c.value })));
-
-	const vmRows = $derived(detail.hosted_vms.map(v => {
-		// #799: qualify a non-observed state so the projection is never presented as an observation.
-		const source = v.power_state_source;
-		const label = source && source !== 'observed' ? `${v.power_state} (${source})` : v.power_state;
-		const tone = source && source !== 'observed' && source !== 'authority' ? 'unknown' : nodeDetailTone(v.power_state);
-		return { ...v, power_state: { label, tone }, health: { label: v.health, tone: nodeDetailTone(v.health) } };
-	}));
-
-	const timelineTasks = $derived(detail.recent_tasks.map(t => ({ ...t, tone: nodeDetailTone(t.status) })));
+	const stateTone = $derived(
+		nodeStateTone(
+			detail.summary.state,
+			detail.summary.health,
+			detail.summary.placement,
+			nowMs,
+			receivedAtMs,
+			detail.summary.maintenance
+		)
+	);
 </script>
 
 <div class="inventory-page">
@@ -137,8 +118,8 @@
 	{:else if detail.state === 'empty'}
 		<EmptyInfrastructureState title="Host not found" description="No host exists with this host ID." />
 	{:else}
-		<ResourceDetailHeader 
-			title={detail.summary.name} 
+		<ResourceDetailHeader
+			title={detail.summary.name || 'Not available'}
 			eyebrow="Host ID {detail.summary.node_id}"
 			statusLabel={nodeStateLabel(detail.summary.state, detail.summary.placement, nowMs, receivedAtMs)}
 			tone={stateTone}
@@ -168,101 +149,21 @@
 			<CompactMetricCard label="Network" value={detail.summary.network} color="neutral" />
 		</div>
 
+		<div class="tabs-area">
+			<DetailTabs tabs={detail.sections} currentId={detail.currentTab} />
+		</div>
+
 		<main class="inventory-main">
 			<section class="detail-content">
-				<SectionCard title="Host summary" icon={Activity}>
-					<PropertyGrid properties={postureProps} columns={2} />
-				</SectionCard>
-
-				<SectionCard title="Host metrics" icon={Activity}>
-					<TargetMonitoringPanel
-						targetKind="node"
-						targetId={detail.summary.node_id}
-						metricIds={[
-							'node.cpu.capacity_ratio',
-							'node.cpu.load1',
-							'node.memory.available_bytes',
-							'node.swap.used_bytes',
-							'node.fs.available_bytes',
-							'node.net.rx_bytes_total',
-							'node.net.tx_bytes_total',
-							'node.block.read_bytes_total',
-							'node.block.write_bytes_total'
-						]}
-					/>
-				</SectionCard>
-
-				<SectionCard title="Instances on this host" icon={Box} badgeLabel={String(detail.hosted_vms.length)}>
-					{#if detail.hosted_vms.length === 0}
-						<p class="empty-hint">No instances are placed on this host.</p>
-					{:else}
-						<InventoryTable 
-							columns={nodeVmColumns}
-							rows={vmRows} 
-							rowHref={(row) => `/vms/${row.vm_id}`} 
-						>
-               {#snippet cell({ column, row })}
-                 {#if column.key === 'name'}
-                   <span class="workload-name">{row.name}</span>
-                 {:else if column.key === 'power_state' || column.key === 'health'}
-                   <StatusBadge label={(row as any)[column.key].label} tone={(row as any)[column.key].tone} />
-                 {:else}
-                    <span class="cell-text">{(row as Record<string, unknown>)[column.key]}</span>
-                 {/if}
-               {/snippet}
-            </InventoryTable>
-					{/if}
-				</SectionCard>
-
-				<SectionCard title="Recent tasks" icon={Activity}>
-					<TaskTimeline tasks={timelineTasks} />
-				</SectionCard>
+				<HostDetailContent {detail} {nowMs} {receivedAtMs} />
 			</section>
 
-			<aside class="support-area">
-				<SectionCard title="Health" icon={ShieldCheck}>
-					{#if healthConfirmedHealthy}
-						<div class="safety-sign">
-							<ShieldCheck size={16} />
-							<span>Health reported healthy</span>
-						</div>
-					{:else}
-						<div class="safety-sign alert">
-							<AlertTriangle size={16} />
-							<span>
-								{#if detail.summary.health.trim().toLowerCase() === 'healthy'}
-									Healthy health signal not confirmed by fresh observation
-								{:else}
-									Health reported {detail.summary.health || 'unknown'}
-								{/if}
-							</span>
-						</div>
-					{/if}
-					{#if observation.stale}
-						<p class="mt-2 text-(length:--chv-text-xs) text-(--shell-text-muted)">
-							Agent observation is stale ({nodeObservationLabel(detail.summary.placement, nowMs, receivedAtMs)}).
-							Lifecycle authority is unchanged; revalidate before depending on this state.
-						</p>
-					{/if}
-				</SectionCard>
-
-				<SectionCard title="Host details">
-					<PropertyGrid 
-						columns={1}
-						properties={[
-							{ label: 'Version', value: detail.summary.version },
-							{ label: 'Uptime', value: detail.summary.uptime || '—' },
-							{ label: 'Last check-in', value: detail.summary.last_checkin || '—' },
-							{ label: 'Last observed', value: nodeObservationLabel(detail.summary.placement, nowMs, receivedAtMs) },
-							{ label: 'Observation source', value: observation.source ?? 'Not supplied' }
-						]} 
-					/>
-				</SectionCard>
-
-				<SectionCard title="Configuration" icon={Info}>
-					<PropertyGrid properties={configProps} columns={1} />
-				</SectionCard>
-			</aside>
+			<HostDetailAside
+				summary={detail.summary}
+				configuration={detail.configuration}
+				{nowMs}
+				{receivedAtMs}
+			/>
 		</main>
 	{/if}
 </div>
@@ -283,12 +184,47 @@
 		display: flex;
 		flex-direction: column;
 		gap: 0.75rem;
+		min-width: 0;
 	}
 
-	.empty-hint {
-		font-size: var(--chv-text-xs);
-		color: var(--shell-text-muted);
-		text-align: center;
-		padding: 1rem 0;
+	.tabs-area {
+		margin-top: -0.25rem;
+	}
+
+	.inventory-metrics {
+		display: grid;
+		grid-template-columns: repeat(4, minmax(0, 1fr));
+		gap: 0.75rem;
+	}
+
+	.inventory-main {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) minmax(16rem, 20rem);
+		gap: 1rem;
+		align-items: start;
+		min-width: 0;
+	}
+
+	.detail-content {
+		display: flex;
+		flex-direction: column;
+		gap: 1rem;
+		min-width: 0;
+	}
+
+	@media (max-width: 1200px) {
+		.inventory-main {
+			grid-template-columns: minmax(0, 1fr);
+		}
+	}
+
+	@media (max-width: 720px) {
+		.inventory-metrics {
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+		}
+
+		.tabs-area {
+			margin-top: 0;
+		}
 	}
 </style>

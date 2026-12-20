@@ -174,7 +174,7 @@
 		/>
 	{:else}
 		<VmDetailHeader
-			title={detail.summary.name}
+			title={detail.summary.name || 'Not available'}
 			eyebrow={`Instance ID ${detail.summary.vm_id}`}
 			statusLabel={reportedPowerLabel(detail.summary)}
 			tone={statusTone(detail.summary)}

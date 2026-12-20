@@ -3,45 +3,30 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { error } from '@sveltejs/kit';
 import { getNetwork } from '#lib/bff/networks.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
+import type { NetworkDetailModel as BffNetworkDetailModel } from '#lib/bff/types.ts';
+import { resolveDetailTab } from '#lib/webui/detail-presentation.ts';
+import {
+	VALID_NETWORK_TABS,
+	buildNetworkSections
+} from '#lib/webui/network-detail-view.ts';
+import type { NetworkDetailModel } from '#lib/webui/network-detail-model.ts';
 
-export type NetworkDetailModel = {
-	network_id: string;
-	name: string;
-	scope: string;
-	health: string;
-	exposure: 'private' | 'nat' | 'public';
-	policy: string;
-	cidr: string;
-	gateway: string;
-	dhcp_enabled: boolean;
-	ipam_mode: string;
-	is_default: boolean;
-	vlan_id: number | null;
-	uplink_iface: string | null;
-	uplink: string | null;
-	l2_segment_id: string | null;
-	mtu: number;
-	dhcp_mode: 'external' | 'chv' | 'none' | null;
-	migratable: boolean;
-	untagged: boolean;
-	role: 'management' | 'migration' | 'storage' | 'tenant' | null;
-	attached_vms: Array<{
-		vm_id: string;
-		display_name: string;
-		runtime_status: string;
-		ip_address?: string;
-		mac_address?: string;
-	}>;
-	created_at: string;
-	last_task: string;
-	alerts: number;
-	state: 'ready' | 'error';
-	title?: string;
-	description?: string;
-};
+export type { NetworkDetailModel } from '#lib/webui/network-detail-model.ts';
 
-export const load: PageLoad = async ({ params }) => {
+function withPageState(
+	detail: Omit<NetworkDetailModel, 'currentTab' | 'sections'>,
+	currentTab: string
+): NetworkDetailModel {
+	return {
+		...detail,
+		currentTab,
+		sections: buildNetworkSections(detail.attached_vms.length, Boolean(detail.last_task))
+	};
+}
+
+export const load: PageLoad = async ({ params, url }) => {
 	const token = getStoredToken() ?? undefined;
+	const currentTab = resolveDetailTab(url.searchParams.get('tab'), VALID_NETWORK_TABS);
 	const cacheKey = `networks:detail:${params.id}`;
 
 	try {
@@ -50,17 +35,28 @@ export const load: PageLoad = async ({ params }) => {
 			() => getNetwork(params.id, token),
 			DETAIL_TTL
 		);
-		const detail = res.detail as NetworkDetailModel | null;
+		const detail = res.detail as unknown as BffNetworkDetailModel | null;
 		if (!detail) {
 			error(404, 'Network not found');
 		}
-		return { detail };
+		return {
+			detail: withPageState(
+				{
+					...detail,
+					exposure: detail.exposure as NetworkDetailModel['exposure'],
+					role: detail.role,
+					state: 'ready'
+				},
+				currentTab
+			)
+		};
 	} catch (err) {
 		// eslint-disable-next-line no-console
 		console.error('BFF getNetwork error:', err);
-		const detail: NetworkDetailModel = {
+		const detail: Omit<NetworkDetailModel, 'currentTab' | 'sections'> = {
 			network_id: params.id,
 			name: '',
+			network_class: null,
 			scope: '',
 			health: '',
 			exposure: 'private',
@@ -87,6 +83,6 @@ export const load: PageLoad = async ({ params }) => {
 			title: 'Failed to load network',
 			description: err instanceof Error ? err.message : 'Unknown error'
 		};
-		return { detail };
+		return { detail: withPageState(detail, currentTab) };
 	}
 };
