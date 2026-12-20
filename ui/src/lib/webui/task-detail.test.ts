@@ -4897,6 +4897,42 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts xkey compounds while preserving safe lexeme compounds across JSON and assignments', () => {
+		for (const [input, key] of [
+			['{"XKEYHEADER":"deepsecret0"}', 'XKEYHEADER'],
+			['{"MYXKEY":"deepsecret0"}', 'MYXKEY'],
+			['{"XKEYReset":"deepsecret0"}', 'XKEYReset'],
+			['{"\\u0058KEYHEADER":"deepsecret0"}', '\\u0058KEYHEADER']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			const parsed = JSON.parse(cleaned ?? '') as Record<string, string>;
+			expect(parsed).toEqual({ [JSON.parse(`"${key}"`)]: '[redacted]' });
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"XKEYHEADER\\":\\"deepsecret0\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"XKEYHEADER\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('deepsecret0');
+		expect(sanitizeDiagnosticText('XKEYHEADER=deepsecret0')).toBe('XKEYHEADER=[redacted]');
+
+		for (const preserved of [
+			'{"tokenize":"ok"}',
+			'{"tokenizerConfig":"ok"}',
+			'{"TOKENIZER_CONFIG":"ok"}',
+			'{"passwordlessMode":"ok"}',
+			'{"passwordlessEnabled":true}',
+			'{"secretaryGeneral":"ok"}',
+			'{"secretive":"ok"}',
+			'{"maxApiKeysExtended":4}',
+			'tokenize: ok',
+			'tokenizerConfig=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('sanitizes JSON array and index fragments while preserving benign bracket prose', () => {
 		for (const [input, expected, forbidden] of [
 			[

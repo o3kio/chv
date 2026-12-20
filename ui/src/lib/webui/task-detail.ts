@@ -4275,6 +4275,26 @@ const identifierCompoundLexiconWords = new Set([
 	'session'
 ]);
 
+const safeIdentifierLexemes = new Set([
+	'tokenize',
+	'tokenized',
+	'tokenizes',
+	'tokenizing',
+	'tokenization',
+	'tokenizer',
+	'tokenizers',
+	'passwordless',
+	'secretary',
+	'secretaries',
+	'secretarial',
+	'secretive',
+	'config',
+	'mode',
+	'enabled',
+	'general',
+	'extended'
+]);
+
 const identifierSegmentationVocabulary = new Set<string>([
 	...sensitiveIdentifierWords,
 	...passSafeContextWords,
@@ -4282,6 +4302,7 @@ const identifierSegmentationVocabulary = new Set<string>([
 	...counterMetricWords,
 	...diagnosticFieldWords,
 	...identifierCompoundLexiconWords,
+	...safeIdentifierLexemes,
 	'auth',
 	'pass'
 ]);
@@ -4295,9 +4316,12 @@ const identifierSegmentationMaxWordLength = Math.max(
 
 function segmentCollapsedIdentifier(collapsed: string): string[] | null {
 	if (!collapsed) return null;
-	const bestCount = new Array<number>(collapsed.length + 1).fill(-1);
-	const bestPrev = new Array<number>(collapsed.length + 1).fill(-1);
-	const bestWord = new Array<string>(collapsed.length + 1).fill('');
+	const size = collapsed.length + 1;
+	const bestSafeChars = new Array<number>(size).fill(-1);
+	const bestCount = new Array<number>(size).fill(-1);
+	const bestPrev = new Array<number>(size).fill(-1);
+	const bestWord = new Array<string>(size).fill('');
+	bestSafeChars[0] = 0;
 	bestCount[0] = 0;
 	for (let start = 0; start < collapsed.length; start += 1) {
 		if (bestCount[start] < 0) continue;
@@ -4308,8 +4332,16 @@ function segmentCollapsedIdentifier(collapsed: string): string[] | null {
 		for (let end = start + 1; end <= maxEnd; end += 1) {
 			const word = collapsed.slice(start, end);
 			if (!identifierSegmentationVocabulary.has(word)) continue;
+			// Prefer safe longer lexemes (for example `tokenizer` over a shorter
+			// `token` prefix), while maximizing segment coverage within tokens.
+			const safeChars =
+				bestSafeChars[start] + (safeIdentifierLexemes.has(word) ? word.length : 0);
 			const count = bestCount[start] + 1;
-			if (count > bestCount[end]) {
+			if (
+				safeChars > bestSafeChars[end] ||
+				(safeChars === bestSafeChars[end] && count > bestCount[end])
+			) {
+				bestSafeChars[end] = safeChars;
 				bestCount[end] = count;
 				bestPrev[end] = start;
 				bestWord[end] = word;
@@ -4327,19 +4359,49 @@ function segmentCollapsedIdentifier(collapsed: string): string[] | null {
 	return words;
 }
 
-const safeNormalizedIdentifierExemptions = new Set(['tokenizer', 'passwordless', 'secretary']);
+const safeNormalizedIdentifierExemptions = new Set([
+	'tokenizer',
+	'passwordless',
+	'secretary',
+	'secretive'
+]);
 
 const credentialIdentifierStems = Array.from(
 	new Set([
 		...sensitiveIdentifierWords,
-		...sensitiveKeyPairs
-			.map(([first, second]) => `${first}${second}`)
-			.filter((stem) => stem.length > 5)
+		...sensitiveKeyPairs.map(([first, second]) => `${first}${second}`)
 	])
 );
 
+const safeIdentifierLexemesLongestFirst = Array.from(safeIdentifierLexemes).sort(
+	(first, second) => second.length - first.length
+);
+
+function maskSafeIdentifierLexemes(normalized: string): string {
+	let masked = '';
+	let index = 0;
+	while (index < normalized.length) {
+		let matched = '';
+		for (const lexeme of safeIdentifierLexemesLongestFirst) {
+			if (normalized.startsWith(lexeme, index)) {
+				matched = lexeme;
+				break;
+			}
+		}
+		if (matched) {
+			masked += '\u0000'.repeat(matched.length);
+			index += matched.length;
+			continue;
+		}
+		masked += normalized[index];
+		index += 1;
+	}
+	return masked;
+}
+
 function normalizedIdentifierContainsCredentialStem(normalized: string): boolean {
-	return credentialIdentifierStems.some((stem) => normalized.includes(stem));
+	const masked = maskSafeIdentifierLexemes(normalized);
+	return credentialIdentifierStems.some((stem) => masked.includes(stem));
 }
 
 function identifierWordsAreSensitive(words: string[]): boolean {
