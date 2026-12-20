@@ -1074,6 +1074,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_fsid_matches_only_zero_and_cannot_detect_a_same_zero_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero = "0000000000000000";
+        let mut record = held(1, "node-a", "op-1");
+        record.export_fsid = zero.to_string();
+        write_raw(dir.path(), &record);
+
+        // A newer grant carrying zero fsid is accepted because it compares
+        // equal: the witness cannot distinguish a rebuilt export that also
+        // reports zero from the original one (disclosed limitation).
+        let zero_witness = LeaseWitness::resolve(&locator(dir.path(), zero)).unwrap();
+        let granted = zero_witness
+            .acquire(&grant(2, "node-b", "op-2"), 1_700_000_000_000)
+            .await
+            .expect("zero fsid matches zero");
+        assert_eq!(granted.epoch, 2);
+        assert_eq!(granted.export_fsid, zero);
+
+        // A different fsid against the zero record still fails closed and
+        // leaves the record untouched.
+        let nonzero = LeaseWitness::resolve(&locator(dir.path(), "0000000000000001")).unwrap();
+        let error = nonzero
+            .acquire(&grant(3, "node-c", "op-3"), 1_700_000_000_000)
+            .await
+            .unwrap_err();
+        assert_code(&error, "NFS_EXPORT_IDENTITY_MISMATCH:");
+        assert_eq!(read_raw(dir.path()).export_fsid, zero);
+        assert_eq!(read_raw(dir.path()).epoch, 2);
+    }
+
+    #[tokio::test]
     async fn release_of_a_missing_record_succeeds() {
         let dir = tempfile::tempdir().unwrap();
 
