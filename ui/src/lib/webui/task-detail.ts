@@ -357,6 +357,7 @@ const diagnosticFieldWords = new Set([
 	'timeout',
 	'result',
 	'state',
+	'mode',
 	'level',
 	'host',
 	'method',
@@ -2129,7 +2130,7 @@ const wrapperShortOptionsWithArg: Record<string, Set<string>> = {
 	flock: new Set(['w', 'E', 'c']),
 	chrt: new Set(['T', 'P', 'D']),
 	unbuffer: new Set(),
-	watch: new Set(['n']),
+	watch: new Set(['n', 'q']),
 	su: new Set(['c', 's', 'g', 'G', 'w']),
 	strace: new Set([
 		'e',
@@ -2235,7 +2236,9 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'map-group',
 		'map-users',
 		'map-groups',
-		'propagation'
+		'propagation',
+		'monotonic',
+		'boottime'
 	]),
 	nsenter: new Set(['target', 'wd', 'root', 'setuid', 'setgid']),
 	'systemd-run': new Set([
@@ -2263,16 +2266,28 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'runtime-directory'
 	]),
 	xargs: new Set([
-		'replace',
-		'max-lines',
 		'max-args',
 		'max-procs',
 		'max-chars',
 		'delimiter',
-		'eof',
 		'arg-file',
 		'process-slot-var'
 	])
+};
+
+// Long options whose argument is optional. For xargs `--replace`/`--eof`,
+// an unattached optional argument is omitted unless the next token is the
+// literal `{}` placeholder (`--replace {} env`); for `--replace env` and
+// `--eof env`, `env` remains the wrapped command.
+const wrapperLongOptionalArgs: Record<string, Set<string>> = {
+	xargs: new Set(['replace', 'eof', 'max-lines'])
+};
+
+// Short options with optional arguments (`xargs -i`, `-e`, `-l`). An
+// unattached placeholder `{}` is consumed for `-i {} env`; otherwise the
+// next non-option token remains the wrapped command.
+const wrapperShortOptionalArgs: Record<string, Set<string>> = {
+	xargs: new Set(['i', 'e', 'l'])
 };
 
 function shellCommandBasename(decoded: string): string {
@@ -2325,6 +2340,8 @@ function skipWrapperOptionTokens(
 ): number {
 	const shortWithArg = wrapperShortOptionsWithArg[wrapper] ?? new Set<string>();
 	const longWithArg = wrapperLongOptionsWithArg[wrapper] ?? new Set<string>();
+	const longOptional = wrapperLongOptionalArgs[wrapper] ?? new Set<string>();
+	const shortOptional = wrapperShortOptionalArgs[wrapper] ?? new Set<string>();
 	let index = startIndex;
 	while (index < words.length) {
 		const word = words[index];
@@ -2335,7 +2352,9 @@ function skipWrapperOptionTokens(
 			const equalsIndex = value.indexOf('=');
 			const name = equalsIndex === -1 ? value.slice(2) : value.slice(2, equalsIndex);
 			index += 1;
-			if (equalsIndex === -1 && longWithArg.has(name) && index < words.length) {
+			if (equalsIndex === -1 && longOptional.has(name)) {
+				if (index < words.length && words[index].decoded === '{}') index += 1;
+			} else if (equalsIndex === -1 && longWithArg.has(name) && index < words.length) {
 				index += 1;
 			}
 			continue;
@@ -2343,13 +2362,29 @@ function skipWrapperOptionTokens(
 		if (value.startsWith('-') && value.length > 1) {
 			const flags = value.slice(1);
 			let consumesNext = false;
+			let mayConsumePlaceholder = false;
 			for (let flagIndex = 0; flagIndex < flags.length; flagIndex += 1) {
 				const flag = flags[flagIndex];
-				if (!shortWithArg.has(flag)) continue;
-				if (flagIndex === flags.length - 1) consumesNext = true;
-				break;
+				if (shortWithArg.has(flag)) {
+					if (flagIndex === flags.length - 1) consumesNext = true;
+					break;
+				}
+				if (shortOptional.has(flag)) {
+					if (flagIndex === flags.length - 1) mayConsumePlaceholder = true;
+					break;
+				}
 			}
-			index += consumesNext ? 2 : 1;
+			if (consumesNext) {
+				index += 2;
+			} else if (
+				mayConsumePlaceholder &&
+				index + 1 < words.length &&
+				words[index + 1].decoded === '{}'
+			) {
+				index += 2;
+			} else {
+				index += 1;
+			}
 			continue;
 		}
 		break;
@@ -3228,6 +3263,31 @@ interface RelaxedScalarInspection {
 	replacement: string;
 }
 
+function findParenthesizedAnnotationClose(text: string, openIndex: number): number {
+	let depth = 0;
+	for (let i = openIndex; i < text.length; i += 1) {
+		const ch = text[i];
+		if (ch === '\n' || ch === '\r') return -1;
+		if (ch === '(') depth += 1;
+		else if (ch === ')') {
+			depth -= 1;
+			if (depth === 0) return i;
+		}
+	}
+	return -1;
+}
+
+function isSafeParenthesizedRelaxedAnnotation(content: string): boolean {
+	const trimmed = content.trim();
+	if (!trimmed) return false;
+	const words = trimmed.split(/[\s,;/]+/).filter(Boolean);
+	if (words.length === 0) return false;
+	return words.every((word) => {
+		const normalized = word.replace(/^[()[\]{}]+|[()[\]{}.,;:!?]+$/g, '');
+		return normalized.length > 0 && isSafeRelaxedCredentialContent(normalized);
+	});
+}
+
 function inspectRelaxedScalarAt(
 	text: string,
 	pos: number,
@@ -3303,11 +3363,137 @@ function inspectRelaxedScalarAt(
 interface RelaxedContainerResult {
 	replacement: string;
 	changed: boolean;
+	malformed: boolean;
+}
+
+function malformedRelaxedContainerResult(jsonContext: boolean): RelaxedContainerResult {
+	return {
+		replacement: jsonContext ? '"[redacted]"' : '[redacted]',
+		changed: true,
+		malformed: true
+	};
 }
 
 function ensureJsonReplacement(replacement: string): string {
 	if (replacement.startsWith('"') || replacement.startsWith("'")) return replacement;
 	return `"${replacement.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function validateRelaxedObjectMembers(
+	text: string,
+	start: number,
+	close: number,
+	depth = 0
+): boolean {
+	if (depth > 8) return true;
+	let i = start + 1;
+	let expectingMember = true;
+	while (i < close) {
+		while (
+			i < close &&
+			(text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')
+		) {
+			i += 1;
+		}
+		if (i >= close) return false;
+		if (text[i] === ',') {
+			if (expectingMember) return true;
+			expectingMember = true;
+			i += 1;
+			continue;
+		}
+		if (!expectingMember) return true;
+		const assignment = matchKeyAssignmentAt(text, i);
+		if (!assignment || assignment.valueStart > close) return true;
+		if (
+			!isSensitiveDiagnosticKey(assignment.key) &&
+			!isSafeRelaxedContainerKey(assignment.key)
+		) {
+			return true;
+		}
+		const valueStart = assignment.valueStart;
+		if (valueStart >= close) return true;
+		const ch = text[valueStart];
+		if (ch === '{' || ch === '[') {
+			const valueClose = findMatchingStructuredClose(text, valueStart);
+			if (valueClose === -1 || valueClose > close) return true;
+			const nestedMalformed =
+				ch === '{'
+					? validateRelaxedObjectMembers(text, valueStart, valueClose, depth + 1)
+					: validateRelaxedArrayMembers(text, valueStart, valueClose, depth + 1);
+			if (nestedMalformed) return true;
+			i = valueClose + 1;
+		} else if (ch === '"' || ch === "'" || ch === '`') {
+			let end = -1;
+			if (ch === '`') {
+				const quoteClose = findEmbeddedQuoteEnd(text, valueStart, '`');
+				if (quoteClose !== -1) end = quoteClose + 1;
+			} else {
+				const quoted = readQuotedStringAt(text, valueStart);
+				if (quoted) end = quoted.end;
+			}
+			if (end === -1 || end > close) return true;
+			i = end;
+		} else {
+			const scalar = inspectRelaxedScalarAt(text, valueStart, close);
+			if (!scalar || scalar.end <= valueStart || scalar.end > close) return true;
+			i = scalar.end;
+		}
+		expectingMember = false;
+	}
+	return false;
+}
+
+function validateRelaxedArrayMembers(
+	text: string,
+	start: number,
+	close: number,
+	depth = 0
+): boolean {
+	if (depth > 8) return true;
+	let i = start + 1;
+	while (i < close) {
+		while (
+			i < close &&
+			(text[i] === ' ' ||
+				text[i] === '\t' ||
+				text[i] === '\n' ||
+				text[i] === '\r' ||
+				text[i] === ',')
+		) {
+			i += 1;
+		}
+		if (i >= close) break;
+		const ch = text[i];
+		if (ch === '{' || ch === '[') {
+			const valueClose = findMatchingStructuredClose(text, i);
+			if (valueClose === -1 || valueClose > close) return true;
+			const nestedMalformed =
+				ch === '{'
+					? validateRelaxedObjectMembers(text, i, valueClose, depth + 1)
+					: validateRelaxedArrayMembers(text, i, valueClose, depth + 1);
+			if (nestedMalformed) return true;
+			i = valueClose + 1;
+			continue;
+		}
+		if (ch === '"' || ch === "'" || ch === '`') {
+			let end = -1;
+			if (ch === '`') {
+				const quoteClose = findEmbeddedQuoteEnd(text, i, '`');
+				if (quoteClose !== -1) end = quoteClose + 1;
+			} else {
+				const quoted = readQuotedStringAt(text, i);
+				if (quoted) end = quoted.end;
+			}
+			if (end === -1 || end > close) return true;
+			i = end;
+			continue;
+		}
+		const scalar = inspectRelaxedScalarAt(text, i, close);
+		if (!scalar || scalar.end <= i || scalar.end > close) return true;
+		i = scalar.end;
+	}
+	return false;
 }
 
 function redactRelaxedContainer(
@@ -3318,9 +3504,14 @@ function redactRelaxedContainer(
 	jsonContext = false
 ): RelaxedContainerResult {
 	const original = text.slice(start, close + 1);
-	if (depth > 8 || start >= close) return { replacement: original, changed: false };
+	if (depth > 8 || start >= close) {
+		return { replacement: original, changed: false, malformed: false };
+	}
 	const open = text[start];
 	if (open === '[') {
+		if (validateRelaxedArrayMembers(text, start, close, depth)) {
+			return malformedRelaxedContainerResult(jsonContext);
+		}
 		const inner = text.slice(start + 1, close);
 		const trimmedStart = inner.trimStart();
 		const firstInner = trimmedStart[0];
@@ -3343,9 +3534,15 @@ function redactRelaxedContainer(
 				if (ch === '{' || ch === '[') {
 					const nestedClose = findMatchingStructuredClose(text, scan);
 					if (nestedClose !== -1 && nestedClose <= close) {
-						if (redactRelaxedContainer(text, scan, nestedClose, depth + 1, jsonContext).changed) {
-							unsafe = true;
-						}
+						const nested = redactRelaxedContainer(
+							text,
+							scan,
+							nestedClose,
+							depth + 1,
+							jsonContext
+						);
+						if (nested.malformed) return malformedRelaxedContainerResult(jsonContext);
+						if (nested.changed) unsafe = true;
 						scan = nestedClose + 1;
 						continue;
 					}
@@ -3361,10 +3558,11 @@ function redactRelaxedContainer(
 			if (unsafe) {
 				return {
 					replacement: jsonContext ? '"[redacted]"' : '[redacted]',
-					changed: true
+					changed: true,
+					malformed: false
 				};
 			}
-			return { replacement: original, changed: false };
+			return { replacement: original, changed: false, malformed: false };
 		}
 		let result = '[';
 		let last = start + 1;
@@ -3375,7 +3573,14 @@ function redactRelaxedContainer(
 			if (ch === '{' || ch === '[') {
 				const nestedClose = findMatchingStructuredClose(text, i);
 				if (nestedClose !== -1 && nestedClose <= close) {
-					const nested = redactRelaxedContainer(text, i, nestedClose, depth + 1, jsonContext);
+					const nested = redactRelaxedContainer(
+						text,
+						i,
+						nestedClose,
+						depth + 1,
+						jsonContext
+					);
+					if (nested.malformed) return malformedRelaxedContainerResult(jsonContext);
 					if (nested.changed) {
 						result += text.slice(last, i) + nested.replacement;
 						last = nestedClose + 1;
@@ -3402,10 +3607,13 @@ function redactRelaxedContainer(
 			i += 1;
 		}
 		result += text.slice(last, close + 1);
-		return { replacement: result, changed };
+		return { replacement: result, changed, malformed: false };
 	}
 
 	if (open === '{') {
+		if (validateRelaxedObjectMembers(text, start, close, depth)) {
+			return malformedRelaxedContainerResult(jsonContext);
+		}
 		let result = '{';
 		let last = start + 1;
 		let changed = false;
@@ -3435,6 +3643,7 @@ function redactRelaxedContainer(
 							depth + 1,
 							jsonContext
 						);
+						if (nested.malformed) return malformedRelaxedContainerResult(jsonContext);
 						if (nested.changed) {
 							result += text.slice(last, assignment.valueStart) + nested.replacement;
 							last = nestedClose + 1;
@@ -3447,7 +3656,7 @@ function redactRelaxedContainer(
 				if (assignment.valueStart < close) {
 					const scalar = inspectRelaxedScalarAt(text, assignment.valueStart, close);
 					if (scalar) {
-						if (!keyRelaxed && keySensitive) {
+						if (keySensitive && !keyRelaxed) {
 							result +=
 								text.slice(last, assignment.valueStart) +
 								(jsonContext ? ensureJsonReplacement(scalar.replacement) : scalar.replacement);
@@ -3476,10 +3685,10 @@ function redactRelaxedContainer(
 			i += 1;
 		}
 		result += text.slice(last, close + 1);
-		return { replacement: result, changed };
+		return { replacement: result, changed, malformed: false };
 	}
 
-	return { replacement: original, changed: false };
+	return { replacement: original, changed: false, malformed: false };
 }
 
 interface RelaxedCredentialValueScan {
@@ -3563,6 +3772,35 @@ function scanRelaxedCredentialValue(
 			i += 1;
 			continue;
 		}
+		if (ch === '(') {
+			const annotationClose = findParenthesizedAnnotationClose(text, i);
+			if (annotationClose === -1) {
+				unsafe = true;
+				let end = i + 1;
+				while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1;
+				if (itemCount === 0) {
+					firstKind = 'scalar';
+					firstStart = i;
+					firstEnd = end;
+				}
+				itemCount += 1;
+				lastEnd = end;
+				i = end;
+				break;
+			}
+			if (!isSafeParenthesizedRelaxedAnnotation(text.slice(i + 1, annotationClose))) {
+				unsafe = true;
+			}
+			if (itemCount === 0) {
+				firstKind = 'scalar';
+				firstStart = i;
+				firstEnd = annotationClose + 1;
+			}
+			itemCount += 1;
+			lastEnd = annotationClose + 1;
+			i = annotationClose + 1;
+			continue;
+		}
 		if (ch === ')' || ch === ']' || ch === '}') break;
 		if (ch === '"' || ch === "'" || ch === '`') {
 			let content = '';
@@ -3623,7 +3861,9 @@ function scanRelaxedCredentialValue(
 				lastEnd = text.length;
 				break;
 			}
-			if (redactRelaxedContainer(text, i, close, 0, false).changed) unsafe = true;
+			const relaxedContainer = redactRelaxedContainer(text, i, close, 0, false);
+			if (relaxedContainer.malformed) malformedContainer = true;
+			if (relaxedContainer.changed) unsafe = true;
 			if (itemCount === 0) {
 				firstKind = 'container';
 				firstStart = i;
@@ -3648,6 +3888,7 @@ function scanRelaxedCredentialValue(
 				c === ')' ||
 				c === ']' ||
 				c === '}' ||
+				c === '(' ||
 				c === '{' ||
 				c === '[' ||
 				c === '"' ||
@@ -3771,6 +4012,18 @@ const authSafeContextWords = new Set([
 	'error',
 	'success'
 ]);
+
+// Keys permitted inside relaxed auth/pass containers. Values are still
+// validated/redacted recursively; arbitrary bare or unrecognized members fail
+// closed in the container validator.
+function isSafeRelaxedContainerKey(key: string): boolean {
+	const lower = key.toLowerCase();
+	if (safeRelaxedCredentialValues.has(lower)) return true;
+	if (authSafeContextWords.has(lower) || passSafeContextWords.has(lower)) return true;
+	if (environmentBuiltinProseWords.has(lower)) return true;
+	if (diagnosticFieldWords.has(lower)) return true;
+	return lower === 'value' || lower === 'name';
+}
 
 function isSensitiveIdentifier(name: string): boolean {
 	if (isRelaxedCredentialKey(name)) return true;
@@ -5490,7 +5743,344 @@ function redactBearerBasicCredentials(text: string): string {
  * keys are preserved as text unless they independently match a credential or
  * raw environment dump rule.
  */
-export function sanitizeDiagnosticText(value: unknown): string | null {
+
+const envBlockJsonKeys = new Set([
+	'environment_variables',
+	'environment',
+	'env_vars',
+	'env'
+]);
+
+function jsonDecodedStringNeedsSanitization(decoded: string): boolean {
+	if (!decoded) return false;
+	if (/-----BEGIN [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY/i.test(decoded)) return true;
+	if (/\bAGE-SECRET-KEY-1[0-9A-Z]+\b/.test(decoded)) return true;
+	if (/\b(?:Bearer|Basic)\b/i.test(decoded)) return true;
+	if (/\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#]*:[^\s/?#]*@/i.test(decoded)) return true;
+	if (
+		/(?:^|[^A-Za-z0-9_.-])["']?(?:environment_variables|environment|env_vars|env)["']?(?![A-Za-z0-9_.-])\s*[:=]/i.test(
+			decoded
+		)
+	) {
+		return true;
+	}
+	for (let index = 0; index < decoded.length; index += 1) {
+		const cli = matchCliFlagAt(decoded, index);
+		if (cli && (isSensitiveDiagnosticKey(cli.name) || isRelaxedCredentialKey(cli.name))) {
+			return true;
+		}
+		const assignment = matchKeyAssignmentAt(decoded, index);
+		if (
+			assignment &&
+			(isSensitiveDiagnosticKey(assignment.key) ||
+				isRelaxedCredentialKey(assignment.key) ||
+				isEnvKeyName(assignment.key))
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function skipJsonWhitespace(text: string, pos: number): number {
+	let i = pos;
+	while (
+		i < text.length &&
+		(text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r')
+	) {
+		i += 1;
+	}
+	return i;
+}
+
+function readJsonStringToken(
+	text: string,
+	pos: number
+): { end: number; raw: string; value: string } {
+	let i = pos + 1;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch === '\\') {
+			i += 2;
+			continue;
+		}
+		if (ch === '"') {
+			i += 1;
+			break;
+		}
+		i += 1;
+	}
+	const raw = text.slice(pos, i);
+	let value = '';
+	try {
+		const parsed = JSON.parse(raw);
+		if (typeof parsed === 'string') value = parsed;
+	} catch {
+		value = raw.slice(1, -1);
+	}
+	return { end: i, raw, value };
+}
+
+function findJsonRawValueEnd(text: string, pos: number): number {
+	if (pos >= text.length) return text.length;
+	const first = text[pos];
+	if (first === '"') return readJsonStringToken(text, pos).end;
+	if (first === '{' || first === '[') {
+		let depth = 0;
+		let i = pos;
+		while (i < text.length) {
+			const ch = text[i];
+			if (ch === '"') {
+				i = readJsonStringToken(text, i).end;
+				continue;
+			}
+			if (ch === '{' || ch === '[') depth += 1;
+			else if (ch === '}' || ch === ']') {
+				depth -= 1;
+				if (depth === 0) return i + 1;
+			}
+			i += 1;
+		}
+		return text.length;
+	}
+	let i = pos;
+	while (i < text.length) {
+		const ch = text[i];
+		if (
+			ch === ' ' ||
+			ch === '\t' ||
+			ch === '\n' ||
+			ch === '\r' ||
+			ch === ',' ||
+			ch === ']' ||
+			ch === '}'
+		) {
+			break;
+		}
+		i += 1;
+	}
+	return i;
+}
+
+interface JsonRewriteResult {
+	end: number;
+	output: string;
+	changed: boolean;
+	failed?: boolean;
+}
+
+function rewriteJsonRelaxedValue(text: string, pos: number, depth: number): JsonRewriteResult {
+	const end = findJsonRawValueEnd(text, pos);
+	const raw = text.slice(pos, end);
+	const first = text[pos];
+	if (first === '"') {
+		const token = readJsonStringToken(text, pos);
+		if (isSafeRelaxedCredentialContent(token.value)) {
+			return { end, output: raw, changed: false };
+		}
+		const replacement = JSON.stringify('[redacted]');
+		return { end, output: replacement, changed: replacement !== raw };
+	}
+	if (first === '{') {
+		let output = '';
+		let last = pos;
+		let changed = false;
+		let i = pos + 1;
+		while (i < end) {
+			i = skipJsonWhitespace(text, i);
+			if (text[i] === '}') break;
+			if (text[i] !== '"') return { end, output: '', changed: false, failed: true };
+			const keyToken = readJsonStringToken(text, i);
+			if (
+				!isSensitiveDiagnosticKey(keyToken.value) &&
+				!isSafeRelaxedContainerKey(keyToken.value)
+			) {
+				return { end, output: '', changed: false, failed: true };
+			}
+			i = skipJsonWhitespace(text, keyToken.end);
+			if (text[i] !== ':') return { end, output: '', changed: false, failed: true };
+			i = skipJsonWhitespace(text, i + 1);
+			const valueStart = i;
+			let member: JsonRewriteResult;
+			if (
+				isSensitiveDiagnosticKey(keyToken.value) &&
+				!isRelaxedCredentialKey(keyToken.value)
+			) {
+				const valueEnd = findJsonRawValueEnd(text, valueStart);
+				const replacement = JSON.stringify('[redacted]');
+				member = {
+					end: valueEnd,
+					output: replacement,
+					changed: replacement !== text.slice(valueStart, valueEnd)
+				};
+			} else {
+				member = rewriteJsonRelaxedValue(text, valueStart, depth);
+				if (member.failed) return { end, output: '', changed: false, failed: true };
+			}
+			if (member.changed) {
+				output += text.slice(last, valueStart) + member.output;
+				last = member.end;
+				changed = true;
+			}
+			i = skipJsonWhitespace(text, member.end);
+			if (text[i] === ',') {
+				i += 1;
+				continue;
+			}
+			if (text[i] === '}') break;
+			return { end, output: '', changed: false, failed: true };
+		}
+		if (!changed) return { end, output: raw, changed: false };
+		output += text.slice(last, end);
+		return { end, output, changed: true };
+	}
+	if (first === '[') {
+		let output = '';
+		let last = pos;
+		let changed = false;
+		let i = pos + 1;
+		while (i < end) {
+			i = skipJsonWhitespace(text, i);
+			if (text[i] === ']') break;
+			const valueStart = i;
+			const member = rewriteJsonRelaxedValue(text, valueStart, depth);
+			if (member.failed) return { end, output: '', changed: false, failed: true };
+			if (member.changed) {
+				output += text.slice(last, valueStart) + member.output;
+				last = member.end;
+				changed = true;
+			}
+			i = skipJsonWhitespace(text, member.end);
+			if (text[i] === ',') {
+				i += 1;
+				continue;
+			}
+			if (text[i] === ']') break;
+			return { end, output: '', changed: false, failed: true };
+		}
+		if (!changed) return { end, output: raw, changed: false };
+		output += text.slice(last, end);
+		return { end, output, changed: true };
+	}
+	if (isSafeRelaxedCredentialContent(raw)) {
+		return { end, output: raw, changed: false };
+	}
+	const replacement = JSON.stringify('[redacted]');
+	return { end, output: replacement, changed: replacement !== raw };
+}
+
+function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonRewriteResult {
+	const end = findJsonRawValueEnd(text, pos);
+	const raw = text.slice(pos, end);
+	const first = text[pos];
+	if (first === '"') {
+		const token = readJsonStringToken(text, pos);
+		if (!jsonDecodedStringNeedsSanitization(token.value) || depth >= 4) {
+			return { end, output: raw, changed: false };
+		}
+		const sanitized = sanitizeDiagnosticTextAtDepth(token.value, depth + 1);
+		if (sanitized === null || sanitized === token.value) {
+			return { end, output: raw, changed: false };
+		}
+		const replacement = JSON.stringify(sanitized);
+		return { end, output: replacement, changed: replacement !== raw };
+	}
+	if (first === '{') {
+		let output = '';
+		let last = pos;
+		let changed = false;
+		let i = pos + 1;
+		while (i < end) {
+			i = skipJsonWhitespace(text, i);
+			if (text[i] === '}') break;
+			if (text[i] !== '"') break;
+			const keyToken = readJsonStringToken(text, i);
+			i = skipJsonWhitespace(text, keyToken.end);
+			if (text[i] !== ':') break;
+			i = skipJsonWhitespace(text, i + 1);
+			const valueStart = i;
+			const valueEnd = findJsonRawValueEnd(text, valueStart);
+			const valueRaw = text.slice(valueStart, valueEnd);
+			const lowerKey = keyToken.value.toLowerCase();
+			let member: JsonRewriteResult;
+			if (
+				envBlockJsonKeys.has(lowerKey) &&
+				(valueRaw.startsWith('{') || valueRaw.startsWith('['))
+			) {
+				const replacement = JSON.stringify('[redacted environment]');
+				member = { end: valueEnd, output: replacement, changed: replacement !== valueRaw };
+			} else if (isRelaxedCredentialKey(keyToken.value)) {
+				const relaxed = rewriteJsonRelaxedValue(text, valueStart, depth);
+				if (relaxed.failed) {
+					const replacement = JSON.stringify('[redacted]');
+					member = {
+						end: valueEnd,
+						output: replacement,
+						changed: replacement !== valueRaw
+					};
+				} else {
+					member = relaxed;
+				}
+			} else if (isSensitiveDiagnosticKey(keyToken.value)) {
+				const replacement = JSON.stringify('[redacted]');
+				member = { end: valueEnd, output: replacement, changed: replacement !== valueRaw };
+			} else {
+				member = rewriteJsonNormalValue(text, valueStart, depth);
+			}
+			if (member.changed) {
+				output += text.slice(last, valueStart) + member.output;
+				last = member.end;
+				changed = true;
+			}
+			i = skipJsonWhitespace(text, member.end);
+			if (text[i] === ',') {
+				i += 1;
+				continue;
+			}
+			if (text[i] === '}') break;
+			break;
+		}
+		if (!changed) return { end, output: raw, changed: false };
+		output += text.slice(last, end);
+		return { end, output, changed: true };
+	}
+	if (first === '[') {
+		let output = '';
+		let last = pos;
+		let changed = false;
+		let i = pos + 1;
+		while (i < end) {
+			i = skipJsonWhitespace(text, i);
+			if (text[i] === ']') break;
+			const valueStart = i;
+			const member = rewriteJsonNormalValue(text, valueStart, depth);
+			if (member.changed) {
+				output += text.slice(last, valueStart) + member.output;
+				last = member.end;
+				changed = true;
+			}
+			i = skipJsonWhitespace(text, member.end);
+			if (text[i] === ',') {
+				i += 1;
+				continue;
+			}
+			if (text[i] === ']') break;
+			break;
+		}
+		if (!changed) return { end, output: raw, changed: false };
+		output += text.slice(last, end);
+		return { end, output, changed: true };
+	}
+	return { end, output: raw, changed: false };
+}
+
+function redactJsonDocumentText(text: string, depth: number): string {
+	const start = skipJsonWhitespace(text, 0);
+	const result = rewriteJsonNormalValue(text, start, depth);
+	return text.slice(0, start) + result.output + text.slice(result.end);
+}
+
+function sanitizeDiagnosticTextAtDepth(value: unknown, depth: number): string | null {
 	if (typeof value !== 'string') return null;
 	// Preserve leading indentation during line-based YAML/env processing; the
 	// final result is trimmed at the end like before.
@@ -5502,6 +6092,16 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 	// form. Single-line command-like prose is deliberately preserved here and
 	// only independently matched credential/env rules below may redact it.
 	if (isRawShellEnvironmentDump(text)) return redactedEnvironmentDump;
+
+	// Whole-document JSON is parsed and rewritten in a formatting-preserving
+	// way so redactions keep valid JSON (quoted replacement values, escaped
+	// string contents, nested env/auth blocks). Inline JSON within prose is
+	// handled by the text pipeline below.
+	if (depth < 4 && isValidJsonDocumentText(text)) {
+		const jsonText = redactJsonDocumentText(text, depth);
+		const trimmedJson = jsonText.trim();
+		return trimmedJson.length > 0 ? trimmedJson : null;
+	}
 
 	// Secret blocks and inline authorization material.
 	text = text.replace(
@@ -5638,6 +6238,10 @@ export function sanitizeDiagnosticText(value: unknown): string | null {
 
 	const trimmed = text.trim();
 	return trimmed.length > 0 ? trimmed : null;
+}
+
+export function sanitizeDiagnosticText(value: unknown): string | null {
+	return sanitizeDiagnosticTextAtDepth(value, 0);
 }
 
 function sanitizeNullable(value: unknown): string | null {

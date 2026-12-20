@@ -4414,6 +4414,127 @@ describe('task-get response normalization', () => {
 		expect(sanitizeDiagnosticText('{"auth":"[redacted]"}')).toBe('{"auth":"[redacted]"}');
 	});
 
+	it('redacts wrapped env invocations across optional and required option arguments', () => {
+		for (const input of [
+			'xargs --replace env',
+			'xargs --eof env',
+			'xargs --max-lines env',
+			'watch -q 1 env',
+			'unshare -T --monotonic 100 env'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		for (const input of [
+			'xargs -I {} env',
+			'xargs --replace {} env',
+			'xargs --replace={} env'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+	});
+
+	it('preserves valid JSON while redacting embedded relaxed assignments and escaped containers', () => {
+		for (const input of [
+			'{"message":"auth = oauth","status":"ok"}',
+			'{"message":"pass = 100%","status":"ok"}'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(input);
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+		}
+
+		const quoted = sanitizeDiagnosticText('{"message":"auth = \\"hunter2\\"","status":"ok"}');
+		expect(quoted).not.toContain('hunter2');
+		expect(() => JSON.parse(quoted ?? '')).not.toThrow();
+		expect(JSON.parse(quoted ?? '')).toEqual({
+			message: 'auth = "[redacted]"',
+			status: 'ok'
+		});
+
+		const escapedContainer = sanitizeDiagnosticText(
+			'{"message":"auth = {\\"mode\\":\\"oauth\\",\\"password\\":\\"hunter2\\"}","status":"ok"}'
+		);
+		expect(escapedContainer).not.toContain('hunter2');
+		expect(() => JSON.parse(escapedContainer ?? '')).not.toThrow();
+		const parsed = JSON.parse(escapedContainer ?? '') as { message: string; status: string };
+		expect(parsed.status).toBe('ok');
+		expect(parsed.message).toContain('"mode":"oauth"');
+		expect(parsed.message).toContain('"password":"[redacted]"');
+	});
+
+	it('fails closed on malformed relaxed auth/pass containers with bare members while keeping valid containers', () => {
+		for (const input of ['auth = {hunter2}', '{"auth":{"hunter2"}}']) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe('[redacted environment dump]');
+			expect(cleaned).not.toContain('hunter2');
+		}
+		expect(sanitizeDiagnosticText('auth = {"mode":"oauth","password":"hunter2"}')).toBe(
+			'auth = {"mode":"oauth","password":"[redacted]"}'
+		);
+		for (const preserved of [
+			'auth = {mode: oauth}',
+			'auth = [oauth, ldap]',
+			'{"auth":{"mode":"oauth"}}',
+			'{"auth":["oauth","ldap"]}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts JSON env objects as quoted markers while preserving valid JSON and sibling fields', () => {
+		for (const [input, expected] of [
+			['{"env":{"PATH":"/usr/bin","HOME":"/root"}}', '{"env":"[redacted environment]"}'],
+			[
+				'{"environment":{"PATH":"/usr/bin","HOME":"/root"}}',
+				'{"environment":"[redacted environment]"}'
+			],
+			[
+				'{"config":{"env":{"PATH":"/usr/bin"}},"mode":"oauth"}',
+				'{"config":{"env":"[redacted environment]"},"mode":"oauth"}'
+			]
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			expect(cleaned).toContain('[redacted environment]');
+			expect(cleaned).not.toContain('/usr/bin');
+			expect(cleaned).not.toContain('/root');
+		}
+		expect(
+			JSON.parse(sanitizeDiagnosticText('{"config":{"env":{"PATH":"/usr/bin"}},"mode":"oauth"}') ?? '')
+		).toEqual({
+			config: { env: '[redacted environment]' },
+			mode: 'oauth'
+		});
+
+		const inline = sanitizeDiagnosticText('failure context {"env":{"PATH":"/usr/bin"}} suffix');
+		expect(inline).toContain('[redacted environment]');
+		expect(inline).not.toContain('/usr/bin');
+	});
+
+	it('preserves safe parenthesized relaxed annotations and mode siblings without orphan delimiters', () => {
+		for (const preserved of [
+			'pass = 100% (ok)',
+			'auth = oauth (active)',
+			'auth = oauth, mode=oauth'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const [input, expected] of [
+			['auth = oauth hunter2', 'auth = [redacted]'],
+			['auth = oauth, hunter2', 'auth = [redacted]'],
+			['auth = oauth "hunter2"', 'auth = [redacted]'],
+			['pass = hunter2 (ok)', 'pass = [redacted]'],
+			['auth = oauth (secret)', 'auth = [redacted]'],
+			['pass = 100% (ok) hunter2', 'pass = [redacted]']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+			expect(cleaned).not.toContain(')');
+		}
+	});
+
 	it('parses related events only when supplied, redacts them, and bounds the history', () => {
 		expect(normalizeTaskGetResponse({ detail: baseDetail })?.related_events).toEqual([]);
 
