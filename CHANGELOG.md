@@ -8,6 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Node-control operation truth (P5-L1, #1050 adjacent finding).** Post-cut
+  work on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`):
+  `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`,
+  `EnterMaintenance`, and `ExitMaintenance` now terminalize their CP-only
+  operation rows synchronously with truthful audit/outbox semantics rather than
+  being accepted without a dispatch target and later failing
+  `DISPATCH_FAILED`. Retry/reconciliation covers fresh-id BFF/WebUI retries,
+  legacy `Pending`/`Accepted`/`Failed` rows, generation monotonicity and
+  tombstones, membership/drain failure paths, and strict-terminal preservation;
+  node-control handler serialization assumes a single-writer control-plane
+  deployment. No multi-host evacuation or `PauseNodeScheduling` capability
+  claim is made; #1050 remains OPEN/NO-GO.
 - **Row 8/9 legacy-authority disposition audit.** Post-cut test/documentation
   audit on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`): adds
   an executable disposition table for the 42 legacy `AgentServer`/Core-executor
