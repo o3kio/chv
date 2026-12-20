@@ -10371,6 +10371,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         destination: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        let mut __guard = VmOpGuard::new("snapshot");
+        // Serialize the snapshot with every other lifecycle op for this VM:
+        // a concurrent stop/delete/migrate must not interleave with the
+        // snapshot writer or tear down the socket mid-request.
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         info!(vm_id = %vm_id, destination = %destination, op = operation_id.unwrap_or("-"), "snapshotting vm via ch api");
@@ -10380,6 +10385,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let status =
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.snapshot", Some(&body)).await?;
         Self::expect_status(status, "vm.snapshot")?;
+        __guard.succeeded = true;
         Ok(())
     }
 
@@ -10419,6 +10425,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
     async fn pause_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
         let mut __guard = VmOpGuard::new("pause");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         info!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), "pausing vm via ch api");
@@ -10431,6 +10438,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
     async fn resume_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
         let mut __guard = VmOpGuard::new("resume");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let api_socket = self.get_vm_socket(vm_id).await?;
 
         // Resuming an already-running VM is a no-op, not an error. This keeps
@@ -20154,6 +20162,12 @@ mod tests {
                             )
                             .as_bytes(),
                         );
+                    } else if request_line.starts_with("PUT /api/v1/vm.pause")
+                        || request_line.starts_with("PUT /api/v1/vm.snapshot")
+                        || request_line.starts_with("PUT /api/v1/vm.resume")
+                    {
+                        let _ =
+                            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
                     } else {
                         let _ =
                             conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
@@ -23078,6 +23092,47 @@ mod tests {
             "got {error:?}"
         );
         assert_eq!(mock.vm_info_requests(), 1);
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A running-VM snapshot holds the per-VM lifecycle lock, so a
+    /// concurrent lifecycle owner cannot interleave with the snapshot writer.
+    #[tokio::test]
+    async fn snapshot_vm_waits_for_lifecycle_lock() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-snapshot-lock";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let adapter = Arc::new(adapter);
+
+        let held = adapter.vm_op_lock(vm_id).lock_owned().await;
+        let snapshot = tokio::spawn({
+            let adapter = adapter.clone();
+            async move {
+                adapter
+                    .snapshot_vm(vm_id, "/var/lib/chv/snapshots/snap-lock", Some("op-lock"))
+                    .await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !mock
+                .requests()
+                .iter()
+                .any(|request| request.starts_with("PUT /api/v1/vm.snapshot")),
+            "snapshot must not reach the VMM while the lifecycle lock is held"
+        );
+        drop(held);
+        snapshot
+            .await
+            .expect("task must not panic")
+            .expect("snapshot must proceed after lock release");
+        assert!(
+            mock.requests()
+                .iter()
+                .any(|request| request.starts_with("PUT /api/v1/vm.snapshot")),
+            "snapshot must reach the VMM once the lock is released"
+        );
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 

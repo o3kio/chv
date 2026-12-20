@@ -3237,6 +3237,10 @@ async fn snapshot_vm_refuses_a_traversal_destination() {
         h.adapter.snapshot_calls.lock().unwrap().is_empty(),
         "no unsafe destination may reach the hypervisor"
     );
+    assert!(
+        !h.runtime_dir.exists(),
+        "refused destinations must not create the runtime/snapshot root"
+    );
 }
 
 /// E04 M9: the BFF sends an absolute destination under the agent runtime
@@ -3464,6 +3468,378 @@ async fn snapshot_vm_of_an_unknown_guest_fails_closed() {
         "an unknown guest must fail closed as NotFound, got {result:?}"
     );
     assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+}
+
+/// E04 P5-C3: the runtime trusts neither the journal kind nor the journal
+/// subject and command subject agreeing. A mismatched entry is refused before
+/// any destination directory or hypervisor side effect.
+#[tokio::test]
+async fn snapshot_vm_refuses_journal_kind_and_subject_mismatch_without_side_effects() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-mismatch", "Running");
+    let command = || MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-mismatch").expect("vm id"),
+        snapshot_name: "vm-e04-mismatch".to_string(),
+    };
+
+    let wrong_kind = h
+        .runtime
+        .execute(entry(
+            OperationKind::CloneVolume,
+            "vm-e04-mismatch",
+            "op-vm-snap-wrong-kind",
+            envelope(command()),
+        ))
+        .await;
+    assert!(
+        matches!(wrong_kind, Err(RuntimeFailure::InvalidRequest)),
+        "a non-SnapshotVm journal kind must be refused, got {wrong_kind:?}"
+    );
+
+    let wrong_subject = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-other",
+            "op-vm-snap-wrong-subject",
+            envelope(command()),
+        ))
+        .await;
+    assert!(
+        matches!(wrong_subject, Err(RuntimeFailure::InvalidRequest)),
+        "a journal subject that disagrees with the command VM must be refused, got {wrong_subject:?}"
+    );
+
+    let volume_subject = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::SnapshotVm,
+            "vol-e04-not-a-vm",
+            "op-vm-snap-volume-subject",
+            envelope(command()),
+        ))
+        .await;
+    assert!(
+        matches!(volume_subject, Err(RuntimeFailure::InvalidRequest)),
+        "a volume journal subject must be refused for SnapshotVm, got {volume_subject:?}"
+    );
+
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.snapshot_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(
+        !h.runtime_dir.exists(),
+        "mismatched journal entries must not create the snapshot root"
+    );
+}
+
+/// E04 P5-C3: a pre-existing destination leaf (file or directory) is refused
+/// so a snapshot can never overwrite or coalesce into an existing artifact.
+#[tokio::test]
+async fn snapshot_vm_refuses_an_existing_destination_leaf_without_side_effects() {
+    for (leaf, make_dir) in [("snap-occupied", true), ("snap-occupied", false)] {
+        let h = harness(None);
+        h.adapter.seed_vm("vm-e04-collision", "Running");
+        let snapshots = h
+            .runtime_dir
+            .join("vms")
+            .join("vm-e04-collision")
+            .join("snapshots");
+        std::fs::create_dir_all(&snapshots).expect("snapshot root");
+        let occupied = snapshots.join(leaf);
+        if make_dir {
+            std::fs::create_dir(&occupied).expect("existing directory leaf");
+        } else {
+            std::fs::write(&occupied, b"occupied").expect("existing file leaf");
+        }
+        let command = MutationCommand::SnapshotVm {
+            vm_id: VmId::new("vm-e04-collision").expect("vm id"),
+            snapshot_name: leaf.to_string(),
+        };
+        let result = h
+            .runtime
+            .execute(entry(
+                OperationKind::SnapshotVm,
+                "vm-e04-collision",
+                "op-vm-snap-collision",
+                envelope(command),
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "an existing leaf (dir={make_dir}) must be refused, got {result:?}"
+        );
+        assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+        assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+        assert!(h.adapter.snapshot_calls.lock().unwrap().is_empty());
+        assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    }
+}
+
+/// E04 P5-C3: a symlinked snapshot root that redirects outside the VM runtime
+/// dir is refused without traversing or creating anything outside it.
+#[tokio::test]
+async fn snapshot_vm_refuses_a_symlinked_snapshot_root_without_side_effects() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-symlink", "Running");
+    let vm_dir = h.runtime_dir.join("vms").join("vm-e04-symlink");
+    std::fs::create_dir_all(&vm_dir).expect("vm runtime dir");
+    let outside = h.runtime_dir.parent().unwrap().join("outside-snapshots");
+    std::fs::create_dir_all(&outside).expect("outside directory");
+    std::os::unix::fs::symlink(&outside, vm_dir.join("snapshots")).expect("symlink root");
+
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-symlink").expect("vm id"),
+        snapshot_name: "snap-escape".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-symlink",
+            "op-vm-snap-symlink",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "a symlinked snapshot root must be refused, got {result:?}"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.snapshot_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(
+        !outside.join("snap-escape").exists(),
+        "nothing may be created through the symlinked root"
+    );
+}
+
+/// E04 P5-C3: a typed pause refusal maps to its stable typed runtime failure
+/// and never starts the snapshot window or resumes a guest that was not
+/// paused by this operation.
+#[tokio::test]
+async fn snapshot_vm_pause_refusal_is_typed_and_skips_snapshot_and_resume() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-pause-refused", "Running");
+    h.adapter.fail_next_pause_with(ChvError::Precondition {
+        code: "VM_PAUSE_REFUSED".to_string(),
+        reason: "hypervisor refused pause".to_string(),
+    });
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-pause-refused").expect("vm id"),
+        snapshot_name: "vm-e04-pause-refused".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-pause-refused",
+            "op-vm-snap-pause-refused",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a precondition pause refusal must preserve its typed conflict mapping, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.pause_calls.lock().unwrap().clone(),
+        vec!["vm-e04-pause-refused".to_string()],
+        "the pause attempt must be recorded"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec!["pause:vm-e04-pause-refused".to_string()],
+        "neither snapshot nor resume may run after a refused pause"
+    );
+    assert!(h.adapter.snapshot_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-pause-refused")
+            .map(String::as_str),
+        Some("Running"),
+        "the guest state is unchanged by the refused pause"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_vm_pause_ambiguous_outcome_skips_snapshot_and_resume() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-pause-unknown", "Running");
+    h.adapter.fail_next_pause_with(ChvError::OutcomeUnknown {
+        operation: "vm.pause".to_string(),
+        reason: "lost reply".to_string(),
+    });
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-pause-unknown").expect("vm id"),
+        snapshot_name: "vm-e04-pause-unknown".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-pause-unknown",
+            "op-vm-snap-pause-unknown",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "an indeterminate pause outcome must be Ambiguous, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec!["pause:vm-e04-pause-unknown".to_string()]
+    );
+    assert!(h.adapter.snapshot_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+}
+
+/// E04 P5-C3: after the snapshot has been attempted, a failed resume means the
+/// guest may remain paused. The runtime must surface Ambiguous (never a
+/// definite terminal failure and never a blind retry) and must have attempted
+/// the resume exactly once.
+#[tokio::test]
+async fn snapshot_vm_resume_failure_after_snapshot_is_ambiguous() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-resume-fail", "Running");
+    *h.adapter.fail_resume.lock().unwrap() = true;
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-resume-fail").expect("vm id"),
+        snapshot_name: "snap-committed".to_string(),
+    };
+    let dest = snapshot_destination(&h, "vm-e04-resume-fail", "snap-committed");
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-resume-fail",
+            "op-vm-snap-resume-fail",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "a failed resume after snapshot must be Ambiguous, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![
+            "pause:vm-e04-resume-fail".to_string(),
+            format!("snapshot:vm-e04-resume-fail:{dest}"),
+            "resume:vm-e04-resume-fail".to_string(),
+        ],
+        "the snapshot is written and resume attempted before ambiguity is reported"
+    );
+    assert_eq!(
+        h.adapter.resume_calls.lock().unwrap().clone(),
+        vec!["vm-e04-resume-fail".to_string()],
+        "resume must be attempted exactly once (no blind retry)"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-resume-fail")
+            .map(String::as_str),
+        Some("Paused"),
+        "the mock models the guest remaining paused after resume failure"
+    );
+}
+
+/// E04 P5-C3: an indeterminate snapshot outcome still resumes the guest; the
+/// operation reports Ambiguous because the artifact may or may not exist.
+#[tokio::test]
+async fn snapshot_vm_typed_ambiguous_snapshot_failure_still_resumes_the_guest() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-snap-unknown", "Running");
+    h.adapter.fail_next_snapshot_with(ChvError::OutcomeUnknown {
+        operation: "vm.snapshot".to_string(),
+        reason: "lost snapshot reply".to_string(),
+    });
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-snap-unknown").expect("vm id"),
+        snapshot_name: "snap-unknown".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-snap-unknown",
+            "op-vm-snap-unknown",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "an indeterminate snapshot outcome must be Ambiguous, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![
+            "pause:vm-e04-snap-unknown".to_string(),
+            "resume:vm-e04-snap-unknown".to_string(),
+        ],
+        "resume must still run after an indeterminate snapshot outcome"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-snap-unknown")
+            .map(String::as_str),
+        Some("Running"),
+        "the guest is resumed even though the snapshot outcome is ambiguous"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_vm_snapshot_and_resume_failure_is_ambiguous() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-both-fail", "Running");
+    *h.adapter.fail_snapshot.lock().unwrap() = true;
+    *h.adapter.fail_resume.lock().unwrap() = true;
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-both-fail").expect("vm id"),
+        snapshot_name: "snap-both-fail".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-both-fail",
+            "op-vm-snap-both-fail",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "a failed snapshot plus failed resume must be Ambiguous, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![
+            "pause:vm-e04-both-fail".to_string(),
+            "resume:vm-e04-both-fail".to_string(),
+        ]
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-both-fail")
+            .map(String::as_str),
+        Some("Paused")
+    );
 }
 
 #[tokio::test]

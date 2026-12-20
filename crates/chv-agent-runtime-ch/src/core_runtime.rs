@@ -35,7 +35,9 @@
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
 use crate::adapter::{CloudHypervisorAdapter, VmConfig, VmDiskConfig, VmNicConfig};
-use crate::restore_marker::{self, MarkerReadError, RestoreMarker, RestorePhase};
+use crate::restore_marker::{
+    self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
+};
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{CanonicalRequest, MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{OperationKind, RequestedPowerState, StorageAttachmentRef};
@@ -47,7 +49,7 @@ use chv_hypervisor_api::resources::{
 };
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
@@ -196,64 +198,6 @@ pub(crate) fn is_safe_resource_id(value: &str) -> bool {
         && !value.contains('\0')
         && value != "."
         && value != ".."
-}
-
-/// Resolve a Core `SnapshotVm` artifact id to a path confined to this VM's
-/// snapshot root.
-///
-/// The legacy RPC calls the value a "destination", and the BFF sends an
-/// absolute path built from the agent runtime dir. Core execution still must
-/// never let a pre-journaled value escape the node's own snapshot area, so:
-///
-/// - a bare name must be one safe component and lands directly in the root;
-/// - an absolute path is accepted only when its parent canonicalizes to the
-///   root (which admits the BFF's `{runtime_dir}/vms/{vm}/snapshots/{id}`);
-/// - `..`, path prefixes, empty names, and parents outside the root are
-///   refused before the hypervisor sees the value.
-async fn resolve_snapshot_destination(
-    runtime_dir: &Path,
-    vm_id: &str,
-    requested: &str,
-) -> Result<PathBuf, RuntimeFailure> {
-    let root = vm_runtime_dir(runtime_dir, vm_id).join("snapshots");
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(|_| RuntimeFailure::Internal)?;
-    let root = tokio::fs::canonicalize(&root)
-        .await
-        .map_err(|_| RuntimeFailure::Internal)?;
-
-    let requested_path = Path::new(requested);
-    if requested_path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
-    {
-        return Err(RuntimeFailure::InvalidRequest);
-    }
-    let Some(file_name) = requested_path.file_name().and_then(|name| name.to_str()) else {
-        return Err(RuntimeFailure::InvalidRequest);
-    };
-    if !is_safe_resource_id(file_name) {
-        return Err(RuntimeFailure::InvalidRequest);
-    }
-
-    if requested_path.is_absolute() {
-        let parent = requested_path
-            .parent()
-            .ok_or(RuntimeFailure::InvalidRequest)?;
-        let parent = tokio::fs::canonicalize(parent)
-            .await
-            .map_err(|_| RuntimeFailure::InvalidRequest)?;
-        if parent != root {
-            return Err(RuntimeFailure::InvalidRequest);
-        }
-    } else if requested_path.components().count() != 1 {
-        // A relative value must be one bare artifact name, never a
-        // multi-component path.
-        return Err(RuntimeFailure::InvalidRequest);
-    }
-
-    Ok(root.join(file_name))
 }
 
 /// The validated `nfs` export identity carried by a Core storage
@@ -595,6 +539,24 @@ impl CloudHypervisorCoreRuntime {
                 warn!(
                     error = ?e,
                     "vm compute update outcome is ambiguous; leaving it for inspection"
+                );
+                RuntimeFailure::Ambiguous
+            }
+            other => Self::map_err(other),
+        }
+    }
+
+    /// Snapshot lifecycle errors after the pause window has started: an
+    /// indeterminate transport outcome (lost reply / timeout) may have left
+    /// the guest paused or the artifact half-written, so it is `Ambiguous`
+    /// rather than a definite terminal failure. Deterministic refusals keep
+    /// their stable typed mapping.
+    fn map_snapshot_lifecycle_err(error: ChvError) -> RuntimeFailure {
+        match error {
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => {
+                warn!(
+                    error = ?error,
+                    "vm snapshot lifecycle outcome is ambiguous; leaving it for inspection"
                 );
                 RuntimeFailure::Ambiguous
             }
@@ -3116,6 +3078,9 @@ impl CloudHypervisorCoreRuntime {
         operation: &OperationJournalEntry,
         op_id: &str,
     ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        if operation.operation.kind != OperationKind::SnapshotVm {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
         let MutationCommand::SnapshotVm {
             vm_id,
             snapshot_name,
@@ -3123,16 +3088,39 @@ impl CloudHypervisorCoreRuntime {
         else {
             return Err(RuntimeFailure::InvalidRequest);
         };
+        let journal_vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if journal_vm_id != &vm_id {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
         if !is_safe_resource_id(vm_id.as_str()) {
             return Err(RuntimeFailure::InvalidRequest);
         }
         // M9: the legacy RPC calls this a "destination" and historically
         // accepted a path straight into `file://{destination}`. Confine it to
-        // this VM's snapshot root before any hypervisor effect: a bare name
-        // resolves under the root, and an absolute path is admitted only when
-        // its canonical parent is the root (the BFF's path shape).
-        let destination =
-            resolve_snapshot_destination(&self.runtime_dir, vm_id.as_str(), &snapshot_name).await?;
+        // this VM's snapshot root before any hypervisor effect: structural
+        // validation runs before directory creation, traversal is no-follow,
+        // and an existing destination leaf is refused (no overwrite/symlink
+        // redirection).
+        let destination = restore_marker::resolve_new_snapshot_destination(
+            &self.runtime_dir,
+            vm_id.as_str(),
+            &snapshot_name,
+        )
+        .map_err(|error| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                error = %error,
+                "vm snapshot destination refused"
+            );
+            match error {
+                SnapshotDestinationError::Invalid(_) => RuntimeFailure::InvalidRequest,
+                SnapshotDestinationError::Io(_) => RuntimeFailure::Internal,
+            }
+        })?;
         let destination = destination
             .to_str()
             .ok_or(RuntimeFailure::InvalidRequest)?
@@ -3147,29 +3135,29 @@ impl CloudHypervisorCoreRuntime {
             self.adapter
                 .pause_vm(vm_id.as_str(), Some(op_id))
                 .await
-                .map_err(Self::map_err)?;
+                .map_err(Self::map_snapshot_lifecycle_err)?;
         }
         let snapshot_result = self
             .adapter
             .snapshot_vm(vm_id.as_str(), &destination, Some(op_id))
             .await;
-        let resume_result = if was_running {
-            Some(self.adapter.resume_vm(vm_id.as_str(), Some(op_id)).await)
-        } else {
-            None
-        };
-        if let Some(Err(error)) = &resume_result {
-            warn!(
-                vm_id = vm_id.as_str(),
-                operation_id = op_id,
-                error = ?error,
-                "vm snapshot resume failed; the guest may remain paused"
-            );
+        if was_running {
+            if let Err(error) = self.adapter.resume_vm(vm_id.as_str(), Some(op_id)).await {
+                // Pause succeeded and the snapshot may have succeeded, but the
+                // guest could not be proven running again. The operation's
+                // side-effect state is in doubt (the guest may remain paused),
+                // so never terminalize it as a definite failure and never
+                // blind-retry it: surface an ambiguous outcome for inspection.
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    error = ?error,
+                    "vm snapshot resume failed; the guest may remain paused"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
         }
-        snapshot_result.map_err(Self::map_err)?;
-        if let Some(Err(error)) = resume_result {
-            return Err(Self::map_err(error));
-        }
+        snapshot_result.map_err(Self::map_snapshot_lifecycle_err)?;
         Ok(None)
     }
 

@@ -1272,6 +1272,7 @@ impl OperationService {
                 snapshot_name,
             } => {
                 validate_snapshot_name(snapshot_name)?;
+                validate_restore_snapshot_path(snapshot_name)?;
                 // Snapshotting does not change desired state or the VM
                 // resource version, but the journal must not accept a stale
                 // or missing generation: the store re-checks the same
@@ -2271,6 +2272,177 @@ mod tests {
                 "{operation} must not be journaled after a subject check failure"
             );
         }
+    }
+
+    /// E04 P5-C3: structural destination validation happens at the journal
+    /// boundary, before any row is written. Traversal, empty, malformed, and
+    /// unsafe leaf values are refused; a safe relative name or an absolute
+    /// path with a safe leaf still journals.
+    #[test]
+    fn snapshot_vm_rejects_invalid_destination_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-1",
+                "create-key",
+                1,
+            ))
+            .unwrap();
+
+        for (index, destination) in [
+            "",
+            "../escape",
+            "a/b",
+            ".",
+            "..",
+            "bad\\name",
+            "/var//snap",
+            "/var/./snap",
+            "/var/snap/",
+            "bad name",
+            "/tmp/bad name",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let operation = format!("snap-invalid-{index}");
+            let key = format!("snap-invalid-key-{index}");
+            let error = service
+                .submit(submission(
+                    MutationCommand::SnapshotVm {
+                        vm_id: VmId::new("a").unwrap(),
+                        snapshot_name: destination.to_owned(),
+                    },
+                    &operation,
+                    &key,
+                    1,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{destination:?} must be refused as Invalid, got {error:?}"
+            );
+            assert!(
+                service
+                    .operation(&OperationId::new(operation.clone()).unwrap())
+                    .is_err(),
+                "{operation} must not be journaled after destination refusal"
+            );
+        }
+
+        for (index, destination) in [
+            "snap-valid-relative",
+            "/var/lib/chv/vms/a/snapshots/snap-valid-absolute",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let operation = format!("snap-valid-{index}");
+            let key = format!("snap-valid-key-{index}");
+            let accepted = service
+                .submit(submission(
+                    MutationCommand::SnapshotVm {
+                        vm_id: VmId::new("a").unwrap(),
+                        snapshot_name: destination.to_owned(),
+                    },
+                    &operation,
+                    &key,
+                    1,
+                ))
+                .expect("a safe relative or absolute destination must journal");
+            assert_eq!(accepted.disposition, Acceptance::Accepted);
+            let entry = service
+                .operation(&OperationId::new(operation).unwrap())
+                .unwrap();
+            assert_eq!(entry.operation.kind, OperationKind::SnapshotVm);
+            assert_eq!(entry.operation.status, OperationStatus::Accepted);
+        }
+    }
+
+    /// E04 P5-C3: a running SnapshotVm at restart is in doubt. No durable
+    /// paused marker exists yet, so restart classification must surface it as
+    /// InspectRequired (never Ready and never an automatic retry), keep it
+    /// Running until an explicit operator resolution, and then terminalize it
+    /// out of the restart set.
+    #[test]
+    fn snapshot_vm_restart_requires_inspection_then_operator_resolution() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-1",
+                "create-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::SnapshotVm {
+                    vm_id: VmId::new("a").unwrap(),
+                    snapshot_name: "snap-restart".to_owned(),
+                },
+                "snap-restart",
+                "snap-restart-key",
+                1,
+            ))
+            .unwrap();
+        let id = OperationId::new("snap-restart").unwrap();
+        let token = AttemptToken::new("snap-attempt").unwrap();
+        service.claim_attempt(&id, &token).unwrap();
+
+        let in_flight = service.restart_operations().unwrap();
+        assert!(
+            in_flight
+                .iter()
+                .all(|operation| operation.entry.operation.id != id),
+            "unmarked running snapshot is in flight in this process"
+        );
+
+        let classified = service.classify_restart_interrupted_operations().unwrap();
+        assert_eq!(classified, vec![id.clone()]);
+        let pending = service.restart_operations().unwrap();
+        let snapshot = pending
+            .iter()
+            .find(|operation| operation.entry.operation.id == id)
+            .expect("snapshot must be reported by restart classification");
+        assert_eq!(
+            snapshot.disposition,
+            RestartDisposition::InspectRequired,
+            "a crashed running snapshot must be inspected, not retried or auto-resumed"
+        );
+        assert!(snapshot.recovery_assessment.is_some());
+
+        let entry = service.operation(&id).unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::SnapshotVm);
+        assert_eq!(entry.operation.status, OperationStatus::Running);
+        assert!(entry.recovery_assessment.is_some());
+
+        let resolved = service
+            .resolve_inspect_required(&id, false, "operator verified snapshot status")
+            .unwrap();
+        assert_eq!(resolved.disposition, CompletionDisposition::Applied);
+        assert_eq!(resolved.entry.operation.status, OperationStatus::Failed);
+        assert_eq!(
+            resolved
+                .entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("code"))
+                .and_then(serde_json::Value::as_str),
+            Some("OPERATOR_RESOLUTION")
+        );
+        let pending = service.restart_operations().unwrap();
+        assert!(
+            pending
+                .iter()
+                .all(|operation| operation.entry.operation.id != id),
+            "resolved snapshot must be terminal and leave the restart set"
+        );
     }
 
     #[test]
