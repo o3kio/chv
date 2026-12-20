@@ -3913,6 +3913,14 @@ impl ProcessCloudHypervisorAdapter {
         // the reaper's reclaim of a crashed `resuming` row convergent: a resume
         // whose release write was lost must not fail forever on a VM that is
         // already running.
+        if self.vm_already_running_locked(vm_id, operation_id).await {
+            return Ok(());
+        }
+        self.send_resume_request_locked(&api_socket, vm_id, operation_id)
+            .await
+    }
+
+    async fn vm_already_running_locked(&self, vm_id: &str, operation_id: Option<&str>) -> bool {
         if let Ok(state) = self.get_vm_state(vm_id).await {
             if state.eq_ignore_ascii_case("running") {
                 info!(
@@ -3920,14 +3928,22 @@ impl ProcessCloudHypervisorAdapter {
                     op = operation_id.unwrap_or("-"),
                     "vm is already running; treating resume as a no-op"
                 );
-                return Ok(());
+                return true;
             }
         }
+        false
+    }
 
+    async fn send_resume_request_locked(
+        &self,
+        api_socket: &Path,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
         info!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), "resuming vm via ch api");
 
         let status = Self::ch_api_mutating_request(
-            &api_socket,
+            api_socket,
             "PUT",
             "/api/v1/vm.resume",
             None,
@@ -3936,6 +3952,33 @@ impl ProcessCloudHypervisorAdapter {
         .await?;
         Self::expect_status(status, "vm.resume")?;
         Ok(())
+    }
+
+    /// Resume a paused guest for the snapshot lifecycle after re-checking the
+    /// resume gate immediately before sending `vm.resume`. `Ok(Some(reason))`
+    /// is a gate refusal (no resume request sent); `Ok(None)` means the guest
+    /// is running or the resume request succeeded. Callers MUST hold
+    /// `vm_op_lock(vm_id)`.
+    async fn resume_vm_locked_with_gate(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+        gate_operation_id: &str,
+        resume_gate: &dyn crate::adapter::SnapshotResumeGate,
+    ) -> Result<Option<String>, ChvError> {
+        let api_socket = self.get_vm_socket(vm_id).await?;
+        if self.vm_already_running_locked(vm_id, operation_id).await {
+            return Ok(None);
+        }
+        // Re-check immediately before the resume request: a fence persisted
+        // after the post-snapshot check (including during the live state read
+        // above) must still keep the guest paused.
+        if let Some(reason) = resume_gate.resume_refusal(vm_id, gate_operation_id).await {
+            return Ok(Some(reason));
+        }
+        self.send_resume_request_locked(&api_socket, vm_id, operation_id)
+            .await?;
+        Ok(None)
     }
 
     /// Read `vm.info` and return `(state, config.net length)`.
@@ -10492,9 +10535,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
     ) -> Result<(), crate::adapter::SnapshotVmFailure> {
         let mut __guard = VmOpGuard::new("snapshot");
         // Hold one per-VM lifecycle lock across the authoritative vm.info,
-        // pause, snapshot, resume fence check, and resume. A concurrent
-        // stop/delete/migrate/lease caller cannot interleave between any of
-        // these phases or observe a stale `was_running` decision.
+        // pause, snapshot, resume fence checks (post-snapshot and immediate
+        // pre-resume), and resume. A concurrent stop/delete/migrate/lease
+        // caller cannot interleave between any of these phases or observe a
+        // stale `was_running` decision.
         let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let result = async {
             let info = self
@@ -10512,20 +10556,41 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 .await;
             if was_running {
                 if let Some(reason) = resume_gate.resume_refusal(vm_id, operation_id).await {
-                    return Err(crate::adapter::SnapshotVmFailure::ResumeRefused(reason));
-                }
-                if let Err(resume_error) = self.resume_vm_locked(vm_id, Some(operation_id)).await {
-                    return Err(match snapshot_result {
-                        Ok(()) => crate::adapter::SnapshotVmFailure::Resume(resume_error),
-                        Err(snapshot_error) => {
-                            crate::adapter::SnapshotVmFailure::SnapshotAndResume {
-                                snapshot: snapshot_error,
-                                resume: resume_error,
-                            }
-                        }
+                    return Err(crate::adapter::SnapshotVmFailure::ResumeRefused {
+                        reason,
+                        snapshot_error: snapshot_result.err(),
                     });
                 }
-                resume_gate.resume_admitted(vm_id, operation_id).await;
+                match self
+                    .resume_vm_locked_with_gate(
+                        vm_id,
+                        Some(operation_id),
+                        operation_id,
+                        resume_gate,
+                    )
+                    .await
+                {
+                    Ok(None) => {
+                        resume_gate.resume_admitted(vm_id, operation_id).await;
+                    }
+                    Ok(Some(reason)) => {
+                        return Err(crate::adapter::SnapshotVmFailure::ResumeRefused {
+                            reason,
+                            snapshot_error: snapshot_result.err(),
+                        });
+                    }
+                    Err(resume_error) => {
+                        return Err(match snapshot_result {
+                            Ok(()) => crate::adapter::SnapshotVmFailure::Resume(resume_error),
+                            Err(snapshot_error) => {
+                                crate::adapter::SnapshotVmFailure::SnapshotAndResume {
+                                    snapshot: snapshot_error,
+                                    resume: resume_error,
+                                }
+                            }
+                        });
+                    }
+                }
             }
             match snapshot_result {
                 Ok(()) => Ok(()),
@@ -23483,13 +23548,16 @@ mod tests {
         reached: Arc<tokio::sync::Notify>,
         release: Arc<tokio::sync::Notify>,
         admissions: std::sync::Mutex<Vec<(String, String)>>,
+        checks: AtomicU64,
     }
 
     #[async_trait::async_trait]
     impl SnapshotResumeGate for BlockingSnapshotResumeGate {
         async fn resume_refusal(&self, _vm_id: &str, _operation_id: &str) -> Option<String> {
-            self.reached.notify_one();
-            self.release.notified().await;
+            if self.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.reached.notify_one();
+                self.release.notified().await;
+            }
             None
         }
 
@@ -23518,6 +23586,7 @@ mod tests {
             reached: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             admissions: std::sync::Mutex::new(Vec::new()),
+            checks: AtomicU64::new(0),
         });
         let lifecycle = tokio::spawn({
             let adapter = adapter.clone();
@@ -23686,9 +23755,12 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(SnapshotVmFailure::ResumeRefused(ref reason)) if reason.contains("fenced")
+                Err(SnapshotVmFailure::ResumeRefused {
+                    ref reason,
+                    snapshot_error: None,
+                }) if reason.contains("fenced")
             ),
-            "a fenced resume must be refused, got {result:?}"
+            "a fenced resume must be refused with a completed snapshot, got {result:?}"
         );
         assert_eq!(mock.request_count("PUT /api/v1/vm.pause"), 1);
         assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 1);
@@ -23701,6 +23773,102 @@ mod tests {
             mock.vm_info_state.lock().unwrap().as_str(),
             "Paused",
             "the guest remains paused after the fence refusal"
+        );
+        assert!(gate.admissions.lock().unwrap().is_empty());
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A fence persisted after the first post-snapshot resume gate admission
+    /// (including while the resume path reads live state) must be caught by
+    /// the re-check immediately before `vm.resume`. The guest stays paused and
+    /// no stale `vm.resume` is sent.
+    #[tokio::test]
+    async fn snapshot_vm_lifecycle_rechecks_resume_gate_before_vm_resume() {
+        struct FenceWrittenBetweenChecksGate {
+            fence_written: AtomicBool,
+            checks: AtomicU64,
+            admissions: std::sync::Mutex<Vec<(String, String)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SnapshotResumeGate for FenceWrittenBetweenChecksGate {
+            async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+                if self.checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // First check observes no fence; lease enforcement then
+                    // persists a durable fence before the adapter sends
+                    // vm.resume.
+                    self.fence_written.store(true, Ordering::SeqCst);
+                    None
+                } else {
+                    assert!(
+                        self.fence_written.load(Ordering::SeqCst),
+                        "the fence must be written between the two checks"
+                    );
+                    Some(format!(
+                        "NFS_LEASE_FENCED_VM: {vm_id} is fenced; resume {operation_id} is not authorized"
+                    ))
+                }
+            }
+
+            async fn resume_admitted(&self, vm_id: &str, operation_id: &str) {
+                self.admissions
+                    .lock()
+                    .unwrap()
+                    .push((vm_id.to_string(), operation_id.to_string()));
+            }
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-snapshot-gate-recheck";
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
+        let gate = FenceWrittenBetweenChecksGate {
+            fence_written: AtomicBool::new(false),
+            checks: AtomicU64::new(0),
+            admissions: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let result = adapter
+            .snapshot_vm_lifecycle(
+                vm_id,
+                "/var/lib/chv/snapshots/snap-recheck",
+                "op-recheck",
+                &gate,
+            )
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(SnapshotVmFailure::ResumeRefused {
+                    ref reason,
+                    snapshot_error: None,
+                }) if reason.contains("fenced")
+            ),
+            "the pre-resume re-check must refuse the newly fenced resume, got {result:?}"
+        );
+        assert_eq!(
+            gate.checks.load(Ordering::SeqCst),
+            2,
+            "the gate must be consulted after the snapshot and again before vm.resume"
+        );
+        assert_eq!(mock.request_count("PUT /api/v1/vm.pause"), 1);
+        assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 1);
+        assert_eq!(
+            mock.request_count("PUT /api/v1/vm.resume"),
+            0,
+            "no stale vm.resume may be sent after the fence is persisted"
+        );
+        assert_eq!(
+            mock.request_count("GET /api/v1/vm.info"),
+            2,
+            "the resume state read happens between the two gate checks: {:?}",
+            mock.requests()
+        );
+        assert_eq!(
+            mock.vm_info_state.lock().unwrap().as_str(),
+            "Paused",
+            "the guest remains paused when the pre-resume check refuses"
         );
         assert!(gate.admissions.lock().unwrap().is_empty());
         teardown_watchdog_vm(&adapter, vm_id).await;
@@ -23859,6 +24027,63 @@ mod tests {
         assert_eq!(mock.request_count("PUT /api/v1/vm.snapshot"), 1);
         assert_eq!(mock.request_count("PUT /api/v1/vm.resume"), 1);
         teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// End-to-end through the Core runtime + process adapter: a lost
+    /// `vm.snapshot` reply combined with a lease-fence refusal of the internal
+    /// resume must stay `Ambiguous` (the artifact may be partial or committed),
+    /// skip `vm.resume`, and leave the guest paused.
+    #[tokio::test]
+    async fn process_snapshot_transport_loss_with_fence_refusal_is_ambiguous_without_resume() {
+        struct RefusingFenceOracle;
+
+        #[async_trait::async_trait]
+        impl crate::core_runtime::LeaseFenceOracle for RefusingFenceOracle {
+            async fn start_refusal(&self, _vm_id: &str, _operation_id: &str) -> Option<String> {
+                None
+            }
+
+            async fn start_admitted(&self, _vm_id: &str, _operation_id: &str) {}
+
+            async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+                Some(format!(
+                    "NFS_LEASE_FENCED_VM: {vm_id} is fenced; resume {operation_id} is not authorized"
+                ))
+            }
+
+            async fn resume_admitted(&self, _vm_id: &str, _operation_id: &str) {}
+        }
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-snap-loss-fenced";
+        let h = detach_harness(dir.path(), vm_id, vec![], 8).await;
+        h.mock.drop_lifecycle_response("vm.snapshot");
+        let runtime = CloudHypervisorCoreRuntime::new(
+            h.adapter.clone(),
+            h.controller.clone(),
+            dir.path().to_path_buf(),
+        )
+        .with_lease_fence_oracle(Arc::new(RefusingFenceOracle));
+        let entry = snapshot_vm_entry(vm_id, "snap-loss-fenced", "op-snap-loss-fenced");
+        let result = runtime.execute(entry).await;
+
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "lost snapshot reply plus fence refusal must stay Ambiguous, got {result:?}"
+        );
+        assert_eq!(h.mock.request_count("PUT /api/v1/vm.pause"), 1);
+        assert_eq!(h.mock.request_count("PUT /api/v1/vm.snapshot"), 1);
+        assert_eq!(
+            h.mock.request_count("PUT /api/v1/vm.resume"),
+            0,
+            "the fence refusal must skip vm.resume even when the snapshot reply was lost"
+        );
+        assert_eq!(
+            h.mock.vm_info_state.lock().unwrap().as_str(),
+            "Paused",
+            "the guest remains paused for inspection"
+        );
+        teardown_watchdog_vm(&h.adapter, vm_id).await;
     }
 
     /// End-to-end through the Core runtime + process adapter: a lost reply

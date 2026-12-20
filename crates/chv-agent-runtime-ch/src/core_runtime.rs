@@ -91,8 +91,14 @@ pub trait LeaseFenceOracle: Send + Sync {
 
 /// Snapshot-specific bridge from [`LeaseFenceOracle`] to the adapter's
 /// coordinated snapshot lifecycle. The adapter calls `resume_refusal` after
-/// the snapshot request and before internally resuming the paused guest, so a
-/// fence written during the pause window still blocks the stale writer.
+/// the snapshot request and again immediately before sending the internal
+/// resume (under the adapter's per-VM lifecycle lock when it has one), so a
+/// fence written during the pause window or between the first admission and
+/// the resume request still blocks the stale writer. The oracle only reads the
+/// durable fence cache; lease enforcement records the fence after its pause
+/// ladder without holding that cache lock while acquiring a VM lifecycle lock
+/// (and the adapter holds its lifecycle lock only while reading the fence), so
+/// there is no lock-order cycle.
 struct SnapshotFenceGate<'a> {
     lease_fence: Option<&'a dyn LeaseFenceOracle>,
 }
@@ -588,16 +594,22 @@ impl CloudHypervisorCoreRuntime {
     /// the guest paused or the artifact half-written, so it is `Ambiguous`
     /// rather than a definite terminal failure. Deterministic refusals keep
     /// their stable typed mapping.
+    fn snapshot_error_is_ambiguous(error: &ChvError) -> bool {
+        matches!(
+            error,
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. }
+        )
+    }
+
     fn map_snapshot_lifecycle_err(error: ChvError) -> RuntimeFailure {
-        match error {
-            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => {
-                warn!(
-                    error = ?error,
-                    "vm snapshot lifecycle outcome is ambiguous; leaving it for inspection"
-                );
-                RuntimeFailure::Ambiguous
-            }
-            other => Self::map_err(other),
+        if Self::snapshot_error_is_ambiguous(&error) {
+            warn!(
+                error = ?error,
+                "vm snapshot lifecycle outcome is ambiguous; leaving it for inspection"
+            );
+            RuntimeFailure::Ambiguous
+        } else {
+            Self::map_err(error)
         }
     }
 
@@ -3209,14 +3221,36 @@ impl CloudHypervisorCoreRuntime {
                 );
                 Err(RuntimeFailure::Ambiguous)
             }
-            Err(SnapshotVmFailure::ResumeRefused(reason)) => {
-                warn!(
-                    vm_id = vm_id.as_str(),
-                    operation_id = op_id,
-                    reason = %reason,
-                    "vm snapshot internal resume refused by lease fence; leaving guest paused"
-                );
-                Err(RuntimeFailure::Conflict)
+            Err(SnapshotVmFailure::ResumeRefused {
+                reason,
+                snapshot_error,
+            }) => {
+                // A fence refusal skips the internal resume and leaves the
+                // guest paused. If the snapshot request itself was
+                // indeterminate (post-send OutcomeUnknown/Timeout), preserve
+                // that ambiguity: the artifact may be partial or committed, so
+                // a definite Conflict/Failed would be wrong.
+                if snapshot_error
+                    .as_ref()
+                    .is_some_and(Self::snapshot_error_is_ambiguous)
+                {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        reason = %reason,
+                        snapshot_error = ?snapshot_error,
+                        "vm snapshot outcome ambiguous and internal resume refused by lease fence; leaving guest paused for inspection"
+                    );
+                    Err(RuntimeFailure::Ambiguous)
+                } else {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        reason = %reason,
+                        "vm snapshot internal resume refused by lease fence; leaving guest paused"
+                    );
+                    Err(RuntimeFailure::Conflict)
+                }
             }
         }
     }

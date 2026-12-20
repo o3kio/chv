@@ -586,11 +586,23 @@ any "not run" row above into lab evidence. Issue #866 remains open.
   remain paused); a snapshot transport/timeout/`OutcomeUnknown` after the
   pause window is `Ambiguous` after the resume attempt; a deterministic
   snapshot failure still resumes and keeps its typed refusal. The lease-fence
-  oracle is consulted after the snapshot and before the internal resume; a
-  refusal returns `Conflict`, skips `vm.resume`, and leaves the guest paused
-  rather than letting a stale writer resume it. Stopped guests skip the pause
-  window; unknown guests fail closed without creating runtime/snapshot
-  directories.
+  oracle is consulted after the snapshot and re-checked immediately before
+  sending the internal `vm.resume` under the per-VM lifecycle lock (the
+  default trait path also re-checks twice), so a fence persisted after the
+  first admission — including during the live-state read before resume — skips
+  `vm.resume` and leaves the guest paused rather than letting a stale writer
+  resume it. A completed/deterministic snapshot plus a fence refusal returns
+  `Conflict`; when the snapshot request itself failed with post-send
+  `OutcomeUnknown`/`Timeout`, the refusal preserves that snapshot failure and
+  returns `Ambiguous` (the artifact may be partial or committed) while still
+  skipping resume and leaving the guest paused. The final gate check and
+  socket send are not an atomic transaction with the durable fence writer; the
+  re-check closes the identified first-check-to-resume window. The oracle only
+  reads the fence cache under the lifecycle lock, while enforcement records the
+  fence after its pause ladder without holding the cache lock during a VM
+  lifecycle-lock acquisition, so no lock-order cycle is introduced. Stopped
+  guests skip the pause window; unknown guests fail closed without creating
+  runtime/snapshot directories.
 - **Artifact/path confinement and no-second-writer fences.**
   `restore_marker::resolve_new_snapshot_destination` validates the request
   shape and VM id before creating any directory, confines the destination to
@@ -634,15 +646,22 @@ any "not run" row above into lab evidence. Issue #866 remains open.
   leaf, symlinked snapshot root, typed pause refusal, pause ambiguity, resume
   failure after snapshot, ambiguous snapshot failure still resuming,
   snapshot+resume failure, lease fence written between pause and resume
-  refusing internal resume and leaving the guest paused, explicit operator
-  `ResumeVm` resuming a crash-paused guest, and the existing
-  failed-snapshot-resumes case); process adapter
+  refusing internal resume and leaving the guest paused, ambiguous
+  `OutcomeUnknown`/`Timeout` snapshot plus fence refusal staying `Ambiguous`
+  without resume and leaving the guest paused, a fence written between the
+  first resume admission and the pre-resume re-check refusing with `Conflict`
+  and leaving the guest paused, explicit operator `ResumeVm` resuming a
+  crash-paused guest, and the existing failed-snapshot-resumes case); process
+  adapter
   `snapshot_vm_lifecycle_waits_for_lifecycle_lock_before_vm_info`,
   `snapshot_vm_lifecycle_excludes_concurrent_caller_through_resume`,
   `snapshot_vm_lifecycle_resume_gate_refusal_leaves_guest_paused`,
+  `snapshot_vm_lifecycle_rechecks_resume_gate_before_vm_resume`,
   `lifecycle_requests_lost_reply_are_outcome_unknown`,
   `lifecycle_requests_hung_reply_are_outcome_unknown`,
-  `lifecycle_requests_pre_connect_failure_stays_io`, and
+  `lifecycle_requests_pre_connect_failure_stays_io`,
+  `process_snapshot_transport_loss_with_fence_refusal_is_ambiguous_without_resume`,
+  and
   `process_snapshot_transport_loss_maps_to_ambiguous_with_safe_resume_or_skip`.
 - `cellhv-core-operations`:
   `snapshot_vm_rejects_invalid_destination_before_journaling`,

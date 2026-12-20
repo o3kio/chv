@@ -2410,6 +2410,7 @@ struct RecordingFenceOracle {
     resume_refusals: std::sync::Mutex<Vec<(String, String)>>,
     resume_admissions: std::sync::Mutex<Vec<(String, String)>>,
     fence_on_next_resume_check: std::sync::Mutex<bool>,
+    admit_next_resume_check_then_fence: std::sync::Mutex<bool>,
 }
 
 impl RecordingFenceOracle {
@@ -2442,6 +2443,14 @@ impl RecordingFenceOracle {
     /// observes a fresh enforcement fence with no authorization.
     fn fence_on_next_resume_check(&self) {
         *self.fence_on_next_resume_check.lock().unwrap() = true;
+    }
+
+    /// Model a lease-enforcement fence persisted after the first post-snapshot
+    /// resume check admitted and before the adapter sends `vm.resume`: the
+    /// first check returns `None`, then the durable fence appears so the
+    /// immediate pre-resume re-check must refuse.
+    fn admit_next_resume_check_then_fence(&self) {
+        *self.admit_next_resume_check_then_fence.lock().unwrap() = true;
     }
 
     fn is_fenced(&self) -> bool {
@@ -2482,6 +2491,12 @@ impl chv_agent_runtime_ch::core_runtime::LeaseFenceOracle for RecordingFenceOrac
     async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
         if std::mem::take(&mut *self.fence_on_next_resume_check.lock().unwrap()) {
             self.enforcement_fence();
+        }
+        if std::mem::take(&mut *self.admit_next_resume_check_then_fence.lock().unwrap()) {
+            // This check observes no fence and admits; enforcement persists
+            // the durable fence before the adapter actually sends vm.resume.
+            self.enforcement_fence();
+            return None;
         }
         if !*self.fence.lock().unwrap() {
             return None;
@@ -3739,6 +3754,140 @@ async fn snapshot_vm_internal_resume_refused_when_fenced_between_pause_and_resum
             "vm-e04-fenced-resume".to_string(),
             "op-vm-snap-fenced".to_string()
         )]
+    );
+    assert!(oracle.resume_admissions.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
+}
+
+/// E04 P5-C3 re-review: a post-send ambiguous snapshot (`OutcomeUnknown` or
+/// `Timeout`) combined with a lease-fence refusal of the internal resume must
+/// stay `Ambiguous` for inspection — never a definite `Conflict`/`Failed` —
+/// while still skipping `vm.resume` and leaving the guest paused.
+#[tokio::test]
+async fn snapshot_vm_ambiguous_snapshot_with_fence_refusal_stays_ambiguous() {
+    for (label, snapshot_error) in [
+        (
+            "outcome-unknown",
+            ChvError::OutcomeUnknown {
+                operation: "vm.snapshot".to_string(),
+                reason: "lost snapshot reply".to_string(),
+            },
+        ),
+        (
+            "timeout",
+            ChvError::Timeout {
+                operation: "vm.snapshot".to_string(),
+                secs: 30,
+            },
+        ),
+    ] {
+        let h = harness(None);
+        let vm_id = format!("vm-e04-snap-{label}-fenced");
+        h.adapter.seed_vm(&vm_id, "Running");
+        h.adapter.fail_next_snapshot_with(snapshot_error);
+        let oracle = Arc::new(RecordingFenceOracle::default());
+        oracle.fence_on_next_resume_check();
+        let runtime = fenced_runtime(&h, oracle.clone());
+        let command = MutationCommand::SnapshotVm {
+            vm_id: VmId::new(&vm_id).expect("vm id"),
+            snapshot_name: "snap-ambiguous-fenced".to_string(),
+        };
+        let op_id = format!("op-vm-snap-{label}-fenced");
+        let result = runtime
+            .execute(entry(
+                OperationKind::SnapshotVm,
+                &vm_id,
+                &op_id,
+                envelope(command),
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::Ambiguous)),
+            "{label}: ambiguous snapshot plus fence refusal must stay Ambiguous, got {result:?}"
+        );
+        assert_eq!(
+            h.adapter.lifecycle_calls.lock().unwrap().clone(),
+            vec![format!("pause:{vm_id}")],
+            "{label}: the fence refusal skips the internal resume"
+        );
+        assert!(
+            h.adapter.resume_calls.lock().unwrap().is_empty(),
+            "{label}: a fenced snapshot path must not issue resume"
+        );
+        assert_eq!(
+            h.adapter
+                .vm_states
+                .lock()
+                .unwrap()
+                .get(&vm_id)
+                .map(String::as_str),
+            Some("Paused"),
+            "{label}: the guest remains paused for inspection/recovery"
+        );
+        assert_eq!(
+            oracle.resume_refusals.lock().unwrap().as_slice(),
+            [(vm_id.clone(), op_id.clone())],
+            "{label}: the fence was consulted before resume"
+        );
+        assert!(
+            oracle.resume_admissions.lock().unwrap().is_empty(),
+            "{label}: a refused resume is never admitted"
+        );
+        assert!(oracle.is_fenced(), "{label}: the fence is retained");
+    }
+}
+
+/// E04 P5-C3 re-review: a fence written after the first post-snapshot gate
+/// admission (and before the adapter sends `vm.resume`) must be caught by the
+/// immediate pre-resume re-check. The guest stays paused and no resume runs.
+#[tokio::test]
+async fn snapshot_vm_fence_written_between_resume_checks_keeps_guest_paused() {
+    let h = harness(None);
+    let vm_id = "vm-e04-resume-recheck";
+    h.adapter.seed_vm(vm_id, "Running");
+    let oracle = Arc::new(RecordingFenceOracle::default());
+    oracle.admit_next_resume_check_then_fence();
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new(vm_id).expect("vm id"),
+        snapshot_name: "snap-resume-recheck".to_string(),
+    };
+    let dest = snapshot_destination(&h, vm_id, "snap-resume-recheck");
+    let result = runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            vm_id,
+            "op-vm-snap-recheck",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a fence persisted before the resume request must refuse with Conflict, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![format!("pause:{vm_id}"), format!("snapshot:{vm_id}:{dest}"),],
+        "the pre-resume re-check skips vm.resume"
+    );
+    assert!(
+        h.adapter.resume_calls.lock().unwrap().is_empty(),
+        "no stale resume may run after the fence is persisted"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Paused"),
+        "the guest remains paused"
+    );
+    assert_eq!(
+        oracle.resume_refusals.lock().unwrap().as_slice(),
+        [(vm_id.to_string(), "op-vm-snap-recheck".to_string())],
+        "the second gate check observed the fence"
     );
     assert!(oracle.resume_admissions.lock().unwrap().is_empty());
     assert!(oracle.is_fenced());
