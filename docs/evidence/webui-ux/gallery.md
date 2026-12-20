@@ -114,7 +114,8 @@ observed/desired counts, attention rail, and task tray.*
 ![Narrow light instance inventory at 390x844 with filters collapsed and pager below](screenshots/ux16-light-390-instances.png)
 
 *Light theme, 390×844: narrow inventory layout with the mobile header, stacked
-summary cards, collapsed filter control, and the table below the fold.*
+summary cards, collapsed filter control, and the table beginning beneath it
+with remaining rows and pager continuing below the fold.*
 
 ### Instance detail and technical details
 
@@ -221,10 +222,11 @@ detail capture.*
   owned by UX02 / #1119 and is not qualified by UX16. Three Axe `incomplete`
   items on dashboard 1440, task detail 1440, and dashboard 640px zoom-equivalent
   still require manual review.
-- **Reflow scope:** no page-level overflow was asserted at 390×844 and 640×800
-  (including 640px at 2× DPR) for `/`, `/vms`, `/vms/vm-047`, and
-  `/tasks/task-failed-047`. The Architecture Designer surface at 390px is not
-  a reflow-qualified surface; its narrow capture remains part of the raw
+- **Reflow scope:** 11 checks asserted no page-level overflow: 390×844 and
+  640×800 for `/`, `/vms`, `/vms/vm-047`, and `/tasks/task-failed-047`, plus
+  640×800 at 2× DPR for `/`, `/vms`, and `/vms/vm-047` only (task detail was
+  not part of the 2× DPR loop). The Architecture Designer surface at 390px is
+  not a reflow-qualified surface; its narrow capture remains part of the raw
   screenshot set only.
 - **Issue status unchanged:** this gallery is documentation of existing
   automated evidence. It does not close or qualify #1117, #1123, or #1133.

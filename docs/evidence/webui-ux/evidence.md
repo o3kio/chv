@@ -150,7 +150,7 @@ The `viewer-authorization` journey passed against the client-side role cookie: w
 
   `incomplete` items require manual review and are not counted as passes. During this slice an Axe `target-size` violation on `/vms` attention cards was fixed in `VmListSidebar.svelte` (44px target height) rather than excluding the rule. **Color contrast is not qualified by this evidence.**
 
-- **Reflow/zoom:** 11 checks across `/`, `/vms`, `/vms/vm-047`, `/tasks/task-failed-047` at 390×844, 640×800, and 640×800 at 2x DPR all recorded `documentScrollWidth === documentClientWidth === bodyScrollWidth === innerWidth` (no page-level horizontal overflow).
+- **Reflow/zoom:** 11 checks all recorded `documentScrollWidth === documentClientWidth === bodyScrollWidth === innerWidth` (no page-level horizontal overflow): 390×844 and 640×800 across `/`, `/vms`, `/vms/vm-047`, `/tasks/task-failed-047`, plus 640×800 at 2x DPR for `/`, `/vms`, and `/vms/vm-047` only.
 - **Manual keyboard/screen-reader verification remains PENDING — NOT RUN**; automated Axe/keyboard checks do not replace it.
 
 ## Screenshot inventory and PNG verification
