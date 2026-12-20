@@ -55,6 +55,18 @@ describe('plan review helpers', () => {
 		expect(reviewed[1]!.dependsOn).toEqual(['network/lan']);
 		expect(reviewed[1]!.dependencyNote).toContain('Depends on network/lan');
 		expect(reviewed[2]!.requiresConfirmation).toBe(true);
+		expect(reviewed[2]!.dependencyNote).toMatch(/removal/i);
+		expect(reviewed[2]!.dependencyNote).not.toMatch(/applied earlier/i);
+	});
+
+	it('uses delete-aware dependency wording for destroy plans', () => {
+		const reviewed = reviewPlanChanges([
+			change({ action: 'delete', resource_type: 'project', resource_ref: 'project/prod' }),
+			change({ action: 'delete', resource_type: 'role', resource_ref: 'role/admin' })
+		]);
+		expect(reviewed[1]!.dependsOn).toEqual(['project/prod']);
+		expect(reviewed[1]!.dependencyNote).toMatch(/server orders this removal after project\/prod/i);
+		expect(reviewed[1]!.dependencyNote).not.toMatch(/applied earlier/i);
 	});
 
 	it('explains missing prerequisites without inventing dependency edges', () => {
@@ -71,7 +83,41 @@ describe('plan review helpers', () => {
 			change({ resource_type: 'instance' }),
 			change({ resource_type: 'instance', resource_ref: 'instance/db' })
 		]);
+		expect(summary).toContain('Server apply order');
 		expect(summary).toContain('network → instance');
+		expect(summary).toMatch(/within the same resource type/i);
+		expect(summary).not.toMatch(/deletes last/i);
+		expect(summary).toMatch(/never reordered/i);
+	});
+
+	it('handles mixed apply plans without claiming deletes are globally last', () => {
+		const summary = planDependencySummary(
+			[
+				change({ action: 'delete', resource_type: 'role', resource_ref: 'role/old' }),
+				change({ action: 'create', resource_type: 'network', resource_ref: 'network/lan' }),
+				change({ action: 'create', resource_type: 'instance', resource_ref: 'instance/web' })
+			],
+			'apply'
+		);
+		expect(summary).toContain('Server apply order');
+		expect(summary).toContain('role → network → instance');
+		expect(summary).toMatch(/within the same resource type/i);
+		expect(summary).not.toMatch(/deletes last/i);
+		expect(summary).toMatch(/never reordered/i);
+	});
+
+	it('uses destroy mode order copy (removals first within a resource type)', () => {
+		const summary = planDependencySummary(
+			[
+				change({ action: 'delete', resource_type: 'network', resource_ref: 'network/lan' }),
+				change({ action: 'delete', resource_type: 'instance', resource_ref: 'instance/web' })
+			],
+			'destroy'
+		);
+		expect(summary).toContain('Server destroy order');
+		expect(summary).toContain('network → instance');
+		expect(summary).toMatch(/removals are listed before/i);
+		expect(summary).not.toMatch(/deletes last/i);
 		expect(summary).toMatch(/never reordered/i);
 	});
 
@@ -100,7 +146,22 @@ describe('plan review helpers', () => {
 		expect(
 			evaluatePlanApplicability(plan({ expires_at: new Date(Date.now() - 1000).toISOString() }), 1)
 		).toMatchObject({ applicable: false, reason: 'expired' });
+		expect(
+			evaluatePlanApplicability(plan({ expires_at: 'not-a-timestamp' }), 1)
+		).toMatchObject({ applicable: false, reason: 'expired' });
 		expect(evaluatePlanApplicability(plan({ status: 'discarded' }), 1)).toMatchObject({
+			applicable: false,
+			reason: 'status'
+		});
+		expect(evaluatePlanApplicability(plan({ status: 'draft' }), 1)).toMatchObject({
+			applicable: false,
+			reason: 'status'
+		});
+		expect(evaluatePlanApplicability(plan({ status: 'applying' }), 1)).toMatchObject({
+			applicable: false,
+			reason: 'status'
+		});
+		expect(evaluatePlanApplicability(plan({ status: 'applied' }), 1)).toMatchObject({
 			applicable: false,
 			reason: 'status'
 		});

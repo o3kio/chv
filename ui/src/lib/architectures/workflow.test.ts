@@ -191,6 +191,95 @@ describe('deriveWorkflowGuidance', () => {
 		expect(drifted.steps.find((s) => s.id === 'drift')?.state).toBe('attention');
 	});
 
+	it('treats timestamp-expired plans as unusable on plan and review steps', () => {
+		const expiredByTime = derive({
+			validationResult: VALID,
+			fleetResult: FLEET_VALID,
+			planResult: makePlan({
+				status: 'ready_to_apply',
+				expires_at: new Date(Date.now() - 1000).toISOString()
+			})
+		});
+		expect(expiredByTime.next).toMatchObject({
+			stepId: 'plan',
+			label: 'Generate new plan',
+			tab: 'plan',
+			action: 'plan'
+		});
+		expect(expiredByTime.summary).toMatch(/expired/i);
+		expect(expiredByTime.summary).not.toMatch(/plan is current/i);
+		expect(expiredByTime.steps.find((s) => s.id === 'plan')?.state).toBe('attention');
+		expect(expiredByTime.steps.find((s) => s.id === 'review')?.state).toBe('attention');
+	});
+
+	it('does not treat an invalid expires_at as current', () => {
+		const guidance = derive({
+			validationResult: VALID,
+			fleetResult: FLEET_VALID,
+			planResult: makePlan({ expires_at: 'not-a-timestamp' })
+		});
+		expect(guidance.next).toMatchObject({ stepId: 'plan', action: 'plan' });
+		expect(guidance.summary).toMatch(/invalid expiry/i);
+		expect(guidance.summary).not.toMatch(/plan is current/i);
+		expect(guidance.steps.find((s) => s.id === 'plan')?.state).toBe('attention');
+		expect(guidance.steps.find((s) => s.id === 'review')?.state).toBe('attention');
+	});
+
+	it.each(['draft', 'applying', 'applied'] as const)(
+		'never presents a %s plan as current/reviewable',
+		(status) => {
+			const guidance = derive({
+				validationResult: VALID,
+				fleetResult: FLEET_VALID,
+				planResult: makePlan({ status })
+			});
+			expect(guidance.next).toMatchObject({
+				stepId: 'plan',
+				label: 'Generate new plan',
+				action: 'plan'
+			});
+			expect(guidance.summary).not.toMatch(/plan is current/i);
+			expect(guidance.next.label).not.toMatch(/open plan to apply/i);
+			expect(guidance.steps.find((s) => s.id === 'plan')?.state).toBe('attention');
+			expect(guidance.steps.find((s) => s.id === 'review')?.state).toBe('attention');
+		}
+	);
+
+	it('lets server applying status take precedence over a retained ready plan', () => {
+		const guidance = derive({
+			architecture: { ...BASE_ARCH, status: 'applying' },
+			validationResult: VALID,
+			fleetResult: FLEET_VALID,
+			planResult: makePlan()
+		});
+		expect(guidance.next).toMatchObject({
+			stepId: 'apply',
+			label: 'View run progress',
+			href: '/architectures/arch-1/runs'
+		});
+		expect(guidance.summary).toMatch(/run is in progress/i);
+		expect(guidance.steps.find((s) => s.id === 'apply')?.state).toBe('current');
+	});
+
+	it('lets server applied status take precedence over a retained ready plan', () => {
+		const guidance = derive({
+			architecture: { ...BASE_ARCH, status: 'applied' },
+			validationResult: VALID,
+			fleetResult: FLEET_VALID,
+			planResult: makePlan()
+		});
+		expect(guidance.next).toMatchObject({ stepId: 'drift', label: 'Observe drift', tab: 'drift' });
+		expect(guidance.next.label).not.toMatch(/review and apply plan/i);
+		expect(guidance.summary).toMatch(/observed runtime/i);
+
+		const drifted = derive({
+			architecture: { ...BASE_ARCH, status: 'applied' },
+			driftStatus: 'drifted',
+			planResult: makePlan()
+		});
+		expect(drifted.next).toMatchObject({ stepId: 'drift', label: 'Review drift' });
+	});
+
 	it('marks archived architectures read-only', () => {
 		const guidance = derive({ architecture: { ...BASE_ARCH, status: 'archived' } });
 		expect(guidance.readOnly).toBe(true);
@@ -202,18 +291,41 @@ describe('deriveWorkflowGuidance', () => {
 describe('node matchers', () => {
 	const nodes = [
 		{ id: 'node-host-hv-01', data: { kind: 'host', name: 'hv-01' } },
+		{ id: 'node-host-host-1', data: { kind: 'host', name: 'host-1' } },
 		{ id: 'node-instance-web', data: { kind: 'instance', name: 'web' } },
-		{ id: 'node-instance-db', data: { kind: 'instance', name: 'db' } }
+		{ id: 'node-instance-db', data: { kind: 'instance', name: 'db' } },
+		{ id: 'node-network-web', data: { kind: 'network', name: 'web' } }
 	];
 
 	it('resolves validator resource refs to canvas nodes', () => {
 		expect(findNodeForResourceRef(nodes, 'instances/web')?.id).toBe('node-instance-web');
 		expect(findNodeForResourceRef(nodes, 'instance/db')?.id).toBe('node-instance-db');
+		expect(findNodeForResourceRef(nodes, 'network/web')?.id).toBe('node-network-web');
+		expect(findNodeForResourceRef(nodes, 'server/host-1')?.id).toBe('node-host-host-1');
 		expect(findNodeForResourceRef(nodes, 'unknown/missing')).toBeNull();
 	});
 
+	it('never falls back to a same-named node of another kind', () => {
+		expect(findNodeForResourceRef(nodes, 'network/db')).toBeNull();
+		expect(findNodeForResourceRef(nodes, 'instances/web')?.id).toBe('node-instance-web');
+		expect(findNodeForResourceRef(nodes, 'network/web')?.id).toBe('node-network-web');
+	});
+
 	it('resolves field paths only when the kind is unambiguous', () => {
-		expect(findNodeForFindingPath(nodes, 'hosts[0].cpu_cores')?.id).toBe('node-host-hv-01');
+		expect(findNodeForFindingPath(nodes, 'hosts[0].cpu_cores')).toBeNull();
+		expect(findNodeForFindingPath(nodes, 'host[0].cpu_cores')).toBeNull();
+		expect(
+			findNodeForFindingPath(
+				[{ id: 'node-host-hv-01', data: { kind: 'host', name: 'hv-01' } }],
+				'hosts[0].cpu_cores'
+			)?.id
+		).toBe('node-host-hv-01');
+		expect(
+			findNodeForFindingPath(
+				[{ id: 'node-host-hv-01', data: { kind: 'host', name: 'hv-01' } }],
+				'server[0].cpu_cores'
+			)?.id
+		).toBe('node-host-hv-01');
 		expect(findNodeForFindingPath(nodes, 'instances[0].memory_mb')).toBeNull();
 	});
 });

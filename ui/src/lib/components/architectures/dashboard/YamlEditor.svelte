@@ -1,15 +1,15 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import FindingItem from './FindingItem.svelte';
 	import {
 		formatSchemaEvidence,
 		type SchemaEvidence
 	} from '#lib/architectures/finding-diagnosis.ts';
+	import type { YamlEditorState } from '#lib/architectures/yaml-editor-state.svelte.ts';
 	import type { Finding, ValidationResult } from '#lib/bff/architectures.ts';
 
 	interface Props {
-		initialYaml: string;
+		state: YamlEditorState;
 		schemaEvidence: SchemaEvidence;
 		onValidate: (yaml: string) => Promise<ValidationResult>;
 		onSave: (yaml: string) => Promise<ValidationResult>;
@@ -17,31 +17,16 @@
 		onClose: () => void;
 	}
 
-	let { initialYaml, schemaEvidence, onValidate, onSave, onSelectFinding, onClose }: Props = $props();
+	let { state, schemaEvidence, onValidate, onSave, onSelectFinding, onClose }: Props = $props();
 
-	let draft = $state(untrack(() => initialYaml));
-	let result = $state<ValidationResult | null>(null);
-	let pending = $state<'validate' | 'save' | null>(null);
-	let error = $state<string | null>(null);
-
-	async function run(kind: 'validate' | 'save') {
-		if (pending) return;
-		pending = kind;
-		error = null;
-		try {
-			const next = kind === 'save' ? await onSave(draft) : await onValidate(draft);
-			result = next;
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'YAML request failed';
-		} finally {
-			pending = null;
-		}
+	function run(kind: 'validate' | 'save') {
+		return state.run(kind, kind === 'save' ? onSave : onValidate);
 	}
 
 	const sortedFindings = $derived.by<Finding[]>(() => {
-		if (!result) return [];
+		if (!state.result) return [];
 		const order: Record<Finding['severity'], number> = { error: 0, warning: 1, info: 2 };
-		return [...result.findings].sort(
+		return [...state.result.findings].sort(
 			(a, b) =>
 				order[a.severity] - order[b.severity] ||
 				a.code.localeCompare(b.code) ||
@@ -64,15 +49,16 @@
 		class="textarea"
 		spellcheck="false"
 		rows="18"
-		bind:value={draft}
+		value={state.draft}
+		oninput={(event) => state.setDraft(event.currentTarget.value)}
 		data-testid="yaml-editor"
 	></textarea>
 	<div class="actions">
 		<Button
 			variant="secondary"
 			size="sm"
-			loading={pending === 'validate'}
-			disabled={pending !== null || draft.trim().length === 0}
+			loading={state.pending === 'validate'}
+			disabled={state.pending !== null || state.draft.trim().length === 0}
 			onclick={() => run('validate')}
 			ariaLabel="Validate edited YAML"
 			data-testid="yaml-edit-validate-button"
@@ -80,8 +66,8 @@
 		<Button
 			variant="primary"
 			size="sm"
-			loading={pending === 'save'}
-			disabled={pending !== null || draft.trim().length === 0}
+			loading={state.pending === 'save'}
+			disabled={state.pending !== null || state.draft.trim().length === 0}
 			onclick={() => run('save')}
 			ariaLabel="Save edited YAML"
 			data-testid="yaml-edit-save-button"
@@ -89,25 +75,25 @@
 		<Button
 			variant="ghost"
 			size="sm"
-			disabled={pending !== null}
+			disabled={state.pending !== null}
 			onclick={onClose}
 			ariaLabel="Close YAML editor"
 			data-testid="yaml-edit-close-button"
 		>Close editor</Button>
 	</div>
-	{#if error}
-		<p class="error" role="alert" data-testid="yaml-edit-error">{error}</p>
+	{#if state.error}
+		<p class="error" role="alert" data-testid="yaml-edit-error">{state.error}</p>
 	{/if}
-	{#if result}
+	{#if state.result}
 		<div class="diagnostics" data-testid="yaml-diagnostics">
 			<div class="diag-head">
 				<span
-					class="pill pill-{result.status}"
+					class="pill pill-{state.result.status}"
 					data-testid="yaml-diagnostic-status"
-					aria-label={`YAML validation status: ${result.status}`}
-				>{result.status}</span>
+					aria-label={`YAML validation status: ${state.result.status}`}
+				>{state.result.status}</span>
 				<span class="counts">
-					{result.summary.errors} errors · {result.summary.warnings} warnings · {result.summary.info} info
+					{state.result.summary.errors} errors · {state.result.summary.warnings} warnings · {state.result.summary.info} info
 				</span>
 			</div>
 			{#if sortedFindings.length === 0}

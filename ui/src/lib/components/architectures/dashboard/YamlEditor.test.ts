@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/svelte';
 import YamlEditor from './YamlEditor.svelte';
+import { YamlEditorState } from '#lib/architectures/yaml-editor-state.svelte.ts';
 import type { Finding, ValidationResult } from '#lib/bff/architectures.ts';
 
 const FINDING: Finding = {
@@ -29,12 +30,14 @@ describe('YamlEditor', () => {
 	afterEach(() => cleanup());
 
 	it('validates edited YAML and renders exact diagnostics with schema evidence', async () => {
+		const state = new YamlEditorState();
+		state.open('kind: CHVArchitecture\n');
 		const onValidate = vi.fn().mockResolvedValue(INVALID);
 		const onSave = vi.fn().mockResolvedValue(INVALID);
 		const onSelectFinding = vi.fn();
 		const { getByTestId, findAllByTestId } = render(YamlEditor, {
 			props: {
-				initialYaml: 'kind: CHVArchitecture\n',
+				state,
 				schemaEvidence: SCHEMA,
 				onValidate,
 				onSave,
@@ -63,6 +66,8 @@ describe('YamlEditor', () => {
 	});
 
 	it('saves edited YAML through the save handler', async () => {
+		const state = new YamlEditorState();
+		state.open('kind: CHVArchitecture\n');
 		const onSave = vi.fn().mockResolvedValue({
 			status: 'valid',
 			summary: { errors: 0, warnings: 0, info: 0 },
@@ -70,7 +75,7 @@ describe('YamlEditor', () => {
 		});
 		const { getByTestId, findByTestId } = render(YamlEditor, {
 			props: {
-				initialYaml: 'kind: CHVArchitecture\n',
+				state,
 				schemaEvidence: SCHEMA,
 				onValidate: vi.fn(),
 				onSave,
@@ -87,9 +92,11 @@ describe('YamlEditor', () => {
 	});
 
 	it('surfaces failed validation/save requests inline', async () => {
+		const state = new YamlEditorState();
+		state.open('kind: CHVArchitecture\n');
 		const { getByTestId, findByTestId } = render(YamlEditor, {
 			props: {
-				initialYaml: 'kind: CHVArchitecture\n',
+				state,
 				schemaEvidence: SCHEMA,
 				onValidate: vi.fn().mockRejectedValue(new Error('validation unavailable')),
 				onSave: vi.fn(),
@@ -99,5 +106,30 @@ describe('YamlEditor', () => {
 
 		await fireEvent.click(getByTestId('yaml-edit-validate-button'));
 		expect((await findByTestId('yaml-edit-error')).textContent).toContain('validation unavailable');
+	});
+
+	it('retains the draft and diagnostics when remounted with controller state', async () => {
+		const state = new YamlEditorState();
+		state.open('kind: CHVArchitecture\n');
+		const props = {
+			state,
+			schemaEvidence: SCHEMA,
+			onValidate: vi.fn().mockResolvedValue(INVALID),
+			onSave: vi.fn().mockResolvedValue(INVALID),
+			onClose: vi.fn()
+		};
+		const first = render(YamlEditor, { props });
+		const edited = 'kind: CHVArchitecture\nunsaved: true\n';
+		await fireEvent.input(first.getByTestId('yaml-editor'), { target: { value: edited } });
+		await fireEvent.click(first.getByTestId('yaml-edit-validate-button'));
+		await waitFor(() =>
+			expect(first.getByTestId('yaml-diagnostic-status').textContent).toBe('invalid')
+		);
+		first.unmount();
+
+		const second = render(YamlEditor, { props });
+		expect((second.getByTestId('yaml-editor') as HTMLTextAreaElement).value).toBe(edited);
+		expect(second.getByTestId('yaml-diagnostic-status').textContent).toBe('invalid');
+		expect(second.getByTestId('finding-code').textContent).toBe('INVALID_CIDR');
 	});
 });

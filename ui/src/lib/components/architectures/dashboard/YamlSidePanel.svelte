@@ -4,6 +4,7 @@
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import type { Finding, ValidationResult } from '#lib/bff/architectures.ts';
 	import type { SchemaEvidence } from '#lib/architectures/finding-diagnosis.ts';
+	import type { YamlEditorState } from '#lib/architectures/yaml-editor-state.svelte.ts';
 
 	interface Props {
 		/** Pre-rendered YAML, or null when none has been generated yet. */
@@ -18,6 +19,8 @@
 		onSave?: (yaml: string) => Promise<ValidationResult>;
 		onSelectFinding?: (finding: Finding) => void;
 		schemaEvidence?: SchemaEvidence;
+		/** Controller-owned editor state so drafts survive navigation. */
+		editor?: YamlEditorState;
 	}
 
 	let {
@@ -28,11 +31,11 @@
 		onValidate,
 		onSave,
 		onSelectFinding,
-		schemaEvidence
+		schemaEvidence,
+		editor
 	}: Props = $props();
 
-	let editing = $state(false);
-	const canEdit = $derived(Boolean(onValidate && onSave));
+	const canEdit = $derived(Boolean(editor && onValidate && onSave));
 
 	async function handleCopy() {
 		if (!yaml) return;
@@ -51,11 +54,11 @@
 	<header class="panel-header">
 		<h2 id="yaml-heading" class="panel-title">YAML</h2>
 		<div class="actions">
-			{#if canEdit && !editing}
+			{#if canEdit && editor && !editor.editing}
 				<Button
 					variant="secondary"
 					size="sm"
-					onclick={() => (editing = true)}
+					onclick={() => editor.open(yaml ?? '')}
 					ariaLabel="Edit YAML"
 					data-testid="yaml-edit-button"
 				>Edit YAML</Button>
@@ -82,14 +85,14 @@
 		</div>
 	</header>
 
-	{#if editing && onValidate && onSave}
+	{#if editor && editor.editing && onValidate && onSave}
 		<YamlEditor
-			initialYaml={yaml ?? ''}
+			state={editor}
 			schemaEvidence={schemaEvidence ?? { apiVersion: 'chv.kubedo.io/v1alpha1', kind: 'CHVArchitecture' }}
 			{onValidate}
 			{onSave}
 			{onSelectFinding}
-			onClose={() => (editing = false)}
+			onClose={() => editor.close()}
 		/>
 	{:else if yaml}
 		<pre class="yaml-block" data-testid="yaml-content"><code>{yaml}</code></pre>

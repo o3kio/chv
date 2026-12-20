@@ -4,21 +4,24 @@
 	interface Props {
 		/** ISO 8601 string from `PlanResult.expires_at`. */
 		expiresAt: string;
+		/** Optional shared reactive clock from the parent panel. */
+		nowMs?: number;
 	}
 
-	let { expiresAt }: Props = $props();
+	let { expiresAt, nowMs }: Props = $props();
 
-	// Live-updating "now" used for the TTL countdown. `onDestroy` clears the
-	// interval so the badge doesn't leak handles when the panel unmounts.
-	let now = $state(Date.now());
+	// Live-updating "now" fallback used for standalone rendering. `onDestroy`
+	// clears the interval so the badge doesn't leak handles on unmount.
+	let localNow = $state(Date.now());
 	const interval = setInterval(() => {
-		now = Date.now();
+		localNow = Date.now();
 	}, 1000);
 	onDestroy(() => clearInterval(interval));
 
+	const currentMs = $derived(nowMs ?? localNow);
 	const expiresAtMs = $derived(Date.parse(expiresAt));
-	const expired = $derived(Number.isFinite(expiresAtMs) && now > expiresAtMs);
-	const remainingMs = $derived(expiresAtMs - now);
+	const expired = $derived(Number.isFinite(expiresAtMs) && currentMs > expiresAtMs);
+	const remainingMs = $derived(expiresAtMs - currentMs);
 
 	function formatCountdown(ms: number): string {
 		if (!Number.isFinite(ms) || ms <= 0) return '0:00';

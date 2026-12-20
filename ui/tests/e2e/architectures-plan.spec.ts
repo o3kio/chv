@@ -362,6 +362,37 @@ test.describe('Architecture Designer — Phase 4 plan generation', () => {
 		await expect(page.getByTestId('plan-apply-button')).toBeDisabled();
 	});
 
+	test('plan-expires-live: short-TTL plan disables Apply and warns when TTL elapses', async ({
+		page
+	}) => {
+		const shortPlan: PlanResponse = {
+			...happyPlan(),
+			plan_id: 'plan_short',
+			expires_at: ISO_PLUS(60 * 1000)
+		};
+		const backend = new FakeBackend(shortPlan);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'plan-live-expiry');
+		await page.getByTestId('tab-plan').click();
+		// Start the short TTL when the plan is generated, not at test setup.
+		backend.planResponse = { ...backend.planResponse, expires_at: ISO_PLUS(2000) };
+		await page.getByTestId('plan-generate-button').click();
+
+		await expect(page.getByTestId('plan-apply-button')).toBeEnabled();
+		await expect(page.getByTestId('plan-applicability-banner')).toHaveCount(0);
+
+		// No prop change occurs: the parent ticker must invalidate gating.
+		await expect(page.getByTestId('plan-ttl-expired')).toBeVisible({ timeout: 8000 });
+		const banner = page.getByTestId('plan-applicability-banner');
+		await expect(banner).toBeVisible();
+		await expect(banner).toHaveAttribute('data-reason', 'expired');
+		await expect(page.getByTestId('plan-apply-button')).toBeDisabled();
+		await expect(page.getByTestId('workflow-next-action')).toContainText(/generate new plan/i);
+		await expect(page.getByTestId('workflow-summary')).toContainText(/expired/i);
+	});
+
 	test('plan-blocked: failed-validation plan renders blocked banner and keeps generate enabled for retry', async ({
 		page
 	}) => {

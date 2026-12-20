@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import PlanChangeRow from './PlanChangeRow.svelte';
 	import PlanReviewMeta from './PlanReviewMeta.svelte';
@@ -28,6 +29,8 @@
 		applying?: boolean;
 		/** Rejection message from a failed apply/destroy request. */
 		applyError?: string | null;
+		/** Optional shared reactive clock for TTL gating. */
+		nowMs?: number;
 		/** Click handler for "Generate plan" / "Generate destroy plan". */
 		onGenerate: (mode: PlanMode) => void;
 		/** Click handler for "Discard plan" — receives the plan_id. */
@@ -52,10 +55,20 @@
 		discarding = false,
 		applying = false,
 		applyError = null,
+		nowMs: externalNowMs,
 		onGenerate,
 		onDiscard,
 		onApply
 	}: Props = $props();
+
+	// Local reactive clock so Apply gating/banner react when TTL elapses even
+	// without a prop change. The parent controller may pass a shared clock.
+	let tickMs = $state(Date.now());
+	const clock = setInterval(() => {
+		tickMs = Date.now();
+	}, 1000);
+	onDestroy(() => clearInterval(clock));
+	const currentMs = $derived(externalNowMs ?? tickMs);
 
 	const architectureName = $derived(architecture.display_name ?? architecture.name);
 
@@ -67,7 +80,9 @@
 	);
 
 	const applicability = $derived(
-		planResult ? evaluatePlanApplicability(planResult, architecture.version_number) : null
+		planResult
+			? evaluatePlanApplicability(planResult, architecture.version_number, currentMs)
+			: null
 	);
 
 	let dialogOpen = $state(false);
@@ -131,7 +146,7 @@
 					data-testid="plan-mode-badge"
 					aria-label={`Plan mode: ${planResult.mode}`}
 				>{planResult.mode}</span>
-				<PlanTtlBadge expiresAt={planResult.expires_at} />
+				<PlanTtlBadge expiresAt={planResult.expires_at} nowMs={currentMs} />
 			{/if}
 		</div>
 		<div class="hr">
@@ -178,7 +193,7 @@
 			</div>
 		{/if}
 
-		<PlanReviewMeta {planResult} architectureVersion={architecture.version_number} {applyError} />
+		<PlanReviewMeta {planResult} architectureVersion={architecture.version_number} {applyError} nowMs={currentMs} />
 
 		<div class="sum" aria-label="Plan summary" data-testid="plan-summary">
 			<span class="chip cc" data-testid="plan-summary-create">Create {planResult.summary.create}</span>

@@ -7,6 +7,7 @@ import type {
 	ValidationStatus
 } from '#lib/bff/architectures.ts';
 import type { ArchitectureTab } from '#lib/components/architectures/detail/tabs.ts';
+import { evaluatePlanApplicability } from './plan-review.ts';
 
 export type WorkflowStepId = 'create' | 'validate' | 'fleet' | 'plan' | 'review' | 'apply' | 'drift';
 export type WorkflowStepState = 'complete' | 'current' | 'pending' | 'blocked' | 'attention';
@@ -43,6 +44,8 @@ export interface WorkflowInput {
 	planResult: PlanResult | null;
 	driftStatus: DriftStatus;
 	canvasEnabled?: boolean;
+	/** Reactive clock for time-based plan expiry (defaults to Date.now()). */
+	nowMs?: number;
 }
 
 function effectiveStatus(
@@ -57,23 +60,24 @@ function effectiveStatus(
 
 export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 	const { architecture, validationResult, fleetResult, planResult, driftStatus } = input;
+	const nowMs = input.nowMs ?? Date.now();
 	const archived = architecture.status === 'archived';
 	const validation = effectiveStatus(validationResult, architecture.last_validation_status);
 	const fleet = effectiveStatus(fleetResult, architecture.last_fleet_check_status);
 	const planStatus = planResult?.status ?? null;
-	const planStale =
-		!!planResult && planResult.architecture_version !== architecture.version_number;
-	const planReady =
-		!!planResult &&
-		(planStatus === 'ready_to_apply' || planStatus === 'requires_confirmation') &&
-		!planStale &&
-		new Date(planResult.expires_at).getTime() > Date.now();
-	const planBlocked = planStatus === 'failed_validation';
+	const planApplicability = planResult
+		? evaluatePlanApplicability(planResult, architecture.version_number, nowMs)
+		: null;
+	const planReady = planApplicability?.applicable === true;
+	const planBlocked =
+		planApplicability?.applicable === false && planApplicability.reason === 'blocked';
 	const planUnusable =
-		planStatus === 'expired' ||
-		planStatus === 'discarded' ||
-		planStatus === 'failed' ||
-		planStale;
+		planApplicability?.applicable === false && planApplicability.reason !== 'blocked';
+	const planStale =
+		planApplicability?.applicable === false && planApplicability.reason === 'stale';
+	const planExpired =
+		planApplicability?.applicable === false && planApplicability.reason === 'expired';
+	const planExpiryValid = !!planResult && Number.isFinite(Date.parse(planResult.expires_at));
 	const applied = architecture.status === 'applied' || architecture.status === 'drifted';
 	const applying = architecture.status === 'applying';
 	const validationOk =
@@ -130,48 +134,58 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 		{
 			id: 'plan',
 			label: 'Plan',
-			summary: planBlocked
-				? 'Plan is blocked by validation findings.'
-				: planUnusable
-					? planStatus === 'expired'
-						? 'Plan expired — generate a fresh plan.'
-						: planStale
-							? 'Plan targets an older architecture version — regenerate.'
-							: 'Plan is not applicable — generate a new plan.'
-					: planReady || applied
-						? 'Change plan is available and current.'
-						: 'Compute desired changes against inventory.',
-			state: planBlocked
-				? 'blocked'
-				: planUnusable
-					? 'attention'
-					: planReady || applied
-						? 'complete'
-						: validationOk && fleetOk
-							? 'current'
-							: 'pending',
+			summary: applying
+				? 'Change plan is being applied — follow run progress.'
+				: applied
+					? 'Applied configuration is recorded in run history.'
+					: planBlocked
+						? 'Plan is blocked by validation findings.'
+						: planExpired
+							? planExpiryValid
+								? 'Plan expired — generate a fresh plan.'
+								: 'Plan expiry is invalid — generate a fresh plan.'
+							: planStale
+								? 'Plan targets an older architecture version — regenerate.'
+								: planUnusable
+									? 'Plan is not applicable — generate a new plan.'
+									: planReady
+										? 'Change plan is available and current.'
+										: 'Compute desired changes against inventory.',
+			state: applying || applied
+				? 'complete'
+				: planBlocked
+					? 'blocked'
+					: planUnusable
+						? 'attention'
+						: planReady
+							? 'complete'
+							: validationOk && fleetOk
+								? 'current'
+								: 'pending',
 			tab: 'plan',
 			actionLabel: 'Open Plan'
 		},
 		{
 			id: 'review',
 			label: 'Review',
-			summary: planReady
-				? 'Review actions, risk, dependencies, warnings, and expiry.'
-				: blockedOrUnusable(planStatus, planStale)
-					? 'Resolve the plan blocker, then review the regenerated plan.'
-					: applied
-						? 'Reviewed plan was applied.'
-						: 'Inspect create/update/delete changes before applying.',
-			state: planReady
-				? 'current'
-				: blockedOrUnusable(planStatus, planStale)
-					? blockedOrUnusable(planStatus, planStale) === 'blocked'
+			summary: applying
+				? 'Reviewed plan is being applied — follow run operations.'
+				: applied
+					? 'Reviewed plan was applied.'
+					: planReady
+						? 'Review actions, risk, dependencies, warnings, and expiry.'
+						: planBlocked || planUnusable
+							? 'Resolve the plan blocker, then review the regenerated plan.'
+							: 'Inspect create/update/delete changes before applying.',
+			state: applying || applied
+				? 'complete'
+				: planReady
+					? 'current'
+					: planBlocked
 						? 'blocked'
-						: 'attention'
-					: applied
-						? 'complete'
-						: 'pending',
+						: planUnusable
+							? 'attention'
+							: 'pending',
 			tab: 'plan',
 			actionLabel: 'Review plan'
 		},
@@ -240,25 +254,6 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 			? { stepId: 'fleet', label: 'Review fleet findings', tab: 'fleet', action: 'open' }
 			: { stepId: 'fleet', label: 'Run fleet check', tab: 'fleet', action: 'fleet' };
 		summary = 'Fleet check is blocking deployment — resolve findings before planning.';
-	} else if (planBlocked) {
-		next = { stepId: 'plan', label: 'Fix validation findings', tab: 'validation', action: 'open' };
-		summary = 'Plan was blocked by validation findings; fix and regenerate.';
-	} else if (planUnusable) {
-		next = { stepId: 'plan', label: 'Generate new plan', tab: 'plan', action: 'plan' };
-		summary = planStatus === 'expired'
-			? 'This plan expired. Generate a fresh plan before applying.'
-			: planStale
-				? 'A newer architecture version exists. Regenerate the plan before applying.'
-				: 'This plan cannot be applied. Generate a fresh plan.';
-	} else if (!validationOk) {
-		next = { stepId: 'validate', label: 'Run validation', tab: 'validation', action: 'validate' };
-		summary = 'Start by validating the desired topology.';
-	} else if (!fleetOk) {
-		next = { stepId: 'fleet', label: 'Run fleet check', tab: 'fleet', action: 'fleet' };
-		summary = 'Validation passed. Check the topology against live fleet inventory.';
-	} else if (planReady) {
-		next = { stepId: 'review', label: 'Review and apply plan', tab: 'plan', action: 'open' };
-		summary = 'Review actions, warnings, dependencies, and expiry, then apply with confirmation.';
 	} else if (applying) {
 		next = {
 			stepId: 'apply',
@@ -268,32 +263,45 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 			href: `/architectures/${architecture.id}/runs`
 		};
 		summary = 'A run is in progress. Open run history to follow live operation state.';
-	} else if (driftStatus === 'drifted') {
-		next = { stepId: 'drift', label: 'Review drift', tab: 'drift', action: 'open' };
-		summary = 'Observed runtime differs from applied desired configuration. Review safely.';
 	} else if (applied) {
-		next = { stepId: 'drift', label: 'Observe drift', tab: 'drift', action: 'open' };
-		summary = 'Applied desired state is recorded. Compare it with observed runtime inventory.';
+		if (driftStatus === 'drifted' || architecture.status === 'drifted') {
+			next = { stepId: 'drift', label: 'Review drift', tab: 'drift', action: 'open' };
+			summary = 'Observed runtime differs from applied desired configuration. Review safely.';
+		} else {
+			next = { stepId: 'drift', label: 'Observe drift', tab: 'drift', action: 'open' };
+			summary = 'Applied desired state is recorded. Compare it with observed runtime inventory.';
+		}
+	} else if (planBlocked) {
+		next = { stepId: 'plan', label: 'Fix validation findings', tab: 'validation', action: 'open' };
+		summary = 'Plan was blocked by validation findings; fix and regenerate.';
+	} else if (planUnusable) {
+		next = { stepId: 'plan', label: 'Generate new plan', tab: 'plan', action: 'plan' };
+		summary = planExpired
+			? planExpiryValid
+				? 'This plan expired. Generate a fresh plan before applying.'
+				: 'This plan has an invalid expiry. Generate a fresh plan before applying.'
+			: planStale
+				? 'A newer architecture version exists. Regenerate the plan before applying.'
+				: `Plan status is ${planStatus ?? 'not applicable'}. Generate a fresh plan before applying.`;
+	} else if (!validationOk) {
+		next = { stepId: 'validate', label: 'Run validation', tab: 'validation', action: 'validate' };
+		summary = 'Start by validating the desired topology.';
+	} else if (!fleetOk) {
+		next = { stepId: 'fleet', label: 'Run fleet check', tab: 'fleet', action: 'fleet' };
+		summary = 'Validation passed. Check the topology against live fleet inventory.';
+	} else if (planReady) {
+		next = { stepId: 'review', label: 'Review and apply plan', tab: 'plan', action: 'open' };
+		summary = 'Review actions, warnings, dependencies, and expiry, then apply with confirmation.';
 	} else if (!planResult) {
 		next = { stepId: 'plan', label: 'Generate plan', tab: 'plan', action: 'plan' };
 		summary = 'Validation and fleet checks passed. Generate a plan to review changes.';
 	} else {
-		next = { stepId: 'apply', label: 'Open Plan to apply', tab: 'plan', action: 'open' };
-		summary = 'Plan is current. Review it and confirm apply.';
+		// Defensive fallback: never present a non-applicable plan as current.
+		next = { stepId: 'plan', label: 'Generate new plan', tab: 'plan', action: 'plan' };
+		summary = 'This plan cannot be applied. Generate a fresh plan before applying.';
 	}
 
 	return { steps, next, summary, readOnly: false };
-}
-
-function blockedOrUnusable(
-	status: PlanResult['status'] | null,
-	stale: boolean
-): 'blocked' | 'attention' | null {
-	if (status === 'failed_validation') return 'blocked';
-	if (status === 'expired' || status === 'discarded' || status === 'failed' || stale) {
-		return 'attention';
-	}
-	return null;
 }
 
 export interface ResourceNodeLike {
@@ -305,6 +313,7 @@ const RESOURCE_ALIASES: Record<string, string> = {
 	instances: 'instance',
 	instance: 'instance',
 	servers: 'host',
+	server: 'host',
 	hosts: 'host',
 	host: 'host',
 	networks: 'network',
@@ -338,10 +347,15 @@ export function findNodeForResourceRef<T extends ResourceNodeLike>(
 	const kind = RESOURCE_ALIASES[rawPrefix.toLowerCase()] ?? rawPrefix.toLowerCase();
 	const name = rawName.split('/').filter(Boolean).pop() ?? rawName;
 	if (!name) return null;
-	const byKindAndName = nodes.find(
-		(n) => n.data.kind === kind && typeof n.data.name === 'string' && n.data.name === name
-	);
-	if (byKindAndName) return byKindAndName;
+	if (rawPrefix) {
+		const byKindAndName = nodes.find(
+			(n) => n.data.kind === kind && typeof n.data.name === 'string' && n.data.name === name
+		);
+		if (byKindAndName) return byKindAndName;
+		// Known/declared resource kinds must never fall through to a
+		// same-named node of another kind (e.g. network/web vs instance/web).
+		return nodes.find((n) => n.id === `node-${kind}-${name}`) ?? null;
+	}
 	return (
 		nodes.find((n) => typeof n.data.name === 'string' && n.data.name === name) ??
 		nodes.find((n) => n.id === `node-${kind}-${name}`) ??
@@ -351,14 +365,23 @@ export function findNodeForResourceRef<T extends ResourceNodeLike>(
 
 const PATH_SECTION_ALIASES: Record<string, string> = {
 	instances: 'instance',
+	instance: 'instance',
 	servers: 'host',
+	server: 'host',
 	hosts: 'host',
+	host: 'host',
 	networks: 'network',
+	network: 'network',
 	datastores: 'datastore',
+	datastore: 'datastore',
 	images: 'image',
+	image: 'image',
 	templates: 'template',
+	template: 'template',
 	users: 'user',
-	roles: 'role'
+	user: 'user',
+	roles: 'role',
+	role: 'role'
 };
 
 /**

@@ -561,12 +561,17 @@ test.describe.serial('Architecture Designer — Phase 2 canvas', () => {
 		await expect(page.getByTestId('canvas-inspector')).toBeVisible();
 		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('host-1');
 
-		// Return to expert YAML; linked context survives. Save valid YAML.
+		// Return to expert YAML; the unsaved draft and diagnostics survive the
+		// canvas navigation without needing to re-open the editor or re-fill.
 		await page.getByTestId('finding-context-open-yaml').click();
 		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await expect(page.getByTestId('yaml-editor-section')).toBeVisible();
+		await expect(page.getByTestId('yaml-edit-button')).toHaveCount(0);
+		await expect(page.getByTestId('yaml-editor')).toHaveValue(editedYaml);
+		await expect(page.getByTestId('yaml-diagnostics')).toBeVisible();
+		await expect(page.getByTestId('yaml-diagnostic-status')).toHaveText('invalid');
+		await expect(page.getByTestId('finding-code').first()).toHaveText('INSUFFICIENT_MEMORY');
 		backend.importYamlResult = { ...VALID_RESULT };
-		await page.getByTestId('yaml-edit-button').click();
-		await page.getByTestId('yaml-editor').fill(editedYaml);
 		await page.getByTestId('yaml-edit-save-button').click();
 		await expect(page.getByTestId('yaml-diagnostics-empty')).toBeVisible();
 		expect(backend.lastImportYaml).toBe(editedYaml);

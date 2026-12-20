@@ -11,15 +11,17 @@
 		planResult: PlanResult;
 		architectureVersion: number;
 		applyError?: string | null;
+		/** Reactive clock for TTL expiry gating (defaults to Date.now()). */
+		nowMs?: number;
 	}
 
-	let { planResult, architectureVersion, applyError }: Props = $props();
+	let { planResult, architectureVersion, applyError, nowMs = Date.now() }: Props = $props();
 
 	const applicability = $derived(
-		evaluatePlanApplicability(planResult, architectureVersion)
+		evaluatePlanApplicability(planResult, architectureVersion, nowMs)
 	);
 	const schemaText = $derived(formatSchemaEvidence(planSchemaEvidence(planResult)));
-	const dependencySummary = $derived(planDependencySummary(planResult.changes));
+	const dependencySummary = $derived(planDependencySummary(planResult.changes, planResult.mode));
 	const expiryText = $derived.by(() => {
 		const ms = Date.parse(planResult.expires_at);
 		return Number.isFinite(ms) ? new Date(ms).toLocaleString() : planResult.expires_at;

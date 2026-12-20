@@ -116,6 +116,7 @@
 					onSave={(yaml) => controller.handleYamlSave(yaml)}
 					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
 					schemaEvidence={controller.schemaEvidence}
+					editor={controller.yamlEditor}
 				/>
 			</div>
 		{:else if controller.activeTab === 'validation'}
@@ -147,6 +148,7 @@
 					discarding={controller.planDiscarding}
 					applying={controller.planApplying}
 					applyError={controller.planApplyError}
+					nowMs={controller.nowMs}
 					onGenerate={(mode) => controller.handlePlanGenerate(mode)}
 					onDiscard={(planId) => controller.handlePlanDiscard(planId)}
 					onApply={(planId, mode, typedName, acknowledgedWarnings) =>

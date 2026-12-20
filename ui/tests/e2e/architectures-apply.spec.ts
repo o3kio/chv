@@ -429,6 +429,15 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 		await page.getByTestId('tab-plan').click();
 		await page.getByTestId('plan-destroy-button').click();
 
+		// Destroy-mode ordering copy describes server removal order rather
+		// than claiming deletes are always globally last.
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(
+			'Server destroy order'
+		);
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(
+			/removals are listed before/i
+		);
+
 		const applyBtn = page.getByTestId('plan-apply-button');
 		await expect(applyBtn).toBeEnabled();
 		await applyBtn.click();

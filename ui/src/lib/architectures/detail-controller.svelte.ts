@@ -31,6 +31,7 @@ import {
 import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
 import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
 import { architectureStore, StaleVersionError } from '#lib/stores/architecture-store.svelte.ts';
+import { YamlEditorState } from '#lib/architectures/yaml-editor-state.svelte.ts';
 import { architectureDesignerCanvasEnabled } from '#lib/feature-flags.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 
@@ -69,6 +70,8 @@ function parseGraphBlob(blob: string | null): GraphPayload | null {
 export class ArchitectureDetailController {
 	current = $state<Architecture | null>(null);
 	staleVersion = $state(false);
+	/** Shared reactive clock so plan TTL gating and workflow guidance update live. */
+	nowMs = $state(Date.now());
 
 	// Canvas wiring (Phase 2). The flag defaults ON as of Phase 4 — set
 	// PUBLIC_ARCHITECTURE_DESIGNER_CANVAS_DISABLED=1 only as an emergency opt-out.
@@ -110,6 +113,9 @@ export class ArchitectureDetailController {
 	yamlContent = $state<string | null>(null);
 	yamlLoading = $state(false);
 	yamlEmptyReason = $state<string | undefined>(undefined);
+	// Editor draft/diagnostics live on the controller so canvas navigation
+	// never discards unsaved YAML edits or the last validation result.
+	readonly yamlEditor = new YamlEditorState();
 
 	// Starter clone state. `isStarterArch` is derived from the current row's
 	// `name` + `owner_user_id` (the wire intentionally has no `labels`); see
@@ -119,6 +125,12 @@ export class ArchitectureDetailController {
 	cloneError = $state<string | null>(null);
 
 	constructor(private readonly getDetail: () => ArchitectureDetailModel) {
+		$effect(() => {
+			const interval = setInterval(() => {
+				this.nowMs = Date.now();
+			}, 1000);
+			return () => clearInterval(interval);
+		});
 		$effect(() => {
 			const detail = this.getDetail();
 			if (detail.state === 'ready') {
@@ -194,7 +206,8 @@ export class ArchitectureDetailController {
 			fleetResult: this.fleetResult,
 			planResult: this.planResult,
 			driftStatus: this.driftStatus,
-			canvasEnabled: this.canvasEnabled
+			canvasEnabled: this.canvasEnabled,
+			nowMs: this.nowMs
 		});
 	}
 

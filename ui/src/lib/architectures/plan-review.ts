@@ -1,4 +1,4 @@
-import type { PlanChange, PlanResult } from '#lib/bff/architectures.ts';
+import type { PlanChange, PlanMode, PlanResult } from '#lib/bff/architectures.ts';
 import type { SchemaEvidence } from './finding-diagnosis.ts';
 
 export interface ReviewedPlanChange {
@@ -57,11 +57,18 @@ export function reviewPlanChanges(changes: ReadonlyArray<PlanChange>): ReviewedP
 		const dependsOn = seen
 			.filter((prior) => prereqs.includes(normalizeType(prior.resource_type)))
 			.map((prior) => prior.resource_ref);
-		const dependencyNote = dependsOn.length
-			? `Depends on ${dependsOn.join(', ')} (applied earlier in sequence)`
-			: prereqs.length
-				? `Requires ${prereqs.join(', ')} (no earlier change in this plan)`
-				: 'No prerequisite dependency in this plan';
+		const isRemoval = change.action === 'delete';
+		const dependencyNote = isRemoval
+			? dependsOn.length
+				? `Server orders this removal after ${dependsOn.join(', ')} in the displayed sequence`
+				: prereqs.length
+					? `Removal in the server sequence; no earlier ${prereqs.join(', ')} change in this plan`
+					: 'No prerequisite dependency in this plan'
+			: dependsOn.length
+				? `Depends on ${dependsOn.join(', ')} (applied earlier in sequence)`
+				: prereqs.length
+					? `Requires ${prereqs.join(', ')} (no earlier change in this plan)`
+					: 'No prerequisite dependency in this plan';
 		seen.push(change);
 		return {
 			change,
@@ -73,14 +80,21 @@ export function reviewPlanChanges(changes: ReadonlyArray<PlanChange>): ReviewedP
 	});
 }
 
-export function planDependencySummary(changes: ReadonlyArray<PlanChange>): string {
+export function planDependencySummary(
+	changes: ReadonlyArray<PlanChange>,
+	mode: PlanMode = 'apply'
+): string {
 	if (changes.length === 0) return 'No changes to order.';
 	const orderedTypes: string[] = [];
 	for (const change of changes) {
 		const type = change.resource_type;
 		if (!orderedTypes.includes(type)) orderedTypes.push(type);
 	}
-	return `Server apply order (${orderedTypes.join(' → ')}): creates and updates converge first, deletes last; dependencies are never reordered in the browser.`;
+	const sequence = orderedTypes.join(' → ');
+	if (mode === 'destroy') {
+		return `Server destroy order (${sequence}): removals are listed before replacements, updates, and creates within each resource type; dependencies are never reordered in the browser.`;
+	}
+	return `Server apply order (${sequence}): resource types follow server priority, and deletes are listed after creates, updates, and replacements within the same resource type; dependencies are never reordered in the browser.`;
 }
 
 export function planSchemaEvidence(
@@ -125,12 +139,15 @@ export function evaluatePlanApplicability(
 	const expiresMs = new Date(planResult.expires_at).getTime();
 	if (
 		planResult.status === 'expired' ||
-		(Number.isFinite(expiresMs) && expiresMs <= nowMs)
+		!Number.isFinite(expiresMs) ||
+		expiresMs <= nowMs
 	) {
 		return {
 			applicable: false,
 			reason: 'expired',
-			message: 'Plan expired — generate a new plan before applying.'
+			message: Number.isFinite(expiresMs)
+				? 'Plan expired — generate a new plan before applying.'
+				: 'Plan has an invalid expiry — generate a new plan before applying.'
 		};
 	}
 	if (
