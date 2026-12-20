@@ -1005,8 +1005,14 @@ fn ensure_absolute_dir_chain_no_follow(
 /// accepted: a single safe relative name, or an absolute path directly under
 /// this VM's snapshot root. Structural validation happens BEFORE any
 /// directory is created, all directory traversal is no-follow, and an
-/// existing destination leaf (file, directory, or symlink) is refused so a
-/// snapshot can never overwrite or be redirected through a pre-planted entry.
+/// existing destination leaf (file, directory, or symlink) is refused at
+/// check time.
+///
+/// Residual same-host TOCTOU: this returns a pathname that Cloud Hypervisor
+/// later opens by name. The check refuses a pre-planted leaf at admission
+/// time, but it is not an atomic no-replace reservation; a writer capable of
+/// mutating the snapshot root between this check and the hypervisor's create
+/// can still race it.
 pub fn resolve_new_snapshot_destination(
     runtime_dir: &Path,
     vm_id: &str,
@@ -4664,6 +4670,20 @@ mod tests {
             resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-file"),
             Err(SnapshotDestinationError::Invalid(_))
         ));
+        let symlink_leaf = ctx.vm_dir.join("snapshots").join("snap-link");
+        symlink(
+            ctx.vm_dir.join("snapshots").join("snap-existing"),
+            &symlink_leaf,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-link"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+        assert!(
+            symlink_leaf.symlink_metadata().is_ok(),
+            "refusing the symlink leaf must not remove or replace it"
+        );
 
         // Symlinked runtime_dir itself.
         let ctx = snapshot_ctx("vm-1");

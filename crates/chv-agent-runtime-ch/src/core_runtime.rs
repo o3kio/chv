@@ -34,7 +34,10 @@
 //! not an infinite-retry failure). M2.2a deliberately adds no durable handle
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
-use crate::adapter::{CloudHypervisorAdapter, VmConfig, VmDiskConfig, VmNicConfig};
+use crate::adapter::{
+    CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure, VmConfig, VmDiskConfig,
+    VmNicConfig,
+};
 use crate::restore_marker::{
     self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
 };
@@ -84,6 +87,40 @@ pub trait LeaseFenceOracle: Send + Sync {
     /// The adapter resume for `operation_id` succeeded. An implementation
     /// clears only the matching resume authorization and retains the fence.
     async fn resume_admitted(&self, vm_id: &str, operation_id: &str);
+}
+
+/// Snapshot-specific bridge from [`LeaseFenceOracle`] to the adapter's
+/// coordinated snapshot lifecycle. The adapter calls `resume_refusal` after
+/// the snapshot request and before internally resuming the paused guest, so a
+/// fence written during the pause window still blocks the stale writer.
+struct SnapshotFenceGate<'a> {
+    lease_fence: Option<&'a dyn LeaseFenceOracle>,
+}
+
+#[async_trait::async_trait]
+impl SnapshotResumeGate for SnapshotFenceGate<'_> {
+    async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+        let oracle = self.lease_fence?;
+        match oracle.resume_refusal(vm_id, operation_id).await {
+            Some(reason) => {
+                warn!(
+                    marker = "NFS_LEASE_FENCED_VM:",
+                    vm_id,
+                    operation_id,
+                    reason = %reason,
+                    "refusing to resume a paused VM after snapshot: lease-fenced without matching resume authorization"
+                );
+                Some(reason)
+            }
+            None => None,
+        }
+    }
+
+    async fn resume_admitted(&self, vm_id: &str, operation_id: &str) {
+        if let Some(oracle) = self.lease_fence {
+            oracle.resume_admitted(vm_id, operation_id).await;
+        }
+    }
 }
 
 /// E04 M2 safety gate: is the source volume attached to a VM that is
@@ -3098,12 +3135,24 @@ impl CloudHypervisorCoreRuntime {
         if !is_safe_resource_id(vm_id.as_str()) {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        // Prove the guest exists with a read-only preflight before a valid
+        // destination creates runtime/snapshot directories, so an unknown
+        // guest refusal leaves the runtime tree untouched. The authoritative
+        // state read still happens inside the adapter's single-flight
+        // lifecycle lock below.
+        self.adapter
+            .vm_info(vm_id.as_str())
+            .await
+            .map_err(Self::map_err)?;
         // M9: the legacy RPC calls this a "destination" and historically
         // accepted a path straight into `file://{destination}`. Confine it to
         // this VM's snapshot root before any hypervisor effect: structural
         // validation runs before directory creation, traversal is no-follow,
-        // and an existing destination leaf is refused (no overwrite/symlink
-        // redirection).
+        // and an existing destination leaf (including a symlink) is refused
+        // at check time. Residual same-host TOCTOU: the hypervisor later
+        // reopens the returned pathname, so a writer able to race the
+        // snapshot root between this check and Cloud Hypervisor's create is
+        // not atomically excluded.
         let destination = restore_marker::resolve_new_snapshot_destination(
             &self.runtime_dir,
             vm_id.as_str(),
@@ -3125,40 +3174,51 @@ impl CloudHypervisorCoreRuntime {
             .to_str()
             .ok_or(RuntimeFailure::InvalidRequest)?
             .to_string();
-        let state = self
+        let gate = SnapshotFenceGate {
+            lease_fence: self.lease_fence.as_deref(),
+        };
+        match self
             .adapter
-            .vm_info(vm_id.as_str())
+            .snapshot_vm_lifecycle(vm_id.as_str(), &destination, op_id, &gate)
             .await
-            .map_err(Self::map_err)?;
-        let was_running = state.state.eq_ignore_ascii_case("running");
-        if was_running {
-            self.adapter
-                .pause_vm(vm_id.as_str(), Some(op_id))
-                .await
-                .map_err(Self::map_snapshot_lifecycle_err)?;
-        }
-        let snapshot_result = self
-            .adapter
-            .snapshot_vm(vm_id.as_str(), &destination, Some(op_id))
-            .await;
-        if was_running {
-            if let Err(error) = self.adapter.resume_vm(vm_id.as_str(), Some(op_id)).await {
-                // Pause succeeded and the snapshot may have succeeded, but the
-                // guest could not be proven running again. The operation's
-                // side-effect state is in doubt (the guest may remain paused),
-                // so never terminalize it as a definite failure and never
-                // blind-retry it: surface an ambiguous outcome for inspection.
+        {
+            Ok(()) => Ok(None),
+            Err(SnapshotVmFailure::Inspect(error)) => Err(Self::map_err(error)),
+            Err(SnapshotVmFailure::Pause(error)) => Err(Self::map_snapshot_lifecycle_err(error)),
+            Err(SnapshotVmFailure::Snapshot(error)) => Err(Self::map_snapshot_lifecycle_err(error)),
+            Err(SnapshotVmFailure::Resume(error)) => {
+                // The guest was paused and the snapshot may have succeeded,
+                // but it could not be proven running again. Never
+                // terminalize as definite failure and never blind-retry:
+                // surface ambiguity for inspection.
                 warn!(
                     vm_id = vm_id.as_str(),
                     operation_id = op_id,
                     error = ?error,
                     "vm snapshot resume failed; the guest may remain paused"
                 );
-                return Err(RuntimeFailure::Ambiguous);
+                Err(RuntimeFailure::Ambiguous)
+            }
+            Err(SnapshotVmFailure::SnapshotAndResume { snapshot, resume }) => {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    error = ?snapshot,
+                    resume_error = ?resume,
+                    "vm snapshot and resume both failed; the guest may remain paused"
+                );
+                Err(RuntimeFailure::Ambiguous)
+            }
+            Err(SnapshotVmFailure::ResumeRefused(reason)) => {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    reason = %reason,
+                    "vm snapshot internal resume refused by lease fence; leaving guest paused"
+                );
+                Err(RuntimeFailure::Conflict)
             }
         }
-        snapshot_result.map_err(Self::map_snapshot_lifecycle_err)?;
-        Ok(None)
     }
 
     /// Corroborate `adapter.vm_info` with the runtime-dir `/proc` liveness

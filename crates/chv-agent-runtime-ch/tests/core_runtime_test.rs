@@ -2409,6 +2409,7 @@ struct RecordingFenceOracle {
     admitted: std::sync::Mutex<Vec<(String, String)>>,
     resume_refusals: std::sync::Mutex<Vec<(String, String)>>,
     resume_admissions: std::sync::Mutex<Vec<(String, String)>>,
+    fence_on_next_resume_check: std::sync::Mutex<bool>,
 }
 
 impl RecordingFenceOracle {
@@ -2434,6 +2435,13 @@ impl RecordingFenceOracle {
     fn enforcement_fence(&self) {
         *self.fence.lock().unwrap() = true;
         self.enforcement_rewrite();
+    }
+
+    /// Model a lease-enforcement fence written during the snapshot pause
+    /// window: the VM is unfenced when pause runs, and the next resume check
+    /// observes a fresh enforcement fence with no authorization.
+    fn fence_on_next_resume_check(&self) {
+        *self.fence_on_next_resume_check.lock().unwrap() = true;
     }
 
     fn is_fenced(&self) -> bool {
@@ -2472,6 +2480,9 @@ impl chv_agent_runtime_ch::core_runtime::LeaseFenceOracle for RecordingFenceOrac
     }
 
     async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+        if std::mem::take(&mut *self.fence_on_next_resume_check.lock().unwrap()) {
+            self.enforcement_fence();
+        }
         if !*self.fence.lock().unwrap() {
             return None;
         }
@@ -3468,6 +3479,10 @@ async fn snapshot_vm_of_an_unknown_guest_fails_closed() {
         "an unknown guest must fail closed as NotFound, got {result:?}"
     );
     assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+    assert!(
+        !h.runtime_dir.exists(),
+        "an unknown guest refusal must not leave runtime/snapshot directories behind"
+    );
 }
 
 /// E04 P5-C3: the runtime trusts neither the journal kind nor the journal
@@ -3665,6 +3680,107 @@ async fn snapshot_vm_pause_refusal_is_typed_and_skips_snapshot_and_resume() {
             .map(String::as_str),
         Some("Running"),
         "the guest state is unchanged by the refused pause"
+    );
+}
+
+/// E04 P5-C3: a lease fence written during the snapshot pause window blocks
+/// the internal resume. The guest is left paused (never resumed as a stale
+/// writer), the operation returns a typed refusal, and the fence retains no
+/// resume authorization.
+#[tokio::test]
+async fn snapshot_vm_internal_resume_refused_when_fenced_between_pause_and_resume() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-fenced-resume", "Running");
+    let oracle = Arc::new(RecordingFenceOracle::default());
+    oracle.fence_on_next_resume_check();
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-fenced-resume").expect("vm id"),
+        snapshot_name: "snap-fenced".to_string(),
+    };
+    let dest = snapshot_destination(&h, "vm-e04-fenced-resume", "snap-fenced");
+    let result = runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-fenced-resume",
+            "op-vm-snap-fenced",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a fenced internal resume must be refused with Conflict, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![
+            "pause:vm-e04-fenced-resume".to_string(),
+            format!("snapshot:vm-e04-fenced-resume:{dest}"),
+        ],
+        "the snapshot completes under pause, then the fence refusal skips resume"
+    );
+    assert!(
+        h.adapter.resume_calls.lock().unwrap().is_empty(),
+        "a fenced guest must not be resumed by the snapshot path"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-fenced-resume")
+            .map(String::as_str),
+        Some("Paused"),
+        "the guest is left paused for inspection/recovery"
+    );
+    assert_eq!(
+        oracle.resume_refusals.lock().unwrap().as_slice(),
+        [(
+            "vm-e04-fenced-resume".to_string(),
+            "op-vm-snap-fenced".to_string()
+        )]
+    );
+    assert!(oracle.resume_admissions.lock().unwrap().is_empty());
+    assert!(oracle.is_fenced());
+}
+
+/// E04 P5-C3: after an interrupted running snapshot is resolved by an
+/// operator, a guest left paused is resumed only through an explicit
+/// `ResumeVm` operation (no automatic paused-marker resume effector exists).
+#[tokio::test]
+async fn snapshot_crash_paused_guest_resumes_via_explicit_operator_resume() {
+    let h = harness(None);
+    let vm_id = "vm-e04-paused-after-crash";
+    h.adapter.seed_vm(vm_id, "Paused");
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ResumeVm,
+            vm_id,
+            "op-explicit-resume",
+            envelope(MutationCommand::ResumeVm {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "explicit operator ResumeVm must resume a paused guest: {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![format!("resume:{vm_id}")],
+        "only the explicit resume touches the paused guest"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Running")
     );
 }
 
