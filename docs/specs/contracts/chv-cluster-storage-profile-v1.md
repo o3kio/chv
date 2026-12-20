@@ -316,7 +316,7 @@ degrades to `unknown`.
 | `NFS_CAPACITY_EXHAUSTED` | Fresh `free_bytes` below requested size, or create fails `ENOSPC` | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | No |
 | `NFS_UID_MISMATCH` | Probe file ownership/UID/GID differs from the cluster `chv` identity | `AccessDenied` | `PERMISSION_DENIED` | No |
 | `NFS_LEASE_UNAVAILABLE` | The witness record cannot be read or written on the export | `BackendUnavailable` | `UNAVAILABLE` | Bounded; blocks start |
-| `NFS_LEASE_UNFENCED` | The holder could neither pause nor stop its VMs after renewal failure; it reports `write_unfenced` and the CP closes the volume as `suspect` (all grants/renew/release/activate refused) | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
+| `NFS_LEASE_UNFENCED` | Conceptual/legacy label for the fail-closed outcome when the holder could neither pause nor stop its VMs after renewal failure. It is **not emitted as a wire code**: the implemented path is the agent's `ReportVolumeLeaseViolation(kind="write_unfenced")`, which closes the row as `suspect`; subsequent lease operations refuse `NFS_LEASE_SUSPECT` (all grants/renew/release/activate refused) | n/a on implemented paths (CP never emits; client keeps a defensive `LeaseRefused` classification) | n/a (not emitted) | No; operator reconciliation via admin force-release required |
 | `NFS_NOT_A_MOUNTPOINT` | Path exists but is not a mountpoint | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_WRONG_FSTYPE` | `fstype` is not `nfs`/`nfs4` | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_READ_ONLY` | Export is mounted read-only | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
