@@ -5457,6 +5457,33 @@ impl LifecycleServiceImplementation {
         format!("{VOLUME_COPY_AUTHORITY_PREFIX}{AUTHORITY_MODE_CORE_MANAGED};")
     }
 
+    /// SQL equivalent of [`snapshot_name_from_correlation`]: trim, then strip
+    /// exactly the lowercase `snapshot_name=` prefix (14 ASCII bytes), then
+    /// trim again. Deliberately not `LIKE`: SQLite `LIKE` is case-insensitive
+    /// and treats `_` as a wildcard, neither of which matches the Rust
+    /// canonicalisation.
+    fn canonical_snapshot_name_sql(column: &str) -> String {
+        let trimmed = format!("TRIM(COALESCE({column}, ''))");
+        format!(
+            "CASE WHEN SUBSTR({trimmed}, 1, 14) = 'snapshot_name=' \
+             THEN TRIM(SUBSTR({trimmed}, 15)) ELSE {trimmed} END"
+        )
+    }
+
+    /// Match `operations.correlation_id` against the caller's canonical copy
+    /// payload. SnapshotVolume accepts both the bare accepted name and the
+    /// documented `snapshot_name=<name>` legacy/hand-crafted form; other copy
+    /// types keep their raw payload (for example `source=<volume>`).
+    fn copy_correlation_match_sql(operation_type: &str) -> String {
+        match operation_type {
+            "SnapshotVolume" => format!(
+                "{} = ?",
+                Self::canonical_snapshot_name_sql("correlation_id")
+            ),
+            _ => "COALESCE(correlation_id, '') = ?".to_string(),
+        }
+    }
+
     const VOLUME_COPY_REPLAY_SELECT: &'static str =
         "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
                 desired_generation, correlation_id, dispatch_node_id, error_code \
@@ -5506,9 +5533,10 @@ impl LifecycleServiceImplementation {
         volume_id: &ResourceId,
         correlation_payload: &str,
     ) -> Result<Vec<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let correlation_match = Self::copy_correlation_match_sql(operation_type);
         let sql = format!(
             "{} WHERE operation_type = ? AND resource_id = ? \
-                AND COALESCE(correlation_id, '') = ? AND idempotency_key LIKE ? \
+                AND {correlation_match} AND idempotency_key LIKE ? \
              ORDER BY requested_at ASC, operation_id ASC LIMIT 2",
             Self::VOLUME_COPY_REPLAY_SELECT
         );
@@ -5528,33 +5556,41 @@ impl LifecycleServiceImplementation {
     }
 
     /// Row 10: natural replay candidates that still describe the current
-    /// durable incarnation. A terminal `Succeeded` row is replayable only
-    /// while the artifact it created is still the live incarnation:
+    /// durable incarnation. Active rows are always returned so an in-flight
+    /// retry still converges on its existing operation; every terminal status
+    /// (including `Failed`, `Rejected`, `Cancelled`, `Stale`, and `Conflict`,
+    /// not only `Succeeded`) is returned only while the artifact it describes
+    /// is still the live incarnation:
     ///
     /// * `SnapshotVolume`: the volume is still live (not `Deleting` and not
     ///   removed by a succeeded `DeleteVolume`) and no later snapshot-family
-    ///   operation (`SnapshotVolume`/`DeleteVolumeSnapshot`) for the same
-    ///   volume and snapshot name was accepted at a higher generation. A
-    ///   delete followed by a recreate therefore leaves only the newest
-    ///   create eligible; unrelated mutations such as attach/resize keep the
-    ///   still-existing snapshot replayable.
+    ///   operation (`SnapshotVolume`/`DeleteVolumeSnapshot`) for the canonical
+    ///   snapshot name was accepted at a higher generation. A delete followed
+    ///   by a recreate therefore leaves only the newest create eligible;
+    ///   unrelated mutations such as attach/resize keep the still-existing
+    ///   snapshot replayable.
     /// * `CloneVolume`: the target is still a live volume whose VDS row is
     ///   still owned by this clone operation and is not a `Deleting`
     ///   tombstone. Reclaiming or deleting the target removes or invalidates
     ///   that durable ownership record; unrelated attach/resize preserves it.
     ///
-    /// Non-terminal rows are always returned unchanged so an in-flight retry
-    /// still converges on its existing operation. The authority-downgrade
-    /// refusal continues to use the unfiltered query: even a stale Core row
-    /// must prevent a legacy downgrade.
+    /// Stale terminal rows are excluded so a dead generation's `NODE_REMOVED`
+    /// refusal or retryable failure cannot be revived or create a `LIMIT 2`
+    /// ambiguity for a fresh incarnation. The authority-downgrade refusal
+    /// continues to use the unfiltered query: even a stale Core row must
+    /// prevent a legacy downgrade.
     async fn find_current_core_volume_copy_replays_by_natural(
         &self,
         operation_type: &str,
         volume_id: &ResourceId,
         correlation_payload: &str,
     ) -> Result<Vec<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let correlation_match = Self::copy_correlation_match_sql(operation_type);
+        let snapshot_name_operations =
+            Self::canonical_snapshot_name_sql("operations.correlation_id");
+        let snapshot_name_later = Self::canonical_snapshot_name_sql("later.correlation_id");
         let current_incarnation = match operation_type {
-            "SnapshotVolume" => {
+            "SnapshotVolume" => format!(
                 "EXISTS ( \
                     SELECT 1 FROM live_volumes lv \
                     JOIN volume_desired_state vds ON vds.volume_id = lv.volume_id \
@@ -5565,34 +5601,21 @@ impl LifecycleServiceImplementation {
                     SELECT 1 FROM operations later \
                     WHERE LOWER(later.resource_kind) = 'volume' \
                       AND later.resource_id = operations.resource_id \
-                      AND ( \
-                          CASE \
-                              WHEN TRIM(COALESCE(later.correlation_id, '')) LIKE 'snapshot_name=%' \
-                              THEN TRIM(SUBSTR(TRIM(COALESCE(later.correlation_id, '')), 15)) \
-                              ELSE TRIM(COALESCE(later.correlation_id, '')) \
-                          END \
-                      ) = ( \
-                          CASE \
-                              WHEN TRIM(COALESCE(operations.correlation_id, '')) LIKE 'snapshot_name=%' \
-                              THEN TRIM(SUBSTR(TRIM(COALESCE(operations.correlation_id, '')), 15)) \
-                              ELSE TRIM(COALESCE(operations.correlation_id, '')) \
-                          END \
-                      ) \
+                      AND ({snapshot_name_later}) = ({snapshot_name_operations}) \
                       AND later.operation_id <> operations.operation_id \
                       AND later.operation_type IN ('SnapshotVolume', 'DeleteVolumeSnapshot') \
                       AND COALESCE(later.desired_generation, 0) > \
                           COALESCE(operations.desired_generation, 0) \
                  )"
-            }
-            "CloneVolume" => {
-                "EXISTS ( \
+            ),
+            "CloneVolume" => "EXISTS ( \
                     SELECT 1 FROM live_volumes lv \
                     JOIN volume_desired_state vds ON vds.volume_id = lv.volume_id \
                     WHERE lv.volume_id = operations.resource_id \
                       AND vds.clone_operation_id = operations.operation_id \
                       AND COALESCE(vds.desired_status, '') <> 'Deleting' \
                  )"
-            }
+            .to_string(),
             other => {
                 return Err(ControlPlaneServiceError::Internal(format!(
                     "natural copy replay lookup does not support operation type {other}"
@@ -5601,8 +5624,12 @@ impl LifecycleServiceImplementation {
         };
         let sql = format!(
             "{} WHERE operation_type = ? AND resource_id = ? \
-                AND COALESCE(correlation_id, '') = ? AND idempotency_key LIKE ? \
-                AND (status <> 'Succeeded' OR {current_incarnation}) \
+                AND {correlation_match} AND idempotency_key LIKE ? \
+                AND ( \
+                    status IN ('Pending', 'Accepted', 'Running', 'RetryPending', \
+                               'AwaitingOperatorInput') \
+                    OR ({current_incarnation}) \
+                ) \
              ORDER BY requested_at ASC, operation_id ASC LIMIT 2",
             Self::VOLUME_COPY_REPLAY_SELECT
         );
@@ -5651,7 +5678,14 @@ impl LifecycleServiceImplementation {
                 record.operation_id
             )));
         }
-        if record.correlation_id.as_deref() != Some(correlation_payload) {
+        let correlation_matches = match operation_type {
+            "SnapshotVolume" => {
+                snapshot_name_from_correlation(record.correlation_id.as_deref())
+                    == Some(correlation_payload)
+            }
+            _ => record.correlation_id.as_deref() == Some(correlation_payload),
+        };
+        if !correlation_matches {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {} was journaled for payload '{}', not '{}'",
                 record.operation_id,
@@ -5798,9 +5832,10 @@ impl LifecycleServiceImplementation {
                 .await?
                 .is_some()
         } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let correlation_match = Self::copy_correlation_match_sql(operation_type);
             let sql = format!(
                 "{} WHERE operation_type = ? AND resource_id = ? \
-                    AND COALESCE(correlation_id, '') = ? AND idempotency_key NOT LIKE ? \
+                    AND {correlation_match} AND idempotency_key NOT LIKE ? \
                  ORDER BY requested_at ASC, operation_id ASC LIMIT 1",
                 Self::VOLUME_COPY_REPLAY_SELECT
             );

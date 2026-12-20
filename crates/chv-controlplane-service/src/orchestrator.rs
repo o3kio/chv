@@ -963,6 +963,21 @@ enum DispatchAckError<'a> {
     /// A lifecycle/store write failed. Re-applying the same outcome may
     /// succeed, so the caller must not discard it.
     Store(ChvError),
+    /// A legacy-copy observation write failed. The copy may still be live, so
+    /// the inline lane defers the observation to a later tick instead of
+    /// routing through the dispatch-error/retry-budget arm.
+    ObservationStore {
+        error: ChvError,
+        message: &'static str,
+    },
+}
+
+/// An inline legacy-copy observation that could not be persisted yet. The
+/// operation row stays `Running`; each tick retries the observation without
+/// consuming the retry budget or clearing the snapshot/clone marker.
+struct PendingInlineLegacyCopyObservation {
+    row: AcceptedOperationRow,
+    message: &'static str,
 }
 
 /// A claimed legacy copy waiting for a scheduler slot.
@@ -1409,6 +1424,9 @@ pub struct Orchestrator {
     /// #959 PR 3: tick-owned queue/running registry. The tick is the only
     /// lifecycle writer; tasks dispatch and return an outcome.
     legacy_copy_registry: Mutex<LegacyCopyRegistry>,
+    /// Row 10: inline legacy-copy observations whose first durable write
+    /// failed. Retried at tick start, never charged against the retry budget.
+    pending_inline_legacy_copy_observations: Mutex<Vec<PendingInlineLegacyCopyObservation>>,
     /// Row 10 test seam: records the exact deadline passed to each direct
     /// Core-managed copy send so tests can pin capacity scaling without
     /// wall-clock sleeps.
@@ -1569,6 +1587,7 @@ impl Orchestrator {
             migration_network_cidr: None,
             legacy_copy: legacy_copy.clone(),
             legacy_copy_registry: Mutex::new(LegacyCopyRegistry::new(legacy_copy)),
+            pending_inline_legacy_copy_observations: Mutex::new(Vec::new()),
             #[cfg(test)]
             core_copy_deadlines: Mutex::new(Vec::new()),
         }
@@ -1767,6 +1786,12 @@ impl Orchestrator {
             cm.record_drift(total_drift);
             cm.record_pending_operations(pending_ops as u32);
         }
+
+        // Row 10 finding 2: persist inline legacy-copy observations deferred
+        // by an earlier store failure before any reaper/heartbeat runs. Success
+        // schedules the normal non-terminal re-dispatch; failure retains the
+        // entry and leaves the row Running for a later tick.
+        self.retry_pending_inline_legacy_copy_observations().await;
 
         // #959 PR 3: apply results the supervised copy tasks posted since the
         // last tick, then heartbeat live copies before the reaper runs. Both
@@ -2073,7 +2098,7 @@ impl Orchestrator {
         // pre-send failure on this re-dispatch still leaves the earlier
         // execution state unknown, so it stays in the Core observation family
         // unless it is one of the deterministic refusals below.
-        let copy_had_prior_attempt = if is_core_managed_copy_row(row) && !copy_send_started {
+        let copy_had_prior_attempt = if is_core_managed_copy_row(row) {
             match sqlx::query_scalar::<_, i64>(
                 "SELECT dispatch_attempts FROM operations WHERE operation_id = ?",
             )
@@ -2081,7 +2106,12 @@ impl Orchestrator {
             .fetch_optional(&self.pool)
             .await
             {
-                Ok(Some(attempts)) => attempts > 0,
+                // When `copy_send_started` is true the current attempt was
+                // already recorded before the RPC, so any count above one is
+                // an earlier attempt; a pre-send failure reached the handler
+                // before this dispatch recorded anything, so any positive
+                // count is an earlier attempt.
+                Ok(Some(attempts)) => attempts > if copy_send_started { 1 } else { 0 },
                 // Fail closed: if the attempt history cannot be read, do not
                 // terminalise a row whose earlier execution may be live.
                 Ok(None) | Err(_) => true,
@@ -2089,19 +2119,19 @@ impl Orchestrator {
         } else {
             false
         };
+        let copy_deterministic_refusal = matches!(
+            e,
+            ChvError::InvalidArgument { .. }
+                | ChvError::Conflict { .. }
+                | ChvError::Precondition { .. }
+        ) || matches!(
+            e,
+            ChvError::BackendUnavailable { backend, .. }
+                if backend == "controlplane-store"
+        );
         let copy_pre_send_refusal = is_core_managed_copy_row(row)
-            && ((!copy_send_started && !copy_had_prior_attempt)
-                || matches!(
-                    e,
-                    ChvError::InvalidArgument { .. }
-                        | ChvError::Conflict { .. }
-                        | ChvError::Precondition { .. }
-                )
-                || matches!(
-                    e,
-                    ChvError::BackendUnavailable { backend, .. }
-                        if backend == "controlplane-store"
-                ));
+            && !copy_had_prior_attempt
+            && (!copy_send_started || copy_deterministic_refusal);
         let existing_core_observation_family = row.operation_type == "SnapshotVm"
             || (is_core_managed_copy_row(row) && !copy_pre_send_refusal);
         let delete_volume_observation =
@@ -2702,6 +2732,72 @@ impl Orchestrator {
         Ok(())
     }
 
+    fn enqueue_pending_inline_legacy_copy_observation(
+        &self,
+        row: AcceptedOperationRow,
+        message: &'static str,
+    ) {
+        let mut pending = self
+            .pending_inline_legacy_copy_observations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = pending
+            .iter_mut()
+            .find(|entry| entry.row.operation_id == row.operation_id)
+        {
+            existing.row = row;
+            existing.message = message;
+        } else {
+            pending.push(PendingInlineLegacyCopyObservation { row, message });
+        }
+    }
+
+    /// Retry inline legacy-copy observations whose durable `mark_for_retry`
+    /// failed. Each entry is dropped only once the observation write succeeds;
+    /// failures stay queued so a transient store outage can neither consume
+    /// the retry budget nor clear the snapshot/clone marker of a live copy.
+    async fn retry_pending_inline_legacy_copy_observations(&self) {
+        let pending = {
+            let mut queue = self
+                .pending_inline_legacy_copy_observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *queue)
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut retained = Vec::new();
+        for entry in pending {
+            match self.observe_legacy_copy(&entry.row, entry.message).await {
+                Ok(()) => {}
+                Err(error) => {
+                    warn!(
+                        operation_id = %entry.row.operation_id,
+                        operation_type = %entry.row.operation_type,
+                        error = %error,
+                        "failed to persist pending inline legacy-copy observation; retaining it for a later tick"
+                    );
+                    retained.push(entry);
+                }
+            }
+        }
+        if !retained.is_empty() {
+            let mut queue = self
+                .pending_inline_legacy_copy_observations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for entry in retained {
+                if !queue
+                    .iter()
+                    .any(|existing| existing.row.operation_id == entry.row.operation_id)
+                {
+                    queue.push(entry);
+                }
+            }
+        }
+    }
+
     /// Drain ready outcomes and apply each result individually. No failure
     /// escapes into the tick: an application failure is counted, logged and
     /// retained in `retry_outcomes` for a later tick. Afterwards, finished
@@ -3098,6 +3194,9 @@ impl Orchestrator {
                     }
                 }
                 Err(DispatchAckError::Store(error)) => {
+                    return Err(Box::new((outcome, error)));
+                }
+                Err(DispatchAckError::ObservationStore { error, .. }) => {
                     return Err(Box::new((outcome, error)));
                 }
             }
@@ -6640,6 +6739,17 @@ impl Orchestrator {
                 }),
             },
             Err(DispatchAckError::Store(error)) => Err(error),
+            Err(DispatchAckError::ObservationStore { error, message }) => {
+                warn!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    error = %error,
+                    "inline legacy-copy observation write failed; deferring it to a later tick \
+                     with the row left non-terminal and the retry budget untouched"
+                );
+                self.enqueue_pending_inline_legacy_copy_observation(row.clone(), message);
+                Ok(())
+            }
         }
     }
 
@@ -6696,7 +6806,10 @@ impl Orchestrator {
                                 "legacy copy ack omitted ResultMeta; execution state is unknown",
                             )
                             .await
-                            .map_err(DispatchAckError::Store);
+                            .map_err(|error| DispatchAckError::ObservationStore {
+                                error,
+                                message: "legacy copy ack omitted ResultMeta; execution state is unknown",
+                            });
                     }
                     return Err(DispatchAckError::Store(ChvError::Internal {
                         reason: format!(
@@ -6718,7 +6831,10 @@ impl Orchestrator {
                         return self
                             .observe_legacy_copy(row, "legacy copy is still executing on the node")
                             .await
-                            .map_err(DispatchAckError::Store);
+                            .map_err(|error| DispatchAckError::ObservationStore {
+                                error,
+                                message: "legacy copy is still executing on the node",
+                            });
                     }
                     if async_execution {
                         // The executor is still running. Leave the row
@@ -6911,7 +7027,10 @@ impl Orchestrator {
                                     "legacy copy execution state is unknown after its RPC was sent",
                                 )
                                 .await
-                                .map_err(DispatchAckError::Store);
+                                .map_err(|error| DispatchAckError::ObservationStore {
+                                    error,
+                                    message: "legacy copy execution state is unknown after its RPC was sent",
+                                });
                         }
                         // Pre-send failure (resolve/connect/attempt record):
                         // the copy provably never started. Use the ordinary
@@ -7705,7 +7824,9 @@ impl Orchestrator {
                     .push(deadline);
                 match row.operation_type.as_str() {
                     "SnapshotVolume" => {
-                        let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                        let snapshot_name =
+                            snapshot_name_from_correlation(row.correlation_id.as_deref())
+                                .unwrap_or("");
                         client
                             .snapshot_volume_with_deadline(
                                 node_id,
@@ -34506,5 +34627,362 @@ mod tests {
                 Some("snap-inline-mismatch".to_string())
             )
         );
+    }
+
+    /// Finding 2: an inline legacy-copy observation whose `mark_for_retry`
+    /// fails must defer instead of routing through the generic retry arm. The
+    /// row stays non-terminal, the retry budget and marker are untouched, and
+    /// a later tick persists the observation once the store recovers.
+    #[tokio::test]
+    async fn inline_legacy_copy_observation_store_failure_is_deferred_without_retry_budget() {
+        for mode in ["in_progress", "missing_result_meta", "post_send_ambiguous"] {
+            for operation_type in ["SnapshotVolume", "CloneVolume"] {
+                if mode == "post_send_ambiguous" && operation_type == "CloneVolume" {
+                    continue;
+                }
+                let pool = create_test_pool().await;
+                let node = format!("node-inline-obs-fail-{operation_type}-{mode}");
+                let op_id = format!("op-inline-obs-fail-{operation_type}-{mode}");
+                let source = format!("vol-inline-obs-fail-source-{operation_type}-{mode}");
+                let target = format!("vol-inline-obs-fail-target-{operation_type}-{mode}");
+                let snapshot_name = "snap-inline-obs-fail";
+                if operation_type == "SnapshotVolume" {
+                    seed_inline_legacy_snapshot_copy(&pool, &node, &source, &op_id, snapshot_name)
+                        .await;
+                } else {
+                    seed_inline_legacy_clone_copy(&pool, &node, &source, &target, &op_id).await;
+                }
+
+                let mut agent = MockLifecycleAgent::default();
+                match (mode, operation_type) {
+                    ("in_progress", "SnapshotVolume") => agent.set_ack(
+                        "snapshot_volume",
+                        chv_common::ACK_STATUS_IN_PROGRESS,
+                        "",
+                        "snapshot still running",
+                    ),
+                    ("in_progress", "CloneVolume") => agent.set_ack(
+                        "clone_volume",
+                        chv_common::ACK_STATUS_IN_PROGRESS,
+                        "",
+                        "clone still running",
+                    ),
+                    ("missing_result_meta", "SnapshotVolume") => {
+                        agent.set_empty_ack("snapshot_volume")
+                    }
+                    ("missing_result_meta", "CloneVolume") => agent.set_empty_ack("clone_volume"),
+                    ("post_send_ambiguous", "SnapshotVolume") => {
+                        agent.snapshot_status =
+                            tonic::Status::unavailable("post-send transport loss");
+                        agent.set_operation_status(MockOperationStatus {
+                            state: proto::CoreOperationState::Succeeded,
+                            ..MockOperationStatus::default()
+                        });
+                    }
+                    other => panic!("unsupported inline observation case {other:?}"),
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let pattern = dir
+                    .path()
+                    .join("agent-{node_id}.sock")
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+                let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+
+                sqlx::query(
+                    "CREATE TRIGGER fail_inline_legacy_copy_observation \
+                     BEFORE UPDATE OF status ON operations \
+                     WHEN NEW.status = 'RetryPending' \
+                     BEGIN SELECT RAISE(ABORT, 'injected inline legacy-copy observation failure'); END",
+                )
+                .execute(&pool)
+                .await
+                .expect("install observation failure trigger");
+
+                orchestrator.tick().await.expect(
+                    "inline legacy observation store failure is deferred, not a tick error",
+                );
+
+                let call_count = if operation_type == "SnapshotVolume" {
+                    agent.snapshot_calls.lock().unwrap().len()
+                } else {
+                    agent.clone_calls.lock().unwrap().len()
+                };
+                assert_eq!(call_count, 1, "{operation_type}/{mode}");
+                let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                    op_row(&pool, &op_id).await;
+                assert_eq!(status, "Running", "{operation_type}/{mode}");
+                assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+                assert_ne!(error_code.as_deref(), Some("AGENT_REJECTED"));
+                assert!(error_message.is_none(), "{operation_type}/{mode}");
+                assert_eq!(retry_count, 0, "{operation_type}/{mode}");
+                assert!(next_retry_at.is_none(), "{operation_type}/{mode}");
+                assert!(completed_at.is_none(), "{operation_type}/{mode}");
+                assert_eq!(
+                    dispatch_attempts(&pool, &op_id).await,
+                    1,
+                    "{operation_type}/{mode}"
+                );
+                {
+                    let pending = orchestrator
+                        .pending_inline_legacy_copy_observations
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    assert_eq!(pending.len(), 1, "{operation_type}/{mode}");
+                    assert_eq!(pending[0].row.operation_id, op_id);
+                }
+                if operation_type == "SnapshotVolume" {
+                    assert_eq!(
+                        snapshot_marker(&pool, &source).await,
+                        (Some("create".to_string()), Some(snapshot_name.to_string())),
+                        "{operation_type}/{mode}: marker must survive a deferred observation"
+                    );
+                } else {
+                    let owner: Option<String> = sqlx::query_scalar(
+                        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                    )
+                    .bind(&target)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read clone target owner");
+                    assert_eq!(
+                        owner.as_deref(),
+                        Some(op_id.as_str()),
+                        "{operation_type}/{mode}: clone ownership must survive deferral"
+                    );
+                }
+
+                sqlx::query("DROP TRIGGER fail_inline_legacy_copy_observation")
+                    .execute(&pool)
+                    .await
+                    .expect("remove observation failure trigger");
+                orchestrator
+                    .tick()
+                    .await
+                    .expect("deferred inline legacy observation retries on the next tick");
+
+                let call_count_after = if operation_type == "SnapshotVolume" {
+                    agent.snapshot_calls.lock().unwrap().len()
+                } else {
+                    agent.clone_calls.lock().unwrap().len()
+                };
+                assert_eq!(
+                    call_count_after, 1,
+                    "{operation_type}/{mode}: observation retry must not re-dispatch early"
+                );
+                let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                    op_row(&pool, &op_id).await;
+                assert_eq!(status, "RetryPending", "{operation_type}/{mode}");
+                assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+                assert_ne!(error_code.as_deref(), Some("AGENT_REJECTED"));
+                assert!(
+                    error_message
+                        .as_deref()
+                        .is_some_and(|message| !message.is_empty()),
+                    "{operation_type}/{mode}: observation message must be persisted"
+                );
+                assert_eq!(retry_count, 0, "{operation_type}/{mode}");
+                assert!(next_retry_at.is_some(), "{operation_type}/{mode}");
+                assert!(completed_at.is_none(), "{operation_type}/{mode}");
+                assert_eq!(
+                    dispatch_attempts(&pool, &op_id).await,
+                    1,
+                    "{operation_type}/{mode}"
+                );
+                {
+                    let pending = orchestrator
+                        .pending_inline_legacy_copy_observations
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    assert!(pending.is_empty(), "{operation_type}/{mode}");
+                }
+                if operation_type == "SnapshotVolume" {
+                    assert_eq!(
+                        snapshot_marker(&pool, &source).await,
+                        (Some("create".to_string()), Some(snapshot_name.to_string())),
+                        "{operation_type}/{mode}: marker must survive the observation retry"
+                    );
+                } else {
+                    let owner: Option<String> = sqlx::query_scalar(
+                        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                    )
+                    .bind(&target)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read clone target owner");
+                    assert_eq!(
+                        owner.as_deref(),
+                        Some(op_id.as_str()),
+                        "{operation_type}/{mode}: clone ownership must survive the retry"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Finding 3: once an earlier dispatch attempt is recorded, a pre-send
+    /// authority downgrade or store-read failure on a later re-dispatch still
+    /// leaves the earlier execution state unknown. It stays in the Core
+    /// observation family instead of consuming the bounded retry budget.
+    #[tokio::test]
+    async fn core_copy_prior_dispatch_attempt_keeps_pre_send_refusals_in_observation() {
+        for operation_type in ["SnapshotVolume", "CloneVolume"] {
+            for mode in ["authority_downgrade", "authority_store_error"] {
+                let pool = create_test_pool().await;
+                let node = format!("node-row10-prior-{operation_type}-{mode}");
+                let source = format!("vol-row10-prior-src-{operation_type}-{mode}");
+                let target = format!("vol-row10-prior-dst-{operation_type}-{mode}");
+                let op_id = format!("op-row10-prior-{operation_type}-{mode}");
+                let snapshot_name = "snap-row10-prior";
+                if operation_type == "SnapshotVolume" {
+                    seed_snapshot_op(&pool, &node, &source, &op_id).await;
+                    seed_snapshot_intent(&pool, &source, snapshot_name, &op_id).await;
+                    seed_snapshot_operation_name(&pool, &op_id, snapshot_name).await;
+                } else {
+                    seed_clone_refusal_op(&pool, &node, &source, &target, &op_id).await;
+                }
+                sqlx::query(
+                    "UPDATE operations SET dispatch_attempts = 1, retry_count = 0 \
+                     WHERE operation_id = ?",
+                )
+                .bind(&op_id)
+                .execute(&pool)
+                .await
+                .expect("seed prior dispatch attempt");
+                if mode == "authority_downgrade" {
+                    sqlx::query(
+                        "UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = ?",
+                    )
+                    .bind(&node)
+                    .execute(&pool)
+                    .await
+                    .expect("downgrade node authority");
+                }
+
+                let dir = tempfile::tempdir().unwrap();
+                let pattern = dir
+                    .path()
+                    .join("agent-{node_id}.sock")
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let agent = mock_lifecycle_agent();
+                spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+                if mode == "authority_store_error" {
+                    sqlx::query("DROP TABLE node_inventory")
+                        .execute(&pool)
+                        .await
+                        .expect("drop authority inventory table");
+                }
+                let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+                orchestrator
+                    .tick()
+                    .await
+                    .expect("prior-attempt pre-send refusal stays in observation");
+
+                let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                    op_row(&pool, &op_id).await;
+                assert_eq!(status, "RetryPending", "{operation_type}/{mode}");
+                assert_ne!(
+                    error_code.as_deref(),
+                    Some("AGENT_REJECTED"),
+                    "{operation_type}/{mode}: must not use the bounded retry arm"
+                );
+                assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+                assert_eq!(
+                    retry_count, 0,
+                    "{operation_type}/{mode}: prior attempt keeps observation non-budgeted"
+                );
+                assert!(next_retry_at.is_some(), "{operation_type}/{mode}");
+                assert!(completed_at.is_none(), "{operation_type}/{mode}");
+                assert!(
+                    error_message
+                        .as_deref()
+                        .unwrap_or_default()
+                        .contains("execution state is unknown"),
+                    "{operation_type}/{mode}: unexpected message {error_message:?}"
+                );
+                assert_eq!(
+                    dispatch_attempts(&pool, &op_id).await,
+                    1,
+                    "{operation_type}/{mode}: pre-send refusal records no new attempt"
+                );
+                assert!(
+                    agent.snapshot_calls.lock().unwrap().is_empty()
+                        && agent.clone_calls.lock().unwrap().is_empty(),
+                    "{operation_type}/{mode}: refusal must not reach the agent"
+                );
+                assert!(
+                    agent.snapshot_replay_markers.lock().unwrap().is_empty()
+                        && agent.clone_replay_markers.lock().unwrap().is_empty(),
+                    "{operation_type}/{mode}"
+                );
+                if operation_type == "SnapshotVolume" {
+                    assert_eq!(
+                        snapshot_marker(&pool, &source).await,
+                        (Some("create".to_string()), Some(snapshot_name.to_string())),
+                        "{operation_type}/{mode}: observation keeps the snapshot marker"
+                    );
+                } else {
+                    let owner: Option<String> = sqlx::query_scalar(
+                        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                    )
+                    .bind(&target)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read clone target owner");
+                    assert_eq!(
+                        owner.as_deref(),
+                        Some(op_id.as_str()),
+                        "{operation_type}/{mode}: observation keeps clone ownership"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Finding 4: a Core-managed SnapshotVolume row whose durable correlation
+    /// carries the documented `snapshot_name=` form dispatches the canonical
+    /// bare snapshot name to the agent (and still clears its marker).
+    #[tokio::test]
+    async fn core_managed_snapshot_dispatch_sends_canonical_bare_name_from_prefixed_correlation() {
+        let pool = create_test_pool().await;
+        let node = "node-row10-prefixed-dispatch";
+        let volume = "vol-row10-prefixed-dispatch";
+        let op_id = "op-row10-prefixed-dispatch";
+        let snapshot_name = "Snap_%_Case";
+        seed_snapshot_op(&pool, node, volume, op_id).await;
+        seed_snapshot_intent(&pool, volume, snapshot_name, op_id).await;
+        seed_snapshot_operation_name(&pool, op_id, &format!("snapshot_name={snapshot_name}")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator.tick().await.expect("Core snapshot dispatch");
+
+        let calls = agent.snapshot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one Core snapshot RPC: {calls:?}");
+        assert_eq!(
+            calls[0].snapshot_name, snapshot_name,
+            "Core dispatch must strip the snapshot_name= correlation prefix"
+        );
+        assert_eq!(*agent.snapshot_replay_markers.lock().unwrap(), vec![false]);
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_snapshot_intent(&pool, volume, None).await;
     }
 }

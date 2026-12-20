@@ -29203,3 +29203,428 @@ async fn core_managed_copy_auto_replay_preserves_terminal_success_across_unrelat
         );
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_core_copy_operation_for_replay(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    resource_id: &str,
+    correlation_id: &str,
+    status: &str,
+    error_code: Option<&str>,
+    desired_generation: i64,
+    requested_at: &str,
+) {
+    let terminal = matches!(
+        status,
+        "Succeeded" | "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+    );
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, error_code, \
+          requested_at, updated_at, completed_at) \
+         VALUES (?, ?, 'volume', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(format!(
+        "{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-{operation_id}"
+    ))
+    .bind(resource_id)
+    .bind(operation_type)
+    .bind(status)
+    .bind(desired_generation)
+    .bind(correlation_id)
+    .bind(error_code)
+    .bind(requested_at)
+    .bind(requested_at)
+    .bind(terminal.then_some("2026-01-01T00:00:05Z"))
+    .execute(pool)
+    .await
+    .expect("insert Core copy operation row");
+}
+
+async fn accept_core_snapshot_auto(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    node: &str,
+    volume: &str,
+    snapshot_name: &str,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    let mut request = snapshot_request(node, volume);
+    request.snapshot_name = snapshot_name.into();
+    let meta = request.meta.as_mut().expect("snapshot meta");
+    meta.operation_id = String::new();
+    meta.desired_state_version = "auto".into();
+    service.snapshot_volume(request, None).await
+}
+
+/// Finding 1: natural auto replay excludes every stale terminal status, not
+/// only `Succeeded`. A dead generation's `Failed/NODE_REMOVED` refusal (or
+/// `Rejected`/`Cancelled`/`Stale`/`Conflict`) must not be revived once a later
+/// same-name snapshot operation describes the current incarnation.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_excludes_stale_terminal_statuses() {
+    for (status, error_code) in [
+        ("Failed", Some("NODE_REMOVED")),
+        ("Rejected", None),
+        ("Cancelled", None),
+        ("Stale", None),
+        ("Conflict", None),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-stale-terminal";
+        let volume = "vol-core-stale-terminal";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-stale-terminal",
+            "SnapshotVolume",
+            volume,
+            "snap-1",
+            status,
+            error_code,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-later-delete",
+            "DeleteVolumeSnapshot",
+            volume,
+            "snap-1",
+            "Succeeded",
+            None,
+            2,
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let ack = accept_core_snapshot_auto(&service, node, volume, "snap-1")
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{status} stale terminal row must not be replayed: {error:?}")
+            });
+        let operation_id = ack.result.expect("ack result").operation_id;
+        assert_ne!(
+            operation_id, "op-stale-terminal",
+            "{status}: a superseded terminal row must not be revived"
+        );
+        assert_eq!(operation_count(&pool).await, 3);
+        let (row_status, key, correlation, resource_id, operation_type, _) =
+            copy_operation_identity(&pool, &operation_id).await;
+        assert_eq!(row_status, "Accepted", "{status}");
+        assert!(key.starts_with("volume-copy-authority=core-managed;"));
+        assert_eq!(correlation.as_deref(), Some("snap-1"));
+        assert_eq!(resource_id.as_deref(), Some(volume));
+        assert_eq!(operation_type, "SnapshotVolume");
+    }
+}
+
+/// Finding 1: an old stale `Failed/NODE_REMOVED` row next to the current
+/// `Succeeded` incarnation must not fill both rows of `LIMIT 2` and trigger an
+/// ambiguous-replay refusal; only the current incarnation is replayed.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_ignores_stale_failed_beside_current_succeeded() {
+    let (service, pool) = snapshot_family_test_service().await;
+    let node = "node-core-stale-failed-current";
+    let volume = "vol-core-stale-failed-current";
+    seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+    seed_volume_on_node(&pool, volume, node).await;
+    seed_core_copy_operation_for_replay(
+        &pool,
+        "op-stale-failed",
+        "SnapshotVolume",
+        volume,
+        "snap-1",
+        "Failed",
+        Some("NODE_REMOVED"),
+        1,
+        "2026-01-01T00:00:00Z",
+    )
+    .await;
+    seed_core_copy_operation_for_replay(
+        &pool,
+        "op-current-succeeded",
+        "SnapshotVolume",
+        volume,
+        "snap-1",
+        "Succeeded",
+        None,
+        2,
+        "2026-01-01T00:00:01Z",
+    )
+    .await;
+
+    let ack = accept_core_snapshot_auto(&service, node, volume, "snap-1")
+        .await
+        .expect("current Succeeded incarnation replays without stale ambiguity");
+    assert_eq!(
+        ack.result.expect("ack result").operation_id,
+        "op-current-succeeded"
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+}
+
+/// Finding 1: stale terminal clone rows are excluded after the target is
+/// tombstoned or reclaimed, for every terminal status. Tombstone leaves the
+/// target existing and refuses a new clone; reclaim permits a fresh clone that
+/// then owns the new incarnation.
+#[tokio::test]
+async fn core_managed_clone_auto_replay_excludes_stale_terminal_statuses_after_tombstone_and_reclaim(
+) {
+    for (status, error_code) in [
+        ("Failed", Some("NODE_REMOVED")),
+        ("Rejected", None),
+        ("Cancelled", None),
+        ("Stale", None),
+        ("Conflict", None),
+    ] {
+        for mode in ["tombstone", "reclaim"] {
+            let (service, pool) = snapshot_family_test_service().await;
+            let node = "node-core-clone-stale-terminal";
+            let source = "vol-core-clone-stale-src";
+            let target = "vol-core-clone-stale-dst";
+            seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+            seed_volume_on_node(&pool, source, node).await;
+
+            let first = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await
+            .expect("initial clone accept");
+            let first_op = first.result.expect("ack result").operation_id;
+            let (_, _, _, _, _, first_generation) = copy_operation_identity(&pool, &first_op).await;
+            let first_generation = first_generation.expect("first clone generation");
+            sqlx::query(
+                "UPDATE operations SET status = ?, error_code = ?, completed_at = ? \
+                 WHERE operation_id = ?",
+            )
+            .bind(status)
+            .bind(error_code)
+            .bind(terminal_completed_at(status))
+            .bind(&first_op)
+            .execute(&pool)
+            .await
+            .expect("mark first clone terminal");
+
+            if mode == "tombstone" {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET desired_status = 'Deleting', \
+                     desired_generation = desired_generation + 1 WHERE volume_id = ?",
+                )
+                .bind(target)
+                .execute(&pool)
+                .await
+                .expect("tombstone clone target");
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                      status, desired_generation, requested_at, updated_at) \
+                     VALUES ('op-delete-stale-clone', 'idem-op-delete-stale-clone', 'volume', ?, \
+                             'DeleteVolume', 'Succeeded', ?, \
+                             '2026-01-01T00:00:06Z', '2026-01-01T00:00:06Z')",
+                )
+                .bind(target)
+                .bind(first_generation + 1)
+                .execute(&pool)
+                .await
+                .expect("seed succeeded DeleteVolume tombstone");
+                let operations_before = operation_count(&pool).await;
+                let result = call_copy_accept_with_version(
+                    &service,
+                    "CloneVolume",
+                    node,
+                    source,
+                    target,
+                    "",
+                    "auto",
+                )
+                .await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(ControlPlaneServiceError::InvalidArgument(ref message))
+                            if message.contains("target volume id already exists")
+                    ),
+                    "{status}/{mode}: tombstoned stale terminal row must not replay, got {result:?}"
+                );
+                assert_eq!(
+                    operation_count(&pool).await,
+                    operations_before,
+                    "{status}/{mode}: refusal journals no fresh clone"
+                );
+            } else {
+                sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = ?")
+                    .bind(target)
+                    .execute(&pool)
+                    .await
+                    .expect("reclaim target desired state");
+                sqlx::query("DELETE FROM volumes WHERE volume_id = ?")
+                    .bind(target)
+                    .execute(&pool)
+                    .await
+                    .expect("reclaim target volume row");
+                let fresh = call_copy_accept_with_version(
+                    &service,
+                    "CloneVolume",
+                    node,
+                    source,
+                    target,
+                    "",
+                    "auto",
+                )
+                .await
+                .expect("reclaimed target accepts a fresh clone");
+                let fresh_op = fresh.result.expect("ack result").operation_id;
+                assert_ne!(
+                    fresh_op, first_op,
+                    "{status}/{mode}: reclaimed target must not revive stale terminal clone"
+                );
+                assert_eq!(operation_count(&pool).await, 2);
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                )
+                .bind(target)
+                .fetch_one(&pool)
+                .await
+                .expect("read fresh clone target owner");
+                assert_eq!(owner.as_deref(), Some(fresh_op.as_str()));
+            }
+        }
+    }
+}
+
+fn terminal_completed_at(status: &str) -> Option<&'static str> {
+    matches!(
+        status,
+        "Succeeded" | "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+    )
+    .then_some("2026-01-01T00:00:05Z")
+}
+
+/// Finding 4: SnapshotVolume natural replay canonicalises candidate
+/// correlations in SQL with the exact lowercase `snapshot_name=` prefix and
+/// exact case-sensitive equality. Names containing uppercase, `%`, or `_`
+/// replay from prefixed rows only when they match exactly.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_matches_prefixed_special_names_exactly() {
+    for (snapshot_name, mismatch_name) in [
+        ("Snap_Case", "snap_case"),
+        ("snap%one", "snapXone"),
+        ("snap_1", "snapX1"),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-prefixed-name";
+        let volume = "vol-core-prefixed-name";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-prefixed-name",
+            "SnapshotVolume",
+            volume,
+            &format!("snapshot_name={snapshot_name}"),
+            "Succeeded",
+            None,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let ack = accept_core_snapshot_auto(&service, node, volume, snapshot_name)
+            .await
+            .expect("exact prefixed row replays");
+        assert_eq!(
+            ack.result.expect("ack result").operation_id,
+            "op-prefixed-name",
+            "{snapshot_name}: canonical SQL and validation must accept the prefixed row"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-prefixed-name",
+            "SnapshotVolume",
+            volume,
+            &format!("snapshot_name={snapshot_name}"),
+            "Succeeded",
+            None,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let ack = accept_core_snapshot_auto(&service, node, volume, mismatch_name)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{snapshot_name} vs {mismatch_name}: fresh accept failed: {error:?}")
+            });
+        let operation_id = ack.result.expect("ack result").operation_id;
+        assert_ne!(
+            operation_id, "op-prefixed-name",
+            "{snapshot_name} vs {mismatch_name}: replay match must be exact"
+        );
+        assert_eq!(operation_count(&pool).await, 2);
+    }
+}
+
+/// Finding 4: only the exact lowercase `snapshot_name=` prefix is stripped.
+/// Snapshot names that merely look like the prefix (uppercase or an `_`
+/// wildcard position) remain distinct from the name `abc` in incarnation
+/// comparisons.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_does_not_strip_lookalike_prefix_names() {
+    for snapshot_name in ["SNAPSHOT_NAME=abc", "snapshotXname=abc"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-lookalike-name";
+        let volume = "vol-core-lookalike-name";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-lookalike-name",
+            "SnapshotVolume",
+            volume,
+            snapshot_name,
+            "Succeeded",
+            None,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-other-name",
+            "SnapshotVolume",
+            volume,
+            "abc",
+            "Succeeded",
+            None,
+            2,
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let ack = accept_core_snapshot_auto(&service, node, volume, snapshot_name)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{snapshot_name}: lookalike incarnation comparison failed: {error:?}")
+            });
+        assert_eq!(
+            ack.result.expect("ack result").operation_id,
+            "op-lookalike-name",
+            "{snapshot_name}: a different snapshot name must not supersede this incarnation"
+        );
+        assert_eq!(operation_count(&pool).await, 2);
+    }
+}
