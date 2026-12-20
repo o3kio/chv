@@ -909,15 +909,23 @@ const LEGACY_COPY_QUEUE_DEFER_SECONDS: i64 = 10;
 /// Age at which a live supervised copy is logged/counted as long-running.
 const LEGACY_COPY_LONG_RUNNING_SECONDS: u64 = 30 * 60;
 
-/// Which dispatch lane produced an ack/error. The supervision lane changes
-/// only the ambiguous-copy classification; terminal writes still go through
+/// Which dispatch lane produced an ack/error. The legacy-copy classification
+/// changes only the ambiguous-copy handling; terminal writes still go through
 /// the same helpers as the inline path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchLane {
     Inline,
-    /// `send_started` distinguishes a pre-send failure (resolve/connect/
-    /// attempt-record) from a post-send one whose copy may already be live.
+    /// A legacy copy dispatched through the supervised lane. `send_started`
+    /// distinguishes a pre-send failure (resolve/connect/attempt-record) from
+    /// a post-send one whose copy may already be live.
     SupervisedLegacyCopy {
+        send_started: bool,
+    },
+    /// A legacy copy that stayed on the inline path (for example because the
+    /// batch capability lookup failed or the node did not advertise the
+    /// replay fence). It still gets legacy-copy non-terminal handling without
+    /// Core-journal observation; `send_started` is tracked the same way.
+    InlineLegacyCopy {
         send_started: bool,
     },
 }
@@ -927,8 +935,19 @@ impl DispatchLane {
         matches!(self, Self::SupervisedLegacyCopy { .. })
     }
 
+    fn is_legacy_copy(self) -> bool {
+        matches!(
+            self,
+            Self::SupervisedLegacyCopy { .. } | Self::InlineLegacyCopy { .. }
+        )
+    }
+
     fn send_started(self) -> bool {
-        matches!(self, Self::SupervisedLegacyCopy { send_started: true })
+        match self {
+            Self::SupervisedLegacyCopy { send_started }
+            | Self::InlineLegacyCopy { send_started } => send_started,
+            Self::Inline => false,
+        }
     }
 }
 
@@ -1869,7 +1888,8 @@ impl Orchestrator {
             .record(duration);
 
             if let Err(e) = dispatch_result {
-                self.handle_dispatch_error(row, &e, DispatchLane::Inline, copy_send_started)
+                let lane = Self::inline_dispatch_lane(row, copy_send_started);
+                self.handle_dispatch_error(row, &e, lane, copy_send_started)
                     .await?;
             }
         }
@@ -2126,7 +2146,7 @@ impl Orchestrator {
             ));
         let restore_snapshot_observation =
             is_core_managed_restore_snapshot_row(row) && !restore_snapshot_pre_send_refusal;
-        if !lane.is_supervised()
+        if !lane.is_legacy_copy()
             && (existing_core_observation_family
                 || delete_volume_observation
                 || snapshot_delete_observation
@@ -2263,6 +2283,22 @@ impl Orchestrator {
             operation_type,
             "SnapshotVolume" | "CloneVolume" | "RestoreVolume"
         )
+    }
+
+    /// Classification for a copy dispatched through the inline path. An
+    /// unmarked legacy SnapshotVolume/CloneVolume row that could not enter the
+    /// supervised lane (capability lookup unavailable or fence not advertised)
+    /// retains legacy-copy ack/error handling; it must never fall back to
+    /// either terminalising `in_progress` or polling a Core journal entry that
+    /// was never created. Legacy RestoreVolume keeps its historical inline
+    /// submit semantics because its agent ack is a synchronous submit result
+    /// when the replay capability is absent.
+    fn inline_dispatch_lane(row: &AcceptedOperationRow, send_started: bool) -> DispatchLane {
+        if is_copy_authority_operation(&row.operation_type) && Self::is_legacy_copy_row(row) {
+            DispatchLane::InlineLegacyCopy { send_started }
+        } else {
+            DispatchLane::Inline
+        }
     }
 
     /// Row 10: only explicit legacy-authority copy rows may enter the
@@ -6594,10 +6630,8 @@ impl Orchestrator {
             }
         };
 
-        match self
-            .apply_dispatch_ack(row, node_id, &ack, DispatchLane::Inline)
-            .await
-        {
+        let lane = Self::inline_dispatch_lane(row, *copy_send_started);
+        match self.apply_dispatch_ack(row, node_id, &ack, lane).await {
             Ok(()) => Ok(()),
             Err(DispatchAckError::Agent(_)) => match ack {
                 Err(error) => Err(error),
@@ -6641,19 +6675,19 @@ impl Orchestrator {
                 // machine-readable cause.
                 let result_meta = result.result.clone();
                 let async_execution = is_execution_acked_operation(row);
-                if result_meta.is_none() && (async_execution || lane.is_supervised()) {
+                if result_meta.is_none() && (async_execution || lane.is_legacy_copy()) {
                     // #938 review: an empty ack for an execution operation is
                     // not evidence of success. It is a retryable contract
                     // violation: the tick routes it through the non-terminal
                     // observation path (re-dispatch, budget unchanged), so the
-                    // row can never become Succeeded. A supervised legacy copy
-                    // is observed directly (there is no Core journal to read).
+                    // row can never become Succeeded. A legacy copy is
+                    // observed directly (there is no Core journal to read).
                     warn!(
                         operation_id = %row.operation_id,
                         operation_type = %row.operation_type,
-                        "agent ack for a core-managed async operation omitted ResultMeta; treating as a retryable dispatch failure"
+                        "agent ack for an async operation omitted ResultMeta; treating as a retryable dispatch failure"
                     );
-                    if lane.is_supervised() {
+                    if lane.is_legacy_copy() {
                         metrics::counter!("orchestrator_legacy_copy_missing_result_meta_total")
                             .increment(1);
                         return self
@@ -6676,7 +6710,7 @@ impl Orchestrator {
                     .map(|meta| meta.status.clone())
                     .unwrap_or_else(|| chv_common::ACK_STATUS_OK.to_string());
                 if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_IN_PROGRESS) {
-                    if lane.is_supervised() {
+                    if lane.is_legacy_copy() {
                         // #959 PR 3: a legacy copy is still copying. Never
                         // terminalise it and never consume the retry budget;
                         // re-dispatch the same operation id so PR 2's fence
@@ -6825,13 +6859,17 @@ impl Orchestrator {
                 if matches!(e, ChvError::StaleGenerationRefused { .. }) {
                     return Err(DispatchAckError::Agent(e));
                 }
-                if lane.is_supervised() {
-                    // A deterministic refusal (INVALID_ARGUMENT) never started
-                    // a copy. Terminalise it through the same ack outcome
-                    // helper, which applies the #979 clone disposition (the
-                    // store's `dispatch_attempts = 1` guard decides whether the
-                    // target may be discarded).
-                    if matches!(e, ChvError::InvalidArgument { .. }) {
+                if lane.is_legacy_copy() {
+                    // A deterministic refusal (INVALID_ARGUMENT) on the
+                    // supervised lane never started a copy. Terminalise it
+                    // through the same ack outcome helper, which applies the
+                    // #979 clone disposition (the store's `dispatch_attempts =
+                    // 1` guard decides whether the target may be discarded).
+                    // The inline fallback keeps its historical bounded-retry
+                    // contract for pre-send authority refusals (also
+                    // INVALID_ARGUMENT), so only the supervised lane takes
+                    // this terminal arm.
+                    if lane.is_supervised() && matches!(e, ChvError::InvalidArgument { .. }) {
                         let status_update = OperationStatusUpdateInput {
                             operation_id: OperationId::new(row.operation_id.clone()).map_err(
                                 |e| {
@@ -34082,5 +34120,391 @@ mod tests {
         assert_eq!(error_code, None);
         assert_eq!(retry_count, 0);
         assert!(completed_at.is_some());
+    }
+
+    async fn seed_inline_legacy_snapshot_copy(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        op_id: &str,
+        snapshot_name: &str,
+    ) {
+        seed_copy_node(pool, node_id, "legacy", false).await;
+        seed_volume(pool, volume_id, node_id).await;
+        seed_accepted_op(
+            pool,
+            op_id,
+            "Volume",
+            volume_id,
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind(snapshot_name)
+            .bind(op_id)
+            .execute(pool)
+            .await
+            .expect("seed inline legacy snapshot correlation");
+        seed_snapshot_intent(pool, volume_id, snapshot_name, op_id).await;
+    }
+
+    async fn seed_inline_legacy_clone_copy(
+        pool: &StorePool,
+        node_id: &str,
+        source_id: &str,
+        target_id: &str,
+        op_id: &str,
+    ) {
+        seed_copy_node(pool, node_id, "legacy", false).await;
+        seed_volume(pool, source_id, node_id).await;
+        seed_volume(pool, target_id, node_id).await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, clone_source_volume_id, clone_operation_id) \
+             VALUES (?, 1, ?, ?)",
+        )
+        .bind(target_id)
+        .bind(source_id)
+        .bind(op_id)
+        .execute(pool)
+        .await
+        .expect("seed inline legacy clone target intent");
+        seed_accepted_op(
+            pool,
+            op_id,
+            "Volume",
+            target_id,
+            "CloneVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind(format!("source={source_id}"))
+            .bind(op_id)
+            .execute(pool)
+            .await
+            .expect("seed inline legacy clone correlation");
+    }
+
+    /// Finding 1: a legacy SnapshotVolume/CloneVolume that stays on the
+    /// inline path (node did not advertise the replay fence) keeps legacy
+    /// `in_progress` observation semantics: non-terminal RetryPending,
+    /// retry budget untouched, marker/target retained, and never enters the
+    /// supervised lane.
+    #[tokio::test]
+    async fn inline_legacy_copy_in_progress_ack_observes_without_retry_budget() {
+        for operation_type in ["SnapshotVolume", "CloneVolume"] {
+            let pool = create_test_pool().await;
+            let node = format!("node-inline-in-progress-{operation_type}");
+            let op_id = format!("op-inline-in-progress-{operation_type}");
+            let source = format!("vol-inline-in-progress-source-{operation_type}");
+            let target = format!("vol-inline-in-progress-target-{operation_type}");
+            if operation_type == "SnapshotVolume" {
+                seed_inline_legacy_snapshot_copy(
+                    &pool,
+                    &node,
+                    &source,
+                    &op_id,
+                    "snap-inline-in-progress",
+                )
+                .await;
+            } else {
+                seed_inline_legacy_clone_copy(&pool, &node, &source, &target, &op_id).await;
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent::default();
+            if operation_type == "SnapshotVolume" {
+                agent.set_ack(
+                    "snapshot_volume",
+                    chv_common::ACK_STATUS_IN_PROGRESS,
+                    "",
+                    "snapshot still running",
+                );
+            } else {
+                agent.set_ack(
+                    "clone_volume",
+                    chv_common::ACK_STATUS_IN_PROGRESS,
+                    "",
+                    "clone still running",
+                );
+            }
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+            let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+            orchestrator
+                .tick()
+                .await
+                .expect("inline legacy copy dispatch");
+
+            let call_count = if operation_type == "SnapshotVolume" {
+                assert_eq!(
+                    *agent.snapshot_replay_markers.lock().unwrap(),
+                    vec![false],
+                    "inline legacy fallback does not opt into the replay marker"
+                );
+                agent.snapshot_calls.lock().unwrap().len()
+            } else {
+                assert_eq!(
+                    *agent.clone_replay_markers.lock().unwrap(),
+                    vec![false],
+                    "inline legacy fallback does not opt into the replay marker"
+                );
+                agent.clone_calls.lock().unwrap().len()
+            };
+            assert_eq!(call_count, 1, "{operation_type}");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(status, "RetryPending", "{operation_type}");
+            assert_ne!(
+                error_code.as_deref(),
+                Some("DISPATCH_FAILED"),
+                "{operation_type}: in_progress is an observation, not a terminal failure"
+            );
+            assert_eq!(retry_count, 0, "{operation_type}");
+            assert!(next_retry_at.is_some(), "{operation_type}");
+            assert!(completed_at.is_none(), "{operation_type}");
+            assert_eq!(dispatch_attempts(&pool, &op_id).await, 1);
+            if operation_type == "SnapshotVolume" {
+                assert_eq!(
+                    snapshot_marker(&pool, &source).await,
+                    (
+                        Some("create".to_string()),
+                        Some("snap-inline-in-progress".to_string())
+                    )
+                );
+            } else {
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                )
+                .bind(&target)
+                .fetch_one(&pool)
+                .await
+                .expect("read inline clone target owner");
+                assert_eq!(owner.as_deref(), Some(op_id.as_str()));
+            }
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                registry.running.is_empty() && registry.queued.is_empty(),
+                "{operation_type}: inline fallback must not enter the supervised lane"
+            );
+        }
+    }
+
+    /// Finding 1: an inline legacy copy ack that omits ResultMeta is an
+    /// unknown execution state, not success and not a Core contract failure
+    /// poll: observe it non-terminally with the retry budget untouched.
+    #[tokio::test]
+    async fn inline_legacy_copy_missing_result_meta_observes_without_terminal_success() {
+        for operation_type in ["SnapshotVolume", "CloneVolume"] {
+            let pool = create_test_pool().await;
+            let node = format!("node-inline-empty-ack-{operation_type}");
+            let op_id = format!("op-inline-empty-ack-{operation_type}");
+            let source = format!("vol-inline-empty-ack-source-{operation_type}");
+            let target = format!("vol-inline-empty-ack-target-{operation_type}");
+            if operation_type == "SnapshotVolume" {
+                seed_inline_legacy_snapshot_copy(
+                    &pool,
+                    &node,
+                    &source,
+                    &op_id,
+                    "snap-inline-empty-ack",
+                )
+                .await;
+            } else {
+                seed_inline_legacy_clone_copy(&pool, &node, &source, &target, &op_id).await;
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent::default();
+            agent.set_empty_ack(if operation_type == "SnapshotVolume" {
+                "snapshot_volume"
+            } else {
+                "clone_volume"
+            });
+            spawn_mock_lifecycle_agent(&pattern, &node, agent.clone());
+            let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+            orchestrator
+                .tick()
+                .await
+                .expect("inline legacy empty-ack dispatch");
+
+            let call_count = if operation_type == "SnapshotVolume" {
+                agent.snapshot_calls.lock().unwrap().len()
+            } else {
+                agent.clone_calls.lock().unwrap().len()
+            };
+            assert_eq!(call_count, 1, "{operation_type}");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, &op_id).await;
+            assert_eq!(status, "RetryPending", "{operation_type}");
+            assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+            assert_eq!(retry_count, 0, "{operation_type}");
+            assert!(next_retry_at.is_some(), "{operation_type}");
+            assert!(completed_at.is_none(), "{operation_type}");
+            assert_eq!(dispatch_attempts(&pool, &op_id).await, 1);
+            if operation_type == "SnapshotVolume" {
+                assert_eq!(
+                    snapshot_marker(&pool, &source).await,
+                    (
+                        Some("create".to_string()),
+                        Some("snap-inline-empty-ack".to_string())
+                    )
+                );
+            } else {
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                )
+                .bind(&target)
+                .fetch_one(&pool)
+                .await
+                .expect("read inline clone target owner");
+                assert_eq!(
+                    owner.as_deref(),
+                    Some(op_id.as_str()),
+                    "{operation_type}: unknown ack must not discard the clone target"
+                );
+            }
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(registry.running.is_empty() && registry.queued.is_empty());
+        }
+    }
+
+    /// Finding 1: a post-send ambiguous transport error on an inline legacy
+    /// copy is observed without polling the Core journal (the row was never
+    /// Core-journaled); a terminal Core observation must not be applied.
+    #[tokio::test]
+    async fn inline_legacy_copy_post_send_ambiguous_error_observes_without_core_journal_poll() {
+        let pool = create_test_pool().await;
+        let node = "node-inline-ambiguous";
+        let op_id = "op-inline-ambiguous";
+        let volume = "vol-inline-ambiguous";
+        seed_inline_legacy_snapshot_copy(&pool, node, volume, op_id, "snap-inline-ambiguous").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_status: tonic::Status::unavailable("post-send transport loss"),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..MockOperationStatus::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator
+            .tick()
+            .await
+            .expect("inline legacy post-send error settles as observation");
+
+        assert_eq!(agent.snapshot_calls.lock().unwrap().len(), 1);
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert_eq!(dispatch_attempts(&pool, op_id).await, 1);
+        assert_eq!(
+            snapshot_marker(&pool, volume).await,
+            (
+                Some("create".to_string()),
+                Some("snap-inline-ambiguous".to_string())
+            )
+        );
+    }
+
+    /// Finding 1: the inline legacy fallback still uses bounded retry for
+    /// deterministic pre-send authority refusals, never terminalizing them and
+    /// never recording an agent RPC attempt or session send.
+    #[tokio::test]
+    async fn inline_legacy_copy_authority_mismatch_remains_bounded_retry() {
+        let pool = create_test_pool().await;
+        let node = "node-inline-mismatch";
+        let op_id = "op-inline-mismatch";
+        let volume = "vol-inline-mismatch";
+        seed_copy_node(&pool, node, "core-managed", false).await;
+        seed_volume(&pool, volume, node).await;
+        seed_accepted_op(
+            &pool,
+            op_id,
+            "Volume",
+            volume,
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'snap-inline-mismatch' WHERE operation_id = ?",
+        )
+        .bind(op_id)
+        .execute(&pool)
+        .await
+        .expect("seed inline mismatch correlation");
+        seed_snapshot_intent(&pool, volume, "snap-inline-mismatch", op_id).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator
+            .tick()
+            .await
+            .expect("inline legacy authority refusal stays bounded");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+        assert_eq!(retry_count, 1);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert!(
+            error_message.as_deref().unwrap_or_default().contains(
+                "requires node node-inline-mismatch authority 'legacy', found 'core-managed'"
+            ),
+            "unexpected refusal message: {error_message:?}"
+        );
+        assert!(agent.snapshot_calls.lock().unwrap().is_empty());
+        assert!(agent.snapshot_replay_markers.lock().unwrap().is_empty());
+        assert_eq!(dispatch_attempts(&pool, op_id).await, 0);
+        assert_eq!(
+            snapshot_marker(&pool, volume).await,
+            (
+                Some("create".to_string()),
+                Some("snap-inline-mismatch".to_string())
+            )
+        );
     }
 }

@@ -28805,3 +28805,401 @@ async fn copy_authority_transitions_refuse_replay_without_mutation() {
         }
     }
 }
+
+async fn volume_desired_generation(pool: &StorePool, volume_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?")
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("read volume desired generation")
+}
+
+async fn mark_core_copy_succeeded(
+    pool: &StorePool,
+    operation_id: &str,
+    clear_snapshot_marker_volume: Option<&str>,
+) {
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', error_code = NULL, \
+         error_message = NULL, completed_at = '2026-01-01T00:00:05Z' \
+         WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .expect("mark Core copy operation succeeded");
+    if let Some(volume_id) = clear_snapshot_marker_volume {
+        sqlx::query(
+            "UPDATE volume_desired_state SET snapshot_op = NULL, snapshot_name = NULL, \
+             snapshot_operation_id = NULL WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("clear snapshot marker after terminal success");
+    }
+}
+
+/// Finding 2: a Succeeded auto-replay row is not replayable once a later
+/// same-name snapshot delete supersedes it, and after a delete/recreate only
+/// the newest incarnation is returned.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_excludes_stale_success_after_delete_and_recreate() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe).await;
+    let node = "node-core-snap-current";
+    let volume = "vol-core-snap-current";
+    seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+    seed_core_snapshot_delete_volume(&pool, volume, node).await;
+
+    let first =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("first Core snapshot accept");
+    let first_op = first.result.expect("ack result").operation_id;
+    let (_, first_key, first_correlation, _, _, first_generation) =
+        copy_operation_identity(&pool, &first_op).await;
+    assert!(first_key.starts_with("volume-copy-authority=core-managed;"));
+    assert_eq!(first_correlation.as_deref(), Some("snap-1"));
+    let first_generation = first_generation.expect("first snapshot generation");
+    assert_eq!(
+        volume_desired_generation(&pool, volume).await,
+        first_generation
+    );
+    mark_core_copy_succeeded(&pool, &first_op, Some(volume)).await;
+
+    let replay =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("current Succeeded snapshot replays");
+    assert_eq!(replay.result.expect("ack result").operation_id, first_op);
+
+    // Delete the same snapshot name at the current observed generation.
+    let observed_generation = volume_desired_generation(&pool, volume).await;
+    let mut delete_request = delete_snapshot_request(node, volume);
+    delete_request.meta.as_mut().unwrap().operation_id = String::new();
+    delete_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    delete_request.expected_generation = observed_generation as u64;
+    let delete_ack = service
+        .delete_volume_snapshot(delete_request, None)
+        .await
+        .expect("Core snapshot delete accepted");
+    let delete_op = delete_ack.result.expect("ack result").operation_id;
+    let consumed = copy_operation_identity(&pool, &delete_op).await;
+    let delete_generation = consumed.5.expect("delete dispatch generation");
+    assert!(delete_generation > first_generation);
+    mark_core_snapshot_delete_succeeded(&pool, &delete_op, volume).await;
+
+    // The old Succeeded create must not be returned as a stale success; a
+    // fresh create journals a new operation.
+    let recreated =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("recreated snapshot accepts as a fresh operation");
+    let recreated_op = recreated.result.expect("ack result").operation_id;
+    assert_ne!(
+        recreated_op, first_op,
+        "a deleted snapshot's old success must not be replayed"
+    );
+    let (status, key, correlation, resource_id, operation_type, generation) =
+        copy_operation_identity(&pool, &recreated_op).await;
+    assert_eq!(status, "Accepted");
+    assert!(key.starts_with("volume-copy-authority=core-managed;"));
+    assert_eq!(correlation.as_deref(), Some("snap-1"));
+    assert_eq!(resource_id.as_deref(), Some(volume));
+    assert_eq!(operation_type, "SnapshotVolume");
+    assert!(
+        generation.is_some_and(|generation| generation > delete_generation),
+        "recreated snapshot has a later dispatch generation"
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+    assert_eq!(
+        snapshot_marker_columns(&pool, volume).await,
+        (
+            Some("create".to_string()),
+            Some("snap-1".to_string()),
+            Some(recreated_op.clone())
+        )
+    );
+
+    mark_core_copy_succeeded(&pool, &recreated_op, Some(volume)).await;
+    let events_before_replay = operation_event_count(&pool, &recreated_op).await;
+    let newest =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("newest snapshot incarnation replays");
+    assert_eq!(
+        newest.result.expect("ack result").operation_id,
+        recreated_op,
+        "delete+recreate must return the newest create, not the stale first one"
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+    assert_eq!(
+        operation_event_count(&pool, &recreated_op).await,
+        events_before_replay,
+        "terminal replay must not append an event"
+    );
+}
+
+/// Finding 2: a Succeeded auto-replay clone row is not replayable after its
+/// target is tombstoned (`Deleting`) or reclaimed; a reclaimed target may be
+/// freshly cloned and then only the newest incarnation replays.
+#[tokio::test]
+async fn core_managed_clone_auto_replay_excludes_stale_success_after_tombstone_and_reclaim() {
+    for mode in ["tombstone", "reclaim"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-clone-current";
+        let source = "vol-core-clone-current-src";
+        let target = "vol-core-clone-current-dst";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, source, node).await;
+
+        let first = call_copy_accept_with_version(
+            &service,
+            "CloneVolume",
+            node,
+            source,
+            target,
+            "",
+            "auto",
+        )
+        .await
+        .expect("first Core clone accept");
+        let first_op = first.result.expect("ack result").operation_id;
+        let (_, _, correlation, resource_id, operation_type, first_generation) =
+            copy_operation_identity(&pool, &first_op).await;
+        assert_eq!(
+            correlation.as_deref(),
+            Some("source=vol-core-clone-current-src")
+        );
+        assert_eq!(resource_id.as_deref(), Some(target));
+        assert_eq!(operation_type, "CloneVolume");
+        let first_generation = first_generation.expect("first clone generation");
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("read clone target owner");
+        assert_eq!(owner.as_deref(), Some(first_op.as_str()));
+        mark_core_copy_succeeded(&pool, &first_op, None).await;
+
+        let replay = call_copy_accept_with_version(
+            &service,
+            "CloneVolume",
+            node,
+            source,
+            target,
+            "",
+            "auto",
+        )
+        .await
+        .expect("current Succeeded clone replays");
+        assert_eq!(replay.result.expect("ack result").operation_id, first_op);
+
+        if mode == "tombstone" {
+            sqlx::query(
+                "UPDATE volume_desired_state SET desired_status = 'Deleting', \
+                 desired_generation = desired_generation + 1 WHERE volume_id = ?",
+            )
+            .bind(target)
+            .execute(&pool)
+            .await
+            .expect("tombstone clone target");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, desired_generation, requested_at, updated_at) \
+                 VALUES ('op-delete-clone-current', 'idem-op-delete-clone-current', 'volume', ?, \
+                         'DeleteVolume', 'Succeeded', ?, \
+                         '2026-01-01T00:00:06Z', '2026-01-01T00:00:06Z')",
+            )
+            .bind(target)
+            .bind(first_generation + 1)
+            .execute(&pool)
+            .await
+            .expect("seed succeeded DeleteVolume tombstone");
+            let operations_before = operation_count(&pool).await;
+            let events_before = operation_event_count(&pool, &first_op).await;
+
+            let result = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ControlPlaneServiceError::InvalidArgument(ref message))
+                        if message.contains("target volume id already exists")
+                ),
+                "{mode}: a tombstoned stale success must not replay, got {result:?}"
+            );
+            assert_eq!(
+                operation_count(&pool).await,
+                operations_before,
+                "{mode}: the refusal journals no fresh clone operation"
+            );
+            assert_eq!(
+                operation_event_count(&pool, &first_op).await,
+                events_before,
+                "{mode}: the refusal does not touch the stale operation"
+            );
+            let desired_status: Option<String> = sqlx::query_scalar(
+                "SELECT desired_status FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(target)
+            .fetch_one(&pool)
+            .await
+            .expect("read tombstoned target status");
+            assert_eq!(desired_status.as_deref(), Some("Deleting"));
+        } else {
+            sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = ?")
+                .bind(target)
+                .execute(&pool)
+                .await
+                .expect("reclaim target desired state");
+            sqlx::query("DELETE FROM volumes WHERE volume_id = ?")
+                .bind(target)
+                .execute(&pool)
+                .await
+                .expect("reclaim target volume row");
+
+            let fresh = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await
+            .expect("a reclaimed target accepts a fresh clone");
+            let fresh_op = fresh.result.expect("ack result").operation_id;
+            assert_ne!(fresh_op, first_op);
+            assert_eq!(operation_count(&pool).await, 2);
+            let fresh_identity = copy_operation_identity(&pool, &fresh_op).await;
+            assert_eq!(
+                fresh_identity.2.as_deref(),
+                Some("source=vol-core-clone-current-src")
+            );
+            assert_eq!(fresh_identity.3.as_deref(), Some(target));
+            assert_eq!(fresh_identity.4, "CloneVolume");
+            assert!(fresh_identity
+                .5
+                .is_some_and(|generation| generation > first_generation));
+            let owner: Option<String> = sqlx::query_scalar(
+                "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(target)
+            .fetch_one(&pool)
+            .await
+            .expect("read fresh clone target owner");
+            assert_eq!(owner.as_deref(), Some(fresh_op.as_str()));
+            let target_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+                    .bind(target)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count recreated target");
+            assert_eq!(target_count, 1);
+
+            mark_core_copy_succeeded(&pool, &fresh_op, None).await;
+            let events_before = operation_event_count(&pool, &fresh_op).await;
+            let newest = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await
+            .expect("fresh clone incarnation replays");
+            assert_eq!(
+                newest.result.expect("ack result").operation_id,
+                fresh_op,
+                "{mode}: only the newest clone incarnation may replay"
+            );
+            assert_eq!(operation_count(&pool).await, 2);
+            assert_eq!(operation_event_count(&pool, &fresh_op).await, events_before);
+        }
+    }
+}
+
+/// Finding 2: unrelated generation advances on the copied artifact preserve
+/// idempotent auto replay of a still-current Succeeded copy.
+#[tokio::test]
+async fn core_managed_copy_auto_replay_preserves_terminal_success_across_unrelated_generation_bump()
+{
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-bump";
+        let source = "vol-core-bump";
+        let target = if kind == "CloneVolume" {
+            "vol-core-bump-dst"
+        } else {
+            ""
+        };
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, source, node).await;
+
+        let first = call_copy_accept_with_version(&service, kind, node, source, target, "", "auto")
+            .await
+            .expect("auto Core copy accept");
+        let operation_id = first.result.expect("ack result").operation_id;
+        mark_core_copy_succeeded(
+            &pool,
+            &operation_id,
+            (kind == "SnapshotVolume").then_some(source),
+        )
+        .await;
+        let identity_before = copy_operation_identity(&pool, &operation_id).await;
+
+        let copied_volume = if kind == "SnapshotVolume" {
+            source
+        } else {
+            target
+        };
+        let generation_before = volume_desired_generation(&pool, copied_volume).await;
+        sqlx::query(
+            "UPDATE volume_desired_state SET desired_generation = desired_generation + 7 \
+             WHERE volume_id = ?",
+        )
+        .bind(copied_volume)
+        .execute(&pool)
+        .await
+        .expect("simulate unrelated generation advance");
+        let generation_after = volume_desired_generation(&pool, copied_volume).await;
+        assert_eq!(generation_after, generation_before + 7);
+
+        let replay =
+            call_copy_accept_with_version(&service, kind, node, source, target, "", "auto")
+                .await
+                .expect("current Succeeded copy still replays after unrelated generation advance");
+        assert_eq!(
+            replay.result.expect("ack result").operation_id,
+            operation_id,
+            "{kind}: unrelated attach/resize generation changes must not orphan a current copy"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            copy_operation_identity(&pool, &operation_id).await,
+            identity_before,
+            "{kind}: replay preserves the durable operation"
+        );
+        assert_eq!(
+            volume_desired_generation(&pool, copied_volume).await,
+            generation_after,
+            "{kind}: replay does not rewrite the unrelated generation"
+        );
+    }
+}

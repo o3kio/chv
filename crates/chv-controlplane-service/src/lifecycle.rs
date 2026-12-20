@@ -5527,6 +5527,100 @@ impl LifecycleServiceImplementation {
         rows.into_iter().map(volume_copy_replay_from_row).collect()
     }
 
+    /// Row 10: natural replay candidates that still describe the current
+    /// durable incarnation. A terminal `Succeeded` row is replayable only
+    /// while the artifact it created is still the live incarnation:
+    ///
+    /// * `SnapshotVolume`: the volume is still live (not `Deleting` and not
+    ///   removed by a succeeded `DeleteVolume`) and no later snapshot-family
+    ///   operation (`SnapshotVolume`/`DeleteVolumeSnapshot`) for the same
+    ///   volume and snapshot name was accepted at a higher generation. A
+    ///   delete followed by a recreate therefore leaves only the newest
+    ///   create eligible; unrelated mutations such as attach/resize keep the
+    ///   still-existing snapshot replayable.
+    /// * `CloneVolume`: the target is still a live volume whose VDS row is
+    ///   still owned by this clone operation and is not a `Deleting`
+    ///   tombstone. Reclaiming or deleting the target removes or invalidates
+    ///   that durable ownership record; unrelated attach/resize preserves it.
+    ///
+    /// Non-terminal rows are always returned unchanged so an in-flight retry
+    /// still converges on its existing operation. The authority-downgrade
+    /// refusal continues to use the unfiltered query: even a stale Core row
+    /// must prevent a legacy downgrade.
+    async fn find_current_core_volume_copy_replays_by_natural(
+        &self,
+        operation_type: &str,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+    ) -> Result<Vec<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let current_incarnation = match operation_type {
+            "SnapshotVolume" => {
+                "EXISTS ( \
+                    SELECT 1 FROM live_volumes lv \
+                    JOIN volume_desired_state vds ON vds.volume_id = lv.volume_id \
+                    WHERE lv.volume_id = operations.resource_id \
+                      AND COALESCE(vds.desired_status, '') <> 'Deleting' \
+                 ) \
+                 AND NOT EXISTS ( \
+                    SELECT 1 FROM operations later \
+                    WHERE LOWER(later.resource_kind) = 'volume' \
+                      AND later.resource_id = operations.resource_id \
+                      AND ( \
+                          CASE \
+                              WHEN TRIM(COALESCE(later.correlation_id, '')) LIKE 'snapshot_name=%' \
+                              THEN TRIM(SUBSTR(TRIM(COALESCE(later.correlation_id, '')), 15)) \
+                              ELSE TRIM(COALESCE(later.correlation_id, '')) \
+                          END \
+                      ) = ( \
+                          CASE \
+                              WHEN TRIM(COALESCE(operations.correlation_id, '')) LIKE 'snapshot_name=%' \
+                              THEN TRIM(SUBSTR(TRIM(COALESCE(operations.correlation_id, '')), 15)) \
+                              ELSE TRIM(COALESCE(operations.correlation_id, '')) \
+                          END \
+                      ) \
+                      AND later.operation_id <> operations.operation_id \
+                      AND later.operation_type IN ('SnapshotVolume', 'DeleteVolumeSnapshot') \
+                      AND COALESCE(later.desired_generation, 0) > \
+                          COALESCE(operations.desired_generation, 0) \
+                 )"
+            }
+            "CloneVolume" => {
+                "EXISTS ( \
+                    SELECT 1 FROM live_volumes lv \
+                    JOIN volume_desired_state vds ON vds.volume_id = lv.volume_id \
+                    WHERE lv.volume_id = operations.resource_id \
+                      AND vds.clone_operation_id = operations.operation_id \
+                      AND COALESCE(vds.desired_status, '') <> 'Deleting' \
+                 )"
+            }
+            other => {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "natural copy replay lookup does not support operation type {other}"
+                )));
+            }
+        };
+        let sql = format!(
+            "{} WHERE operation_type = ? AND resource_id = ? \
+                AND COALESCE(correlation_id, '') = ? AND idempotency_key LIKE ? \
+                AND (status <> 'Succeeded' OR {current_incarnation}) \
+             ORDER BY requested_at ASC, operation_id ASC LIMIT 2",
+            Self::VOLUME_COPY_REPLAY_SELECT
+        );
+        let rows: Vec<VolumeCopyReplayRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(operation_type)
+            .bind(volume_id.as_str())
+            .bind(correlation_payload)
+            .bind(format!("{}%", Self::core_volume_copy_key_prefix()))
+            .fetch_all(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read current natural {operation_type} replay rows for volume {volume_id}: {e}"
+                ))
+            })?;
+        rows.into_iter().map(volume_copy_replay_from_row).collect()
+    }
+
     fn validate_core_volume_copy_replay(
         &self,
         record: CoreVolumeCopyReplay,
@@ -5611,7 +5705,7 @@ impl LifecycleServiceImplementation {
                 .await?
         } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
             let mut matches = self
-                .find_core_volume_copy_replays_by_natural(
+                .find_current_core_volume_copy_replays_by_natural(
                     operation_type,
                     volume_id,
                     correlation_payload,
