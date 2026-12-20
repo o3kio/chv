@@ -4236,6 +4236,67 @@ function isSafeRelaxedContainerKey(key: string): boolean {
 	return lower === 'value' || lower === 'name';
 }
 
+const identifierFallbackVocabulary = new Set<string>([
+	...sensitiveIdentifierWords,
+	...passSafeContextWords,
+	...authSafeContextWords,
+	...counterMetricWords,
+	...diagnosticFieldWords,
+	'auth',
+	'pass'
+]);
+for (const [first, second] of sensitiveKeyPairs) {
+	identifierFallbackVocabulary.add(first);
+	identifierFallbackVocabulary.add(second);
+}
+const identifierFallbackMaxWordLength = Math.max(
+	...Array.from(identifierFallbackVocabulary, (word) => word.length)
+);
+
+function hasAbnormalIdentifierCasing(name: string): boolean {
+	// Arbitrary mixed-case identifiers (`pASSWORDHash`, `tOKENHash`,
+	// `uSERpASSWORD`) contain lowercase-to-uppercase runs that do not expose
+	// reliable camel-case word boundaries.
+	return /[a-z][A-Z]{2,}/.test(name);
+}
+
+function segmentCollapsedIdentifier(collapsed: string): string[] {
+	const words: string[] = [];
+	let i = 0;
+	while (i < collapsed.length) {
+		let matched = '';
+		const maxLength = Math.min(identifierFallbackMaxWordLength, collapsed.length - i);
+		for (let length = maxLength; length >= 1; length -= 1) {
+			const candidate = collapsed.slice(i, i + length);
+			if (identifierFallbackVocabulary.has(candidate)) {
+				matched = candidate;
+				break;
+			}
+		}
+		if (matched) {
+			words.push(matched);
+			i += matched.length;
+			continue;
+		}
+		let end = i + 1;
+		while (end < collapsed.length) {
+			const remaining = Math.min(identifierFallbackMaxWordLength, collapsed.length - end);
+			let nextMatch = false;
+			for (let length = remaining; length >= 1; length -= 1) {
+				if (identifierFallbackVocabulary.has(collapsed.slice(end, end + length))) {
+					nextMatch = true;
+					break;
+				}
+			}
+			if (nextMatch) break;
+			end += 1;
+		}
+		words.push(collapsed.slice(i, end));
+		i = end;
+	}
+	return words;
+}
+
 function identifierWordsAreSensitive(words: string[]): boolean {
 	if (words.length === 0) return false;
 	for (let i = 0; i < words.length; i += 1) {
@@ -4299,7 +4360,13 @@ function isSensitiveIdentifier(name: string): boolean {
 	const collapsed = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
 	if (!collapsed) return false;
 	if (sensitiveIdentifierWords.has(collapsed)) return true;
-	return sensitiveKeyPairs.some(([first, second]) => collapsed === `${first}${second}`);
+	if (sensitiveKeyPairs.some(([first, second]) => collapsed === `${first}${second}`)) {
+		return true;
+	}
+	if (hasAbnormalIdentifierCasing(name)) {
+		return identifierWordsAreSensitive(segmentCollapsedIdentifier(collapsed));
+	}
+	return false;
 }
 
 function isSensitiveDiagnosticKey(key: string): boolean {
@@ -6028,7 +6095,40 @@ function exceedsJsonNestingDepth(
 	return false;
 }
 
-function sanitizeInlineJsonFragments(text: string, depth: number): string {
+interface ProtectedInlineJsonResult {
+	text: string;
+	restore: (value: string) => string;
+}
+
+const unlabelledJsonEnvironmentFragmentPattern =
+	/^\{[^{}]*(?:["'](?:PATH|HOME|USER|SHELL|PWD|LANG|TERM|HOSTNAME|LD_LIBRARY_PATH)["']\s*:)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}$/;
+
+const structuredEnvLabelBeforeFragmentPattern =
+	/(?:^|[^A-Za-z0-9_.-])(["']?)(?:environment_variables|environment|env_vars|env)\1(?![A-Za-z0-9_.-])[ \t]*[:=][ \t]*$/i;
+
+function hasStructuredEnvLabelBeforeFragment(text: string, start: number): boolean {
+	return structuredEnvLabelBeforeFragmentPattern.test(text.slice(0, start));
+}
+
+function isInlineJsonFragmentStart(text: string, start: number): boolean {
+	if (start === 0) return true;
+	const previous = text[start - 1];
+	if (/\s/.test(previous)) return true;
+	return '([{,;:='.includes(previous);
+}
+
+function hasSensitiveAssignmentBeforeFragment(text: string, start: number): boolean {
+	const prefix = text.slice(0, start);
+	const match =
+		/(?:^|[\s,;(&])(?:--)?(["']?)([A-Za-z0-9_.-]+)\1[ \t]*[:=][ \t]*$/.exec(prefix);
+	return match !== null && isSensitiveDiagnosticKey(match[2]);
+}
+
+function protectInlineJsonFragments(text: string, depth: number): ProtectedInlineJsonResult {
+	const fragments: string[] = [];
+	const placeholders: string[] = [];
+	let placeholderPrefix = '__CHV_INLINE_JSON_FRAGMENT_';
+	while (text.includes(placeholderPrefix)) placeholderPrefix += '_';
 	let result = '';
 	let last = 0;
 	let i = 0;
@@ -6038,41 +6138,64 @@ function sanitizeInlineJsonFragments(text: string, depth: number): string {
 			i += 1;
 			continue;
 		}
+		if (!isInlineJsonFragmentStart(text, i)) {
+			i += 1;
+			continue;
+		}
 		const close = findMatchingStructuredClose(text, i);
 		if (close === -1) {
 			i += 1;
 			continue;
 		}
 		const fragmentEnd = close + 1;
-		if (exceedsJsonNestingDepth(text, i, MAX_JSON_REWRITE_DEPTH, fragmentEnd)) {
-			const replacement = JSON.stringify(redactedEnvironmentDump);
-			result += text.slice(last, i) + replacement;
-			last = fragmentEnd;
-			i = fragmentEnd;
-			continue;
-		}
 		const candidate = text.slice(i, fragmentEnd);
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(candidate);
-		} catch {
-			i += 1;
-			continue;
+		let sanitizedFragment: string;
+		if (exceedsJsonNestingDepth(text, i, MAX_JSON_REWRITE_DEPTH, fragmentEnd)) {
+			sanitizedFragment = JSON.stringify(redactedEnvironmentDump);
+		} else {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(candidate);
+			} catch {
+				i += 1;
+				continue;
+			}
+			if (parsed === null || typeof parsed !== 'object') {
+				i += 1;
+				continue;
+			}
+			if (hasStructuredEnvLabelBeforeFragment(text, i)) {
+				sanitizedFragment = '[redacted environment]';
+			} else if (hasSensitiveAssignmentBeforeFragment(text, i)) {
+				// Keep credential-valued containers in the text pipeline so
+				// relaxed auth/pass and assignment redactors can preserve valid
+				// nested structures (for example `auth = {"mode":"oauth",...}`).
+				i = fragmentEnd;
+				continue;
+			} else {
+				const rewritten = rewriteJsonNormalValue(text, i, depth, 0);
+				const rewrittenOutput = rewritten.changed ? rewritten.output : candidate;
+				sanitizedFragment = unlabelledJsonEnvironmentFragmentPattern.test(rewrittenOutput)
+					? '[redacted environment]'
+					: rewrittenOutput;
+			}
 		}
-		if (parsed === null || typeof parsed !== 'object') {
-			i += 1;
-			continue;
-		}
-		const rewritten = rewriteJsonNormalValue(text, i, depth, 0);
-		if (rewritten.changed) {
-			result += text.slice(last, i) + rewritten.output;
-			last = rewritten.end;
-			i = rewritten.end;
-			continue;
-		}
+		const placeholder = `${placeholderPrefix}${fragments.length}__`;
+		fragments.push(sanitizedFragment);
+		placeholders.push(placeholder);
+		result += text.slice(last, i) + placeholder;
+		last = fragmentEnd;
 		i = fragmentEnd;
 	}
-	return result + text.slice(last);
+	result += text.slice(last);
+	const restore = (value: string): string => {
+		let restored = value;
+		for (let index = 0; index < placeholders.length; index += 1) {
+			restored = restored.split(placeholders[index]).join(fragments[index]);
+		}
+		return restored;
+	};
+	return { text: result, restore };
 }
 
 function sanitizeDecodedJsonString(decoded: string, depth: number): string | null {
@@ -6171,6 +6294,32 @@ interface JsonRewriteResult {
 	output: string;
 	changed: boolean;
 	failed?: boolean;
+}
+
+function decodedJsonStringEncodesEnvironmentContainer(value: string): boolean {
+	let current = value;
+	for (let layer = 0; layer <= MAX_SANITIZATION_DEPTH; layer += 1) {
+		const trimmed = current.trim();
+		if (!trimmed) return false;
+		if (
+			(trimmed.startsWith('{') || trimmed.startsWith('[')) &&
+			exceedsJsonNestingDepth(trimmed, 0, MAX_JSON_REWRITE_DEPTH)
+		) {
+			return true;
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(trimmed);
+		} catch {
+			return false;
+		}
+		if (parsed !== null && typeof parsed === 'object') return true;
+		if (typeof parsed !== 'string') return false;
+		current = parsed;
+	}
+	// Extremely deep encoded string layers under an env key fail closed as an
+	// environment container rather than risking a secret leak.
+	return true;
 }
 
 function rewriteJsonRelaxedValue(
@@ -6328,9 +6477,15 @@ function rewriteJsonNormalValue(
 			const valueRaw = text.slice(valueStart, valueEnd);
 			const lowerKey = keyToken.value.toLowerCase();
 			let member: JsonRewriteResult;
+			const envStringContainer =
+				envBlockJsonKeys.has(lowerKey) &&
+				valueRaw.startsWith('"') &&
+				decodedJsonStringEncodesEnvironmentContainer(
+					readJsonStringToken(text, valueStart).value
+				);
 			if (
 				envBlockJsonKeys.has(lowerKey) &&
-				(valueRaw.startsWith('{') || valueRaw.startsWith('['))
+				(valueRaw.startsWith('{') || valueRaw.startsWith('[') || envStringContainer)
 			) {
 				const replacement = JSON.stringify('[redacted environment]');
 				member = { end: valueEnd, output: replacement, changed: replacement !== valueRaw };
@@ -6438,7 +6593,8 @@ function sanitizeDiagnosticTextAtDepth(value: unknown, depth: number): string | 
 		return trimmedJson.length > 0 ? trimmedJson : null;
 	}
 
-	text = sanitizeInlineJsonFragments(text, depth);
+	const protectedInline = protectInlineJsonFragments(text, depth);
+	text = protectedInline.text;
 
 	// Secret blocks and inline authorization material.
 	text = text.replace(
@@ -6574,7 +6730,9 @@ function sanitizeDiagnosticTextAtDepth(value: unknown, depth: number): string | 
 	);
 
 	const trimmed = text.trim();
-	return trimmed.length > 0 ? trimmed : null;
+	if (trimmed.length === 0) return null;
+	const restored = protectedInline.restore(trimmed);
+	return restored.length > 0 ? restored : null;
 }
 
 export function sanitizeDiagnosticText(value: unknown): string | null {

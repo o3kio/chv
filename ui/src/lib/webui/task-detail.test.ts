@@ -4770,6 +4770,118 @@ describe('task-get response normalization', () => {
 		expect(JSON.parse(credentialEnv ?? '')).toEqual({ env: 'password=[redacted]' });
 	});
 
+	it('redacts mixed-case compound credential keys while preserving normal compounds and metrics', () => {
+		for (const [input, key] of [
+			['{"pASSWORDHash":"deepsecret0"}', 'pASSWORDHash'],
+			['{"\\u0070ASSWORDHash":"deepsecret0"}', '\\u0070ASSWORDHash'],
+			['{"tOKENHash":"deepsecret0"}', 'tOKENHash'],
+			['{"\\u0074OKENHash":"deepsecret0"}', '\\u0074OKENHash'],
+			['{"uSERpASSWORD":"deepsecret0"}', 'uSERpASSWORD']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			const parsed = JSON.parse(cleaned ?? '') as Record<string, string>;
+			expect(parsed).toEqual({ [JSON.parse(`"${key}"`)]: '[redacted]' });
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"pASSWORDHash\\":\\"deepsecret0\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"pASSWORDHash\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('deepsecret0');
+
+		for (const preserved of [
+			'{"userName":"ok"}',
+			'{"tokenizer":"failed"}',
+			'{"authStatus":"ok"}',
+			'{"passRate":95}',
+			'{"promptTokens":12}',
+			'{"maxApiKeys":4}',
+			'{"auth_status":"ok"}',
+			'{"pass_rate":95}',
+			'{"token_count":7}',
+			'{"max_api_keys":3}',
+			'{"max_keys":4}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('protects valid inline JSON fragments from prose redactors and preserves exact boundaries', () => {
+		for (const [input, expected] of [
+			[
+				'prefix {"password":"deepsecret0"} suffix',
+				'prefix {"password":"[redacted]"} suffix'
+			],
+			[
+				'prefix {"note":"ok","password":"deepsecret0"} suffix',
+				'prefix {"note":"ok","password":"[redacted]"} suffix'
+			],
+			[
+				'prefix {"\\u0070ASSWORD":"deepsecret0"} suffix',
+				'prefix {"\\u0070ASSWORD":"[redacted]"} suffix'
+			],
+			[
+				'before {\n  "message": "printenv",\n  "password": "deepsecret0"\n} after',
+				'before {\n  "message": "[redacted environment dump]",\n  "password": "[redacted]"\n} after'
+			],
+			[
+				'keep __CHV_INLINE_JSON_FRAGMENT_0__ then {"password":"deepsecret0"} done',
+				'keep __CHV_INLINE_JSON_FRAGMENT_0__ then {"password":"[redacted]"} done'
+			]
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('deepsecret0');
+		}
+		for (const preserved of [
+			'ordinary prose {"message":"auth = oauth","status":"ok"} suffix',
+			'prefix {"message":"Basic authentication failed"} suffix'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		expect(
+			sanitizeDiagnosticText('failure context {"PATH": "/usr/bin", "HOME": "/root"}')
+		).toBe('failure context [redacted environment]');
+	});
+
+	it('redacts encoded environment JSON containers under scalar env keys recursively', () => {
+		for (const [input, expected] of [
+			[
+				'{"env":"{\\"PATH\\":\\"/usr/bin\\",\\"HOME\\":\\"/root\\"}"}',
+				'{"env":"[redacted environment]"}'
+			],
+			[
+				'{"environment":"{\\"PATH\\":\\"/usr/bin\\"}"}',
+				'{"environment":"[redacted environment]"}'
+			],
+			[
+				'{"message":"{\\"env\\":\\"{\\\\\\"PATH\\\\\\":\\\\\\"/usr/bin\\\\\\"}\\"}"}',
+				'{"message":"{\\"env\\":\\"[redacted environment]\\"}"}'
+			]
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			expect(cleaned).not.toContain('/usr/bin');
+			expect(cleaned).not.toContain('/root');
+		}
+		const nested = sanitizeDiagnosticText(
+			'{"message":"{\\"env\\":\\"{\\\\\\"PATH\\\\\\":\\\\\\"/usr/bin\\\\\\"}\\"}"}'
+		);
+		const outer = JSON.parse(nested ?? '') as { message: string };
+		expect(JSON.parse(outer.message)).toEqual({ env: '[redacted environment]' });
+
+		for (const preserved of [
+			'{"env":"production"}',
+			'{"environment":"production"}',
+			'{"env":"/usr/bin"}',
+			'{"message":"{\\"env\\":\\"production\\"}"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('preserves safe parenthesized relaxed annotations and mode siblings without orphan delimiters', () => {
 		for (const preserved of [
 			'pass = 100% (ok)',
