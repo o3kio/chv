@@ -292,9 +292,11 @@ degrades to `unknown`.
 
 | Contract code | Condition | `ChvError` | gRPC | Retry |
 |---|---|---|---|---|
-| `NFS_EXPORT_UNMOUNTED` | Path is not a mountpoint, or the export is gone | `BackendUnavailable` | `UNAVAILABLE` | Bounded; class disabled |
-| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source` or `fsid` differs from the cluster's recorded export | `Conflict` | `ALREADY_EXISTS` | No |
-| `NFS_PATH_MISMATCH` | The local mount path differs from the CP record after normalization (reported on the migration surface as `MIGRATION_DEST_PATH_MISMATCH`) | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_EXPORT_UNMOUNTED` | Path is not a mountpoint, the export is gone, or a linked node's observed canonical export identity differs from `export_ref` | `BackendUnavailable` | `UNAVAILABLE` | Bounded; class disabled |
+| `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source` or `fsid` differs from the cluster's recorded export, or a linked `export_ref` has an ambiguous canonical `(server, export_path)` identity (linked surface 409) | `Conflict` | `ALREADY_EXISTS` | No |
+| `NFS_EXPORT_UNKNOWN` | A linked volume's `export_ref` is not present in the export registry (placement or cleanup resolution) | `InvalidArgument` (BFF/lifecycle 400) | `INVALID_ARGUMENT` | No |
+| `NFS_EXPORT_DISABLED` | A linked placement resolve (create, attach, VM-spec start) targets a disabled export; cleanup (detach/delete) still resolves it | `InvalidArgument` (BFF/lifecycle 400) | `INVALID_ARGUMENT` | No |
+| `NFS_PATH_MISMATCH` | Legacy/unlinked or migration preflight: the local mount path differs from the CP record after normalization (the linked E07 resolver ignores the registry's informational `mount_path`); reported on the migration surface as `MIGRATION_DEST_PATH_MISMATCH` | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_LEASE_HELD` | Another node holds a live lease with a current epoch | `Conflict` | `ALREADY_EXISTS` | No |
 | `NFS_LEASE_STALE` | Lease exists but its epoch is behind the CP grant | `StaleGeneration` | `FAILED_PRECONDITION` | No; re-request grant |
 | `NFS_LEASE_FENCED` | A caller presents an epoch older than the current holder, or the claim is fenced | `StaleGeneration` | `FAILED_PRECONDITION` | No |
@@ -302,6 +304,10 @@ degrades to `unknown`.
 | `NFS_LEASE_INVALID` | Handoff destination equals the source, or the lease request is malformed (empty operation id, unknown purpose) | `InvalidArgument` | `INVALID_ARGUMENT` | No |
 | `NFS_VOLUME_DELETING` | A lease acquire or renew targets a volume whose `volume_desired_state.desired_status` is `Deleting` (the tombstone is authoritative in the grant/extension transaction) | `LeaseRefused` (`Conflict` class) | `ALREADY_EXISTS` | No; the destroy owns the volume |
 | `NFS_DESTROY_GENERATION_MISMATCH` | The caller-supplied `expected_generation` does not equal the current volume generation (BFF 409) or the agent's last observed generation (`FAILED_PRECONDITION`) | `FailedPrecondition` (agent); BFF typed 409 | `FAILED_PRECONDITION` / 409 | No; refresh and retry with the new generation |
+| `NFS_FORCE_RELEASE_CONFIRMATION_REQUIRED` | Admin force-release `confirm` is not exactly `"force-release"` | BFF 400 (admin HTTP route) | n/a | No; resend exact confirmation |
+| `NFS_FORCE_RELEASE_HOLDER_CONFIRMATION_REQUIRED` | `confirm_holder_node_id` does not repeat the inspected `holder_node_id` exactly | BFF 400 (admin HTTP route) | n/a | No; re-inspect and re-type the holder |
+| `NFS_FORCE_RELEASE_VIOLATION_CONFIRMATION_REQUIRED` | A `suspect` row force-release does not echo the row's durable `violation_reason` | BFF 400 (admin HTTP route) | n/a | No; re-inspect and echo the reason |
+| `NFS_FORCE_RELEASE_REFUSED` | Admin force-release targets a healthy `held`/handoff row (only `suspect`/`fenced` rows may be cleared) | BFF 409 (admin HTTP route) | n/a | No; use the ordinary release/detach path |
 | `NFS_LEASE_NOT_PREPARED` | CP-internal handoff activation was requested without a live prepared ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
 | `NFS_LEASE_NOT_DESTINATION` | CP-internal handoff activation was requested by a node that does not hold the ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
 | `NFS_LEASE_SOURCE_RUNNING` | CP-internal handoff activation was requested without the orchestrator's positive verification that the source stopped | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No; retry only after source-stop verification |
@@ -310,7 +316,7 @@ degrades to `unknown`.
 | `NFS_CAPACITY_EXHAUSTED` | Fresh `free_bytes` below requested size, or create fails `ENOSPC` | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | No |
 | `NFS_UID_MISMATCH` | Probe file ownership/UID/GID differs from the cluster `chv` identity | `AccessDenied` | `PERMISSION_DENIED` | No |
 | `NFS_LEASE_UNAVAILABLE` | The witness record cannot be read or written on the export | `BackendUnavailable` | `UNAVAILABLE` | Bounded; blocks start |
-| `NFS_LEASE_UNFENCED` | The holder could neither pause nor stop its VMs after renewal failure; it reports `write_unfenced` and the CP closes the volume as `suspect` (all grants/renew/release/activate refused) | `FailedPrecondition` | `FAILED_PRECONDITION` | No; operator required |
+| `NFS_LEASE_UNFENCED` | Conceptual/legacy label for the fail-closed outcome when the holder could neither pause nor stop its VMs after renewal failure. It is **not emitted as a wire code**: the implemented path is the agent's `ReportVolumeLeaseViolation(kind="write_unfenced")`, which closes the row as `suspect`; subsequent lease operations refuse `NFS_LEASE_SUSPECT` (all grants/renew/release/activate refused) | n/a on implemented paths (CP never emits; client keeps a defensive `LeaseRefused` classification) | n/a (not emitted) | No; operator reconciliation via admin force-release required |
 | `NFS_NOT_A_MOUNTPOINT` | Path exists but is not a mountpoint | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_WRONG_FSTYPE` | `fstype` is not `nfs`/`nfs4` | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_READ_ONLY` | Export is mounted read-only | `FailedPrecondition` | `FAILED_PRECONDITION` | No |

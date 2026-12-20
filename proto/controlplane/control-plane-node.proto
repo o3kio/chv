@@ -1376,9 +1376,14 @@ message CoreOperationObservation {
 // the holder can neither pause nor stop its VMs after a failed renewal it
 // reports `write_unfenced`, and the control plane durably closes the volume
 // as `suspect` (`violation_reason` records the kind and reason). A `suspect`
-// volume refuses every new grant, renewal, release, and handoff activation
-// until an operator reconciles it. There is no v1 operator reconciliation
-// tool; refusing is the safe direction.
+// or `fenced` volume refuses every new grant, renewal, release, and handoff
+// activation until an operator reconciles it. Reconciliation is an admin-only
+// HTTP route (`POST /admin/volumes/:id/lease/force-release`), not an agent
+// RPC: it requires the inspected holder and epoch, a second confirmation
+// re-typing the holder (and, for `suspect`, echoing the durable
+// `violation_reason`), and a non-empty reason recorded as durable evidence.
+// It clears only `suspect`/`fenced` rows and refuses a healthy `held` or
+// handoff row; it is an attestation, not a proof that the old holder stopped.
 //
 // All RPCs are additive to `chv.controlplane.node.v1`; no existing message or
 // field changes.

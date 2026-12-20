@@ -1132,6 +1132,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resolver_ignores_fsid_and_does_not_claim_dataset_lineage() {
+        let db = TestDb::new().await;
+        let repo = StorageExportRepository::new(db.pool.clone());
+        repo.create(&export_input("exp-a")).await.expect("create");
+
+        let alpha = live_node(&db.pool, "node-alpha").await;
+        let beta = live_node(&db.pool, "node-beta").await;
+        let mounts = NfsMountRepository::new(db.pool.clone());
+        mounts
+            .upsert(&NfsMountInput {
+                fsid: "00000000000000ab".into(),
+                ..mount(alpha, "/mnt/alpha", 9_001)
+            })
+            .await
+            .expect("alpha facts");
+        // Same canonical export, different absolute mount path AND a different
+        // nonzero fsid. The portable resolver binds `(server, export_path)`
+        // only: it cannot prove both mounts expose the same underlying dataset,
+        // and must not treat per-node fsid equality/inequality as lineage.
+        mounts
+            .upsert(&NfsMountInput {
+                export_source: "10.0.0.5:/export/chv/".into(),
+                fsid: "00000000000000cd".into(),
+                ..mount(beta.clone(), "/mnt/beta", 9_001)
+            })
+            .await
+            .expect("beta facts");
+
+        let resolved = repo
+            .resolve_for_node("exp-a", &beta, "test")
+            .await
+            .expect("canonical identity resolves despite a different node fsid");
+        assert_eq!(resolved.mount.mount_path, "/mnt/beta");
+        assert_eq!(resolved.mount.fsid, "00000000000000cd");
+        assert_eq!(resolved.export.export_id, "exp-a");
+
+        // A different canonical export is still refused as not mounted here,
+        // regardless of any fsid similarity.
+        let mut other = export_input("exp-other");
+        other.export_path = "/export/other".into();
+        repo.create(&other).await.expect("create other");
+        let error = repo
+            .resolve_for_node("exp-other", &beta, "test")
+            .await
+            .expect_err("different canonical identity must not resolve by fsid");
+        assert_eq!(error.code(), "NFS_EXPORT_UNMOUNTED");
+    }
+
+    #[tokio::test]
     async fn resolver_preserves_uid_mismatch_across_mount_paths() {
         let db = TestDb::new().await;
         let repo = StorageExportRepository::new(db.pool.clone());

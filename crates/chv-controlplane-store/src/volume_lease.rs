@@ -15,17 +15,21 @@
 //! * Epochs are allocated from `max(epoch, handoff_epoch) + 1` over **all**
 //!   rows for the volume, including released rows and aborted tickets, so an
 //!   epoch is never reused.
-//! * Expiry never frees a volume. `expires_unix_ms` is recorded so a later
-//!   enforcement slice can act on it; a different node is still refused while
-//!   the live row exists.
+//! * Expiry never frees a volume. `expires_unix_ms` is recorded for the
+//!   agent's renewal enforcement ladder; a different node is still refused
+//!   while the live row exists.
 //! * A `Deleting` tombstone in `volume_desired_state` refuses acquisition in
 //!   the same transaction as the grant. This is what makes the agent's
 //!   "no cached claim -> release is a safe no-op" destroy check sound: a
 //!   destroy that tombstoned after its dispatch read still cannot race a
 //!   second node into a fresh lease.
-//! * There is no v1 operator override. `fenced`/`suspect` rows refuse every
-//!   acquire/renew/release until a later reconciliation slice clears them;
-//!   refusing is the safe direction (no second writer).
+//! * `fenced`/`suspect` rows refuse every acquire/renew/release/activate until
+//!   an admin-only, evidence-recording force-release clears them. The
+//!   force-release requires the observed holder + epoch, a second confirmation
+//!   (re-typing the holder and, for `suspect`, echoing its
+//!   `violation_reason`), and a non-empty reason; a healthy `held`/handoff row
+//!   is refused. Refusing is the safe direction (no second writer), and the
+//!   release is an operator attestation, not a liveness proof.
 //!
 //! The repository never reads the clock. Callers pass `now_unix_ms` (the
 //! service boundary uses [`chv_common::now_unix_ms`]) so tests can drive
