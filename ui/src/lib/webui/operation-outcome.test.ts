@@ -88,6 +88,10 @@ describe('operation-outcome normalization', () => {
 		expect(normalizeRecordedStatus('Stale')).toBe('terminal-failure');
 		expect(normalizeRecordedStatus('Cancelled')).toBe('terminal-cancelled');
 		expect(normalizeRecordedStatus('Accepted')).toBe('accepted-running');
+		expect(normalizeRecordedStatus('RetryPending')).toBe('accepted-running');
+		expect(normalizeRecordedStatus('retry_pending')).toBe('accepted-running');
+		expect(normalizeRecordedStatus('AwaitingOperatorInput')).toBe('accepted-running');
+		expect(normalizeRecordedStatus('awaiting_operator_input')).toBe('accepted-running');
 		expect(normalizeRecordedStatus('nonsense')).toBe('unknown');
 	});
 

@@ -126,6 +126,20 @@ describe('task tray view model', () => {
 		expect(view.activeCount).toBe(MAX_TRAY_ACTIVE + 4);
 		expect(view.failureCount).toBe(MAX_TRAY_FAILURES + 3);
 	});
+	it('treats RetryPending and AwaitingOperatorInput as active tasks', () => {
+		const view = buildTaskTrayView(
+			[
+				task({ task_id: 'retry', status: 'RetryPending', started_unix_ms: 2000 }),
+				task({ task_id: 'await', status: 'AwaitingOperatorInput', started_unix_ms: 1000 }),
+				task({ task_id: 'done', status: 'Succeeded', started_unix_ms: 3000 })
+			],
+			[]
+		);
+		expect(view.active.map((item) => item.task_id)).toEqual(['retry', 'await']);
+		expect(view.activeCount).toBe(2);
+		expect(view.recentFailures).toEqual([]);
+	});
+
 	it('shows every terminal failure status in recent failures and preserves aggregate totals', () => {
 		const rows = TASK_TRAY_FAILURE_STATUSES.map((status, index) =>
 			task({

@@ -16,7 +16,6 @@
 </script>
 
 <SectionCard title="Task summary" icon={History}>
-	<p class="empty-hint">Tasks are mutation operations; Events are audit records of what happened or was observed.</p>
 	<div class="audit-summary">
 		<div class="summary-row">
 			<span>Tasks on this page</span>

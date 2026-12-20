@@ -10,7 +10,7 @@
 		type TaskDetail
 	} from '#lib/webui/task-detail.ts';
 	import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
-	import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
+	import { getTaskStatusMeta, isActiveTaskStatus } from '#lib/webui/tasks.ts';
 
 	interface Props {
 		task: TaskDetail;
@@ -25,13 +25,7 @@
 
 	const statusMeta = $derived(getTaskStatusMeta(task.status));
 	const failure = $derived(getTaskFailureCause(task));
-	const active = $derived(
-		statusMeta.key === 'queued' ||
-			statusMeta.key === 'pending' ||
-			statusMeta.key === 'accepted' ||
-			statusMeta.key === 'running' ||
-			statusMeta.key === 'awaiting-operator-input'
-	);
+	const active = $derived(isActiveTaskStatus(task.status));
 	const diagnosticMessage = $derived(task.error_message ?? task.failure_summary ?? null);
 	const summaryNote = $derived(
 		task.failure_summary && task.failure_summary !== diagnosticMessage ? task.failure_summary : null

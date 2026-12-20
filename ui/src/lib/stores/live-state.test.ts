@@ -26,6 +26,7 @@ import { clearToken } from '#lib/api/client.ts';
 import { listNodes } from '#lib/bff/nodes.ts';
 import { listVms } from '#lib/bff/vms.ts';
 import { liveState } from './live-state.svelte';
+import { buildCapacityOverview } from '#lib/helpers/dashboard.ts';
 import { operationOutcomes } from './operation-outcome.svelte';
 import { toast } from './toast.svelte';
 
@@ -40,6 +41,7 @@ describe('liveState', () => {
 		liveState.inventoryLastSuccessAt = null;
 		liveState.inventoryLastAttemptAt = null;
 		liveState.inventoryUpdating = false;
+		liveState.nodeInventoryScope = { loaded: 0, total: null, complete: true, error: null };
 		liveState.authExpired = false;
 		liveState.setActiveRoutePath(null);
 		liveState.stopInventoryPolling();
@@ -176,6 +178,393 @@ describe('liveState', () => {
 		} as any);
 		await liveState.fetchInventory();
 		expect(liveState.inventoryError).toBeNull();
+		consoleError.mockRestore();
+	});
+
+	it('paginates host inventory past 100 hosts and includes page-2 capacity hotspots', async () => {
+		const page1 = Array.from({ length: 100 }, (_, index) => ({
+			node_id: `node-${index + 1}`,
+			name: `hv-${String(index + 1).padStart(3, '0')}`,
+			state: 'TenantReady',
+			health: 'healthy',
+			placement: {
+				evidence_age_seconds: 0,
+				inventory_age_seconds: 0,
+				cpu_threads: 16,
+				cpu_committed: 4,
+				memory_bytes: 64 * 1024 ** 3,
+				memory_committed: 16 * 1024 ** 3
+			}
+		}));
+		const page2Hotspot = {
+			node_id: 'node-101',
+			name: 'hv-101',
+			state: 'TenantReady',
+			health: 'degraded',
+			placement: {
+				evidence_age_seconds: 0,
+				inventory_age_seconds: 0,
+				cpu_threads: 10,
+				cpu_committed: 9,
+				memory_bytes: 20 * 1024 ** 3,
+				memory_committed: 17 * 1024 ** 3
+			}
+		};
+		const pagesRequested: number[] = [];
+		vi.mocked(listNodes).mockImplementation(async (req) => {
+			pagesRequested.push(req.page);
+			if (req.page === 1) {
+				return {
+					items: page1,
+					page: { page: 1, page_size: 100, total_items: 101 }
+				} as any;
+			}
+			return {
+				items: [page2Hotspot],
+				page: { page: 2, page_size: 100, total_items: 101 }
+			} as any;
+		});
+		vi.mocked(listVms).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+
+		await liveState.fetchInventory();
+
+		expect(pagesRequested).toEqual([1, 2]);
+		expect(liveState.nodes).toHaveLength(101);
+		expect(liveState.nodes.at(-1)?.id).toBe('node-101');
+		expect(liveState.inventoryError).toBeNull();
+		expect(liveState.inventoryLastSuccessAt).not.toBeNull();
+		expect(liveState.nodeInventoryScope).toEqual({
+			loaded: 101,
+			total: 101,
+			complete: true,
+			error: null
+		});
+		const capacity = buildCapacityOverview(liveState.nodes, Date.now(), liveState.nodeInventoryScope);
+		expect(capacity.scopeComplete).toBe(true);
+		expect(capacity.scopeLabel).toContain('Global fleet allocation');
+		expect(capacity.scopeLabel).toContain('101 of 101 hosts reporting capacity');
+		expect(
+			capacity.hotspots.some(
+				(hotspot) => hotspot.nodeId === 'node-101' && hotspot.resource === 'cpu'
+			)
+		).toBe(true);
+	});
+
+	it('retains loaded host pages and discloses partial scope when a later page fails', async () => {
+		const page1 = Array.from({ length: 100 }, (_, index) => ({
+			node_id: `node-${index + 1}`,
+			name: `hv-${index + 1}`,
+			state: 'TenantReady',
+			health: 'healthy'
+		}));
+		vi.mocked(listNodes).mockImplementation(async (req) => {
+			if (req.page === 1) {
+				return {
+					items: page1,
+					page: { page: 1, page_size: 100, total_items: 101 }
+				} as any;
+			}
+			throw new Error('network down');
+		});
+		vi.mocked(listVms).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		await expect(liveState.fetchInventory()).rejects.toThrow(/Host inventory page 2 failed/);
+
+		expect(liveState.nodes).toHaveLength(100);
+		expect(liveState.inventoryLoaded).toBe(true);
+		expect(liveState.inventoryError).toContain('Host inventory page 2 failed: network down');
+		expect(liveState.nodeInventoryScope).toMatchObject({
+			loaded: 100,
+			total: 101,
+			complete: false
+		});
+		expect(liveState.nodeInventoryScope.error).toContain('Host inventory page 2 failed');
+		expect(liveState.hasStaleData).toBe(true);
+		consoleError.mockRestore();
+	});
+
+	it('discards in-flight host pagination after resetInventory', async () => {
+		let resolvePage2!: (value: any) => void;
+		const calls: number[] = [];
+		const page1 = Array.from({ length: 100 }, (_, index) => ({
+			node_id: `node-${index + 1}`,
+			name: `hv-${index + 1}`,
+			state: 'TenantReady',
+			health: 'healthy'
+		}));
+		vi.mocked(listNodes).mockImplementation((req) => {
+			calls.push(req.page);
+			if (req.page === 1) {
+				return Promise.resolve({
+					items: page1,
+					page: { page: 1, page_size: 100, total_items: 101 }
+				} as any);
+			}
+			return new Promise((resolve) => {
+				resolvePage2 = resolve;
+			}) as any;
+		});
+		vi.mocked(listVms).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+
+		const pending = liveState.fetchInventory();
+		await vi.waitFor(() => expect(calls).toEqual([1, 2]));
+		liveState.resetInventory();
+		resolvePage2({
+			items: [{ node_id: 'node-101', name: 'hv-101', state: 'TenantReady' }],
+			page: { page: 2, page_size: 100, total_items: 101 }
+		});
+		await pending;
+
+		expect(liveState.nodes).toEqual([]);
+		expect(liveState.inventoryLoaded).toBe(false);
+		expect(liveState.inventoryError).toBeNull();
+		expect(liveState.inventoryLastSuccessAt).toBeNull();
+		expect(liveState.nodeInventoryScope).toEqual({
+			loaded: 0,
+			total: null,
+			complete: true,
+			error: null
+		});
+	});
+
+	it('coalesces poll ticks while a slow multi-page inventory crawl is in flight', async () => {
+		vi.useFakeTimers();
+		try {
+			const page1 = Array.from({ length: 100 }, (_, index) => ({
+				node_id: `node-${index + 1}`,
+				name: `hv-${index + 1}`,
+				state: 'TenantReady',
+				health: 'healthy'
+			}));
+			let resolvePage2!: (value: any) => void;
+			const pageRequests: number[] = [];
+			vi.mocked(listNodes).mockImplementation((req) => {
+				pageRequests.push(req.page);
+				if (req.page === 1) {
+					return Promise.resolve({
+						items: page1,
+						page: { page: 1, page_size: 100, total_items: 101 }
+					} as any);
+				}
+				return new Promise((resolve) => {
+					resolvePage2 = resolve;
+				}) as any;
+			});
+			vi.mocked(listVms).mockResolvedValue({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+
+			const fetchSpy = vi.spyOn(liveState, 'fetchInventory');
+			liveState.startInventoryPolling(10_000);
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(pageRequests).toEqual([1, 2]);
+			const crawl = fetchSpy.mock.results[0].value as Promise<void>;
+			expect(liveState.inventoryUpdating).toBe(true);
+
+			// Three poll intervals elapse while page 2 is still pending. No tick
+			// may start a second overlapping crawl.
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(1);
+			expect(pageRequests).toEqual([1, 2]);
+
+			resolvePage2({
+				items: [{ node_id: 'node-101', name: 'hv-101', state: 'TenantReady' }],
+				page: { page: 2, page_size: 100, total_items: 101 }
+			});
+			await crawl;
+			expect(liveState.inventoryLoaded).toBe(true);
+			expect(liveState.nodes).toHaveLength(101);
+			expect(liveState.inventoryUpdating).toBe(false);
+
+			// The next tick after settlement starts a fresh acquisition.
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(fetchSpy).toHaveBeenCalledTimes(2);
+			expect(pageRequests.slice(0, 4)).toEqual([1, 2, 1, 2]);
+			liveState.stopInventoryPolling();
+			resolvePage2({
+				items: [{ node_id: 'node-101', name: 'hv-101', state: 'TenantReady' }],
+				page: { page: 2, page_size: 100, total_items: 101 }
+			});
+			await (fetchSpy.mock.results[1].value as Promise<void>);
+			fetchSpy.mockRestore();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('lets a manual refresh supersede an in-flight crawl and ignores stale out-of-order results', async () => {
+		let resolveOldNodes!: (value: any) => void;
+		let resolveOldVms!: (value: any) => void;
+		let nodeCalls = 0;
+		let vmCalls = 0;
+		vi.mocked(listNodes).mockImplementation(() => {
+			nodeCalls += 1;
+			if (nodeCalls === 1) {
+				return new Promise((resolve) => {
+					resolveOldNodes = resolve;
+				}) as any;
+			}
+			return Promise.resolve({
+				items: [{ node_id: 'new-node', name: 'new-host', state: 'TenantReady', health: 'healthy' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			} as any);
+		});
+		vi.mocked(listVms).mockImplementation(() => {
+			vmCalls += 1;
+			if (vmCalls === 1) {
+				return new Promise((resolve) => {
+					resolveOldVms = resolve;
+				}) as any;
+			}
+			return Promise.resolve({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			} as any);
+		});
+		(refreshAll as ReturnType<typeof vi.fn>).mockResolvedValue(undefined);
+
+		const oldCrawl = liveState.fetchInventory();
+		expect(nodeCalls).toBe(1);
+		expect(vmCalls).toBe(1);
+
+		const manualRefresh = liveState.refreshNow();
+		expect(nodeCalls).toBe(2);
+		expect(vmCalls).toBe(2);
+		await manualRefresh;
+		expect(liveState.nodes.map((node) => node.id)).toEqual(['new-node']);
+		expect(liveState.inventoryLoaded).toBe(true);
+		expect(liveState.inventoryUpdating).toBe(false);
+
+		// The older crawl settles late; it must not overwrite the newer manual acquisition.
+		resolveOldNodes({
+			items: [{ node_id: 'old-node', name: 'old-host', state: 'ready' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		resolveOldVms({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		});
+		await oldCrawl;
+		expect(liveState.nodes.map((node) => node.id)).toEqual(['new-node']);
+		expect(liveState.inventoryError).toBeNull();
+		expect(liveState.inventoryUpdating).toBe(false);
+	});
+
+	it('coalesces default fetchInventory callers onto the same in-flight acquisition', async () => {
+		let resolveNodes!: (value: any) => void;
+		let resolveVms!: (value: any) => void;
+		vi.mocked(listNodes).mockReturnValue(
+			new Promise((resolve) => {
+				resolveNodes = resolve;
+			}) as any
+		);
+		vi.mocked(listVms).mockReturnValue(
+			new Promise((resolve) => {
+				resolveVms = resolve;
+			}) as any
+		);
+		const first = liveState.fetchInventory();
+		const second = liveState.fetchInventory();
+		expect(second).toBe(first);
+		expect(listNodes).toHaveBeenCalledTimes(1);
+		expect(listVms).toHaveBeenCalledTimes(1);
+		resolveNodes({
+			items: [{ node_id: 'node-1', name: 'hv-01', state: 'TenantReady', health: 'healthy' }],
+			page: { page: 1, page_size: 100, total_items: 1 }
+		});
+		resolveVms({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		});
+		await Promise.all([first, second]);
+		expect(liveState.nodes.map((node) => node.id)).toEqual(['node-1']);
+	});
+
+	it('stops polling and discards a slow inventory crawl after auth expiry', async () => {
+		vi.useFakeTimers();
+		try {
+			let resolveNodes!: (value: any) => void;
+			let resolveVms!: (value: any) => void;
+			vi.mocked(listNodes).mockReturnValue(
+				new Promise((resolve) => {
+					resolveNodes = resolve;
+				}) as any
+			);
+			vi.mocked(listVms).mockReturnValue(
+				new Promise((resolve) => {
+					resolveVms = resolve;
+				}) as any
+			);
+			liveState.startInventoryPolling(10_000);
+			const pending = liveState.fetchInventory();
+			expect(listNodes).toHaveBeenCalledTimes(1);
+			liveState.markAuthExpired();
+			expect(liveState.authExpired).toBe(true);
+
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(listNodes).toHaveBeenCalledTimes(1);
+			expect(listVms).toHaveBeenCalledTimes(1);
+
+			resolveNodes({
+				items: [{ node_id: 'old-node', name: 'old-host', state: 'ready' }],
+				page: { page: 1, page_size: 100, total_items: 1 }
+			});
+			resolveVms({
+				items: [],
+				page: { page: 1, page_size: 100, total_items: 0 }
+			});
+			await pending;
+			expect(liveState.nodes).toEqual([]);
+			expect(liveState.vms).toEqual([]);
+			expect(liveState.inventoryLoaded).toBe(false);
+			expect(liveState.inventoryError).toBeNull();
+			expect(liveState.inventoryUpdating).toBe(false);
+			expect(liveState.inventoryLoading).toBe(false);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it('stops host pagination when a later page reports auth expiry', async () => {
+		const page1 = Array.from({ length: 100 }, (_, index) => ({
+			node_id: `node-${index + 1}`,
+			name: `hv-${index + 1}`,
+			state: 'TenantReady',
+			health: 'healthy'
+		}));
+		vi.mocked(listNodes).mockImplementation(async (req) => {
+			if (req.page === 1) {
+				return {
+					items: page1,
+					page: { page: 1, page_size: 100, total_items: 101 }
+				} as any;
+			}
+			throw Object.assign(new Error('unauthorized'), { status: 401 });
+		});
+		vi.mocked(listVms).mockResolvedValue({
+			items: [],
+			page: { page: 1, page_size: 100, total_items: 0 }
+		} as any);
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		await expect(liveState.fetchInventory()).rejects.toThrow('unauthorized');
+
+		expect(liveState.authExpired).toBe(true);
+		expect(liveState.nodes).toEqual([]);
+		expect(liveState.inventoryLoaded).toBe(false);
+		expect(liveState.nodeInventoryScope.complete).toBe(true);
 		consoleError.mockRestore();
 	});
 

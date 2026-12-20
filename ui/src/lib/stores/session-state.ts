@@ -14,6 +14,7 @@
 import { notifySessionReset } from './session-reset.ts';
 import './commandPalette.svelte.ts';
 import './dashboard.svelte.ts';
+import './dashboard-triage.svelte.ts';
 import './live-state.svelte.ts';
 import './operation-outcome.svelte.ts';
 import './search.svelte.ts';

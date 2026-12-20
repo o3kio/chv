@@ -3,65 +3,136 @@
 	import { browser } from '$app/env';
 	import './+page.css';
 	import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.svelte';
-	import SectionCard from '#lib/components/shell/SectionCard.svelte';
-	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
-	import SeverityShield from '#lib/components/shell/SeverityShield.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
 	import LoadingState from '#lib/components/shell/LoadingState.svelte';
-	import TopologyCanvas from '#lib/components/shared/TopologyCanvas.svelte';
-	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import MonitoringHealthCard from '#lib/components/monitoring/MonitoringHealthCard.svelte';
-	import {
-		Activity,
-		AlertCircle,
-		Minus,
-		Plus,
-		Server,
-		ShieldCheck,
-		X
-	} from 'lucide-svelte';
+	import OverviewMetrics from '#lib/components/dashboard/OverviewMetrics.svelte';
+	import DashboardPanelBar from '#lib/components/dashboard/DashboardPanelBar.svelte';
+	import AttentionPanel from '#lib/components/dashboard/AttentionPanel.svelte';
+	import PinnedCriticals from '#lib/components/dashboard/PinnedCriticals.svelte';
+	import ActiveChangesPanel from '#lib/components/dashboard/ActiveChangesPanel.svelte';
+	import BriefingPanel from '#lib/components/dashboard/BriefingPanel.svelte';
+	import CapacityCardPanel from '#lib/components/dashboard/CapacityCardPanel.svelte';
+	import TopologyPanel from '#lib/components/dashboard/TopologyPanel.svelte';
 	import { inventory } from '#lib/stores/inventory.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
+	import { taskStream } from '#lib/stores/task-stream.svelte.ts';
+	import { getStoredToken } from '#lib/api/client.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
+	import { dashboardTriage } from '#lib/stores/dashboard-triage.svelte.ts';
+	import { isAuthExpiryError } from '#lib/webui/freshness.ts';
 	import {
-		dashboardPanels,
-		defaultPanelState,
+		buildAttentionItems,
+		buildCapacityOverview,
+		buildFleetBriefing,
+		buildIncidentStatusText,
 		dashboardPanelStorageKey,
+		defaultPanelCollapsedState,
+		defaultPanelState,
 		formatRecentTasks,
 		getActiveTopologyResourceIds,
-		buildFleetBriefing,
+		normalizePanelPreferences,
+		selectCriticalPinItems,
 		type PanelId
 	} from '#lib/helpers/dashboard.ts';
 
 	let panelVisible = $state<Record<PanelId, boolean>>({ ...defaultPanelState });
-	let panelCollapsed = $state<Record<PanelId, boolean>>({
-		briefing: false,
-		attention: false,
-		pipeline: false
-	});
+	let panelCollapsed = $state<Record<PanelId, boolean>>({ ...defaultPanelCollapsedState });
 	let panelPrefsLoaded = $state(false);
-
 	let nowMs = $state(Date.now());
+
 	const overview = $derived(dashboard.overview);
+	const incidents = $derived(dashboardTriage.incidents);
 	const recentTasks = $derived(formatRecentTasks(overview.recent_tasks));
 	const activeTopologyResourceIds = $derived(getActiveTopologyResourceIds(recentTasks));
+	const authExpired = $derived(
+		liveState.authExpired || taskStream.authExpired || dashboard.authExpired
+	);
+	const liveDegraded = $derived(
+		!authExpired &&
+			(taskStream.transport === 'polling' ||
+				(taskStream.status === 'error' && taskStream.transport !== 'sse'))
+	);
 	const acquisitionStale = $derived(
 		dashboard.stale ||
 			liveState.hasStaleData ||
 			liveState.hasCacheFallback ||
-			(liveState.authExpired &&
+			(authExpired &&
 				(liveState.inventoryLoaded || liveState.lastSuccessfulFetchAt !== null))
 	);
 	const fleetBriefing = $derived(
-		buildFleetBriefing(overview, inventory.nodes, inventory.vms, nowMs, acquisitionStale)
+		buildFleetBriefing(
+			overview,
+			inventory.nodes,
+			inventory.vms,
+			nowMs,
+			acquisitionStale,
+			liveState.nodeInventoryScope
+		)
+	);
+	const capacity = $derived(
+		buildCapacityOverview(inventory.nodes, nowMs, liveState.nodeInventoryScope)
+	);
+	const attentionItems = $derived(
+		buildAttentionItems({
+			overview,
+			nodes: inventory.nodes,
+			...dashboardTriage.attentionInput,
+			nowMs,
+			acquisitionStale,
+			liveDegraded,
+			authExpired,
+			liveLabel:
+				'Live updates are unavailable; falling back to task polling. Task changes may be delayed.',
+			capacity
+		})
+	);
+	const triageResolvedSuccessfully = $derived(
+		dashboardTriage.incidentsState === 'ready' &&
+			dashboardTriage.failureTasksState === 'ready' &&
+			!dashboardTriage.incidentsStale &&
+			!dashboardTriage.failureTasksStale
+	);
+	const showEmptyInfrastructure = $derived(
+		overview.state === 'empty' &&
+			inventory.nodes.length === 0 &&
+			incidents.length === 0 &&
+			dashboardTriage.failureTasks.length === 0 &&
+			triageResolvedSuccessfully
+	);
+	const incidentStatusText = $derived.by(() => {
+		if (!browser || authExpired) return '';
+		if (overview.state !== 'ready' && overview.state !== 'empty') return '';
+		return buildIncidentStatusText({
+			overview,
+			incidentsState: dashboardTriage.incidentsState,
+			incidentsStale: dashboardTriage.incidentsStale,
+			incidentsLoaded: dashboardTriage.incidentsLoaded,
+			incidentsCount: dashboardTriage.incidents.length
+		});
+	});
+	const pinnedItems = $derived(
+		selectCriticalPinItems(attentionItems, panelVisible.attention, panelCollapsed.attention)
+	);
+	const pinnedReason = $derived(panelVisible.attention ? 'collapsed' : 'hidden');
+	const hasCriticalAttention = $derived(
+		attentionItems.some((item) => item.severity === 'critical')
+	);
+	const attentionBadge = $derived(
+		attentionItems.length > 0
+			? `${attentionItems.length} item${attentionItems.length === 1 ? '' : 's'}`
+			: 'Clear'
 	);
 	const overviewPage = getPageDefinition('/');
 
-	const hasBriefingRow = $derived(panelVisible.briefing || panelVisible.attention);
-	const hasRailPanels = $derived(panelVisible.pipeline);
-	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
+	$effect(() => {
+		if (!browser) return;
+		if (overview.state !== 'ready' && overview.state !== 'empty') return;
+		const key = `${dashboard.lastSuccessAt ?? 'route'}:${liveState.authEpoch}`;
+		dashboardTriage.sync(key, authExpired);
+	});
 
 	onMount(() => {
 		// Route-entry revalidation happens after navigation/mount, never during
@@ -75,12 +146,9 @@
 		try {
 			const stored = localStorage.getItem(dashboardPanelStorageKey);
 			if (stored) {
-				const parsed = JSON.parse(stored) as {
-					visible?: Partial<Record<PanelId, boolean>>;
-					collapsed?: Partial<Record<PanelId, boolean>>;
-				};
-				panelVisible = { ...panelVisible, ...parsed.visible };
-				panelCollapsed = { ...panelCollapsed, ...parsed.collapsed };
+				const prefs = normalizePanelPreferences(JSON.parse(stored));
+				panelVisible = prefs.visible;
+				panelCollapsed = prefs.collapsed;
 			}
 		} catch {
 			// Ignore malformed local dashboard preferences.
@@ -90,16 +158,14 @@
 
 		return () => {
 			clearInterval(clock);
+			dashboardTriage.dispose();
 			dashboard.stopPolling();
 			dashboard.setRouteActive(false);
 		};
 	});
 
 	$effect(() => {
-		const prefs = {
-			visible: { ...panelVisible },
-			collapsed: { ...panelCollapsed }
-		};
+		const prefs = { visible: { ...panelVisible }, collapsed: { ...panelCollapsed } };
 		if (!browser || !panelPrefsLoaded) return;
 		localStorage.setItem(dashboardPanelStorageKey, JSON.stringify(prefs));
 	});
@@ -135,138 +201,82 @@
 		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
 		<LoadingState title="Loading overview..." />
-	{:else if overview.state === 'empty' && inventory.nodes.length === 0}
+	{:else if showEmptyInfrastructure}
 		<EmptyInfrastructureState
 			title="No resources yet"
 			description="No clouds or hosts have been reported yet."
 			hint="Enroll a cloud and hosts to see topology."
 		/>
 	{:else}
-		<div class="cockpit-layout">
-			<div class="cockpit-metrics">
-				<CompactMetricCard
-					label="Hosts"
-					value={inventory.nodes.length}
-					color="primary"
-				/>
-				<CompactMetricCard
-					label="Observed Running"
-					value={overview.vms_observed_running}
-					unit={`/ ${overview.vms_total}`}
-					color="accent"
-				/>
-				<CompactMetricCard
-					label="Desired Running"
-					value={overview.vms_desired_running}
-					unit={`/ ${overview.vms_total}`}
-					color="primary"
-				/>
-			</div>
+		<OverviewMetrics {overview} />
 
-			<div class="dashboard-panel-bar" role="group" aria-label="Dashboard panel visibility">
-				<span>Dashboard panels</span>
-				{#each dashboardPanels as panel}
-					<button
-						type="button"
-						class:dashboard-panel-toggle--active={panelVisible[panel.id]}
-						aria-pressed={panelVisible[panel.id]}
-						onclick={() => togglePanelVisibility(panel.id)}
-					>
-						{panel.label}
-					</button>
-				{/each}
-			</div>
+		<DashboardPanelBar visible={panelVisible} onToggle={togglePanelVisibility} />
 
-			{#if hasBriefingRow}
-				<div class="cockpit-briefing-grid" class:cockpit-briefing-grid--single={!(panelVisible.briefing && panelVisible.attention)}>
-					{#if panelVisible.briefing}
-						<SectionCard title="Summary" icon={ShieldCheck} collapsed={panelCollapsed.briefing}>
-							{#snippet actions()}
-								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.briefing ? 'Expand summary' : 'Minimize summary'} onclick={() => togglePanelCollapsed('briefing')}>
-									{#if panelCollapsed.briefing}<Plus size={12} />{:else}<Minus size={12} />{/if}
-								</button>
-								<button class="panel-icon-button" type="button" aria-label="Remove summary from dashboard" onclick={() => hidePanel('briefing')}>
-									<X size={12} />
-								</button>
-							{/snippet}
-							<div class="briefing-grid">
-								{#each fleetBriefing as item}
-									<article class="briefing-card">
-										<p class="briefing-label">{item.label}</p>
-										<p class="briefing-value">{item.value}</p>
-										<p class="briefing-note">{item.note}</p>
-									</article>
-								{/each}
-							</div>
-						</SectionCard>
-					{/if}
+		{#if (!panelVisible.attention || panelCollapsed.attention) && pinnedItems.length > 0}
+			<PinnedCriticals items={pinnedItems} reason={pinnedReason} />
+		{/if}
 
-					{#if panelVisible.attention}
-						<SectionCard
-							title="Needs attention"
-							icon={AlertCircle}
-							badgeLabel={overview.unresolved_alerts > 0 ? String(overview.unresolved_alerts) : 'Clear'}
-							badgeTone={overview.unresolved_alerts > 0 ? 'warning' : 'healthy'}
-							collapsed={panelCollapsed.attention}
-						>
-							{#snippet actions()}
-								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.attention ? 'Expand alerts needing attention' : 'Minimize alerts needing attention'} onclick={() => togglePanelCollapsed('attention')}>
-									{#if panelCollapsed.attention}<Plus size={12} />{:else}<Minus size={12} />{/if}
-								</button>
-								<button class="panel-icon-button" type="button" aria-label="Remove alerts needing attention from dashboard" onclick={() => hidePanel('attention')}>
-									<X size={12} />
-								</button>
-							{/snippet}
-							<ul class="attention-list">
-								{#each overview.alerts.slice(0, 4) as alert}
-									<li class="attention-item">
-										<div class="attention-item__header">
-											<SeverityShield severity={alert.severity} />
-											<span class="attention-scope">{alert.scope}</span>
-										</div>
-										<p>{alert.summary}</p>
-									</li>
-								{/each}
-								{#if overview.alerts.length === 0}
-									<li class="attention-item attention-item--quiet">
-										<Server size={15} />
-										<div>
-											<p>No alerts reported.</p>
-											<span>No alerts need attention.</span>
-										</div>
-									</li>
-								{/if}
-							</ul>
-						</SectionCard>
-					{/if}
-				</div>
+		<div class="cockpit-triage">
+			{#if panelVisible.attention}
+				<AttentionPanel
+					items={attentionItems}
+					collapsed={panelCollapsed.attention}
+					badgeLabel={attentionBadge}
+					badgeTone={hasCriticalAttention
+						? 'failed'
+						: attentionItems.length > 0
+							? 'warning'
+							: 'healthy'}
+					onToggleCollapsed={() => togglePanelCollapsed('attention')}
+					onHide={() => hidePanel('attention')}
+				/>
 			{/if}
 
-			<div class="cockpit-workspace" class:cockpit-workspace--wide={!hasRailPanels} class:cockpit-workspace--compact-rail={compactRail}>
-				<section class="cockpit-topology">
-					<TopologyCanvas highlightedResourceIds={activeTopologyResourceIds} />
-				</section>
+			{#if panelVisible.pipeline}
+				<ActiveChangesPanel
+					{overview}
+					tasks={recentTasks}
+					collapsed={panelCollapsed.pipeline}
+					onToggleCollapsed={() => togglePanelCollapsed('pipeline')}
+					onHide={() => hidePanel('pipeline')}
+				/>
+			{/if}
 
-				{#if hasRailPanels}
-					<aside class="cockpit-rail">
-						{#if panelVisible.pipeline}
-							<SectionCard title="Active tasks" icon={Activity} badgeLabel="Live" collapsed={panelCollapsed.pipeline}>
-								{#snippet actions()}
-									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.pipeline ? 'Expand active tasks' : 'Minimize active tasks'} onclick={() => togglePanelCollapsed('pipeline')}>
-										{#if panelCollapsed.pipeline}<Plus size={12} />{:else}<Minus size={12} />{/if}
-									</button>
-									<button class="panel-icon-button" type="button" aria-label="Remove active tasks from dashboard" onclick={() => hidePanel('pipeline')}>
-										<X size={12} />
-									</button>
-								{/snippet}
-								<TaskTimeline tasks={recentTasks.slice(0, 4)} />
-							</SectionCard>
-						{/if}
-
-						<MonitoringHealthCard />
-					</aside>
+			<section class="cockpit-observed" aria-label="Observed health and capacity">
+				{#if panelVisible.briefing}
+					<BriefingPanel
+						items={fleetBriefing}
+						collapsed={panelCollapsed.briefing}
+						onToggleCollapsed={() => togglePanelCollapsed('briefing')}
+						onHide={() => hidePanel('briefing')}
+					/>
 				{/if}
-			</div>
+				{#if panelVisible.capacity}
+					<CapacityCardPanel
+						{capacity}
+						collapsed={panelCollapsed.capacity}
+						onToggleCollapsed={() => togglePanelCollapsed('capacity')}
+						onHide={() => hidePanel('capacity')}
+					/>
+				{/if}
+				<div class="cockpit-monitoring">
+					<MonitoringHealthCard />
+				</div>
+			</section>
+
+			{#if panelVisible.topology}
+				<TopologyPanel
+					highlightedResourceIds={activeTopologyResourceIds}
+					collapsed={panelCollapsed.topology}
+					onToggleCollapsed={() => togglePanelCollapsed('topology')}
+					onHide={() => hidePanel('topology')}
+				/>
+			{/if}
 		</div>
+
+	{/if}
+
+	{#if incidentStatusText}
+		<p class="sr-only" role="status" data-testid="incident-status">{incidentStatusText}</p>
 	{/if}
 </div>

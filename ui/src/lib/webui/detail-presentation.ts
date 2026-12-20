@@ -1,4 +1,5 @@
 import type { ShellTone } from '#lib/shell/app-shell.ts';
+import { isActiveTaskStatus } from '#lib/webui/tasks.ts';
 
 /**
  * Shared presentation helpers for resource detail pages (P4-UX12 / #1130).
@@ -102,28 +103,10 @@ function normalizeStatusToken(status: string | null | undefined): string {
 	return (status ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '');
 }
 
-/**
- * Active operation statuses mirror `OperationStatus::is_active` in
- * crates/chv-controlplane-types/src/domain.rs (Pending, Accepted, Running,
- * RetryPending, AwaitingOperatorInput), plus existing UI task aliases
- * (queued, in_progress, starting/stopping/cancelling).
- */
-const ACTIVE_TASK_STATUS_TOKENS = new Set([
-	'pending',
-	'accepted',
-	'running',
-	'retrypending',
-	'awaitingoperatorinput',
-	'queued',
-	'inprogress',
-	'starting',
-	'stopping',
-	'cancelling'
-]);
-
-export function isActiveTaskStatus(status: string | null | undefined): boolean {
-	return ACTIVE_TASK_STATUS_TOKENS.has(normalizeStatusToken(status));
-}
+// Re-export the canonical active-status predicate so detail pages and the
+// dashboard/task tray cannot drift on Pending/Accepted/Running/RetryPending/
+// AwaitingOperatorInput/Queued.
+export { isActiveTaskStatus };
 
 export function activeOperationFromTasks(
 	tasks: Array<{ status: string; summary?: string; operation?: string }>

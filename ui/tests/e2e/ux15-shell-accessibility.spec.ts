@@ -167,6 +167,7 @@ async function installAlertingMocks(page: Page) {
 async function installBaseMocks(page: Page) {
 	await loginAsAdmin(page);
 	await mockApiResponse(page, '**/v1/overview', mockOverview);
+	await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 	await mockApiResponse(page, '**/v1/nodes', mockNodes);
 	await mockApiResponse(page, '**/v1/nodes/get', mockNodeDetail);
 	await mockApiResponse(page, '**/v1/vms', mockVms);

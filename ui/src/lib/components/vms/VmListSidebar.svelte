@@ -24,7 +24,6 @@
 
 <SectionCard title="Instance summary" icon={Activity} badgeLabel={items.length > 0 ? 'Page' : 'Idle'}>
 	<div class="dispatch-cue">
-		<p>Observed and desired power states are reported separately.</p>
 		<span>
 			{#if items.length > 0}
 				{observedRunning} observed running and {desiredRunning} desired running among {items.length} instance{items.length === 1 ? '' : 's'} on this page{#if totalItems > items.length} ({totalItems} matching in total){/if}{#if observedUnknown > 0} ({observedUnknown} without an observation on this page){/if}.
@@ -60,13 +59,6 @@
 		flex-direction: column;
 		gap: 0.45rem;
 		padding: 0.1rem 0;
-	}
-
-	.dispatch-cue p {
-		margin: 0;
-		font-size: var(--chv-text-sm);
-		line-height: 1.45;
-		color: var(--shell-text);
 	}
 
 	.dispatch-cue span {

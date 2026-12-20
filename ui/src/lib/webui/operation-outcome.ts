@@ -143,7 +143,11 @@ export function normalizeRecordedStatus(status: unknown): NormalizedRecordedStat
 		case 'running':
 		case 'in_progress':
 		case 'in-progress':
+		case 'retrypending':
+		case 'retry_pending':
+		case 'retry-pending':
 		case 'awaitingoperatorinput':
+		case 'awaiting_operator_input':
 		case 'awaiting-operator-input':
 			return 'accepted-running';
 		default:
