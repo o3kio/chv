@@ -2119,7 +2119,7 @@ async fn server_audit_node_transitions_adopt_outbox_per_rpc() {
         let server = adopted_lifecycle_server(&db);
         let op = format!("op-{rpc:?}");
 
-        match rpc {
+        let response = match rpc {
             Rpc::Pause => server
                 .pause_node_scheduling(node_transition_request(
                     proto::PauseNodeSchedulingRequest {
@@ -2179,8 +2179,65 @@ async fn server_audit_node_transitions_adopt_outbox_per_rpc() {
                 .await
                 .expect("exit maintenance succeeds"),
         };
+        let operation_id = response
+            .into_inner()
+            .result
+            .expect("ack result")
+            .operation_id;
 
         assert_desired_state_applied(&db.pool, rpc).await;
+
+        // The synchronous CP-only control must terminalize its operation row
+        // truthfully and never leave an Accepted row for agent dispatch.
+        let (status, error_code, error_message, completed_at, dispatch_attempts): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("operation row exists");
+        assert_eq!(status, "Succeeded", "{rpc:?}: operation status");
+        assert_eq!(error_code, None, "{rpc:?}: no error_code");
+        assert_eq!(error_message, None, "{rpc:?}: no error_message");
+        assert!(
+            completed_at.is_some(),
+            "{rpc:?}: completed_at must be stamped"
+        );
+        assert_eq!(
+            dispatch_attempts, 0,
+            "{rpc:?}: no agent dispatch attempt may be recorded"
+        );
+        let failed_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+        )
+        .bind(&operation_id)
+        .fetch_one(&db.pool)
+        .await
+        .expect("count failed events");
+        assert_eq!(
+            failed_events, 0,
+            "{rpc:?}: truthful CP-only success emits no OperationFailed"
+        );
+        let claimable: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE resource_kind = 'node' AND resource_id = 'node-a' AND operation_type = ? \
+               AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')",
+        )
+        .bind(rpc.action())
+        .fetch_one(&db.pool)
+        .await
+        .expect("count claimable rows");
+        assert_eq!(
+            claimable, 0,
+            "{rpc:?}: no row may remain claimable for agent dispatch"
+        );
 
         assert!(
             audit_rows(&db.pool).await.is_empty(),
@@ -2228,6 +2285,98 @@ async fn server_audit_node_transitions_adopt_outbox_per_rpc() {
             "{rpc:?}: no double write"
         );
     }
+}
+
+#[tokio::test]
+async fn server_audit_legacy_failed_dispatch_node_control_retry_completes_and_adopts_outbox() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    sqlx::query("UPDATE nodes SET membership_state = 'cordoned' WHERE node_id = 'node-a'")
+        .execute(&db.pool)
+        .await
+        .expect("seed cordoned membership");
+    // The legacy accept-for-dispatch request already applied the pause, then
+    // failed as DISPATCH_FAILED because there was no agent action to dispatch.
+    seed_node_desired_state(&db.pool, "node-a", "TenantReady", 1, true, None).await;
+    let op = "op-legacy-pause";
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          error_code, error_message, requested_by, completed_at, requested_at, created_at, \
+          updated_at) \
+         VALUES (?, ?, 'node', 'node-a', 'PauseNodeScheduling', 'Failed', 'DISPATCH_FAILED', \
+                 'legacy dispatch failure', 'legacy', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(op)
+    .bind(format!("request:{op}"))
+    .execute(&db.pool)
+    .await
+    .expect("seed legacy failed dispatch operation");
+
+    let server = adopted_lifecycle_server(&db);
+    let response = server
+        .pause_node_scheduling(node_transition_request(
+            proto::PauseNodeSchedulingRequest {
+                meta: Some(node_transition_meta("node-a", op)),
+                node_id: "node-a".into(),
+            },
+            "node-a",
+            op,
+        ))
+        .await
+        .expect("legacy failed-dispatch retry succeeds");
+    let ack = response.into_inner().result.expect("ack result");
+    assert_eq!(ack.operation_id, op);
+    assert_eq!(ack.status, "OK");
+
+    let (status, error_code, error_message, completed_at, dispatch_attempts): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    ) = sqlx::query_as(
+        "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+         FROM operations WHERE operation_id = ?",
+    )
+    .bind(op)
+    .fetch_one(&db.pool)
+    .await
+    .expect("legacy operation row exists");
+    assert_eq!(status, "Succeeded");
+    assert_eq!(error_code, None);
+    assert_eq!(error_message, None);
+    assert_ne!(
+        completed_at.as_deref(),
+        Some("2026-01-01T00:00:00Z"),
+        "retry refreshes completed_at"
+    );
+    assert_eq!(dispatch_attempts, 0, "no agent dispatch was attempted");
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+    )
+    .bind(op)
+    .fetch_one(&db.pool)
+    .await
+    .expect("count failed events");
+    assert_eq!(failed_events, 0, "no fabricated failure event");
+
+    assert!(
+        audit_rows(&db.pool).await.is_empty(),
+        "adopted retry enqueues instead of direct insert"
+    );
+    let rows = outbox_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1, "exactly one outbox row");
+    let payload = rows[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "PauseNodeScheduling");
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.operation_id.as_deref(), Some(op));
+
+    let dispatched = dispatch_one(&db, rows[0].created_at_ms).await;
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].operation_id.as_deref(), Some(op));
+    assert_eq!(dispatched[0].outcome, "success");
 }
 
 #[tokio::test]

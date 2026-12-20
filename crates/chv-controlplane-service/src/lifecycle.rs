@@ -4138,6 +4138,124 @@ impl LifecycleServiceImplementation {
         }
     }
 
+    /// Persist the intent of a synchronous control-plane-only node control,
+    /// apply its required follow-up state write (the membership projection),
+    /// and only then terminalize the operation `Succeeded`.
+    ///
+    /// No row is accepted for agent dispatch: the operation stays `Pending`
+    /// while the state writes run, so a crash cannot leave a claimable
+    /// `Accepted` row that the orchestrator would later fail as
+    /// `DISPATCH_FAILED`. A persistence or follow-up failure terminalizes an
+    /// active row truthfully; a legacy retryable `Failed` row is superseded
+    /// only after the retried CP mutation and audit commit succeed.
+    async fn persist_intent_and_succeed_node_control_adopted<F, Fut, E, G, GFut, GE>(
+        &self,
+        operation_id: &OperationId,
+        audit: Option<&AdoptedAudit<'_>>,
+        persist: F,
+        apply_required_state: G,
+    ) -> Result<(), ControlPlaneServiceError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: Into<ControlPlaneServiceError>,
+        G: FnOnce() -> GFut,
+        GFut: std::future::Future<Output = Result<(), GE>>,
+        GE: Into<ControlPlaneServiceError>,
+    {
+        if self
+            .operation_failed_with_code(operation_id, "NODE_REMOVED")
+            .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
+        match persist().await {
+            Ok(()) => {
+                if let Some(audit) = audit {
+                    audit.mark_committed();
+                }
+                if let Err(e) = apply_required_state().await {
+                    let err = e.into();
+                    self.fail_operation_if_active(operation_id, &err).await?;
+                    if self
+                        .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                        .await?
+                    {
+                        return Err(Self::node_removed_during_admission());
+                    }
+                    return Err(err);
+                }
+                let completed = self
+                    .operation_repo
+                    .complete_node_control_succeeded(operation_id, None, Self::now_ms())
+                    .await?;
+                if !completed
+                    && !self.operation_succeeded(operation_id).await?
+                    && self
+                        .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                        .await?
+                {
+                    return Err(Self::node_removed_during_admission());
+                }
+                // Other terminal outcomes (Rejected/Cancelled/Stale/Conflict)
+                // are not superseded; preserve the existing idempotent-replay
+                // ack without rewriting the row.
+                Ok(())
+            }
+            Err(e) => {
+                let err = e.into();
+                self.fail_operation_if_active(operation_id, &err).await?;
+                if self
+                    .operation_failed_with_code(operation_id, "NODE_REMOVED")
+                    .await?
+                {
+                    return Err(Self::node_removed_during_admission());
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Complete the recorded synchronous node-control operation when a retry
+    /// finds the node already in the control's target state. A legacy
+    /// accepted or failed-dispatch row from the old accept-for-dispatch model
+    /// is terminalized `Succeeded` because the control-plane state change is
+    /// already applied and no agent dispatch was ever required. With no
+    /// recorded operation, preserve the existing synthetic id for the ack.
+    async fn complete_recorded_node_control_or_synthesize(
+        &self,
+        operation_type: &str,
+        node_id: &NodeId,
+    ) -> Result<OperationId, ControlPlaneServiceError> {
+        let recorded = self
+            .operation_repo
+            .latest_completable_control_plane_operation_id(operation_type, "node", node_id.as_str())
+            .await?;
+        let Some(id) = recorded else {
+            return Self::synthetic_operation_id(operation_type);
+        };
+        let operation_id = OperationId::new(id).map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "invalid recorded {operation_type} operation_id: {e}"
+            ))
+        })?;
+        let completed = self
+            .operation_repo
+            .complete_node_control_succeeded(&operation_id, None, Self::now_ms())
+            .await?;
+        if !completed
+            && !self.operation_succeeded(&operation_id).await?
+            && self
+                .operation_failed_with_code(&operation_id, "NODE_REMOVED")
+                .await?
+        {
+            return Err(Self::node_removed_during_admission());
+        }
+        // A non-supersedable terminal row (Rejected/Cancelled/Stale/Conflict)
+        // stayed untouched; keep returning its recorded id.
+        Ok(operation_id)
+    }
+
     /// Idempotent removal replay: return the operation that actually
     /// tombstoned the node. A synthetic id would not resolve on the task
     /// surface and would violate the contract's "recorded outcome" rule.
@@ -6616,23 +6734,6 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.node_repo
-                .set_scheduling_paused(
-                    &NodeSchedulingPatchInput {
-                        node_id: node_id.clone(),
-                        desired_generation,
-                        scheduling_paused: true,
-                        requested_by: Self::normalize_requested_by(&meta),
-                        updated_by: None,
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
-        })
-        .await?;
-
         // Pausing scheduling must not erase a stronger durable lifecycle
         // base: maintenance stays maintenance, and only an ordinary active
         // node becomes cordoned.
@@ -6641,9 +6742,31 @@ impl LifecycleService for LifecycleServiceImplementation {
         } else {
             "cordoned"
         };
-        self.node_repo
-            .set_membership_state(&node_id, membership, Self::now_ms())
-            .await?;
+        self.persist_intent_and_succeed_node_control_adopted(
+            &operation_id,
+            audit,
+            || async {
+                self.node_repo
+                    .set_scheduling_paused(
+                        &NodeSchedulingPatchInput {
+                            node_id: node_id.clone(),
+                            desired_generation,
+                            scheduling_paused: true,
+                            requested_by: Self::normalize_requested_by(&meta),
+                            updated_by: None,
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            },
+            || async {
+                self.node_repo
+                    .set_membership_state(&node_id, membership, Self::now_ms())
+                    .await
+            },
+        )
+        .await?;
 
         Ok(Self::ok_ack(
             &operation_id,
@@ -6682,26 +6805,31 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.node_repo
-                .set_scheduling_paused(
-                    &NodeSchedulingPatchInput {
-                        node_id: node_id.clone(),
-                        desired_generation,
-                        scheduling_paused: false,
-                        requested_by: Self::normalize_requested_by(&meta),
-                        updated_by: None,
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
-        })
+        self.persist_intent_and_succeed_node_control_adopted(
+            &operation_id,
+            audit,
+            || async {
+                self.node_repo
+                    .set_scheduling_paused(
+                        &NodeSchedulingPatchInput {
+                            node_id: node_id.clone(),
+                            desired_generation,
+                            scheduling_paused: false,
+                            requested_by: Self::normalize_requested_by(&meta),
+                            updated_by: None,
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            },
+            || async {
+                self.node_repo
+                    .set_membership_state(&node_id, "active", Self::now_ms())
+                    .await
+            },
+        )
         .await?;
-
-        self.node_repo
-            .set_membership_state(&node_id, "active", Self::now_ms())
-            .await?;
 
         Ok(Self::ok_ack(
             &operation_id,
@@ -6765,24 +6893,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                     }
                 }
             }
-            let mut recorded = self
-                .operation_repo
-                .latest_operation_id("DrainNode", "node", node_id.as_str(), "Accepted")
+            // A legacy accepted or failed-dispatch row from the old
+            // accept-for-dispatch model is now truthfully complete: the node
+            // is already Draining and the retry reconciled any missing stop
+            // intents above.
+            let operation_id = self
+                .complete_recorded_node_control_or_synthesize("DrainNode", &node_id)
                 .await?;
-            if recorded.is_none() {
-                recorded = self
-                    .operation_repo
-                    .latest_operation_id("DrainNode", "node", node_id.as_str(), "Succeeded")
-                    .await?;
-            }
-            let operation_id = match recorded {
-                Some(id) => OperationId::new(id).map_err(|e| {
-                    ControlPlaneServiceError::Internal(format!(
-                        "invalid recorded drain operation_id: {e}"
-                    ))
-                })?,
-                None => Self::synthetic_operation_id("DrainNode")?,
-            };
             return Ok(Self::ok_ack(&operation_id, "drain node already requested"));
         }
 
@@ -6818,21 +6935,26 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         }
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.node_repo
-                .set_drain_intent(
-                    &NodeDrainIntentInput {
-                        node_id: node_id.clone(),
-                        desired_generation,
-                        allow_workload_stop: Some(request.allow_workload_stop),
-                        requested_by: Self::normalize_requested_by(&meta),
-                        updated_by: None,
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
-        })
+        self.persist_intent_and_succeed_node_control_adopted(
+            &operation_id,
+            audit,
+            || async {
+                self.node_repo
+                    .set_drain_intent(
+                        &NodeDrainIntentInput {
+                            node_id: node_id.clone(),
+                            desired_generation,
+                            allow_workload_stop: Some(request.allow_workload_stop),
+                            requested_by: Self::normalize_requested_by(&meta),
+                            updated_by: None,
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            },
+            || async { Ok::<(), ControlPlaneServiceError>(()) },
+        )
         .await?;
 
         Ok(Self::ok_ack(&operation_id, "drain node accepted"))
@@ -6848,7 +6970,12 @@ impl LifecycleService for LifecycleServiceImplementation {
         let lifecycle = self.require_live_node(&node_id).await?;
 
         if lifecycle.desired_state.eq_ignore_ascii_case("Maintenance") {
-            let operation_id = Self::synthetic_operation_id("EnterMaintenance")?;
+            // A legacy accepted or failed-dispatch row from the old
+            // accept-for-dispatch model is truthfully complete: the node is
+            // already in Maintenance with the state applied.
+            let operation_id = self
+                .complete_recorded_node_control_or_synthesize("EnterMaintenance", &node_id)
+                .await?;
             return Ok(Self::ok_ack(&operation_id, "node already in maintenance"));
         }
 
@@ -6886,27 +7013,32 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.node_repo
-                .set_state_preserving_policy(
-                    &NodeStatePatchInput {
-                        node_id: node_id.clone(),
-                        desired_state: NodeState::Maintenance,
-                        desired_generation,
-                        requested_by: Self::normalize_requested_by(&meta),
-                        updated_by: None,
-                        state_reason: Some(request.reason.clone()),
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
-        })
+        self.persist_intent_and_succeed_node_control_adopted(
+            &operation_id,
+            audit,
+            || async {
+                self.node_repo
+                    .set_state_preserving_policy(
+                        &NodeStatePatchInput {
+                            node_id: node_id.clone(),
+                            desired_state: NodeState::Maintenance,
+                            desired_generation,
+                            requested_by: Self::normalize_requested_by(&meta),
+                            updated_by: None,
+                            state_reason: Some(request.reason.clone()),
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            },
+            || async {
+                self.node_repo
+                    .set_membership_state(&node_id, "maintenance", Self::now_ms())
+                    .await
+            },
+        )
         .await?;
-
-        self.node_repo
-            .set_membership_state(&node_id, "maintenance", Self::now_ms())
-            .await?;
 
         Ok(Self::ok_ack(&operation_id, "enter maintenance accepted"))
     }
@@ -6947,32 +7079,37 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
-            self.node_repo
-                .set_state_preserving_policy(
-                    &NodeStatePatchInput {
-                        node_id: node_id.clone(),
-                        desired_state: NodeState::TenantReady,
-                        desired_generation,
-                        requested_by: Self::normalize_requested_by(&meta),
-                        updated_by: None,
-                        state_reason: None,
-                        requested_unix_ms: Self::now_ms(),
-                    },
-                    audit.map(AdoptedAudit::insert),
-                )
-                .await
-        })
-        .await?;
-
         let membership = if lifecycle.scheduling_paused {
             "cordoned"
         } else {
             "active"
         };
-        self.node_repo
-            .set_membership_state(&node_id, membership, Self::now_ms())
-            .await?;
+        self.persist_intent_and_succeed_node_control_adopted(
+            &operation_id,
+            audit,
+            || async {
+                self.node_repo
+                    .set_state_preserving_policy(
+                        &NodeStatePatchInput {
+                            node_id: node_id.clone(),
+                            desired_state: NodeState::TenantReady,
+                            desired_generation,
+                            requested_by: Self::normalize_requested_by(&meta),
+                            updated_by: None,
+                            state_reason: None,
+                            requested_unix_ms: Self::now_ms(),
+                        },
+                        audit.map(AdoptedAudit::insert),
+                    )
+                    .await
+            },
+            || async {
+                self.node_repo
+                    .set_membership_state(&node_id, membership, Self::now_ms())
+                    .await
+            },
+        )
+        .await?;
 
         Ok(Self::ok_ack(&operation_id, "exit maintenance accepted"))
     }

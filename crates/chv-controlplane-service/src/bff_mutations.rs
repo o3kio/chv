@@ -4519,7 +4519,7 @@ mod tests {
         let service = power_service(&pool);
         let ticket = audit_ticket("node.mutate", "node", "node-pause");
 
-        service
+        let response = service
             .mutate_node_with_audit(
                 "node-pause".into(),
                 "pause_scheduling".into(),
@@ -4541,6 +4541,171 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(paused, Some(1), "the pause intent was written");
+        let (status, error_code, error_message, completed_at, dispatch_attempts): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&response.task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(error_message, None);
+        assert!(completed_at.is_some());
+        assert_eq!(dispatch_attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn mutate_node_controls_all_terminalize_succeeded_with_committed_audit() {
+        let actions = [
+            (
+                "pause_scheduling",
+                "PauseNodeScheduling",
+                "TenantReady",
+                "active",
+                false,
+                None,
+            ),
+            (
+                "resume_scheduling",
+                "ResumeNodeScheduling",
+                "TenantReady",
+                "cordoned",
+                true,
+                None,
+            ),
+            ("drain", "DrainNode", "TenantReady", "active", false, None),
+            (
+                "enter_maintenance",
+                "EnterMaintenance",
+                "TenantReady",
+                "active",
+                false,
+                None,
+            ),
+            (
+                "exit_maintenance",
+                "ExitMaintenance",
+                "Maintenance",
+                "maintenance",
+                false,
+                Some("upgrade"),
+            ),
+        ];
+
+        for (index, (action, operation_type, state, membership, paused, reason)) in
+            actions.into_iter().enumerate()
+        {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            let node_id = format!("node-bff-ctl-{index}");
+            sqlx::query(
+                "INSERT INTO nodes (node_id, hostname, display_name, membership_state) \
+                 VALUES (?, 'host', 'host', ?)",
+            )
+            .bind(&node_id)
+            .bind(membership)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO node_desired_state \
+                 (node_id, desired_generation, desired_state, state_reason, requested_at, \
+                  updated_at, scheduling_paused) \
+                 VALUES (?, 1, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                         strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?)",
+            )
+            .bind(&node_id)
+            .bind(state)
+            .bind(reason)
+            .bind(paused)
+            .execute(&pool)
+            .await
+            .unwrap();
+            // Exit-maintenance requires fresh observed state and inventory.
+            sqlx::query(
+                "INSERT INTO node_observed_state \
+                 (node_id, observed_generation, observed_state, health_status, runtime_status, \
+                  last_seen_at) \
+                 VALUES (?, 1, 'TenantReady', 'healthy', 'Running', \
+                         strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+            )
+            .bind(&node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO node_inventory \
+                 (node_id, architecture, cpu_count, memory_bytes, last_reported_at) \
+                 VALUES (?, 'x86_64', 8, 8192, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+            )
+            .bind(&node_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let service = power_service(&pool);
+            let ticket = audit_ticket("node.mutate", "node", &node_id);
+            let response = service
+                .mutate_node_with_audit(
+                    node_id.clone(),
+                    action.into(),
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{action}: BFF node control failed: {e:?}"));
+            assert!(response.accepted, "{action}: accepted ack");
+            assert!(
+                ticket.was_committed(),
+                "{action}: intent transaction must commit the audit evidence"
+            );
+            assert_eq!(
+                outbox_rows(&pool).await,
+                1,
+                "{action}: one outbox row per request"
+            );
+
+            let (status, error_code, error_message, completed_at, dispatch_attempts): (
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                i64,
+            ) = sqlx::query_as(
+                "SELECT status, error_code, error_message, completed_at, dispatch_attempts \
+                 FROM operations WHERE operation_id = ?",
+            )
+            .bind(&response.task_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(status, "Succeeded", "{action}: operation status");
+            assert_eq!(error_code, None, "{action}: no error_code");
+            assert_eq!(error_message, None, "{action}: no error_message");
+            assert!(completed_at.is_some(), "{action}: completed_at stamped");
+            assert_eq!(
+                dispatch_attempts, 0,
+                "{action}: no fabricated agent dispatch attempt"
+            );
+            let claimed: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM operations \
+                 WHERE resource_kind = 'node' AND resource_id = ? AND operation_type = ? \
+                   AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')",
+            )
+            .bind(&node_id)
+            .bind(operation_type)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(claimed, 0, "{action}: nothing left claimable");
+        }
     }
 
     #[tokio::test]

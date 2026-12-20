@@ -9980,6 +9980,274 @@ async fn operation_admission_and_acceptance_are_tombstone_safe() {
 }
 
 #[tokio::test]
+async fn complete_node_control_succeeded_is_truthful_and_retry_safe() {
+    use chv_controlplane_types::domain::OperationId;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+
+    // Active rows and legacy retryable failures reach Succeeded; every other
+    // terminal outcome (in particular Failed/NODE_REMOVED) stays immutable.
+    let cases: [(&str, &str, Option<&str>, bool); 13] = [
+        ("op-node-pending", "Pending", None, true),
+        ("op-node-accepted", "Accepted", None, true),
+        ("op-node-running", "Running", None, true),
+        ("op-node-retry", "RetryPending", None, true),
+        (
+            "op-node-dispatch-failed",
+            "Failed",
+            Some("DISPATCH_FAILED"),
+            true,
+        ),
+        (
+            "op-node-intent-failed",
+            "Failed",
+            Some("INTENT_PERSISTENCE_FAILED"),
+            true,
+        ),
+        (
+            "op-node-drain-blocked",
+            "Failed",
+            Some("DRAIN_BLOCKED"),
+            true,
+        ),
+        ("op-node-failed-no-code", "Failed", None, true),
+        ("op-node-removed", "Failed", Some("NODE_REMOVED"), false),
+        (
+            "op-node-rejected",
+            "Rejected",
+            Some("AGENT_REJECTED"),
+            false,
+        ),
+        ("op-node-cancelled", "Cancelled", None, false),
+        ("op-node-stale", "Stale", None, false),
+        ("op-node-conflict", "Conflict", Some("CONFLICT"), false),
+    ];
+
+    for (index, (id, status, code, _)) in cases.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, error_message, completed_at) \
+             VALUES (?, ?, 'node', 'node-complete', 'PauseNodeScheduling', ?, ?, ?, \
+                     CASE WHEN ? IN ('Pending', 'Accepted', 'Running', 'RetryPending') \
+                          THEN NULL ELSE '2026-01-01T00:00:00Z' END)",
+        )
+        .bind(id)
+        .bind(format!("node-control-complete-{index}"))
+        .bind(status)
+        .bind(code)
+        .bind(code.map(|_| "legacy failure detail"))
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for (id, status, code, completes) in cases {
+        let operation_id = OperationId::new(id).unwrap();
+        let completed = repo
+            .complete_node_control_succeeded(&operation_id, Some("cp-complete"), 10_000)
+            .await
+            .unwrap();
+        assert_eq!(completed, completes, "{id}: completion predicate");
+
+        let (new_status, new_code, new_message, completed_at, updated_by): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, updated_by \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        if completes {
+            assert_eq!(new_status, "Succeeded", "{id}: status");
+            assert_eq!(new_code, None, "{id}: error_code cleared");
+            assert_eq!(new_message, None, "{id}: error_message cleared");
+            assert_eq!(
+                completed_at.as_deref(),
+                Some("1970-01-01T00:00:10Z"),
+                "{id}: completed_at stamped"
+            );
+            assert_eq!(updated_by.as_deref(), Some("cp-complete"), "{id}: updater");
+        } else {
+            assert_eq!(new_status, *status, "{id}: terminal status unchanged");
+            assert_eq!(new_code.as_deref(), code, "{id}: error_code unchanged");
+            assert_eq!(
+                new_message.as_deref(),
+                code.map(|_| "legacy failure detail"),
+                "{id}: error_message unchanged"
+            );
+            assert_eq!(
+                completed_at.as_deref(),
+                Some("2026-01-01T00:00:00Z"),
+                "{id}: completed_at unchanged"
+            );
+        }
+
+        // Re-running completion is always a no-op: Succeeded is immutable and
+        // ineligible terminal states remain untouched.
+        assert!(
+            !repo
+                .complete_node_control_succeeded(&operation_id, Some("cp-complete"), 20_000)
+                .await
+                .unwrap(),
+            "{id}: second completion must not rewrite the row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn latest_completable_node_control_operation_skips_strict_terminal_states() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+
+    let rows: [(&str, &str, &str, &str, Option<&str>); 9] = [
+        (
+            "op-drain-succeeded",
+            "2026-01-01T00:00:01Z",
+            "DrainNode",
+            "Succeeded",
+            None,
+        ),
+        (
+            "op-drain-dispatch-failed",
+            "2026-01-01T00:00:02Z",
+            "DrainNode",
+            "Failed",
+            Some("DISPATCH_FAILED"),
+        ),
+        (
+            "op-drain-removed-latest",
+            "2026-01-01T00:00:09Z",
+            "DrainNode",
+            "Failed",
+            Some("NODE_REMOVED"),
+        ),
+        (
+            "op-drain-rejected",
+            "2026-01-01T00:00:08Z",
+            "DrainNode",
+            "Rejected",
+            Some("AGENT_REJECTED"),
+        ),
+        (
+            "op-maint-succeeded",
+            "2026-01-01T00:00:10Z",
+            "EnterMaintenance",
+            "Succeeded",
+            None,
+        ),
+        (
+            "op-other-node",
+            "2026-01-01T00:00:11Z",
+            "DrainNode",
+            "Succeeded",
+            None,
+        ),
+        (
+            "op-node-y-removed",
+            "2026-01-01T00:00:12Z",
+            "DrainNode",
+            "Failed",
+            Some("NODE_REMOVED"),
+        ),
+        (
+            "op-node-z-pending",
+            "2026-01-01T00:00:13Z",
+            "DrainNode",
+            "Pending",
+            None,
+        ),
+        (
+            "op-node-z-removed-newer",
+            "2026-01-01T00:00:14Z",
+            "DrainNode",
+            "Failed",
+            Some("NODE_REMOVED"),
+        ),
+    ];
+    for (id, ts, operation_type, status, code) in rows {
+        let resource_id = if id == "op-other-node" {
+            "node-other"
+        } else if id.starts_with("op-node-y") {
+            "node-y"
+        } else if id.starts_with("op-node-z") {
+            "node-z"
+        } else {
+            "node-x"
+        };
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, requested_at, created_at, updated_at) \
+             VALUES (?, ?, 'node', ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(format!("latest-{id}"))
+        .bind(resource_id)
+        .bind(operation_type)
+        .bind(status)
+        .bind(code)
+        .bind(ts)
+        .bind(ts)
+        .bind(ts)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Newest eligible row wins; newer Failed/NODE_REMOVED and Rejected rows
+    // are not completable and must be skipped.
+    assert_eq!(
+        repo.latest_completable_control_plane_operation_id("DrainNode", "node", "node-x")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("op-drain-dispatch-failed")
+    );
+    // Operation type and resource scope are respected.
+    assert_eq!(
+        repo.latest_completable_control_plane_operation_id("EnterMaintenance", "node", "node-x")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("op-maint-succeeded")
+    );
+    assert_eq!(
+        repo.latest_completable_control_plane_operation_id("DrainNode", "node", "node-other")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("op-other-node")
+    );
+    // Only a strict terminal outcome exists -> no completable row.
+    assert_eq!(
+        repo.latest_completable_control_plane_operation_id("DrainNode", "node", "node-y")
+            .await
+            .unwrap(),
+        None
+    );
+    // Active beats an older strict terminal; a newer NODE_REMOVED is skipped.
+    assert_eq!(
+        repo.latest_completable_control_plane_operation_id("DrainNode", "node", "node-z")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("op-node-z-pending")
+    );
+}
+
+#[tokio::test]
 async fn tombstone_node_without_certificate_serial_skips_revocation() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

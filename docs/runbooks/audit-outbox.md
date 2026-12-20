@@ -120,14 +120,22 @@ outbox row exists and the failed request appears only in `audit_log`.
 (`set_scheduling_paused`, `set_drain_intent`, or
 `set_state_preserving_policy`). A pending row here means: the node's
 scheduling/drain/maintenance state change **committed**, and its evidence
-is queued. Their `operations` row and `OperationStarted` event commit
-**earlier** and are not coupled: a crash between them and the intent
-leaves no state change and **no row** (pre-existing window), and a crash
-after the intent commit but before the operation status update leaves the
-applied state and a `success` row with a possibly stale operation status.
-An intent failure (e.g. pause/resume on a node with no
-`node_desired_state` row) rolls the enqueue back and writes exactly one
-direct failed row; no pending row appears.
+is queued. These are synchronous control-plane-only controls: the
+operation stays `Pending` through the intent and required membership
+write, then terminalizes `Succeeded` synchronously with no agent dispatch
+and no `Accepted` row (P5-L1). Their `operations` row and
+`OperationStarted` event commit **earlier** and are not coupled: a crash
+between them and the intent leaves no state change and **no row**
+(pre-existing window), and a crash after the intent commit but before
+synchronous completion leaves the applied state and a
+`success` row with a possibly stale `Pending` operation that a retry
+completes truthfully (including legacy `Accepted` or
+`Failed/DISPATCH_FAILED` rows). An intent failure (e.g. pause/resume on a
+node with no `node_desired_state` row) rolls the enqueue back and writes
+exactly one direct failed row; no pending row appears. A required
+follow-up membership write failure fails an active operation truthfully
+and patches the committed outbox row to `failed`; the applied intent
+state and its evidence remain.
 
 **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot` commit the row with the **intent write**
@@ -616,11 +624,14 @@ leaves a direct `denied` row — a missing row is never a denial. Both the
 WebUI/chvctl path (`POST /v1/nodes/mutate`) and the gRPC path are
 outbox-coupled on #1056 builds. Check `operations` for a still-`Pending`
 `PauseNodeScheduling`-style row with its `OperationStarted` event and no
-matching `node_desired_state` change (the journal-only crash window),
-and `chv_grpc_audit_write_failures_total` / the `AUDIT LOG WRITE FAILED`
-error log for a failed direct insert. If the state change *is* present
-but the row missing, check `audit_outbox` for a pending row before
-concluding evidence was lost.
+matching `node_desired_state` change (the journal-only crash window), and
+remember that a crash after the intent leaves a `Pending` row that a
+retry completes synchronously to `Succeeded` (legacy `Accepted` or
+`Failed/DISPATCH_FAILED` rows also complete on retry; no agent dispatch
+is involved). Also check `chv_grpc_audit_write_failures_total` / the
+`AUDIT LOG WRITE FAILED` error log for a failed direct insert. If the
+state change *is* present but the row missing, check `audit_outbox` for
+a pending row before concluding evidence was lost.
 
 For the volume snapshot family specifically: a **denied** request
 always leaves a direct `denied` row — a missing row is never a denial.
@@ -715,13 +726,14 @@ are never pruned, regardless of age.
   `OperationStarted` event are earlier, independent commits: a crash
   between journal and intent leaves **no state change and no audit row**
   (the pre-existing window, unchanged); a crash after the intent commit
-  but before the `Accepted` status update leaves the applied state and
-  its `success` row with a possibly stale operation status (`Pending` is
-  neither dispatched nor reaped today). An intent failure keeps the
-  existing `Failed` journal and writes exactly one direct failed row;
-  the intent transaction and its enqueue roll back. Journal-anchoring
-  these RPCs was rejected because it would produce a false `success` row
-  for a state change a later crash prevented. The same residual applies
+  but before the synchronous `Succeeded` completion leaves the applied
+  state and its `success` row with a possibly stale `Pending` operation
+  that a retry completes truthfully (P5-L1; no `Accepted` row is created
+  for agent dispatch). An intent failure keeps the existing `Failed`
+  journal and writes exactly one direct failed row; the intent
+  transaction and its enqueue roll back. Journal-anchoring these RPCs
+  was rejected because it would produce a false `success` row for a state
+  change a later crash prevented. The same residual applies
   to the #1056 intent-anchored `CreateVm`, `ResizeVm`, `PowerButtonVm`,
   and network start/stop/restart RPCs; the #1056 acceptance-anchored
   disk/device/network/overlay/ARP RPCs have their journal INSERT and

@@ -451,6 +451,32 @@ WHERE operation_id = $1
   )
 "#;
 
+/// Synchronous control-plane-only operations (the node
+/// scheduling/maintenance controls) are completed by the handler after its
+/// required state writes commit. They never enter agent dispatch, so no row
+/// is ever left `Accepted` for the orchestrator to claim. A legacy retry
+/// may find an already-active row or a retryable `Failed` row produced by
+/// the old accept/dispatch path; `Failed/NODE_REMOVED` remains terminal,
+/// matching [`ACCEPT_OPERATION_SQL`]'s retry rule.
+const COMPLETE_NODE_CONTROL_SUCCEEDED_SQL: &str = r#"
+UPDATE operations
+SET
+    status = 'Succeeded',
+    error_code = NULL,
+    error_message = NULL,
+    updated_by = $2,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') != 'NODE_REMOVED'
+      )
+  )
+"#;
+
 const SELECT_OPERATION_SQL: &str = r#"
 SELECT
     operation_id,
@@ -4209,6 +4235,62 @@ impl OperationRepository {
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Terminal-complete a synchronous control-plane-only operation that was
+    /// never dispatched to an agent. Active rows and legacy retryable
+    /// `Failed` rows (including `DISPATCH_FAILED`, `INTENT_PERSISTENCE_FAILED`,
+    /// and `DRAIN_BLOCKED`) may transition to `Succeeded`; every other
+    /// terminal state, in particular `Failed/NODE_REMOVED`, stays immutable.
+    pub async fn complete_node_control_succeeded(
+        &self,
+        operation_id: &OperationId,
+        updated_by: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(COMPLETE_NODE_CONTROL_SUCCEEDED_SQL)
+            .bind(operation_id.as_str())
+            .bind(updated_by)
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Newest operation for one resource that is either already `Succeeded`
+    /// or still eligible for truthful control-plane completion. Used to
+    /// resolve the recorded operation on an idempotent node-control retry
+    /// (including a legacy accepted or `Failed/DISPATCH_FAILED` row).
+    pub async fn latest_completable_control_plane_operation_id(
+        &self,
+        operation_type: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let id = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT operation_id
+            FROM operations
+            WHERE operation_type = $1
+              AND resource_kind = $2
+              AND resource_id = $3
+              AND (
+                  status IN ('Pending', 'Accepted', 'Running', 'RetryPending', 'Succeeded')
+                  OR (
+                      status = 'Failed'
+                      AND COALESCE(error_code, '') != 'NODE_REMOVED'
+                  )
+              )
+            ORDER BY rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(operation_type)
+        .bind(resource_kind)
+        .bind(resource_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id)
     }
 
     /// Current `(status, error_code)` for one operation, used to distinguish
