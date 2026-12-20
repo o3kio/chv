@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "journeyId": "inventory-pagination-120",
+  "testTitle": "120-record inventory paginates with truthful observed and desired summary",
+  "title": "Deterministic 120-record inventory paginates with truthful summary",
+  "persona": "novice-infrastructure",
+  "role": "admin",
+  "theme": "light",
+  "viewport": "default",
+  "status": "passed",
+  "durationMs": 560,
+  "startedAt": "2026-12-20T10:41:41.785Z",
+  "finishedAt": "2026-12-20T10:41:42.345Z",
+  "checks": [
+    {
+      "name": "page1-truthful-summary",
+      "detail": "36 observed running / 40 desired running / 4 unobserved across 50 rows (120 total)"
+    },
+    {
+      "name": "pagination-pages",
+      "detail": "Page 1→2→3 navigated; first/last records and page-scoped state verified"
+    },
+    {
+      "name": "failed-filter-count",
+      "detail": "Power=failed returned 10 rows on one page; summary: 0 observed running and 10 desired running among 10 instances on this page(1 without an observation on this page)."
+    }
+  ],
+  "consequenceChecklist": {
+    "paginationAndTruthfulSummary": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "120 deterministic records paginated across 3 pages of 50; page 1 reported 36 observed vs 40 desired running and 4 without observation; failed filter returned 10 rows (http://localhost:4650/vms?powerState=failed)."
+    }
+  },
+  "sessionMetrics": {
+    "clicks": 2,
+    "keydowns": 0,
+    "activations": 2,
+    "keyActivations": 0,
+    "navigations": [
+      "/vms",
+      "/vms?page=2",
+      "/vms?page=3",
+      "/vms?powerState=failed"
+    ],
+    "navigationCount": 4,
+    "kind": "automated-route-click-and-key-activation-counts",
+    "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+  },
+  "observedMutationSummary": {
+    "mutateRequests": [],
+    "createRequestCount": 0,
+    "deleteRequestCount": 0,
+    "driftRequests": [],
+    "networkMutations": []
+  },
+  "unresolvedFindings": [],
+  "screenshots": [],
+  "extra": {}
+}

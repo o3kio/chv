@@ -1,0 +1,3116 @@
+{
+  "schema_version": 1,
+  "generatedAt": "2026-12-20T10:42:28.881Z",
+  "runner": {
+    "script": "ui/scripts/ux16-qualification.mjs",
+    "node": "v22.24.0",
+    "platform": "linux x64",
+    "invocation": "/tmp/opencode/node22/bin/node /root/c4-ux16/ui/scripts/ux16-qualification.mjs --baseline=/tmp/opencode/ux16-baseline-attempt.json"
+  },
+  "testedCommit": {
+    "sha": "3dd4bcc6adfacdd64ff9477427ca90040487c4d6",
+    "shortSha": "3dd4bcc6adfa",
+    "subject": "test(ui): add reproducible UX16 operator qualification journeys",
+    "worktreeCleanAtStart": true,
+    "dirtyEntriesAtStart": [],
+    "ignoredLocalEntriesAtStart": [
+      "?? ui/node_modules"
+    ],
+    "note": "Untracked local dependency symlink ui/node_modules is excluded from the clean-tree check and is not committed."
+  },
+  "fixture": {
+    "files": [
+      "ui/tests/e2e/ux16-qualification-fixtures.ts",
+      "ui/tests/e2e/ux16-operator-qualification.spec.ts"
+    ],
+    "dataset": {
+      "instances": 120,
+      "hosts": 4,
+      "tasks": 3,
+      "themeNow": "2026-12-20T12:00:00.000Z",
+      "targetInstance": "vm-047 checkout-api-047 on node-2",
+      "unobservedInstance": "vm-063 ledger-worker-063 on node-3",
+      "roles": [
+        "admin",
+        "operator",
+        "viewer"
+      ],
+      "modes": "Mixed observed/desired/failed/unobserved states, delayed/failed mutation gates, bounded concurrency, drift report, and deterministic task/event data mocked through Playwright routes."
+    },
+    "note": "All journeys run against mocked BFF/API responses in a browser preview build; no live host, control plane, or production service is mutated."
+  },
+  "commands": [
+    {
+      "label": "build",
+      "command": "npm --prefix ui run build",
+      "cwd": "/root/c4-ux16",
+      "exitCode": 0,
+      "durationMs": 13459,
+      "error": null,
+      "stderrTail": null
+    },
+    {
+      "label": "preview",
+      "command": "npm --prefix ui run preview -- --port 4650 --host localhost",
+      "cwd": "/root/c4-ux16",
+      "exitCode": null,
+      "readyMs": 821,
+      "url": "http://localhost:4650",
+      "error": null
+    },
+    {
+      "label": "qualification-playwright",
+      "command": "/root/c4-ux16/ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1 --output=/tmp/ux16-qualification-NaspQu/test-results",
+      "cwd": "/root/c4-ux16/ui",
+      "exitCode": 0,
+      "durationMs": 48854,
+      "env": {
+        "PLAYWRIGHT_BASE_URL": "http://localhost:4650",
+        "PLAYWRIGHT_PORT": "4650",
+        "UX16_METRICS_DIR": "/root/c4-ux16/docs/evidence/webui-ux/journeys",
+        "UX16_SCREENSHOT_DIR": "/root/c4-ux16/docs/evidence/webui-ux/screenshots"
+      },
+      "error": null,
+      "stderrTail": null
+    }
+  ],
+  "summary": {
+    "startedAt": "2026-12-20T10:41:25.688Z",
+    "finishedAt": "2026-12-20T10:42:28.881Z",
+    "durationMs": 63193,
+    "totalTests": 12,
+    "passedTests": 12,
+    "failedTests": 0,
+    "skippedTests": 0,
+    "playwrightExitCode": 0,
+    "playwrightStats": {
+      "startTime": "2026-12-20T10:41:40.446Z",
+      "duration": 48413.894,
+      "expected": 12,
+      "skipped": 0,
+      "unexpected": 0,
+      "flaky": 0
+    },
+    "consequenceChecklist": {
+      "passed": 21,
+      "observed-unresolved": 1,
+      "pending": 1,
+      "total": 23
+    },
+    "screenshotExpectedCount": 42,
+    "screenshotVerifiedCapturedCount": 42,
+    "screenshotBlockedCount": 0,
+    "unresolvedFindingCount": 1
+  },
+  "automatedMetricsNote": "Click, key-activation and navigation counts come from browser event instrumentation during automated route-click journeys. They are not human usability, effort, comprehension, or time-on-task measurements.",
+  "journeys": [
+    {
+      "journeyId": "search-single-entry",
+      "testTitle": "single search entry finds a loaded instance and routes in one activation",
+      "title": "Single search entry finds inventory and routes directly",
+      "persona": "novice-infrastructure",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 588,
+      "playwrightDurationMs": 675,
+      "startedAt": "2026-12-20T10:41:41.143Z",
+      "finishedAt": "2026-12-20T10:41:41.731Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "single-search-trigger-count",
+          "detail": "found 1 search trigger"
+        },
+        {
+          "name": "search-coverage",
+          "detail": "Searching pages, actions, and loaded inventory (4 hosts, 100 instances). Loaded inventory only — records outside the loaded set are not indexed. Full inventory: Hosts Instances"
+        },
+        {
+          "name": "search-result-detail",
+          "detail": "checkout-api-047 INSTANCE ID: vm-047 Host hv-02 (node-2) State: running Instances"
+        },
+        {
+          "name": "search-escape-focus-restore",
+          "detail": "focus returned to search trigger"
+        },
+        {
+          "name": "search-enter-navigation",
+          "detail": "navigated to http://localhost:4650/vms/vm-047"
+        }
+      ],
+      "consequenceChecklist": {
+        "singleSearchEntry": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "One visible search trigger opened exactly one Command palette; Ctrl+K, Escape focus restore, and Enter routing were verified with keyboard events."
+        },
+        "searchLoadedInventoryCoverage": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Coverage text explicitly stated 4 hosts and 100 loaded instances (the bounded loaded inventory of the 120-record fixture) and that records outside the loaded set are not indexed."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 1,
+        "keydowns": 5,
+        "activations": 4,
+        "keyActivations": 3,
+        "navigations": [
+          "/",
+          "/vms/vm-047"
+        ],
+        "navigationCount": 2,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "search-single-entry.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "inventory-pagination-120",
+      "testTitle": "120-record inventory paginates with truthful observed and desired summary",
+      "title": "Deterministic 120-record inventory paginates with truthful summary",
+      "persona": "novice-infrastructure",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 560,
+      "playwrightDurationMs": 607,
+      "startedAt": "2026-12-20T10:41:41.785Z",
+      "finishedAt": "2026-12-20T10:41:42.345Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "page1-truthful-summary",
+          "detail": "36 observed running / 40 desired running / 4 unobserved across 50 rows (120 total)"
+        },
+        {
+          "name": "pagination-pages",
+          "detail": "Page 1→2→3 navigated; first/last records and page-scoped state verified"
+        },
+        {
+          "name": "failed-filter-count",
+          "detail": "Power=failed returned 10 rows on one page; summary: 0 observed running and 10 desired running among 10 instances on this page(1 without an observation on this page)."
+        }
+      ],
+      "consequenceChecklist": {
+        "paginationAndTruthfulSummary": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "120 deterministic records paginated across 3 pages of 50; page 1 reported 36 observed vs 40 desired running and 4 without observation; failed filter returned 10 rows (http://localhost:4650/vms?powerState=failed)."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 2,
+        "keydowns": 0,
+        "activations": 2,
+        "keyActivations": 0,
+        "navigations": [
+          "/vms",
+          "/vms?page=2",
+          "/vms?page=3",
+          "/vms?powerState=failed"
+        ],
+        "navigationCount": 4,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "inventory-pagination-120.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "stale-unknown-offline",
+      "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
+      "title": "Unknown and stale state explained; offline refresh retains last known data and recovers",
+      "persona": "novice-infrastructure",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 1321,
+      "playwrightDurationMs": 1373,
+      "startedAt": "2026-12-20T10:41:42.398Z",
+      "finishedAt": "2026-12-20T10:41:43.719Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "stale-row",
+          "detail": "hv-stale default TENANTREADY · STALE OBSERVATION 2M AGO (STALE) 128 512 GiB 20 TiB KVM v0.4.0-rc.23"
+        },
+        {
+          "name": "unknown-row",
+          "detail": "hv-unknown default UNKNOWN NOT OBSERVED 64 256 GiB 20 TiB — v0.4.0-rc.23"
+        },
+        {
+          "name": "stale-node-detail",
+          "detail": "Hosts HOST ID NODE-3 hv-stale TENANTREADY · STALE OBSERVATION Enter maintenance Drain host Pause scheduling Resume scheduling Remove host"
+        },
+        {
+          "name": "vms-unobserved-summary",
+          "detail": "35 observed running and 41 desired running among 50 instances on this page(120 matching in total)(4 without an observation on this page)."
+        },
+        {
+          "name": "vm-063-unknown-explanation",
+          "detail": "INSTANCE SUMMARY Instance ledger-worker-063 Reported power state Running (desired) Control-plane desired projection; not an observation. Desired power state Running Control-plane desired state; not an observation. Observed power state Not observed No agent observation of runtime power state was recorded. Health Not observed No health signal was supplied; health is not inferred from power or lifecycle state. Freshness Not observed Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time. Active operation None reported No active operation appears in the recent tasks supplied for this resource. State source desired Control-plane desired projection;"
+        },
+        {
+          "name": "offline-stale-notice",
+          "detail": "Data may be stale — showing last known fleet overview while refresh is unavailable."
+        },
+        {
+          "name": "offline-recovered",
+          "detail": "stale notice cleared after successful refresh"
+        }
+      ],
+      "consequenceChecklist": {
+        "unknownAndStaleExplained": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Stale host row/detail was labelled stale observation with warning tones; unobserved host was labelled Not observed (never Offline); unobserved instance row showed Running (desired) + pending-observation and detail explained desired projection vs missing agent observation."
+        },
+        "offlineRetainsLastKnown": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "During failed refresh the dashboard kept last-known metrics, showed the stale notice, then cleared it after refresh succeeded."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 4,
+        "keydowns": 0,
+        "activations": 4,
+        "keyActivations": 0,
+        "navigations": [
+          "/nodes",
+          "/nodes/node-3",
+          "/vms?page=2",
+          "/vms/vm-063",
+          "/"
+        ],
+        "navigationCount": 5,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "stale-unknown-offline.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "failed-task-diagnosis",
+      "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
+      "title": "Failed operation diagnosed from tray/resource in one activation with bounded event paging",
+      "persona": "expert-operator",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 681,
+      "playwrightDurationMs": 731,
+      "startedAt": "2026-12-20T10:41:43.772Z",
+      "finishedAt": "2026-12-20T10:41:44.453Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "tray-failure-cause",
+          "detail": "PLACEMENT_FAILED Placement rejected: no schedulable host has 8 GiB free memory. Desired running, observed stopped. Retry after freeing capacity or pinning a host. password=[redacted] Authorization: [redacted] [redacted environment entry] [redacted environment entry]"
+        },
+        {
+          "name": "task-detail-summary",
+          "detail": "id=task-failed-047 operation=StartVM target=checkout-api-047 duration=4s code=PLACEMENT_FAILED; secrets absent from body"
+        },
+        {
+          "name": "task-events-paging",
+          "detail": "7 related events paginated 5 + 2, sanitized"
+        },
+        {
+          "name": "resource-timeline-one-activation",
+          "detail": "Resource timeline link navigated directly to /tasks/task-failed-047 via Enter"
+        }
+      ],
+      "consequenceChecklist": {
+        "failedOperationOneActivation": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Expanded tray exposed the failure cause; one keyboard activation on the tray task link opened canonical task detail, and one activation on the resource timeline link returned to the same task detail."
+        },
+        "failureDiagnosisRedaction": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Task detail, tray cause, timeline cause, and paged related events did not render fixture password/token/session/PATH markers."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 4,
+        "keydowns": 4,
+        "activations": 8,
+        "keyActivations": 4,
+        "navigations": [
+          "/vms",
+          "/tasks/task-failed-047",
+          "/vms/vm-047",
+          "/tasks/task-failed-047"
+        ],
+        "navigationCount": 4,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "failed-task-diagnosis.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "technical-details-migrate-delete",
+      "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+      "title": "One technical-details disclosure exposes attachments/placement; migrate shows downtime; delete confirm cancel is safe",
+      "persona": "expert-operator",
+      "role": "operator",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 11334,
+      "playwrightDurationMs": 11382,
+      "startedAt": "2026-12-20T10:41:44.504Z",
+      "finishedAt": "2026-12-20T10:41:55.838Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "technical-disclosure-content",
+          "detail": "One disclosure contained stable IDs, host link, state source, snapshots=2, 2 volume attachments with devices, 2 NICs with addresses"
+        },
+        {
+          "name": "technical-details-raw-failure-leak",
+          "detail": "observed unsanitized markers: qual-password-secret-047, qual-bearer-secret-047, qual-session-secret-047, /usr/local/sbin"
+        },
+        {
+          "name": "migrate-modal-warning",
+          "detail": "Downtime alert, required disabled pause-first checkbox, docs guidance, and schedulable target constraints verified"
+        },
+        {
+          "name": "migrate-escape-no-mutation",
+          "detail": "mutate requests 0 after Escape close"
+        },
+        {
+          "name": "migrate-cancel-no-mutation",
+          "detail": "mutate requests 0 after Cancel close"
+        },
+        {
+          "name": "migrate-payload",
+          "detail": "{\"vm_id\":\"vm-047\",\"action\":\"migrate\",\"force\":false,\"target_node_id\":\"node-1\",\"pause_first\":true}"
+        },
+        {
+          "name": "delete-wrong-text-cancel",
+          "detail": "mismatched text kept Delete disabled; Cancel closed with 0 delete requests"
+        },
+        {
+          "name": "delete-exact-text-escape",
+          "detail": "exact text enabled Delete, then Escape closed with 0 delete requests"
+        }
+      ],
+      "consequenceChecklist": {
+        "technicalDetailsRedaction": {
+          "status": "observed-unresolved",
+          "source": "observed-output",
+          "detail": "Observed unresolved leak in VmTechnicalDetails recorded-failures (4 fixture secret markers rendered raw). Sanitized tray/task-detail surfaces remain verified separately."
+        },
+        "technicalDetailsOneDisclosure": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Attachments and placement were inspected through the single Technical details disclosure (1 disclosure element, 2 volume links, 2 network links, host node-2 link)."
+        },
+        "migrateDowntimeWarning": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Migrate dialog showed full-transfer downtime warning, required disabled pause-first, excluded current/non-schedulable hosts, and sent pause_first:true to node-1 after cancel/Escape checks."
+        },
+        "deleteTypedConfirmationSafety": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Delete dialog required exact instance name; mismatched confirmation stayed disabled; Cancel and Escape issued zero delete requests."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 14,
+        "keydowns": 2,
+        "activations": 16,
+        "keyActivations": 2,
+        "navigations": [
+          "/vms/vm-047"
+        ],
+        "navigationCount": 1,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [
+          {
+            "vm_id": "vm-047",
+            "action": "migrate",
+            "force": false,
+            "target_node_id": "node-1",
+            "pause_first": true
+          }
+        ],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": [
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          }
+        ]
+      },
+      "unresolvedFindings": [
+        {
+          "id": "technical-details-raw-failure-message",
+          "status": "observed-unresolved",
+          "detail": "VmTechnicalDetails recorded-failures rendered unsanitized error_message markers: qual-password-secret-047, qual-bearer-secret-047, qual-session-secret-047, /usr/local/sbin"
+        }
+      ],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "technical-details-migrate-delete.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "guided-create-from-image",
+      "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
+      "title": "Guided instance creation from image is recoverable and emits exact payload",
+      "persona": "novice-infrastructure",
+      "role": "operator",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 723,
+      "playwrightDurationMs": 771,
+      "startedAt": "2026-12-20T10:41:55.889Z",
+      "finishedAt": "2026-12-20T10:41:56.612Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "create-prerequisites",
+          "detail": "2 ready images offered (importing image excluded), default network net-1 with default-network note, non-schedulable hosts disabled"
+        },
+        {
+          "name": "create-discard-safety",
+          "detail": "Escape showed discard confirmation; Keep editing preserved entered values"
+        },
+        {
+          "name": "review-content",
+          "detail": "Review showed name, ubuntu-24.04, default-net, pinned hv-01, 4 vCPU/8192 MB/40 GB ceph, cloud-init user"
+        },
+        {
+          "name": "create-submit-payload",
+          "detail": "Gated create request verified explicit node-1 placement, ubuntu-24.04, 4/8192/40 ceph, cloud-init; outcome terminal-success task-create-qual-001"
+        },
+        {
+          "name": "create-secret-non-persistence",
+          "detail": "SSH key and cloud-init payload absent from storage, cookies, URL, and console"
+        }
+      ],
+      "consequenceChecklist": {
+        "guidedCreateFromImage": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Guided 3-step create required a deliberate ready-image choice, explained prerequisites, preserved inputs after discard-cancel, reviewed exact configuration, and sent the explicit image/network/placement payload."
+        },
+        "createCancelSafety": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Closing a dirty wizard required confirmation; Keep editing preserved values. Delayed submit was gated and reported terminal success with reference."
+        },
+        "createSecretsNotPersisted": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Cloud-init SSH key and userdata were absent from browser storage, cookies, URL, console, and post-submit state."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 5,
+        "keydowns": 1,
+        "activations": 6,
+        "keyActivations": 1,
+        "navigations": [
+          "/vms"
+        ],
+        "navigationCount": 1,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 1,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": [
+          {
+            "method": "POST",
+            "path": "/v1/vms/create"
+          }
+        ]
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "guided-create-from-image.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "bulk-bounded-concurrency",
+      "testTitle": "bulk start is bounded to concurrency 3 and queued submissions can be stopped before sending",
+      "title": "Bulk start pauses at explicit confirmation, bounds concurrency to 3, and stop-submissions prevents queued sends",
+      "persona": "expert-operator",
+      "role": "operator",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 6049,
+      "playwrightDurationMs": 6098,
+      "startedAt": "2026-12-20T10:41:56.662Z",
+      "finishedAt": "2026-12-20T10:42:02.711Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "bulk-preflight",
+          "detail": "5 selected stopped instances: start eligible 5, shutdown eligible 0 with stopped reasons"
+        },
+        {
+          "name": "bulk-cancel-escape",
+          "detail": "default focus Cancel, Escape closed dialog, 0 mutations"
+        },
+        {
+          "name": "bounded-concurrency",
+          "detail": "3 requests in flight while 2 remained queued: vm-005, vm-015, vm-025"
+        },
+        {
+          "name": "stop-queued-submissions",
+          "detail": "2 queued items became not-submitted; no additional requests sent"
+        },
+        {
+          "name": "stop-preserves-inflight",
+          "detail": "3 in-flight accepted, 2 never sent (vm-005, vm-015, vm-025)"
+        }
+      ],
+      "consequenceChecklist": {
+        "bulkBoundedNoAccidentalSubmit": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Bulk start required explicit review dialog with default focus on Cancel; Escape sent 0 requests; concurrency stopped at 3 with 2 queued; Stop submissions converted queued items to not-submitted without sending; in-flight accepted work completed."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 9,
+        "keydowns": 1,
+        "activations": 10,
+        "keyActivations": 1,
+        "navigations": [
+          "/vms"
+        ],
+        "navigationCount": 1,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [
+          {
+            "vm_id": "vm-005",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-015",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-025",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          }
+        ],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": [
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          }
+        ]
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "bulk-bounded-concurrency.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "bulk-partial-failure-shutdown",
+      "testTitle": "bulk partial failure retries only rejected item and graceful shutdown never forces power-off",
+      "title": "Bulk partial failure is truthful and retryable; graceful shutdown maps to stop force:false",
+      "persona": "expert-operator",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 1007,
+      "playwrightDurationMs": 1057,
+      "startedAt": "2026-12-20T10:42:02.761Z",
+      "finishedAt": "2026-12-20T10:42:03.768Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "partial-failure-results",
+          "detail": "2 accepted pending / 1 rejected VM_BUSY; canonical investigate link and single retry offered"
+        },
+        {
+          "name": "retry-only-rejected",
+          "detail": "Retry sent exactly one additional request for vm-015; other accepted items were not resubmitted"
+        },
+        {
+          "name": "graceful-shutdown",
+          "detail": "2 stop requests both sent force:false; dialog warned not a force power-off"
+        }
+      ],
+      "consequenceChecklist": {
+        "bulkUnsavedRetryAndGracefulShutdown": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Partial failure reported 2 accepted / 1 rejected truthfully with canonical investigate link; retry resent only the rejected instance; graceful shutdown sent stop force:false for both eligible running instances."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 12,
+        "keydowns": 0,
+        "activations": 12,
+        "keyActivations": 0,
+        "navigations": [
+          "/vms"
+        ],
+        "navigationCount": 1,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [
+          {
+            "vm_id": "vm-005",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-015",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-035",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-015",
+            "action": "start",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-001",
+            "action": "stop",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          },
+          {
+            "vm_id": "vm-002",
+            "action": "stop",
+            "force": false,
+            "target_node_id": null,
+            "pause_first": null
+          }
+        ],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": [
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          },
+          {
+            "method": "POST",
+            "path": "/v1/vms/mutate"
+          }
+        ]
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "bulk-partial-failure-shutdown.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "architecture-drift",
+      "testTitle": "architecture drift shows desired vs observed, manual reconciliation guidance, and non-auto-apply refresh",
+      "title": "Architecture drift explains desired vs observed and requires manual reconciliation",
+      "persona": "expert-operator",
+      "role": "operator",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 472,
+      "playwrightDurationMs": 523,
+      "startedAt": "2026-12-20T10:42:03.825Z",
+      "finishedAt": "2026-12-20T10:42:04.297Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "drift-guidance",
+          "detail": "Desired (applied): architecture baseline. Observed (runtime): live inventory snapshot. Reconcile drift manually — never auto-applied. Drift compares the applied desired configuration (baseline) with observed runtime inventory. Review each difference, investigate the runtime, then edit the architecture and generate a new plan. Apply only after review and confirmation; destructive changes always require typed confirmation and are never applied automatically."
+        },
+        {
+          "name": "drift-findings",
+          "detail": "2 findings: network tenant-backend 120→121, host hv-02 256→192, both with desired/observed labels and manual action text"
+        },
+        {
+          "name": "drift-refresh",
+          "detail": "refresh sent id=arch-qual force_refresh=true; computed_at hint advanced from 2m ago to 1m ago; 0 mutations"
+        }
+      ],
+      "consequenceChecklist": {
+        "driftDesiredObservedNonAutoApply": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Drift panel labelled Desired (applied) vs Observed (runtime), showed both findings with before/after values, stated reconciliation is manual and never auto-applied, and refresh issued only force_refresh:true with zero mutation requests."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 2,
+        "keydowns": 0,
+        "activations": 2,
+        "keyActivations": 0,
+        "navigations": [
+          "/architectures/arch-qual"
+        ],
+        "navigationCount": 1,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [
+          {
+            "id": "arch-qual",
+            "force_refresh": false
+          },
+          {
+            "id": "arch-qual",
+            "force_refresh": true
+          }
+        ],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "architecture-drift.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "viewer-authorization",
+      "testTitle": "viewer role cannot initiate bulk, migrate, or delete mutations",
+      "title": "Viewer role sees disabled lifecycle mutations and issues zero requests",
+      "persona": "cross-role",
+      "role": "viewer",
+      "theme": "light",
+      "viewport": "default",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 689,
+      "playwrightDurationMs": 736,
+      "startedAt": "2026-12-20T10:42:04.346Z",
+      "finishedAt": "2026-12-20T10:42:05.035Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "viewer-bulk-disabled",
+          "detail": "50 selected rows all skipped with Requires operator or admin role"
+        },
+        {
+          "name": "viewer-detail-disabled",
+          "detail": "common lifecycle buttons disabled; Migrate/Delete menu items aria-disabled with shared reason; Enter opened no dialog and sent no requests"
+        }
+      ],
+      "consequenceChecklist": {
+        "roleAuthorization": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Viewer bulk actions disabled with shared role reason; detail lifecycle/Migrate/Delete disabled/aria-disabled; keyboard activation produced no dialog and zero mutation/network write requests."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 2,
+        "keydowns": 2,
+        "activations": 4,
+        "keyActivations": 2,
+        "navigations": [
+          "/vms",
+          "/vms/vm-047"
+        ],
+        "navigationCount": 2,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {},
+      "metricFile": "viewer-authorization.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "keyboard-axe-reflow",
+      "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+      "title": "Keyboard focus, Axe non-contrast checks, and 640px/2x DPR reflow",
+      "persona": "cross-role",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "1440x900",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 11783,
+      "playwrightDurationMs": 11840,
+      "startedAt": "2026-12-20T10:42:05.087Z",
+      "finishedAt": "2026-12-20T10:42:16.870Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "tray-keyboard-focus",
+          "detail": "Enter opened tray; Escape closed and restored focus to toggle"
+        },
+        {
+          "name": "palette-keyboard-focus",
+          "detail": "Ctrl+K opened palette; Escape restored focus to trigger"
+        },
+        {
+          "name": "bulk-dialog-keyboard",
+          "detail": "dialog opened with focus on Cancel; Escape closed; 0 mutations"
+        },
+        {
+          "name": "reflow-390-640",
+          "detail": "8 route/viewport reflow checks passed (4 routes x 2 widths)"
+        },
+        {
+          "name": "dpr-2x-reflow",
+          "detail": "CDP emulated 640 CSS px @ 2x DPR; 3 reflow checks and Axe passed"
+        }
+      ],
+      "consequenceChecklist": {
+        "keyboardAndFocus": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Tray Enter/Escape focus restore, palette Ctrl+K/Escape focus restore, bulk dialog initial Cancel focus + Escape all verified through keyboard presses."
+        },
+        "accessibilityAxe": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "7 Axe runs passed with zero violations (wcag2a/2aa/21a/21aa/22aa + target-size; color-contrast disabled and not claimed)."
+        },
+        "reflowAndZoomEquivalence": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "Key routes showed no page-level horizontal overflow at 390px, 640px (200% zoom-equivalent), and CDP 640 CSS px at 2x DPR."
+        },
+        "manualKeyboardScreenReader": {
+          "status": "pending",
+          "source": "pending-manual",
+          "detail": "PENDING — not run in this automated qualification; requires manual keyboard and screen-reader verification."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 4,
+        "keydowns": 6,
+        "activations": 8,
+        "keyActivations": 4,
+        "navigations": [
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/vms",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047"
+        ],
+        "navigationCount": 16,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [],
+      "extra": {
+        "axe": [
+          {
+            "label": "dashboard 1440 light",
+            "passes": 28,
+            "incomplete": 1,
+            "violations": 0
+          },
+          {
+            "label": "instances 1440 light",
+            "passes": 31,
+            "incomplete": 0,
+            "violations": 0
+          },
+          {
+            "label": "instance detail with technical disclosure open 1440 light",
+            "passes": 29,
+            "incomplete": 0,
+            "violations": 0
+          },
+          {
+            "label": "task detail 1440 light",
+            "passes": 30,
+            "incomplete": 1,
+            "violations": 0
+          },
+          {
+            "label": "bulk confirmation dialog 1440 light",
+            "passes": 22,
+            "incomplete": 0,
+            "violations": 0
+          },
+          {
+            "label": "dashboard 640px 200% zoom-equivalent",
+            "passes": 24,
+            "incomplete": 1,
+            "violations": 0
+          },
+          {
+            "label": "instance detail 640px/2x DPR",
+            "passes": 25,
+            "incomplete": 0,
+            "violations": 0
+          }
+        ],
+        "reflow": [
+          {
+            "path": "/",
+            "viewport": "390x844",
+            "documentScrollWidth": 390,
+            "documentClientWidth": 390,
+            "bodyScrollWidth": 390,
+            "innerWidth": 390,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/vms",
+            "viewport": "390x844",
+            "documentScrollWidth": 390,
+            "documentClientWidth": 390,
+            "bodyScrollWidth": 390,
+            "innerWidth": 390,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/vms/vm-047",
+            "viewport": "390x844",
+            "documentScrollWidth": 390,
+            "documentClientWidth": 390,
+            "bodyScrollWidth": 390,
+            "innerWidth": 390,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/tasks/task-failed-047",
+            "viewport": "390x844",
+            "documentScrollWidth": 390,
+            "documentClientWidth": 390,
+            "bodyScrollWidth": 390,
+            "innerWidth": 390,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/",
+            "viewport": "640x800",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/vms",
+            "viewport": "640x800",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/vms/vm-047",
+            "viewport": "640x800",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/tasks/task-failed-047",
+            "viewport": "640x800",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 1
+          },
+          {
+            "path": "/",
+            "viewport": "640x800@2x",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 2
+          },
+          {
+            "path": "/vms",
+            "viewport": "640x800@2x",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 2
+          },
+          {
+            "path": "/vms/vm-047",
+            "viewport": "640x800@2x",
+            "documentScrollWidth": 640,
+            "documentClientWidth": 640,
+            "bodyScrollWidth": 640,
+            "innerWidth": 640,
+            "devicePixelRatio": 2
+          }
+        ],
+        "contrastScope": "color-contrast rule disabled (owned by UX02 #1119); no contrast qualification is claimed",
+        "manualVerification": "PENDING — automated checks do not replace manual keyboard or screen-reader verification"
+      },
+      "metricFile": "keyboard-axe-reflow.json",
+      "parseError": null
+    },
+    {
+      "journeyId": "screenshot-matrix",
+      "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
+      "title": "Actual light/dark screenshots at 1440/1280/1024/390 plus 200% zoom/reflow captures",
+      "persona": "cross-role",
+      "role": "admin",
+      "theme": "light",
+      "viewport": "1440x900",
+      "status": "passed",
+      "playwrightStatus": "passed",
+      "resultStatus": "passed",
+      "metricStatus": "passed",
+      "durationMs": 11836,
+      "playwrightDurationMs": 11900,
+      "startedAt": "2026-12-20T10:42:16.926Z",
+      "finishedAt": "2026-12-20T10:42:28.762Z",
+      "errors": [],
+      "checks": [
+        {
+          "name": "screenshot-captures",
+          "detail": "42/42 screenshots captured; 0 blocked"
+        }
+      ],
+      "consequenceChecklist": {
+        "screenshotsBothThemesWidths": {
+          "status": "passed",
+          "source": "assertion",
+          "detail": "42 actual PNG screenshots were produced across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 0 capture blocker(s) recorded."
+        }
+      },
+      "sessionMetrics": {
+        "clicks": 20,
+        "keydowns": 0,
+        "activations": 20,
+        "keyActivations": 0,
+        "navigations": [
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/",
+          "/vms",
+          "/vms/vm-047",
+          "/tasks/task-failed-047",
+          "/vms/vm-047",
+          "/architectures/arch-qual",
+          "/vms/vm-047",
+          "/architectures/arch-qual",
+          "/vms/vm-047",
+          "/architectures/arch-qual",
+          "/vms/vm-047",
+          "/architectures/arch-qual",
+          "/",
+          "/vms/vm-047"
+        ],
+        "navigationCount": 42,
+        "kind": "automated-route-click-and-key-activation-counts",
+        "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+      },
+      "observedMutationSummary": {
+        "mutateRequests": [],
+        "createRequestCount": 0,
+        "deleteRequestCount": 0,
+        "driftRequests": [
+          {
+            "id": "arch-qual",
+            "force_refresh": false
+          },
+          {
+            "id": "arch-qual",
+            "force_refresh": false
+          },
+          {
+            "id": "arch-qual",
+            "force_refresh": false
+          },
+          {
+            "id": "arch-qual",
+            "force_refresh": false
+          }
+        ],
+        "networkMutations": []
+      },
+      "unresolvedFindings": [],
+      "screenshots": [
+        {
+          "name": "ux16-light-1440-dashboard",
+          "file": "screenshots/ux16-light-1440-dashboard.png",
+          "status": "captured",
+          "bytes": 165661,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-light-1440-instances",
+          "file": "screenshots/ux16-light-1440-instances.png",
+          "status": "captured",
+          "bytes": 200084,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-light-1440-instance-detail",
+          "file": "screenshots/ux16-light-1440-instance-detail.png",
+          "status": "captured",
+          "bytes": 130857,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-light-1440-task-detail",
+          "file": "screenshots/ux16-light-1440-task-detail.png",
+          "status": "captured",
+          "bytes": 147032,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-light-1280-dashboard",
+          "file": "screenshots/ux16-light-1280-dashboard.png",
+          "status": "captured",
+          "bytes": 146296,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-light-1280-instances",
+          "file": "screenshots/ux16-light-1280-instances.png",
+          "status": "captured",
+          "bytes": 159859,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-light-1280-instance-detail",
+          "file": "screenshots/ux16-light-1280-instance-detail.png",
+          "status": "captured",
+          "bytes": 104688,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-light-1280-task-detail",
+          "file": "screenshots/ux16-light-1280-task-detail.png",
+          "status": "captured",
+          "bytes": 121908,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-light-1024-dashboard",
+          "file": "screenshots/ux16-light-1024-dashboard.png",
+          "status": "captured",
+          "bytes": 139068,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-light-1024-instances",
+          "file": "screenshots/ux16-light-1024-instances.png",
+          "status": "captured",
+          "bytes": 128116,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-light-1024-instance-detail",
+          "file": "screenshots/ux16-light-1024-instance-detail.png",
+          "status": "captured",
+          "bytes": 99635,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-light-1024-task-detail",
+          "file": "screenshots/ux16-light-1024-task-detail.png",
+          "status": "captured",
+          "bytes": 109658,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-light-390-dashboard",
+          "file": "screenshots/ux16-light-390-dashboard.png",
+          "status": "captured",
+          "bytes": 77208,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-light-390-instances",
+          "file": "screenshots/ux16-light-390-instances.png",
+          "status": "captured",
+          "bytes": 63542,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-light-390-instance-detail",
+          "file": "screenshots/ux16-light-390-instance-detail.png",
+          "status": "captured",
+          "bytes": 51824,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-light-390-task-detail",
+          "file": "screenshots/ux16-light-390-task-detail.png",
+          "status": "captured",
+          "bytes": 52935,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-dark-1440-dashboard",
+          "file": "screenshots/ux16-dark-1440-dashboard.png",
+          "status": "captured",
+          "bytes": 166880,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-dark-1440-instances",
+          "file": "screenshots/ux16-dark-1440-instances.png",
+          "status": "captured",
+          "bytes": 201692,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-dark-1440-instance-detail",
+          "file": "screenshots/ux16-dark-1440-instance-detail.png",
+          "status": "captured",
+          "bytes": 132598,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-dark-1440-task-detail",
+          "file": "screenshots/ux16-dark-1440-task-detail.png",
+          "status": "captured",
+          "bytes": 149510,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-dark-1280-dashboard",
+          "file": "screenshots/ux16-dark-1280-dashboard.png",
+          "status": "captured",
+          "bytes": 147839,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-dark-1280-instances",
+          "file": "screenshots/ux16-dark-1280-instances.png",
+          "status": "captured",
+          "bytes": 161191,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-dark-1280-instance-detail",
+          "file": "screenshots/ux16-dark-1280-instance-detail.png",
+          "status": "captured",
+          "bytes": 105966,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-dark-1280-task-detail",
+          "file": "screenshots/ux16-dark-1280-task-detail.png",
+          "status": "captured",
+          "bytes": 123763,
+          "width": 1280,
+          "height": 800,
+          "pixelWidth": 1280,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-dark-1024-dashboard",
+          "file": "screenshots/ux16-dark-1024-dashboard.png",
+          "status": "captured",
+          "bytes": 140384,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-dark-1024-instances",
+          "file": "screenshots/ux16-dark-1024-instances.png",
+          "status": "captured",
+          "bytes": 128788,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-dark-1024-instance-detail",
+          "file": "screenshots/ux16-dark-1024-instance-detail.png",
+          "status": "captured",
+          "bytes": 101256,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-dark-1024-task-detail",
+          "file": "screenshots/ux16-dark-1024-task-detail.png",
+          "status": "captured",
+          "bytes": 110927,
+          "width": 1024,
+          "height": 768,
+          "pixelWidth": 1024,
+          "pixelHeight": 768
+        },
+        {
+          "name": "ux16-dark-390-dashboard",
+          "file": "screenshots/ux16-dark-390-dashboard.png",
+          "status": "captured",
+          "bytes": 77607,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-dark-390-instances",
+          "file": "screenshots/ux16-dark-390-instances.png",
+          "status": "captured",
+          "bytes": 64746,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-dark-390-instance-detail",
+          "file": "screenshots/ux16-dark-390-instance-detail.png",
+          "status": "captured",
+          "bytes": 52988,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-dark-390-task-detail",
+          "file": "screenshots/ux16-dark-390-task-detail.png",
+          "status": "captured",
+          "bytes": 54269,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-light-1440-migrate-dialog",
+          "file": "screenshots/ux16-light-1440-migrate-dialog.png",
+          "status": "captured",
+          "bytes": 175960,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-light-1440-drift-panel",
+          "file": "screenshots/ux16-light-1440-drift-panel.png",
+          "status": "captured",
+          "bytes": 156381,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-light-390-migrate-dialog",
+          "file": "screenshots/ux16-light-390-migrate-dialog.png",
+          "status": "captured",
+          "bytes": 66219,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-light-390-drift-panel",
+          "file": "screenshots/ux16-light-390-drift-panel.png",
+          "status": "captured",
+          "bytes": 60211,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-dark-1440-migrate-dialog",
+          "file": "screenshots/ux16-dark-1440-migrate-dialog.png",
+          "status": "captured",
+          "bytes": 174662,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-dark-1440-drift-panel",
+          "file": "screenshots/ux16-dark-1440-drift-panel.png",
+          "status": "captured",
+          "bytes": 159660,
+          "width": 1440,
+          "height": 900,
+          "pixelWidth": 1440,
+          "pixelHeight": 900
+        },
+        {
+          "name": "ux16-dark-390-migrate-dialog",
+          "file": "screenshots/ux16-dark-390-migrate-dialog.png",
+          "status": "captured",
+          "bytes": 66528,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-dark-390-drift-panel",
+          "file": "screenshots/ux16-dark-390-drift-panel.png",
+          "status": "captured",
+          "bytes": 62136,
+          "width": 390,
+          "height": 844,
+          "pixelWidth": 390,
+          "pixelHeight": 844
+        },
+        {
+          "name": "ux16-light-640-2x-dashboard",
+          "file": "screenshots/ux16-light-640-2x-dashboard.png",
+          "status": "captured",
+          "bytes": 85787,
+          "width": 640,
+          "height": 800,
+          "pixelWidth": 640,
+          "pixelHeight": 800
+        },
+        {
+          "name": "ux16-light-640-2x-instance-detail",
+          "file": "screenshots/ux16-light-640-2x-instance-detail.png",
+          "status": "captured",
+          "bytes": 81415,
+          "width": 640,
+          "height": 800,
+          "pixelWidth": 640,
+          "pixelHeight": 800
+        }
+      ],
+      "extra": {
+        "expectedScreenshotCount": 42,
+        "capturedCount": 42,
+        "blockedCount": 0,
+        "blockers": []
+      },
+      "metricFile": "screenshot-matrix.json",
+      "parseError": null
+    }
+  ],
+  "consequenceChecklist": {
+    "counts": {
+      "passed": 21,
+      "observed-unresolved": 1,
+      "pending": 1,
+      "total": 23
+    },
+    "note": "Entries are derived from assertions/observed output recorded by the journey run. observed-unresolved entries are real findings; pending entries have not been verified.",
+    "entries": [
+      {
+        "key": "singleSearchEntry",
+        "journeyId": "search-single-entry",
+        "testTitle": "single search entry finds a loaded instance and routes in one activation",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "One visible search trigger opened exactly one Command palette; Ctrl+K, Escape focus restore, and Enter routing were verified with keyboard events."
+      },
+      {
+        "key": "searchLoadedInventoryCoverage",
+        "journeyId": "search-single-entry",
+        "testTitle": "single search entry finds a loaded instance and routes in one activation",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Coverage text explicitly stated 4 hosts and 100 loaded instances (the bounded loaded inventory of the 120-record fixture) and that records outside the loaded set are not indexed."
+      },
+      {
+        "key": "paginationAndTruthfulSummary",
+        "journeyId": "inventory-pagination-120",
+        "testTitle": "120-record inventory paginates with truthful observed and desired summary",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "120 deterministic records paginated across 3 pages of 50; page 1 reported 36 observed vs 40 desired running and 4 without observation; failed filter returned 10 rows (http://localhost:4650/vms?powerState=failed)."
+      },
+      {
+        "key": "unknownAndStaleExplained",
+        "journeyId": "stale-unknown-offline",
+        "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Stale host row/detail was labelled stale observation with warning tones; unobserved host was labelled Not observed (never Offline); unobserved instance row showed Running (desired) + pending-observation and detail explained desired projection vs missing agent observation."
+      },
+      {
+        "key": "offlineRetainsLastKnown",
+        "journeyId": "stale-unknown-offline",
+        "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "During failed refresh the dashboard kept last-known metrics, showed the stale notice, then cleared it after refresh succeeded."
+      },
+      {
+        "key": "failedOperationOneActivation",
+        "journeyId": "failed-task-diagnosis",
+        "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Expanded tray exposed the failure cause; one keyboard activation on the tray task link opened canonical task detail, and one activation on the resource timeline link returned to the same task detail."
+      },
+      {
+        "key": "failureDiagnosisRedaction",
+        "journeyId": "failed-task-diagnosis",
+        "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Task detail, tray cause, timeline cause, and paged related events did not render fixture password/token/session/PATH markers."
+      },
+      {
+        "key": "technicalDetailsRedaction",
+        "journeyId": "technical-details-migrate-delete",
+        "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+        "status": "observed-unresolved",
+        "source": "observed-output",
+        "detail": "Observed unresolved leak in VmTechnicalDetails recorded-failures (4 fixture secret markers rendered raw). Sanitized tray/task-detail surfaces remain verified separately."
+      },
+      {
+        "key": "technicalDetailsOneDisclosure",
+        "journeyId": "technical-details-migrate-delete",
+        "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Attachments and placement were inspected through the single Technical details disclosure (1 disclosure element, 2 volume links, 2 network links, host node-2 link)."
+      },
+      {
+        "key": "migrateDowntimeWarning",
+        "journeyId": "technical-details-migrate-delete",
+        "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Migrate dialog showed full-transfer downtime warning, required disabled pause-first, excluded current/non-schedulable hosts, and sent pause_first:true to node-1 after cancel/Escape checks."
+      },
+      {
+        "key": "deleteTypedConfirmationSafety",
+        "journeyId": "technical-details-migrate-delete",
+        "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Delete dialog required exact instance name; mismatched confirmation stayed disabled; Cancel and Escape issued zero delete requests."
+      },
+      {
+        "key": "guidedCreateFromImage",
+        "journeyId": "guided-create-from-image",
+        "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Guided 3-step create required a deliberate ready-image choice, explained prerequisites, preserved inputs after discard-cancel, reviewed exact configuration, and sent the explicit image/network/placement payload."
+      },
+      {
+        "key": "createCancelSafety",
+        "journeyId": "guided-create-from-image",
+        "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Closing a dirty wizard required confirmation; Keep editing preserved values. Delayed submit was gated and reported terminal success with reference."
+      },
+      {
+        "key": "createSecretsNotPersisted",
+        "journeyId": "guided-create-from-image",
+        "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Cloud-init SSH key and userdata were absent from browser storage, cookies, URL, console, and post-submit state."
+      },
+      {
+        "key": "bulkBoundedNoAccidentalSubmit",
+        "journeyId": "bulk-bounded-concurrency",
+        "testTitle": "bulk start is bounded to concurrency 3 and queued submissions can be stopped before sending",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Bulk start required explicit review dialog with default focus on Cancel; Escape sent 0 requests; concurrency stopped at 3 with 2 queued; Stop submissions converted queued items to not-submitted without sending; in-flight accepted work completed."
+      },
+      {
+        "key": "bulkUnsavedRetryAndGracefulShutdown",
+        "journeyId": "bulk-partial-failure-shutdown",
+        "testTitle": "bulk partial failure retries only rejected item and graceful shutdown never forces power-off",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Partial failure reported 2 accepted / 1 rejected truthfully with canonical investigate link; retry resent only the rejected instance; graceful shutdown sent stop force:false for both eligible running instances."
+      },
+      {
+        "key": "driftDesiredObservedNonAutoApply",
+        "journeyId": "architecture-drift",
+        "testTitle": "architecture drift shows desired vs observed, manual reconciliation guidance, and non-auto-apply refresh",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Drift panel labelled Desired (applied) vs Observed (runtime), showed both findings with before/after values, stated reconciliation is manual and never auto-applied, and refresh issued only force_refresh:true with zero mutation requests."
+      },
+      {
+        "key": "roleAuthorization",
+        "journeyId": "viewer-authorization",
+        "testTitle": "viewer role cannot initiate bulk, migrate, or delete mutations",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Viewer bulk actions disabled with shared role reason; detail lifecycle/Migrate/Delete disabled/aria-disabled; keyboard activation produced no dialog and zero mutation/network write requests."
+      },
+      {
+        "key": "keyboardAndFocus",
+        "journeyId": "keyboard-axe-reflow",
+        "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Tray Enter/Escape focus restore, palette Ctrl+K/Escape focus restore, bulk dialog initial Cancel focus + Escape all verified through keyboard presses."
+      },
+      {
+        "key": "accessibilityAxe",
+        "journeyId": "keyboard-axe-reflow",
+        "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "7 Axe runs passed with zero violations (wcag2a/2aa/21a/21aa/22aa + target-size; color-contrast disabled and not claimed)."
+      },
+      {
+        "key": "reflowAndZoomEquivalence",
+        "journeyId": "keyboard-axe-reflow",
+        "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "Key routes showed no page-level horizontal overflow at 390px, 640px (200% zoom-equivalent), and CDP 640 CSS px at 2x DPR."
+      },
+      {
+        "key": "manualKeyboardScreenReader",
+        "journeyId": "keyboard-axe-reflow",
+        "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+        "status": "pending",
+        "source": "pending-manual",
+        "detail": "PENDING — not run in this automated qualification; requires manual keyboard and screen-reader verification."
+      },
+      {
+        "key": "screenshotsBothThemesWidths",
+        "journeyId": "screenshot-matrix",
+        "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
+        "status": "passed",
+        "source": "assertion",
+        "detail": "42 actual PNG screenshots were produced across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 0 capture blocker(s) recorded."
+      }
+    ]
+  },
+  "screenshots": {
+    "directory": "screenshots",
+    "expectedCount": 42,
+    "reportedCapturedCount": 42,
+    "reportedBlockedCount": 0,
+    "verifiedCapturedCount": 42,
+    "actualPngFiles": 42,
+    "unreportedFiles": [],
+    "blocked": [],
+    "files": [
+      {
+        "name": "ux16-light-1440-dashboard",
+        "file": "screenshots/ux16-light-1440-dashboard.png",
+        "status": "captured",
+        "bytes": 165661,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 165661
+      },
+      {
+        "name": "ux16-light-1440-instances",
+        "file": "screenshots/ux16-light-1440-instances.png",
+        "status": "captured",
+        "bytes": 200084,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 200084
+      },
+      {
+        "name": "ux16-light-1440-instance-detail",
+        "file": "screenshots/ux16-light-1440-instance-detail.png",
+        "status": "captured",
+        "bytes": 130857,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 130857
+      },
+      {
+        "name": "ux16-light-1440-task-detail",
+        "file": "screenshots/ux16-light-1440-task-detail.png",
+        "status": "captured",
+        "bytes": 147032,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 147032
+      },
+      {
+        "name": "ux16-light-1280-dashboard",
+        "file": "screenshots/ux16-light-1280-dashboard.png",
+        "status": "captured",
+        "bytes": 146296,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 146296
+      },
+      {
+        "name": "ux16-light-1280-instances",
+        "file": "screenshots/ux16-light-1280-instances.png",
+        "status": "captured",
+        "bytes": 159859,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 159859
+      },
+      {
+        "name": "ux16-light-1280-instance-detail",
+        "file": "screenshots/ux16-light-1280-instance-detail.png",
+        "status": "captured",
+        "bytes": 104688,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 104688
+      },
+      {
+        "name": "ux16-light-1280-task-detail",
+        "file": "screenshots/ux16-light-1280-task-detail.png",
+        "status": "captured",
+        "bytes": 121908,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 121908
+      },
+      {
+        "name": "ux16-light-1024-dashboard",
+        "file": "screenshots/ux16-light-1024-dashboard.png",
+        "status": "captured",
+        "bytes": 139068,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 139068
+      },
+      {
+        "name": "ux16-light-1024-instances",
+        "file": "screenshots/ux16-light-1024-instances.png",
+        "status": "captured",
+        "bytes": 128116,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 128116
+      },
+      {
+        "name": "ux16-light-1024-instance-detail",
+        "file": "screenshots/ux16-light-1024-instance-detail.png",
+        "status": "captured",
+        "bytes": 99635,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 99635
+      },
+      {
+        "name": "ux16-light-1024-task-detail",
+        "file": "screenshots/ux16-light-1024-task-detail.png",
+        "status": "captured",
+        "bytes": 109658,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 109658
+      },
+      {
+        "name": "ux16-light-390-dashboard",
+        "file": "screenshots/ux16-light-390-dashboard.png",
+        "status": "captured",
+        "bytes": 77208,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 77208
+      },
+      {
+        "name": "ux16-light-390-instances",
+        "file": "screenshots/ux16-light-390-instances.png",
+        "status": "captured",
+        "bytes": 63542,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 63542
+      },
+      {
+        "name": "ux16-light-390-instance-detail",
+        "file": "screenshots/ux16-light-390-instance-detail.png",
+        "status": "captured",
+        "bytes": 51824,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 51824
+      },
+      {
+        "name": "ux16-light-390-task-detail",
+        "file": "screenshots/ux16-light-390-task-detail.png",
+        "status": "captured",
+        "bytes": 52935,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 52935
+      },
+      {
+        "name": "ux16-dark-1440-dashboard",
+        "file": "screenshots/ux16-dark-1440-dashboard.png",
+        "status": "captured",
+        "bytes": 166880,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 166880
+      },
+      {
+        "name": "ux16-dark-1440-instances",
+        "file": "screenshots/ux16-dark-1440-instances.png",
+        "status": "captured",
+        "bytes": 201692,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 201692
+      },
+      {
+        "name": "ux16-dark-1440-instance-detail",
+        "file": "screenshots/ux16-dark-1440-instance-detail.png",
+        "status": "captured",
+        "bytes": 132598,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 132598
+      },
+      {
+        "name": "ux16-dark-1440-task-detail",
+        "file": "screenshots/ux16-dark-1440-task-detail.png",
+        "status": "captured",
+        "bytes": 149510,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 149510
+      },
+      {
+        "name": "ux16-dark-1280-dashboard",
+        "file": "screenshots/ux16-dark-1280-dashboard.png",
+        "status": "captured",
+        "bytes": 147839,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 147839
+      },
+      {
+        "name": "ux16-dark-1280-instances",
+        "file": "screenshots/ux16-dark-1280-instances.png",
+        "status": "captured",
+        "bytes": 161191,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 161191
+      },
+      {
+        "name": "ux16-dark-1280-instance-detail",
+        "file": "screenshots/ux16-dark-1280-instance-detail.png",
+        "status": "captured",
+        "bytes": 105966,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 105966
+      },
+      {
+        "name": "ux16-dark-1280-task-detail",
+        "file": "screenshots/ux16-dark-1280-task-detail.png",
+        "status": "captured",
+        "bytes": 123763,
+        "width": 1280,
+        "height": 800,
+        "pixelWidth": 1280,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 123763
+      },
+      {
+        "name": "ux16-dark-1024-dashboard",
+        "file": "screenshots/ux16-dark-1024-dashboard.png",
+        "status": "captured",
+        "bytes": 140384,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 140384
+      },
+      {
+        "name": "ux16-dark-1024-instances",
+        "file": "screenshots/ux16-dark-1024-instances.png",
+        "status": "captured",
+        "bytes": 128788,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 128788
+      },
+      {
+        "name": "ux16-dark-1024-instance-detail",
+        "file": "screenshots/ux16-dark-1024-instance-detail.png",
+        "status": "captured",
+        "bytes": 101256,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 101256
+      },
+      {
+        "name": "ux16-dark-1024-task-detail",
+        "file": "screenshots/ux16-dark-1024-task-detail.png",
+        "status": "captured",
+        "bytes": 110927,
+        "width": 1024,
+        "height": 768,
+        "pixelWidth": 1024,
+        "pixelHeight": 768,
+        "exists": true,
+        "bytesActual": 110927
+      },
+      {
+        "name": "ux16-dark-390-dashboard",
+        "file": "screenshots/ux16-dark-390-dashboard.png",
+        "status": "captured",
+        "bytes": 77607,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 77607
+      },
+      {
+        "name": "ux16-dark-390-instances",
+        "file": "screenshots/ux16-dark-390-instances.png",
+        "status": "captured",
+        "bytes": 64746,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 64746
+      },
+      {
+        "name": "ux16-dark-390-instance-detail",
+        "file": "screenshots/ux16-dark-390-instance-detail.png",
+        "status": "captured",
+        "bytes": 52988,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 52988
+      },
+      {
+        "name": "ux16-dark-390-task-detail",
+        "file": "screenshots/ux16-dark-390-task-detail.png",
+        "status": "captured",
+        "bytes": 54269,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 54269
+      },
+      {
+        "name": "ux16-light-1440-migrate-dialog",
+        "file": "screenshots/ux16-light-1440-migrate-dialog.png",
+        "status": "captured",
+        "bytes": 175960,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 175960
+      },
+      {
+        "name": "ux16-light-1440-drift-panel",
+        "file": "screenshots/ux16-light-1440-drift-panel.png",
+        "status": "captured",
+        "bytes": 156381,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 156381
+      },
+      {
+        "name": "ux16-light-390-migrate-dialog",
+        "file": "screenshots/ux16-light-390-migrate-dialog.png",
+        "status": "captured",
+        "bytes": 66219,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 66219
+      },
+      {
+        "name": "ux16-light-390-drift-panel",
+        "file": "screenshots/ux16-light-390-drift-panel.png",
+        "status": "captured",
+        "bytes": 60211,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 60211
+      },
+      {
+        "name": "ux16-dark-1440-migrate-dialog",
+        "file": "screenshots/ux16-dark-1440-migrate-dialog.png",
+        "status": "captured",
+        "bytes": 174662,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 174662
+      },
+      {
+        "name": "ux16-dark-1440-drift-panel",
+        "file": "screenshots/ux16-dark-1440-drift-panel.png",
+        "status": "captured",
+        "bytes": 159660,
+        "width": 1440,
+        "height": 900,
+        "pixelWidth": 1440,
+        "pixelHeight": 900,
+        "exists": true,
+        "bytesActual": 159660
+      },
+      {
+        "name": "ux16-dark-390-migrate-dialog",
+        "file": "screenshots/ux16-dark-390-migrate-dialog.png",
+        "status": "captured",
+        "bytes": 66528,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 66528
+      },
+      {
+        "name": "ux16-dark-390-drift-panel",
+        "file": "screenshots/ux16-dark-390-drift-panel.png",
+        "status": "captured",
+        "bytes": 62136,
+        "width": 390,
+        "height": 844,
+        "pixelWidth": 390,
+        "pixelHeight": 844,
+        "exists": true,
+        "bytesActual": 62136
+      },
+      {
+        "name": "ux16-light-640-2x-dashboard",
+        "file": "screenshots/ux16-light-640-2x-dashboard.png",
+        "status": "captured",
+        "bytes": 85787,
+        "width": 640,
+        "height": 800,
+        "pixelWidth": 640,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 85787
+      },
+      {
+        "name": "ux16-light-640-2x-instance-detail",
+        "file": "screenshots/ux16-light-640-2x-instance-detail.png",
+        "status": "captured",
+        "bytes": 81415,
+        "width": 640,
+        "height": 800,
+        "pixelWidth": 640,
+        "pixelHeight": 800,
+        "exists": true,
+        "bytesActual": 81415
+      }
+    ]
+  },
+  "failuresAndUnresolvedFindings": [
+    {
+      "kind": "unresolved-finding",
+      "journeyId": "technical-details-migrate-delete",
+      "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+      "id": "technical-details-raw-failure-message",
+      "status": "observed-unresolved",
+      "detail": "VmTechnicalDetails recorded-failures rendered unsanitized error_message markers: qual-password-secret-047, qual-bearer-secret-047, qual-session-secret-047, /usr/local/sbin"
+    }
+  ],
+  "baselineRun": {
+    "status": "attempted-failed-with-blockers",
+    "artifact": "docs/evidence/webui-ux/baseline-attempt.json",
+    "schema_version": 1,
+    "baselineCommit": {
+      "sha": "14606b13ee6d929d64630612c2a175d8642f3665",
+      "shortSha": "14606b13ee6d",
+      "subject": "docs(release): record rc.23 passing exact-tag lanes (#1113)"
+    },
+    "attemptedAt": "2026-12-20T10:32:17.350Z",
+    "finishedAt": "2026-12-20T10:33:23.318Z",
+    "isolatedWorktree": "/tmp/opencode/ux16-baseline",
+    "isolationMethod": "git worktree add --detach /tmp/opencode/ux16-baseline 14606b13ee6d929d64630612c2a175d8642f3665 (removed afterwards; no release refs/tags or host state modified)",
+    "harness": {
+      "description": "The new qualification spec/fixtures/runner were copied into an isolated checkout of baseline commit 14606b13ee6d; baseline application source was not modified. A temporary harness Playwright config pointed Playwright at the runner-started preview on port 4651 (the baseline config hardcodes port 4173) and reduced expect/action/test timeouts (expect 500ms, action 2000ms, test 20s, screenshot-matrix 60s) to bound the baseline attempt. Post-change qualification uses the standard spec timeouts.",
+      "copiedFiles": [
+        "ui/tests/e2e/ux16-qualification-fixtures.ts",
+        "ui/tests/e2e/ux16-operator-qualification.spec.ts (timeouts reduced only in the baseline copy)",
+        "ui/scripts/ux16-qualification.mjs",
+        "ui/playwright.ux16.baseline.config.ts (temporary baseline harness config)"
+      ],
+      "runCommand": "node ui/scripts/ux16-qualification.mjs --out=/tmp/opencode/ux16-baseline-out --port=4651 --skip-build --config=/tmp/opencode/ux16-baseline/ui/playwright.ux16.baseline.config.ts",
+      "workspaceDependencyNote": "ui/node_modules in the isolated baseline checkout was symlinked to the shared installed dependency tree; baseline package.json matches."
+    },
+    "commands": [
+      {
+        "label": "preview",
+        "command": "npm --prefix ui run preview -- --port 4651 --host localhost",
+        "cwd": "/tmp/opencode/ux16-baseline",
+        "exitCode": null,
+        "readyMs": 806,
+        "url": "http://localhost:4651",
+        "error": null
+      },
+      {
+        "label": "qualification-playwright",
+        "command": "/tmp/opencode/ux16-baseline/ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --config=/tmp/opencode/ux16-baseline/ui/playwright.ux16.baseline.config.ts --reporter=json --workers=1 --output=/tmp/ux16-qualification-IhGGLG/test-results",
+        "cwd": "/tmp/opencode/ux16-baseline/ui",
+        "exitCode": 1,
+        "durationMs": 65108,
+        "env": {
+          "PLAYWRIGHT_BASE_URL": "http://localhost:4651",
+          "PLAYWRIGHT_PORT": "4651",
+          "UX16_METRICS_DIR": "/tmp/opencode/ux16-baseline-out/journeys",
+          "UX16_SCREENSHOT_DIR": "/tmp/opencode/ux16-baseline-out/screenshots"
+        },
+        "error": null,
+        "stderrTail": ""
+      }
+    ],
+    "summary": {
+      "startedAt": "2026-12-20T10:32:17.350Z",
+      "finishedAt": "2026-12-20T10:33:23.318Z",
+      "durationMs": 65968,
+      "totalTests": 12,
+      "passedTests": 1,
+      "failedTests": 11,
+      "skippedTests": 0,
+      "playwrightExitCode": 1,
+      "playwrightStats": {
+        "startTime": "2026-12-20T10:32:18.702Z",
+        "duration": 64590.195,
+        "expected": 1,
+        "skipped": 0,
+        "unexpected": 11,
+        "flaky": 0
+      },
+      "consequenceChecklist": {
+        "passed": 1,
+        "observed-unresolved": 0,
+        "pending": 0,
+        "total": 1
+      },
+      "screenshotExpectedCount": 42,
+      "screenshotVerifiedCapturedCount": 6,
+      "screenshotBlockedCount": 36,
+      "unresolvedFindingCount": 1
+    },
+    "tests": [
+      {
+        "testTitle": "single search entry finds a loaded instance and routes in one activation",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 1000,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\n  - waiting for getByRole('dialog', { name: 'Command palette' })\n    7 × locator resolved to 0 elements\n      - unexpected value \"0\"",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "120-record inventory paginates with truthful observed and desired summary",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 815,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 799,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \"stale observation\"\nReceived string:    \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\nTimeout: 500ms\n\nCall log:\n  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\n  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\n    6 × locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">…</tr>\n      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 794,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\n  - waiting for getByTestId('task-tray-panel')",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 877,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\n    7 × locator resolved to 0 elements\n      - unexpected value \"0\"",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 2367,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: /create instance/i })",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "bulk start is bounded to concurrency 3 and queued submissions can be stopped before sending",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 798,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "bulk partial failure retries only rejected item and graceful shutdown never forces power-off",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 2393,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "architecture drift shows desired vs observed, manual reconciliation guidance, and non-auto-apply refresh",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 903,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \"Desired (applied):\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\n  - waiting for getByTestId('drift-desired-observed')",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "viewer role cannot initiate bulk, migrate, or delete mutations",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 2375,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+        "journeyId": null,
+        "status": "failed",
+        "playwrightStatus": "failed",
+        "resultStatus": "failed",
+        "playwrightDurationMs": 838,
+        "metricDurationMs": null,
+        "metricAvailable": false,
+        "error": "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')",
+        "consequenceChecklist": {},
+        "sessionMetrics": null
+      },
+      {
+        "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
+        "journeyId": "screenshot-matrix",
+        "status": "passed",
+        "playwrightStatus": "passed",
+        "resultStatus": "passed",
+        "playwrightDurationMs": 43966,
+        "metricDurationMs": 43859,
+        "metricAvailable": true,
+        "error": "",
+        "consequenceChecklist": {
+          "screenshotsBothThemesWidths": {
+            "status": "passed",
+            "source": "assertion",
+            "detail": "6 actual PNG screenshots were produced across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 36 capture blocker(s) recorded."
+          }
+        },
+        "sessionMetrics": {
+          "clicks": 4,
+          "keydowns": 0,
+          "activations": 4,
+          "keyActivations": 0,
+          "navigations": [
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/",
+            "/vms",
+            "/vms/vm-047",
+            "/tasks/task-failed-047",
+            "/vms/vm-047",
+            "/architectures/arch-qual",
+            "/vms/vm-047",
+            "/architectures/arch-qual",
+            "/vms/vm-047",
+            "/architectures/arch-qual",
+            "/vms/vm-047",
+            "/architectures/arch-qual",
+            "/",
+            "/vms/vm-047"
+          ],
+          "navigationCount": 42,
+          "kind": "automated-route-click-and-key-activation-counts",
+          "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+        }
+      }
+    ],
+    "screenshots": {
+      "expectedCount": 42,
+      "verifiedCapturedCount": 6,
+      "reportedBlockedCount": 36,
+      "actualPngFiles": 6,
+      "note": "6 baseline captures were produced in the temporary baseline output directory (4 architecture drift panel captures plus 2 640px/2x dashboard/instance-detail captures that only asserted shell visibility/overflow). 36 required captures were blocked because baseline commit 14606b13ee6d lacks the post-UX dashboard/instances pagination/disclosure/task-detail/migrate selectors and features. Baseline PNGs are not part of the post-change screenshot inventory; full blocker details are in baseline-results.json.",
+      "blockers": [
+        {
+          "name": "ux16-light-1440-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-light-1440-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-light-1440-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-light-1440-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-light-1280-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-light-1280-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-light-1280-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-light-1280-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-light-1024-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-light-1024-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-light-1024-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-light-1024-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-light-390-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-light-390-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-light-390-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-light-390-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-dark-1440-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-dark-1440-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-dark-1440-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-dark-1440-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-dark-1280-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-dark-1280-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-dark-1280-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-dark-1280-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-dark-1024-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-dark-1024-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-dark-1024-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-dark-1024-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-dark-390-dashboard",
+          "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        },
+        {
+          "name": "ux16-dark-390-instances",
+          "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        },
+        {
+          "name": "ux16-dark-390-instance-detail",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        },
+        {
+          "name": "ux16-dark-390-task-detail",
+          "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        },
+        {
+          "name": "ux16-light-1440-migrate-dialog",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        },
+        {
+          "name": "ux16-light-390-migrate-dialog",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        },
+        {
+          "name": "ux16-dark-1440-migrate-dialog",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        },
+        {
+          "name": "ux16-dark-390-migrate-dialog",
+          "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        }
+      ]
+    },
+    "taskMetrics": {
+      "status": "unavailable-blocked-for-most-journeys",
+      "detail": "11 of 12 baseline test cases failed before completing their journey, so baseline completion, navigation/click counts and consequence checklists are unavailable for those journeys. The screenshot-matrix test completed with machine-derived sessionMetrics/consequenceChecklist but produced only 6/42 required captures (36 explicit blockers). Baseline timings above are Playwright test durations measured under reduced harness timeouts; they are not human task times and are not directly comparable to post-change wall-clock test durations."
+    },
+    "failuresAndUnresolvedFindings": [
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "single search entry finds a loaded instance and routes in one activation",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('dialog', { name: 'Command palette' })\u001b[22m\n\u001b[2m    7 × locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('dialog', { name: 'Command palette' })\u001b[22m\n\u001b[2m    7 × locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n\n\n  308 | \t\tawait page.keyboard.press('Control+k');\n  309 | \t\tconst palette = page.getByRole('dialog', { name: 'Command palette' });\n> 310 | \t\tawait expect(palette).toHaveCount(1);\n      | \t\t                      ^\n  311 | \t\tawait expect(palette).toBeVisible();\n  312 | \t\tconst input = palette.getByRole('textbox', { name: 'Command search' });\n  313 | \t\tawait expect(input).toBeFocused();\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:310:25"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "120-record inventory paginates with truthful observed and desired summary",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n\n\n  383 | \t\tconst observedUnknown = page1.filter((vm) => vm.observed_power_state === null).length;\n  384 |\n> 385 | \t\tawait expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');\n      | \t\t                                                   ^\n  386 | \t\tawait expect(page.getByRole('link', { name: 'service-001', exact: true })).toBeVisible();\n  387 | \t\tconst tableRows = page.locator('tbody tr');\n  388 | \t\tawait expect(tableRows).toHaveCount(50);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:385:54"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \u001b[32m\"stale\u001b[7m observation\u001b[27m\"\u001b[39m\nReceived string:    \u001b[31m\"\u001b[7mhv-\u001b[27mstale\u001b[7mdefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\u001b[27m\"\u001b[39m\nTimeout: 500ms\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\u001b[22m\n\u001b[2m    6 × locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">…</tr>\u001b[22m\n\u001b[2m      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \u001b[32m\"stale\u001b[7m observation\u001b[27m\"\u001b[39m\nReceived string:    \u001b[31m\"\u001b[7mhv-\u001b[27mstale\u001b[7mdefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\u001b[27m\"\u001b[39m\nTimeout: 500ms\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\u001b[22m\n\u001b[2m    6 × locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">…</tr>\u001b[22m\n\u001b[2m      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\u001b[22m\n\n\n  454 | \t\tconst table = page.getByRole('table');\n  455 | \t\tconst staleRow = table.getByRole('row').filter({ hasText: 'hv-stale' });\n> 456 | \t\tawait expect(staleRow).toContainText('stale observation');\n      | \t\t                       ^\n  457 | \t\tawait expect(staleRow).toContainText('2m ago (stale)');\n  458 | \t\tawait expect(staleRow.locator('[data-tone=\"healthy\"]')).toHaveCount(0);\n  459 | \t\tawait expect(staleRow.locator('[data-tone=\"warning\"]')).toHaveCount(2);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:456:26"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-tray-panel')\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-tray-panel')\u001b[22m\n\n\n  575 |\n  576 | \t\tconst panel = page.getByTestId('task-tray-panel');\n> 577 | \t\tawait expect(panel).toBeVisible();\n      | \t\t                    ^\n  578 | \t\tconst failure = panel\n  579 | \t\t\t.getByTestId('task-tray-failure-item')\n  580 | \t\t\t.filter({ hasText: 'task-failed-047' });\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:577:23"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\u001b[22m\n\u001b[2m    7 × locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\u001b[22m\n\u001b[2m    7 × locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n\n\n  697 |\n  698 | \t\tconst disclosures = page.locator('details[data-testid=\"expert-disclosure\"]');\n> 699 | \t\tawait expect(disclosures).toHaveCount(1);\n      | \t\t                          ^\n  700 | \t\tconst disclosure = disclosures.first();\n  701 | \t\tawait expect(disclosure).not.toHaveAttribute('open', '');\n  702 | \t\tawait disclosure.locator('summary').click();\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:699:29"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
+        "status": "failed",
+        "errors": [
+          "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /create instance/i })\u001b[22m\n",
+          "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /create instance/i })\u001b[22m\n\n\n  935 | \t\tawait gotoQualificationPage(page, '/vms');\n  936 |\n> 937 | \t\tawait page.getByRole('button', { name: /create instance/i }).click();\n      | \t\t                                                             ^\n  938 | \t\tconst step1 = page.getByRole('dialog', { name: 'Create instance — Step 1 of 3' });\n  939 | \t\tawait expect(step1).toBeVisible();\n  940 | \t\tawait expect(page.locator('#vm-image')).toHaveValue('');\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:937:64"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "bulk start is bounded to concurrency 3 and queued submissions can be stopped before sending",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n\n\n  1095 | \t\t}\n  1096 | \t\tawait gotoQualificationPage(page, '/vms');\n> 1097 | \t\tawait expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');\n       | \t\t                                                   ^\n  1098 | \t\tfor (const item of selected) {\n  1099 | \t\t\tawait rowCheckbox(page, item.vmId, item.name).check();\n  1100 | \t\t}\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1097:54"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "bulk partial failure retries only rejected item and graceful shutdown never forces power-off",
+        "status": "failed",
+        "errors": [
+          "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\u001b[22m\n",
+          "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\u001b[22m\n\n\n  1220 | \t\tawait gotoQualificationPage(page, '/vms');\n  1221 | \t\tfor (const item of startIds) {\n> 1222 | \t\t\tawait rowCheckbox(page, item.vmId, item.name).check();\n       | \t\t\t                                              ^\n  1223 | \t\t}\n  1224 | \t\tawait page.getByTestId('bulk-start-button').click();\n  1225 | \t\tawait expect(\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1222:50"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "architecture drift shows desired vs observed, manual reconciliation guidance, and non-auto-apply refresh",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \u001b[32m\"Desired (applied):\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('drift-desired-observed')\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \u001b[32m\"Desired (applied):\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('drift-desired-observed')\u001b[22m\n\n\n  1325 | \t\tawait expect(page.getByTestId('drift-status-banner')).toContainText('2 drift findings.');\n  1326 | \t\tawait expect(page.getByTestId('drift-total-count')).toContainText('2');\n> 1327 | \t\tawait expect(page.getByTestId('drift-desired-observed')).toContainText(\n       | \t\t                                                         ^\n  1328 | \t\t\t'Desired (applied):'\n  1329 | \t\t);\n  1330 | \t\tawait expect(page.getByTestId('drift-desired-observed')).toContainText(\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1327:60"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "viewer role cannot initiate bulk, migrate, or delete mutations",
+        "status": "failed",
+        "errors": [
+          "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\u001b[22m\n",
+          "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\u001b[22m\n\n\n  1413 | \t\t});\n  1414 | \t\tawait gotoQualificationPage(page, '/vms');\n> 1415 | \t\tawait page.getByRole('checkbox', { name: 'Select all instances on this page' }).click();\n       | \t\t                                                                                ^\n  1416 | \t\tawait expect(page.getByTestId('bulk-start-button')).toBeDisabled();\n  1417 | \t\tawait expect(page.getByTestId('bulk-shutdown-button')).toBeDisabled();\n  1418 | \t\tawait expect(page.getByTestId('bulk-skipped-start')).toHaveCount(50);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1415:83"
+        ]
+      },
+      {
+        "kind": "journey-failed",
+        "journeyId": null,
+        "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
+        "status": "failed",
+        "errors": [
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n",
+          "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n\n\n  1476 |\n  1477 | \t\tawait gotoQualificationPage(page, '/');\n> 1478 | \t\tawait expect(page.getByTestId('overview-metric-hosts')).toBeVisible();\n       | \t\t                                                        ^\n  1479 |\n  1480 | \t\t// Keyboard: tray toggle Enter/Escape focus restoration.\n  1481 | \t\tconst trayToggle = page.getByTestId('task-tray-toggle');\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1478:59"
+        ]
+      },
+      {
+        "kind": "unresolved-finding",
+        "journeyId": "screenshot-matrix",
+        "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
+        "id": "screenshot-capture-blockers",
+        "status": "blocked",
+        "detail": "36 screenshot capture(s) failed: ux16-light-1440-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-1440-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-1440-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-1440-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-1280-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-1280-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-1280-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-1280-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-1024-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-1024-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-1024-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-1024-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-390-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-390-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-390-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-390-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-1440-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-1440-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-1440-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-1440-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-1280-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-1280-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-1280-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-1280-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-1024-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-1024-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-1024-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-1024-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-390-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-390-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-390-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-390-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-1440-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n; ux16-light-390-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n; ux16-dark-1440-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n; ux16-dark-390-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n"
+      },
+      {
+        "kind": "screenshot-count-mismatch",
+        "detail": "Expected 42 screenshots, verified 6 captured files on disk, 36 blocked."
+      },
+      {
+        "kind": "playwright-nonzero-exit",
+        "detail": "Playwright exited with code 1"
+      }
+    ],
+    "fullResultsArtifact": "docs/evidence/webui-ux/baseline-results.json",
+    "notes": [
+      "Busy/blocked baseline features observed from measured failures: no command-palette dialog, no 120-record pagination pager/legend, no freshness labels, no task tray panel, no technical-details disclosure, no guided create instance entry clickable in this fixture, no bulk action bar, and no drift desired/observed panel text.",
+      "No baseline timings, pass rates, or improvements are inferred beyond this actual run.",
+      "The post-change run is measured separately against the tested commit recorded in results.json."
+    ]
+  },
+  "humanUsability": {
+    "status": "PENDING — NOT RUN",
+    "participants": {
+      "unfamiliarInfrastructureUsersRequired": 3,
+      "experiencedOperatorsRequired": 2,
+      "recruited": 0,
+      "completed": 0,
+      "note": "Targets require at least three infrastructure users unfamiliar with CHV and two experienced operators where available; no participants have been recruited or run."
+    },
+    "targets": {
+      "unassistedCompletion": ">=90% of common tasks completed unassisted",
+      "accidentalDestructiveSubmission": "0 accidental destructive submissions",
+      "stateExplanation": "Correct desired vs observed vs stale/unknown state explanation",
+      "findInstance": "Find an instance through one search entry",
+      "taskContext": "Reach task context in one activation from the task tray or resource timeline/detail",
+      "technicalDetails": "Reach attachments/placement technical details in one disclosure"
+    },
+    "protocol": [
+      "Recruit at least 3 participants unfamiliar with CHV/infrastructure operations and 2 experienced operators where available; record roles and prior experience without fabricated data.",
+      "Run moderated task sessions on a clean seeded build using the documented fixture or lab environment; give no coaching unless the participant is blocked, and record assistance separately.",
+      "Tasks: find an instance via search, create from image with guided provisioning, explain an unknown/stale instance state, diagnose a failed operation from tray/resource, inspect attachments/placement through technical details, migrate with downtime warning, perform bounded bulk action safely, and review architecture drift.",
+      "Record task completion, time-on-task, errors, navigation/click counts, whether the participant reached task context in one activation, opened technical details in one disclosure, used one search entry, and could explain consequences/downtime/non-auto-apply behavior.",
+      "Measure accidental destructive submissions (including deleted/forced/migrated without confirmation) and stop/retest any participant who encounters a real destructive defect.",
+      "Include manual keyboard-only and screen-reader passes (for example NVDA/JAWS/VoiceOver/Orca) separate from automated Axe checks.",
+      "Do not publish improvement or timing claims until human sessions actually run; keep #1133/#1117 honest about unmet human qualification."
+    ],
+    "manualKeyboardScreenReaderVerification": "PENDING — NOT RUN (automated keyboard/focus checks do not replace manual screen-reader verification)"
+  },
+  "limitations": [
+    "Mocked browser tests and route assertions are not production proof and do not verify real control-plane/agent/Cloud Hypervisor behavior.",
+    "Automated click/key-activation counts are not human usability metrics; timings are wall-clock test runtimes, not human task times.",
+    "Axe accessibility checks exclude color-contrast (owned by UX02 #1119) and do not replace manual keyboard/screen-reader verification.",
+    "Human usability study participants, completion rates, timings, and feedback are PENDING/NOT RUN.",
+    "Baseline metrics are recorded only if an isolated baseline attempt actually ran; otherwise they are explicitly unavailable/blocked and are not inferred."
+  ]
+}

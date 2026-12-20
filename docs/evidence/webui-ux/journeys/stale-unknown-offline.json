@@ -1,0 +1,82 @@
+{
+  "schema_version": 1,
+  "journeyId": "stale-unknown-offline",
+  "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
+  "title": "Unknown and stale state explained; offline refresh retains last known data and recovers",
+  "persona": "novice-infrastructure",
+  "role": "admin",
+  "theme": "light",
+  "viewport": "default",
+  "status": "passed",
+  "durationMs": 1321,
+  "startedAt": "2026-12-20T10:41:42.398Z",
+  "finishedAt": "2026-12-20T10:41:43.719Z",
+  "checks": [
+    {
+      "name": "stale-row",
+      "detail": "hv-stale default TENANTREADY · STALE OBSERVATION 2M AGO (STALE) 128 512 GiB 20 TiB KVM v0.4.0-rc.23"
+    },
+    {
+      "name": "unknown-row",
+      "detail": "hv-unknown default UNKNOWN NOT OBSERVED 64 256 GiB 20 TiB — v0.4.0-rc.23"
+    },
+    {
+      "name": "stale-node-detail",
+      "detail": "Hosts HOST ID NODE-3 hv-stale TENANTREADY · STALE OBSERVATION Enter maintenance Drain host Pause scheduling Resume scheduling Remove host"
+    },
+    {
+      "name": "vms-unobserved-summary",
+      "detail": "35 observed running and 41 desired running among 50 instances on this page(120 matching in total)(4 without an observation on this page)."
+    },
+    {
+      "name": "vm-063-unknown-explanation",
+      "detail": "INSTANCE SUMMARY Instance ledger-worker-063 Reported power state Running (desired) Control-plane desired projection; not an observation. Desired power state Running Control-plane desired state; not an observation. Observed power state Not observed No agent observation of runtime power state was recorded. Health Not observed No health signal was supplied; health is not inferred from power or lifecycle state. Freshness Not observed Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time. Active operation None reported No active operation appears in the recent tasks supplied for this resource. State source desired Control-plane desired projection;"
+    },
+    {
+      "name": "offline-stale-notice",
+      "detail": "Data may be stale — showing last known fleet overview while refresh is unavailable."
+    },
+    {
+      "name": "offline-recovered",
+      "detail": "stale notice cleared after successful refresh"
+    }
+  ],
+  "consequenceChecklist": {
+    "unknownAndStaleExplained": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Stale host row/detail was labelled stale observation with warning tones; unobserved host was labelled Not observed (never Offline); unobserved instance row showed Running (desired) + pending-observation and detail explained desired projection vs missing agent observation."
+    },
+    "offlineRetainsLastKnown": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "During failed refresh the dashboard kept last-known metrics, showed the stale notice, then cleared it after refresh succeeded."
+    }
+  },
+  "sessionMetrics": {
+    "clicks": 4,
+    "keydowns": 0,
+    "activations": 4,
+    "keyActivations": 0,
+    "navigations": [
+      "/nodes",
+      "/nodes/node-3",
+      "/vms?page=2",
+      "/vms/vm-063",
+      "/"
+    ],
+    "navigationCount": 5,
+    "kind": "automated-route-click-and-key-activation-counts",
+    "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+  },
+  "observedMutationSummary": {
+    "mutateRequests": [],
+    "createRequestCount": 0,
+    "deleteRequestCount": 0,
+    "driftRequests": [],
+    "networkMutations": []
+  },
+  "unresolvedFindings": [],
+  "screenshots": [],
+  "extra": {}
+}
