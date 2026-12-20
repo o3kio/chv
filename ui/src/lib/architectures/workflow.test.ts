@@ -40,6 +40,39 @@ const FLEET_VALID: FleetCheckResult = {
 	findings: []
 };
 
+const INVALID_VALIDATION: ValidationResult = {
+	status: 'invalid',
+	summary: { errors: 1, warnings: 0, info: 0 },
+	findings: [
+		{
+			severity: 'error',
+			code: 'INVALID_CIDR',
+			message: 'bad cidr',
+			path: 'networks[0].cidr',
+			resource_ref: 'networks/lan',
+			blocking: true,
+			suggestion: null
+		}
+	]
+};
+
+const FAILED_FLEET: FleetCheckResult = {
+	status: 'invalid',
+	inventory_snapshot_id: 'snap-1',
+	checked_at: '2026-01-01T00:00:00Z',
+	findings: [
+		{
+			severity: 'error',
+			code: 'NO_CAPACITY',
+			message: 'not enough memory',
+			path: 'instances[0].memory_mb',
+			resource_ref: 'instances/web',
+			blocking: true,
+			suggestion: null
+		}
+	]
+};
+
 function makePlan(overrides: Partial<PlanResult> = {}): PlanResult {
 	return {
 		plan_id: 'plan-1',
@@ -278,6 +311,70 @@ describe('deriveWorkflowGuidance', () => {
 			planResult: makePlan()
 		});
 		expect(drifted.next).toMatchObject({ stepId: 'drift', label: 'Review drift' });
+	});
+
+	it('treats a plan for another architecture as unusable even with a matching version', () => {
+		const guidance = derive({
+			validationResult: VALID,
+			fleetResult: FLEET_VALID,
+			planResult: makePlan({ architecture_id: 'arch-other' })
+		});
+		expect(guidance.next).toMatchObject({
+			stepId: 'plan',
+			label: 'Generate new plan',
+			tab: 'plan',
+			action: 'plan'
+		});
+		expect(guidance.summary).toMatch(/another architecture/i);
+		expect(guidance.summary).not.toMatch(/plan is current/i);
+		expect(guidance.steps.find((s) => s.id === 'plan')?.state).toBe('attention');
+		expect(guidance.steps.find((s) => s.id === 'review')?.state).toBe('attention');
+	});
+
+	it('keeps applying lifecycle guidance ahead of invalid validation and failed fleet', () => {
+		const guidance = derive({
+			architecture: { ...BASE_ARCH, status: 'applying' },
+			validationResult: INVALID_VALIDATION,
+			fleetResult: FAILED_FLEET,
+			planResult: makePlan({ status: 'failed_validation' })
+		});
+		expect(guidance.next).toEqual({
+			stepId: 'apply',
+			label: 'View run progress',
+			tab: 'plan',
+			action: 'open',
+			href: '/architectures/arch-1/runs'
+		});
+		expect(guidance.summary).toMatch(/run is in progress/i);
+		expect(guidance.steps.find((s) => s.id === 'apply')?.state).toBe('current');
+	});
+
+	it('keeps applied lifecycle drift guidance ahead of invalid validation and failed fleet', () => {
+		const guidance = derive({
+			architecture: { ...BASE_ARCH, status: 'applied' },
+			validationResult: INVALID_VALIDATION,
+			fleetResult: FAILED_FLEET,
+			planResult: makePlan({ status: 'failed_validation' })
+		});
+		expect(guidance.next).toMatchObject({
+			stepId: 'drift',
+			label: 'Observe drift',
+			tab: 'drift',
+			action: 'open'
+		});
+		expect(guidance.summary).toMatch(/observed runtime/i);
+
+		const drifted = derive({
+			architecture: { ...BASE_ARCH, status: 'applied' },
+			validationResult: INVALID_VALIDATION,
+			fleetResult: FAILED_FLEET,
+			driftStatus: 'drifted'
+		});
+		expect(drifted.next).toMatchObject({
+			stepId: 'drift',
+			label: 'Review drift',
+			tab: 'drift'
+		});
 	});
 
 	it('marks archived architectures read-only', () => {

@@ -77,6 +77,8 @@ interface MockRouteOpts {
 	createSpy?: { body: unknown }[];
 	/** Architecture id returned by /create. Defaults to `arch-clone-1`. */
 	createdId?: string;
+	/** Optional PlanResult returned by `/v1/architectures/plan`. */
+	planResponse?: unknown;
 }
 
 async function installMocks(page: Page, opts: MockRouteOpts) {
@@ -108,6 +110,14 @@ async function installMocks(page: Page, opts: MockRouteOpts) {
 			design_graph_json: null,
 			latest_yaml: null
 		});
+	});
+
+	await page.route('**/v1/architectures/plan', async (route) => {
+		if (opts.planResponse !== undefined) {
+			await json(route, 200, opts.planResponse);
+			return;
+		}
+		await json(route, 500, { message: 'plan mock not configured', code: 'MOCK_PLAN' });
 	});
 
 	await page.route('**/v1/architectures/create', async (route) => {
@@ -169,6 +179,13 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 
 	test('clone-starter-creates-new-architecture', async ({ page }) => {
 		const starter = SIX_STARTERS[0]!;
+		const clonedArch: MockArch = {
+			...starter,
+			id: 'arch-clone-1',
+			name: '01-single-vm-clone-abc',
+			display_name: 'Single Linux Dev VM (clone)',
+			owner_user_id: 'u-test'
+		};
 		const createSpy: { body: unknown }[] = [];
 		await installMocks(page, {
 			architectures: [starter],
@@ -182,13 +199,45 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 						design_graph_json: '{"version":"1.0","nodes":[],"edges":[]}',
 						latest_yaml: 'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\n'
 					}
+				],
+				[
+					'arch-clone-1',
+					{
+						architecture: clonedArch,
+						design_graph_json: '{"version":"1.0","nodes":[],"edges":[]}',
+						latest_yaml: 'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\nmetadata:\n  name: clone\n'
+					}
 				]
 			]),
+			planResponse: {
+				plan_id: 'plan_starter',
+				architecture_id: starter.id,
+				architecture_version: 1,
+				architecture_version_id: 'ver_starter',
+				status: 'ready_to_apply',
+				mode: 'apply',
+				summary: { create: 1, update: 0, delete: 0, replace: 0, no_op: 0, warnings: 0 },
+				changes: [
+					{
+						action: 'create',
+						resource_type: 'instance',
+						resource_name: 'starter-vm',
+						resource_ref: 'instance/starter-vm',
+						description: 'Create instance starter-vm',
+						risk: 'low',
+						requires_confirmation: false
+					}
+				],
+				warnings: [],
+				expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+				created_at: new Date().toISOString()
+			},
 			createSpy,
 			createdId: 'arch-clone-1'
 		});
 
 		await page.goto(`/architectures/${starter.id}`);
+		await waitForHydration(page);
 
 		// Banner + button visible on a starter.
 		await expect(page.getByTestId('starter-banner')).toBeVisible();
@@ -196,10 +245,36 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 		await expect(cloneButton).toBeVisible();
 		await expect(cloneButton).toHaveText(/clone starter/i);
 
+		// Dirty the starter first: leave an unsaved YAML draft and a generated
+		// plan behind so we can prove the cloned architecture starts clean.
+		await page.getByTestId('tab-yaml').click();
+		await page.getByTestId('yaml-edit-button').click();
+		await page.getByTestId('yaml-editor').fill('kind: CHVArchitecture\n# unsaved starter draft\n');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+		await expect(page.getByTestId('plan-summary-create')).toContainText(/create\s+1/i);
+
 		await cloneButton.click();
 
 		// Lands on the cloned architecture's detail page.
 		await expect(page).toHaveURL(/\/architectures\/arch-clone-1$/);
+
+		// The reused route controller resets on id transition: clone opens on the
+		// default overview tab, with no inherited YAML draft or ready plan.
+		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
+		await expect(page.getByTestId('tab-overview')).toHaveAttribute('aria-selected', 'true');
+		await expect(page.getByTestId('yaml-editor')).toHaveCount(0);
+		await expect(page.getByTestId('starter-banner')).toHaveCount(0);
+
+		await page.getByTestId('tab-yaml').click();
+		await expect(page.getByTestId('yaml-editor')).toHaveCount(0);
+		await expect(page.getByTestId('yaml-edit-button')).toBeVisible();
+		await expect(page.getByTestId('yaml-content')).toContainText('name: clone');
+		await expect(page.getByTestId('yaml-content')).not.toContainText('unsaved starter draft');
+
+		await page.getByTestId('tab-plan').click();
+		await expect(page.getByTestId('plan-empty')).toBeVisible();
+		await expect(page.getByTestId('plan-summary-create')).toHaveCount(0);
 
 		// Payload assertions: prefix dropped, suffix added, deep-copy fields
 		// forwarded so the BFF can persist the clone in a single round-trip.

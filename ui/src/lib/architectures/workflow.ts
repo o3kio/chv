@@ -66,7 +66,7 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 	const fleet = effectiveStatus(fleetResult, architecture.last_fleet_check_status);
 	const planStatus = planResult?.status ?? null;
 	const planApplicability = planResult
-		? evaluatePlanApplicability(planResult, architecture.version_number, nowMs)
+		? evaluatePlanApplicability(planResult, architecture.version_number, nowMs, architecture.id)
 		: null;
 	const planReady = planApplicability?.applicable === true;
 	const planBlocked =
@@ -77,6 +77,8 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 		planApplicability?.applicable === false && planApplicability.reason === 'stale';
 	const planExpired =
 		planApplicability?.applicable === false && planApplicability.reason === 'expired';
+	const planMismatch =
+		planApplicability?.applicable === false && planApplicability.reason === 'mismatch';
 	const planExpiryValid = !!planResult && Number.isFinite(Date.parse(planResult.expires_at));
 	const applied = architecture.status === 'applied' || architecture.status === 'drifted';
 	const applying = architecture.status === 'applying';
@@ -140,17 +142,19 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 					? 'Applied configuration is recorded in run history.'
 					: planBlocked
 						? 'Plan is blocked by validation findings.'
-						: planExpired
-							? planExpiryValid
-								? 'Plan expired — generate a fresh plan.'
-								: 'Plan expiry is invalid — generate a fresh plan.'
-							: planStale
-								? 'Plan targets an older architecture version — regenerate.'
-								: planUnusable
-									? 'Plan is not applicable — generate a new plan.'
-									: planReady
-										? 'Change plan is available and current.'
-										: 'Compute desired changes against inventory.',
+						: planMismatch
+							? 'Plan belongs to another architecture — generate a new plan.'
+							: planExpired
+								? planExpiryValid
+									? 'Plan expired — generate a fresh plan.'
+									: 'Plan expiry is invalid — generate a fresh plan.'
+								: planStale
+									? 'Plan targets an older architecture version — regenerate.'
+									: planUnusable
+										? 'Plan is not applicable — generate a new plan.'
+										: planReady
+											? 'Change plan is available and current.'
+											: 'Compute desired changes against inventory.',
 			state: applying || applied
 				? 'complete'
 				: planBlocked
@@ -244,17 +248,7 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 	let next: WorkflowNextAction;
 	let summary: string;
 
-	if (validation === 'invalid') {
-		next = validationResult
-			? { stepId: 'validate', label: 'Fix validation findings', tab: 'validation', action: 'open' }
-			: { stepId: 'validate', label: 'Run validation', tab: 'validation', action: 'validate' };
-		summary = 'Resolve blocking validation findings before planning or applying.';
-	} else if (fleet === 'invalid') {
-		next = fleetResult
-			? { stepId: 'fleet', label: 'Review fleet findings', tab: 'fleet', action: 'open' }
-			: { stepId: 'fleet', label: 'Run fleet check', tab: 'fleet', action: 'fleet' };
-		summary = 'Fleet check is blocking deployment — resolve findings before planning.';
-	} else if (applying) {
+	if (applying) {
 		next = {
 			stepId: 'apply',
 			label: 'View run progress',
@@ -271,18 +265,30 @@ export function deriveWorkflowGuidance(input: WorkflowInput): WorkflowGuidance {
 			next = { stepId: 'drift', label: 'Observe drift', tab: 'drift', action: 'open' };
 			summary = 'Applied desired state is recorded. Compare it with observed runtime inventory.';
 		}
+	} else if (validation === 'invalid') {
+		next = validationResult
+			? { stepId: 'validate', label: 'Fix validation findings', tab: 'validation', action: 'open' }
+			: { stepId: 'validate', label: 'Run validation', tab: 'validation', action: 'validate' };
+		summary = 'Resolve blocking validation findings before planning or applying.';
+	} else if (fleet === 'invalid') {
+		next = fleetResult
+			? { stepId: 'fleet', label: 'Review fleet findings', tab: 'fleet', action: 'open' }
+			: { stepId: 'fleet', label: 'Run fleet check', tab: 'fleet', action: 'fleet' };
+		summary = 'Fleet check is blocking deployment — resolve findings before planning.';
 	} else if (planBlocked) {
 		next = { stepId: 'plan', label: 'Fix validation findings', tab: 'validation', action: 'open' };
 		summary = 'Plan was blocked by validation findings; fix and regenerate.';
 	} else if (planUnusable) {
 		next = { stepId: 'plan', label: 'Generate new plan', tab: 'plan', action: 'plan' };
-		summary = planExpired
-			? planExpiryValid
-				? 'This plan expired. Generate a fresh plan before applying.'
-				: 'This plan has an invalid expiry. Generate a fresh plan before applying.'
-			: planStale
-				? 'A newer architecture version exists. Regenerate the plan before applying.'
-				: `Plan status is ${planStatus ?? 'not applicable'}. Generate a fresh plan before applying.`;
+		summary = planMismatch
+			? 'This plan belongs to another architecture. Generate a fresh plan before applying.'
+			: planExpired
+				? planExpiryValid
+					? 'This plan expired. Generate a fresh plan before applying.'
+					: 'This plan has an invalid expiry. Generate a fresh plan before applying.'
+				: planStale
+					? 'A newer architecture version exists. Regenerate the plan before applying.'
+					: `Plan status is ${planStatus ?? 'not applicable'}. Generate a fresh plan before applying.`;
 	} else if (!validationOk) {
 		next = { stepId: 'validate', label: 'Run validation', tab: 'validation', action: 'validate' };
 		summary = 'Start by validating the desired topology.';

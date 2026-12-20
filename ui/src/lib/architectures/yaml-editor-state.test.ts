@@ -77,4 +77,28 @@ describe('YamlEditorState', () => {
 		expect(state.result).toBeNull();
 		expect(state.error).toBeNull();
 	});
+
+	it('reset clears editing/draft/diagnostics and ignores late responses', async () => {
+		const state = new YamlEditorState();
+		state.open('old architecture');
+		state.setDraft('old unsaved draft');
+		let resolve!: (value: ValidationResult) => void;
+		const pending = state.run(
+			'validate',
+			() =>
+				new Promise<ValidationResult>((done) => {
+					resolve = done;
+				})
+		);
+		expect(state.pending).toBe('validate');
+		state.reset();
+		expect(state.editing).toBe(false);
+		expect(state.draft).toBe('');
+		expect(state.result).toBeNull();
+		expect(state.pending).toBeNull();
+		resolve(INVALID);
+		await pending;
+		expect(state.result).toBeNull();
+		expect(state.pending).toBeNull();
+	});
 });

@@ -15,10 +15,21 @@ export class YamlEditorState {
 	result = $state<ValidationResult | null>(null);
 	pending = $state<YamlEditorPending | null>(null);
 	error = $state<string | null>(null);
+	private runToken = 0;
 
 	open(initialYaml: string) {
+		this.runToken += 1;
 		this.editing = true;
 		this.draft = initialYaml;
+		this.result = null;
+		this.pending = null;
+		this.error = null;
+	}
+
+	reset() {
+		this.runToken += 1;
+		this.editing = false;
+		this.draft = '';
 		this.result = null;
 		this.pending = null;
 		this.error = null;
@@ -37,14 +48,18 @@ export class YamlEditorState {
 		request: (yaml: string) => Promise<ValidationResult>
 	): Promise<void> {
 		if (this.pending) return;
+		const token = this.runToken;
 		this.pending = kind;
 		this.error = null;
 		try {
-			this.result = await request(this.draft);
+			const result = await request(this.draft);
+			if (token !== this.runToken) return;
+			this.result = result;
 		} catch (err) {
+			if (token !== this.runToken) return;
 			this.error = err instanceof Error ? err.message : 'YAML request failed';
 		} finally {
-			this.pending = null;
+			if (token === this.runToken) this.pending = null;
 		}
 	}
 }

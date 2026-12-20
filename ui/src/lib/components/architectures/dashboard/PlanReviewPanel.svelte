@@ -1,5 +1,4 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import PlanChangeRow from './PlanChangeRow.svelte';
 	import PlanReviewMeta from './PlanReviewMeta.svelte';
@@ -61,13 +60,15 @@
 		onApply
 	}: Props = $props();
 
-	// Local reactive clock so Apply gating/banner react when TTL elapses even
-	// without a prop change. The parent controller may pass a shared clock.
+	// Local fallback clock is only created when no shared clock is supplied.
 	let tickMs = $state(Date.now());
-	const clock = setInterval(() => {
-		tickMs = Date.now();
-	}, 1000);
-	onDestroy(() => clearInterval(clock));
+	$effect(() => {
+		if (externalNowMs !== undefined) return;
+		const clock = setInterval(() => {
+			tickMs = Date.now();
+		}, 1000);
+		return () => clearInterval(clock);
+	});
 	const currentMs = $derived(externalNowMs ?? tickMs);
 
 	const architectureName = $derived(architecture.display_name ?? architecture.name);
@@ -81,7 +82,7 @@
 
 	const applicability = $derived(
 		planResult
-			? evaluatePlanApplicability(planResult, architecture.version_number, currentMs)
+			? evaluatePlanApplicability(planResult, architecture.version_number, currentMs, architecture.id)
 			: null
 	);
 
@@ -146,7 +147,7 @@
 					data-testid="plan-mode-badge"
 					aria-label={`Plan mode: ${planResult.mode}`}
 				>{planResult.mode}</span>
-				<PlanTtlBadge expiresAt={planResult.expires_at} nowMs={currentMs} />
+				<PlanTtlBadge expiresAt={planResult.expires_at} status={planResult.status} {applicability} nowMs={currentMs} />
 			{/if}
 		</div>
 		<div class="hr">
@@ -193,7 +194,7 @@
 			</div>
 		{/if}
 
-		<PlanReviewMeta {planResult} architectureVersion={architecture.version_number} {applyError} nowMs={currentMs} />
+		<PlanReviewMeta {planResult} architectureVersion={architecture.version_number} architectureId={architecture.id} {applyError} nowMs={currentMs} />
 
 		<div class="sum" aria-label="Plan summary" data-testid="plan-summary">
 			<span class="chip cc" data-testid="plan-summary-create">Create {planResult.summary.create}</span>

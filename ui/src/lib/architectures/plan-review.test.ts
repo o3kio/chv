@@ -167,4 +167,30 @@ describe('plan review helpers', () => {
 		});
 		expect(evaluatePlanApplicability(plan(), 1)).toEqual({ applicable: true });
 	});
+
+	it('rejects a plan belonging to another architecture when ids are present', () => {
+		expect(
+			evaluatePlanApplicability(plan({ architecture_id: 'arch-other' }), 1, Date.now(), 'arch-1')
+		).toMatchObject({
+			applicable: false,
+			reason: 'mismatch'
+		});
+		expect(
+			evaluatePlanApplicability(plan({ architecture_id: 'arch-other' }), 1, Date.now(), 'arch-1')
+		).toMatchObject({
+			message: expect.stringMatching(/another architecture|belongs to architecture/i)
+		});
+		// Older payloads without an architecture_id remain compatible.
+		expect(
+			evaluatePlanApplicability(
+				plan({ architecture_id: undefined as unknown as string }),
+				1,
+				Date.now(),
+				'arch-1'
+			)
+		).toEqual({ applicable: true });
+		expect(evaluatePlanApplicability(plan({ architecture_id: '' }), 1, Date.now(), 'arch-1')).toEqual({
+			applicable: true
+		});
+	});
 });

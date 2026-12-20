@@ -1,26 +1,41 @@
 <script lang="ts">
-	import { onDestroy } from 'svelte';
+	import type { PlanApplicability } from '#lib/architectures/plan-review.ts';
+	import type { PlanResult } from '#lib/bff/architectures.ts';
 
 	interface Props {
 		/** ISO 8601 string from `PlanResult.expires_at`. */
 		expiresAt: string;
+		/** Optional plan status so status-expired plans render expired immediately. */
+		status?: PlanResult['status'];
+		/** Optional shared applicability from the parent panel. */
+		applicability?: PlanApplicability | null;
 		/** Optional shared reactive clock from the parent panel. */
 		nowMs?: number;
 	}
 
-	let { expiresAt, nowMs }: Props = $props();
+	let { expiresAt, status, applicability, nowMs }: Props = $props();
 
-	// Live-updating "now" fallback used for standalone rendering. `onDestroy`
-	// clears the interval so the badge doesn't leak handles on unmount.
+	// Local fallback clock is only created when no shared clock is supplied.
 	let localNow = $state(Date.now());
-	const interval = setInterval(() => {
-		localNow = Date.now();
-	}, 1000);
-	onDestroy(() => clearInterval(interval));
+	$effect(() => {
+		if (nowMs !== undefined) return;
+		const interval = setInterval(() => {
+			localNow = Date.now();
+		}, 1000);
+		return () => clearInterval(interval);
+	});
 
 	const currentMs = $derived(nowMs ?? localNow);
 	const expiresAtMs = $derived(Date.parse(expiresAt));
-	const expired = $derived(Number.isFinite(expiresAtMs) && currentMs > expiresAtMs);
+	const expired = $derived(
+		(applicability !== null &&
+			applicability !== undefined &&
+			!applicability.applicable &&
+			applicability.reason === 'expired') ||
+			status === 'expired' ||
+			!Number.isFinite(expiresAtMs) ||
+			currentMs >= expiresAtMs
+	);
 	const remainingMs = $derived(expiresAtMs - currentMs);
 
 	function formatCountdown(ms: number): string {

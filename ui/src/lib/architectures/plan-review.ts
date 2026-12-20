@@ -113,15 +113,31 @@ export type PlanApplicability =
 	| { applicable: true }
 	| {
 			applicable: false;
-			reason: 'blocked' | 'expired' | 'stale' | 'status' | 'destructive';
+			reason: 'blocked' | 'expired' | 'stale' | 'status' | 'destructive' | 'mismatch';
 			message: string;
 	  };
 
 export function evaluatePlanApplicability(
 	planResult: PlanResult,
 	architectureVersion: number,
-	nowMs: number = Date.now()
+	nowMs: number = Date.now(),
+	architectureId?: string | null
 ): PlanApplicability {
+	const planArchitectureId =
+		typeof planResult.architecture_id === 'string' ? planResult.architecture_id.trim() : '';
+	const currentArchitectureId =
+		typeof architectureId === 'string' ? architectureId.trim() : '';
+	if (
+		planArchitectureId &&
+		currentArchitectureId &&
+		planArchitectureId !== currentArchitectureId
+	) {
+		return {
+			applicable: false,
+			reason: 'mismatch',
+			message: `Plan belongs to architecture ${planArchitectureId}, not ${currentArchitectureId}. Generate a new plan for this architecture.`
+		};
+	}
 	if (planResult.status === 'failed_validation') {
 		return {
 			applicable: false,

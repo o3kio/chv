@@ -110,4 +110,88 @@ describe('PlanReviewPanel expiry reactivity', () => {
 		expect(getByTestId('plan-applicability-banner').getAttribute('data-reason')).toBe('expired');
 		expect((getByTestId('plan-apply-button') as HTMLButtonElement).disabled).toBe(true);
 	});
+
+	it('rejects a ready plan from another architecture even when versions match', async () => {
+		const plan = { ...planExpiringAt(new Date(Date.now() + 60_000).toISOString()), architecture_id: 'arch-other' };
+		const { getByTestId } = render(PlanReviewPanel, {
+			props: {
+				architecture: ARCHITECTURE,
+				planResult: plan,
+				nowMs: Date.now(),
+				onGenerate: vi.fn(),
+				onDiscard: vi.fn(),
+				onApply: vi.fn().mockResolvedValue(true)
+			}
+		});
+		await tick();
+		const banner = getByTestId('plan-applicability-banner');
+		expect(banner.getAttribute('data-reason')).toBe('mismatch');
+		expect(banner.textContent).toMatch(/another architecture/i);
+		expect((getByTestId('plan-apply-button') as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it('renders the expired badge for a status-expired plan with a future timestamp', async () => {
+		const plan = {
+			...planExpiringAt(new Date(Date.now() + 60_000).toISOString()),
+			status: 'expired' as const
+		};
+		const { getByTestId, queryByTestId } = render(PlanReviewPanel, {
+			props: {
+				architecture: ARCHITECTURE,
+				planResult: plan,
+				nowMs: Date.now(),
+				onGenerate: vi.fn(),
+				onDiscard: vi.fn(),
+				onApply: vi.fn().mockResolvedValue(true)
+			}
+		});
+		await tick();
+		expect(getByTestId('plan-ttl-expired').textContent).toContain('expired — regenerate');
+		expect(queryByTestId('plan-ttl-countdown')).toBeNull();
+		expect((getByTestId('plan-apply-button') as HTMLButtonElement).disabled).toBe(true);
+		expect(getByTestId('plan-applicability-banner').getAttribute('data-reason')).toBe('expired');
+	});
+
+	it('does not start local timers when the shared nowMs clock is supplied', async () => {
+		const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+		const plan = planExpiringAt(new Date(Date.now() + 60_000).toISOString());
+		const { unmount } = render(PlanReviewPanel, {
+			props: {
+				architecture: ARCHITECTURE,
+				planResult: plan,
+				nowMs: Date.now(),
+				onGenerate: vi.fn(),
+				onDiscard: vi.fn(),
+				onApply: vi.fn().mockResolvedValue(true)
+			}
+		});
+		await tick();
+		expect(setIntervalSpy).not.toHaveBeenCalled();
+		unmount();
+		setIntervalSpy.mockRestore();
+	});
+
+	it('creates fallback timer(s) only without a shared clock and clears them on unmount', async () => {
+		const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+		const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+		const plan = planExpiringAt(new Date(Date.now() + 60_000).toISOString());
+		const { unmount } = render(PlanReviewPanel, {
+			props: {
+				architecture: ARCHITECTURE,
+				planResult: plan,
+				onGenerate: vi.fn(),
+				onDiscard: vi.fn(),
+				onApply: vi.fn().mockResolvedValue(true)
+			}
+		});
+		await tick();
+		const handles = setIntervalSpy.mock.results.map((result) => result.value);
+		expect(handles.length).toBeGreaterThan(0);
+		unmount();
+		for (const handle of handles) {
+			expect(clearIntervalSpy).toHaveBeenCalledWith(handle);
+		}
+		setIntervalSpy.mockRestore();
+		clearIntervalSpy.mockRestore();
+	});
 });

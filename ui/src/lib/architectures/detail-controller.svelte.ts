@@ -123,6 +123,8 @@ export class ArchitectureDetailController {
 	// button on failure rather than logging the user out or navigating away.
 	cloning = $state(false);
 	cloneError = $state<string | null>(null);
+	private lastArchitectureId: string | null = null;
+	private generation = 0;
 
 	constructor(private readonly getDetail: () => ArchitectureDetailModel) {
 		$effect(() => {
@@ -134,23 +136,54 @@ export class ArchitectureDetailController {
 		$effect(() => {
 			const detail = this.getDetail();
 			if (detail.state === 'ready') {
-				this.current = detail.architecture;
-				this.staleVersion = false;
-				// Seed the YAML panel from the loader payload so a freshly imported
-				// topology shows its YAML without requiring a Generate click.
-				this.yamlContent = detail.latestYaml;
-				// Hydrate the canvas store from the persisted graph blob, but only
-				// on architecture-id transitions — re-hydrating after every save
-				// would clobber unsaved local edits.
-				if (this.canvasEnabled && this.lastHydratedId !== detail.architecture.id) {
-					this.lastHydratedId = detail.architecture.id;
-					this.canvasDirty = false;
-					architectureCanvasStore.load(parseGraphBlob(detail.designGraphJson));
+				// Reset/key all local controller state on architecture-id transitions.
+				// A clone navigates between ids on the same route, which reuses this
+				// controller instance; stale drafts/plans must not leak across ids.
+				if (this.lastArchitectureId !== detail.architecture.id) {
+					this.resetForArchitecture(detail);
+					return;
 				}
+				// Ordinary same-id refresh/poll keeps local drafts and results.
+				this.current = detail.architecture;
+				this.yamlContent = detail.latestYaml;
 			} else {
 				this.current = null;
 			}
 		});
+	}
+
+	private resetForArchitecture(
+		detail: Extract<ArchitectureDetailModel, { state: 'ready' }>
+	) {
+		this.generation += 1;
+		this.lastArchitectureId = detail.architecture.id;
+		this.current = detail.architecture;
+		this.staleVersion = false;
+		this.activeTab = 'overview';
+		this.validationResult = null;
+		this.validating = false;
+		this.fleetResult = null;
+		this.fleetLoading = false;
+		this.planResult = null;
+		this.planLoading = false;
+		this.planDiscarding = false;
+		this.planApplying = false;
+		this.planApplyError = null;
+		this.linkedFinding = null;
+		this.yamlEditor.reset();
+		this.yamlContent = detail.latestYaml;
+		this.yamlLoading = false;
+		this.yamlEmptyReason = undefined;
+		this.canvasDirty = false;
+		this.canvasSaving = false;
+		this.cloneError = null;
+		this.cloning = false;
+		// Hydrate/reset the canvas only on architecture-id transitions so
+		// same-id refresh/poll never clobbers selection or unsaved edits.
+		this.lastHydratedId = detail.architecture.id;
+		architectureCanvasStore.load(
+			this.canvasEnabled ? parseGraphBlob(detail.designGraphJson) : null
+		);
 	}
 
 	get detail(): ArchitectureDetailModel {
@@ -284,16 +317,21 @@ export class ArchitectureDetailController {
 		if (!this.current) {
 			throw new Error('No architecture loaded');
 		}
+		const id = this.current.id;
+		const gen = this.generation;
 		try {
-			const result = await architectureStore.importYaml(this.current.id, yaml);
-			this.yamlContent = yaml;
-			this.yamlEmptyReason = undefined;
-			this.validationResult = result;
+			const result = await architectureStore.importYaml(id, yaml);
+			if (gen === this.generation && this.current?.id === id) {
+				this.yamlContent = yaml;
+				this.yamlEmptyReason = undefined;
+				this.validationResult = result;
+			}
 			return result;
 		} catch (err) {
 			if (
-				err instanceof StaleVersionError ||
-				(err instanceof BFFError && err.status === 409)
+				gen === this.generation &&
+				(err instanceof StaleVersionError ||
+					(err instanceof BFFError && err.status === 409))
 			) {
 				this.staleVersion = true;
 			}
@@ -319,44 +357,59 @@ export class ArchitectureDetailController {
 
 	async handleRevalidate() {
 		if (!this.current || this.validating) return;
+		const id = this.current.id;
+		const gen = this.generation;
 		this.validating = true;
 		try {
-			this.validationResult = await architectureStore.validate(this.current.id);
+			const result = await architectureStore.validate(id);
+			if (gen === this.generation && this.current?.id === id) {
+				this.validationResult = result;
+			}
 		} catch {
 			// mutateWithRefresh has already toasted the error.
 		} finally {
-			this.validating = false;
+			if (gen === this.generation) this.validating = false;
 		}
 	}
 
 	async handleFleetRefresh() {
 		if (!this.current || this.fleetLoading) return;
+		const id = this.current.id;
+		const gen = this.generation;
 		this.fleetLoading = true;
 		try {
-			this.fleetResult = await architectureStore.checkFleet(this.current.id);
+			const result = await architectureStore.checkFleet(id);
+			if (gen === this.generation && this.current?.id === id) {
+				this.fleetResult = result;
+			}
 		} catch {
 			// mutateWithRefresh has already toasted the error; keep prior
 			// fleetResult so the user does not lose context on a transient
 			// inventory failure.
 		} finally {
-			this.fleetLoading = false;
+			if (gen === this.generation) this.fleetLoading = false;
 		}
 	}
 
 	async handlePlanGenerate(mode: PlanMode) {
 		if (!this.current || this.planLoading) return;
+		const id = this.current.id;
+		const gen = this.generation;
 		this.planLoading = true;
 		this.planApplyError = null;
 		try {
-			this.planResult =
+			const result =
 				mode === 'destroy'
-					? await architectureStore.destroyPlan(this.current.id)
-					: await architectureStore.plan(this.current.id);
+					? await architectureStore.destroyPlan(id)
+					: await architectureStore.plan(id);
+			if (gen === this.generation && this.current?.id === id) {
+				this.planResult = result;
+			}
 		} catch {
 			// mutateWithRefresh has already toasted the error; keep the previous
 			// planResult so the operator does not lose context.
 		} finally {
-			this.planLoading = false;
+			if (gen === this.generation) this.planLoading = false;
 		}
 	}
 
@@ -367,6 +420,17 @@ export class ArchitectureDetailController {
 		acknowledgedWarnings: boolean
 	): Promise<boolean> {
 		if (!this.current || this.planApplying) return false;
+		const planArchitectureId = this.planResult?.architecture_id;
+		if (
+			typeof planArchitectureId === 'string' &&
+			planArchitectureId.trim() &&
+			planArchitectureId !== this.current.id
+		) {
+			this.planApplyError =
+				'Plan belongs to another architecture; generate a new plan before applying.';
+			return false;
+		}
+		const gen = this.generation;
 		this.planApplying = true;
 		this.planApplyError = null;
 		try {
@@ -382,38 +446,47 @@ export class ArchitectureDetailController {
 			// stays so a back-navigation lands on the prior state.
 			return true;
 		} catch (err) {
-			this.planApplyError =
-				err instanceof Error ? err.message : 'Apply was rejected by the server';
-			if (err instanceof BFFError && err.code === 'PLAN_EXPIRED' && this.planResult) {
-				this.planResult = { ...this.planResult, status: 'expired' };
+			if (gen === this.generation) {
+				this.planApplyError =
+					err instanceof Error ? err.message : 'Apply was rejected by the server';
+				if (err instanceof BFFError && err.code === 'PLAN_EXPIRED' && this.planResult) {
+					this.planResult = { ...this.planResult, status: 'expired' };
+				}
 			}
 			return false;
 		} finally {
-			this.planApplying = false;
+			if (gen === this.generation) this.planApplying = false;
 		}
 	}
 
 	async handlePlanDiscard(planId: string) {
 		if (this.planDiscarding) return;
+		const gen = this.generation;
 		this.planDiscarding = true;
 		this.planApplyError = null;
 		try {
 			await architectureStore.discardPlan(planId);
-			this.planResult = null;
+			if (gen === this.generation) this.planResult = null;
 		} catch {
 			// mutateWithRefresh has already toasted the error.
 		} finally {
-			this.planDiscarding = false;
+			if (gen === this.generation) this.planDiscarding = false;
 		}
 	}
 
 	async handleGenerateYaml() {
 		if (!this.current || this.yamlLoading) return;
+		const id = this.current.id;
+		const gen = this.generation;
 		this.yamlLoading = true;
 		this.yamlEmptyReason = undefined;
 		try {
-			this.yamlContent = await architectureStore.generateYaml(this.current.id);
+			const yaml = await architectureStore.generateYaml(id);
+			if (gen === this.generation && this.current?.id === id) {
+				this.yamlContent = yaml;
+			}
 		} catch (err) {
+			if (gen !== this.generation) return;
 			if (err instanceof BFFError && err.code === 'GRAPH_EMPTY') {
 				this.yamlContent = null;
 				this.yamlEmptyReason =
@@ -423,12 +496,13 @@ export class ArchitectureDetailController {
 					err instanceof Error ? err.message : 'Failed to generate YAML';
 			}
 		} finally {
-			this.yamlLoading = false;
+			if (gen === this.generation) this.yamlLoading = false;
 		}
 	}
 
 	async handleClone() {
 		if (!this.current || this.cloning) return;
+		const gen = this.generation;
 		this.cloning = true;
 		this.cloneError = null;
 		try {
@@ -453,9 +527,11 @@ export class ArchitectureDetailController {
 			});
 			await goto(`/architectures/${created.id}`);
 		} catch (err) {
-			this.cloneError = err instanceof Error ? err.message : 'Failed to clone starter';
+			if (gen === this.generation) {
+				this.cloneError = err instanceof Error ? err.message : 'Failed to clone starter';
+			}
 		} finally {
-			this.cloning = false;
+			if (gen === this.generation) this.cloning = false;
 		}
 	}
 

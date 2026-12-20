@@ -376,15 +376,18 @@ test.describe('Architecture Designer — Phase 4 plan generation', () => {
 
 		await createArchitectureAndOpen(page, 'plan-live-expiry');
 		await page.getByTestId('tab-plan').click();
-		// Start the short TTL when the plan is generated, not at test setup.
-		backend.planResponse = { ...backend.planResponse, expires_at: ISO_PLUS(2000) };
+		// Start the short TTL when the plan is generated, not at test setup. Six
+		// seconds leaves comfortable headroom to assert the pre-expiry enabled
+		// state while keeping the live-expiry wait short.
+		backend.planResponse = { ...backend.planResponse, expires_at: ISO_PLUS(6000) };
 		await page.getByTestId('plan-generate-button').click();
 
 		await expect(page.getByTestId('plan-apply-button')).toBeEnabled();
 		await expect(page.getByTestId('plan-applicability-banner')).toHaveCount(0);
+		await expect(page.getByTestId('plan-ttl-countdown')).toBeVisible();
 
 		// No prop change occurs: the parent ticker must invalidate gating.
-		await expect(page.getByTestId('plan-ttl-expired')).toBeVisible({ timeout: 8000 });
+		await expect(page.getByTestId('plan-ttl-expired')).toBeVisible({ timeout: 12000 });
 		const banner = page.getByTestId('plan-applicability-banner');
 		await expect(banner).toBeVisible();
 		await expect(banner).toHaveAttribute('data-reason', 'expired');

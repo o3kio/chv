@@ -10,15 +10,22 @@
 	interface Props {
 		planResult: PlanResult;
 		architectureVersion: number;
+		architectureId?: string;
 		applyError?: string | null;
 		/** Reactive clock for TTL expiry gating (defaults to Date.now()). */
 		nowMs?: number;
 	}
 
-	let { planResult, architectureVersion, applyError, nowMs = Date.now() }: Props = $props();
+	let {
+		planResult,
+		architectureVersion,
+		architectureId,
+		applyError,
+		nowMs = Date.now()
+	}: Props = $props();
 
 	const applicability = $derived(
-		evaluatePlanApplicability(planResult, architectureVersion, nowMs)
+		evaluatePlanApplicability(planResult, architectureVersion, nowMs, architectureId)
 	);
 	const schemaText = $derived(formatSchemaEvidence(planSchemaEvidence(planResult)));
 	const dependencySummary = $derived(planDependencySummary(planResult.changes, planResult.mode));
@@ -40,7 +47,9 @@
 				? 'Plan expired.'
 				: applicability.reason === 'stale'
 					? 'Plan is stale.'
-					: 'Plan cannot be applied.'}
+					: applicability.reason === 'mismatch'
+						? 'Plan belongs to another architecture.'
+						: 'Plan cannot be applied.'}
 		</strong>
 		<span>{applicability.message}</span>
 	</div>
