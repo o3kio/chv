@@ -145,10 +145,17 @@ runcmd:
 Create with `--disk-size-gb 4` was accepted (`vm_id
 1f203236f1d133cd6d9433ba053fa2fb`) then failed deterministically
 `INVALID_REQUEST`: the 4 GiB request was smaller than the 6 GiB materialized
-`lab-guest.qcow2` seed. Cleanup delete succeeded; no runtime boot volume file
-remained (one residual detached volume metadata record was documented as
-expected). This failure is recorded as an invalid test-sizing attempt, not a
-product pass.
+`lab-guest.qcow2` seed. Cleanup `DeleteVm` (`12192d828638807f5c80dd8f1eb251fc`)
+succeeded at the control plane and no runtime boot volume file remained on
+node1. However, node1 agent logs at delete time recorded `hypervisor delete
+failed; draining tracked side effects best-effort`, `no in-memory side-effect
+state available for delete; leaking stord/nwd handles is a documented crash
+residual (no durable handle persistence in M2.2a)`, and a `NotFound`
+runtime-effector warning (`lab-vm-final-state-and-logs.txt`). One detached
+volume metadata record `008073916411f80331fdc92c42e65b62`
+(`p4-lab-smoke-1-disk`, `4.0 GiB`, `Detached`) remained in the control-plane
+volume list with no runtime file on node1. This failure is recorded as an
+invalid test-sizing attempt, not a product pass.
 
 ### 5.2 Valid lifecycle pass — `p4-lab-smoke-2`
 
@@ -162,7 +169,10 @@ chvctl --server http://127.0.0.1:8080 vm create p4-lab-smoke-2 \
 Subsequent lifecycle steps were issued on node2 with
 `chvctl --server http://127.0.0.1:8080 vm stop|start|delete <vm_id>` for
 `3105ad2ffe496e3e52b1adf532e67b2f`, waiting on each terminal operation before
-the next step.
+the next step. Recording limitation: these command lines are documented from
+the lane record and are not independently captured in a raw shell/argv
+transcript in the manifest; raw CLI output, state, task, and service-log
+artifacts corroborate the resulting VM properties and operations.
 
 | Step | Result | Evidence |
 |---|---|---|
@@ -191,9 +201,10 @@ network/image/volume/migrate-list probes.
 Out-of-lane / not exercised (owned by Track C / E07 / E08 / E09 / E13 and
 expanded #480):
 
-- Network fabric extension / stretched L2 / VTEP / overlay: build logs show
-  fabric provider disabled and fabric RPCs fail closed; no fabric network was
-  created.
+- Network fabric extension / stretched L2 / VTEP / overlay: node runtime logs
+  (`lab-node-installed-verify.txt`, `lab-vm-final-state-and-logs.txt`) show
+  `stretched-L2 fabric provider disabled; fabric RPCs fail closed` and fabric
+  identity lookup failing `INVALID_ARGUMENT`; no fabric network was created.
 - Storage migration / NFS / shared storage / snapshot-clone matrix: node
   storage class was only `["local"]`, storage migration disabled in config;
   snapshot/clone CLI was not exercised because it is out of lane.
