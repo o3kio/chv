@@ -1390,6 +1390,11 @@ pub struct Orchestrator {
     /// #959 PR 3: tick-owned queue/running registry. The tick is the only
     /// lifecycle writer; tasks dispatch and return an outcome.
     legacy_copy_registry: Mutex<LegacyCopyRegistry>,
+    /// Row 10 test seam: records the exact deadline passed to each direct
+    /// Core-managed copy send so tests can pin capacity scaling without
+    /// wall-clock sleeps.
+    #[cfg(test)]
+    core_copy_deadlines: Mutex<Vec<Duration>>,
 }
 
 /// #1081: claim SQL for `Accepted` operations. Kept as a named constant so
@@ -1545,6 +1550,8 @@ impl Orchestrator {
             migration_network_cidr: None,
             legacy_copy: legacy_copy.clone(),
             legacy_copy_registry: Mutex::new(LegacyCopyRegistry::new(legacy_copy)),
+            #[cfg(test)]
+            core_copy_deadlines: Mutex::new(Vec::new()),
         }
     }
 
@@ -1815,22 +1822,29 @@ impl Orchestrator {
         let rows = inline_rows;
 
         type DispatchFut<'a> = std::pin::Pin<
-            Box<dyn std::future::Future<Output = (usize, Result<(), ChvError>, f64)> + Send + 'a>,
+            Box<
+                dyn std::future::Future<Output = (usize, Result<(), ChvError>, f64, bool)>
+                    + Send
+                    + 'a,
+            >,
         >;
         let mut futs: Vec<DispatchFut<'_>> = Vec::with_capacity(rows.len());
 
         for (idx, row) in rows.iter().enumerate() {
             futs.push(Box::pin(async move {
                 let start = std::time::Instant::now();
-                let result = self.dispatch_operation(row).await;
+                let mut copy_send_started = false;
+                let result = self
+                    .dispatch_operation_phased(row, &mut copy_send_started)
+                    .await;
                 let duration = start.elapsed().as_secs_f64();
-                (idx, result, duration)
+                (idx, result, duration, copy_send_started)
             }));
         }
 
         let dispatch_results = futures::future::join_all(futs).await;
 
-        for (idx, dispatch_result, duration) in dispatch_results {
+        for (idx, dispatch_result, duration, copy_send_started) in dispatch_results {
             let row = &rows[idx];
             let status_label = if dispatch_result.is_ok() {
                 "success"
@@ -1855,7 +1869,7 @@ impl Orchestrator {
             .record(duration);
 
             if let Err(e) = dispatch_result {
-                self.handle_dispatch_error(row, &e, DispatchLane::Inline)
+                self.handle_dispatch_error(row, &e, DispatchLane::Inline, copy_send_started)
                     .await?;
             }
         }
@@ -1887,6 +1901,7 @@ impl Orchestrator {
         row: &AcceptedOperationRow,
         e: &ChvError,
         lane: DispatchLane,
+        copy_send_started: bool,
     ) -> Result<(), ChvError> {
         warn!(
             operation_id = %row.operation_id,
@@ -2031,20 +2046,42 @@ impl Orchestrator {
             row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_some();
         // Row 10: legacy/unmarked SnapshotVolume/CloneVolume rows keep their
         // historical bounded-retry dispatch-error contract; only marked
-        // Core-managed copy rows join the Core observation family. The
-        // authority-marker/authority-mode refusals resolved before send are
-        // provably pre-send and stay in the bounded retry arm below.
+        // Core-managed copy rows join the Core observation family. A failure
+        // before the copy RPC on an operation with no recorded dispatch
+        // attempt is provably pre-send: it never reached the agent and stays
+        // in the bounded retry arm. If an earlier dispatch attempt exists, a
+        // pre-send failure on this re-dispatch still leaves the earlier
+        // execution state unknown, so it stays in the Core observation family
+        // unless it is one of the deterministic refusals below.
+        let copy_had_prior_attempt = if is_core_managed_copy_row(row) && !copy_send_started {
+            match sqlx::query_scalar::<_, i64>(
+                "SELECT dispatch_attempts FROM operations WHERE operation_id = ?",
+            )
+            .bind(&row.operation_id)
+            .fetch_optional(&self.pool)
+            .await
+            {
+                Ok(Some(attempts)) => attempts > 0,
+                // Fail closed: if the attempt history cannot be read, do not
+                // terminalise a row whose earlier execution may be live.
+                Ok(None) | Err(_) => true,
+            }
+        } else {
+            false
+        };
         let copy_pre_send_refusal = is_core_managed_copy_row(row)
-            && (matches!(
-                e,
-                ChvError::InvalidArgument { .. }
-                    | ChvError::Conflict { .. }
-                    | ChvError::Precondition { .. }
-            ) || matches!(
-                e,
-                ChvError::BackendUnavailable { backend, .. }
-                    if backend == "controlplane-store"
-            ));
+            && ((!copy_send_started && !copy_had_prior_attempt)
+                || matches!(
+                    e,
+                    ChvError::InvalidArgument { .. }
+                        | ChvError::Conflict { .. }
+                        | ChvError::Precondition { .. }
+                )
+                || matches!(
+                    e,
+                    ChvError::BackendUnavailable { backend, .. }
+                        if backend == "controlplane-store"
+                ));
         let existing_core_observation_family = row.operation_type == "SnapshotVm"
             || (is_core_managed_copy_row(row) && !copy_pre_send_refusal);
         let delete_volume_observation =
@@ -3017,8 +3054,9 @@ impl Orchestrator {
             {
                 Ok(()) => {}
                 Err(DispatchAckError::Agent(error)) => {
-                    if let Err(handler_error) =
-                        self.handle_dispatch_error(&outcome.row, error, lane).await
+                    if let Err(handler_error) = self
+                        .handle_dispatch_error(&outcome.row, error, lane, outcome.send_started)
+                        .await
                     {
                         return Err(Box::new((outcome, handler_error)));
                     }
@@ -4328,7 +4366,26 @@ impl Orchestrator {
         }
     }
 
+    #[cfg(test)]
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
+        let mut copy_send_started = false;
+        self.dispatch_operation_phased(row, &mut copy_send_started)
+            .await
+    }
+
+    /// Inline dispatch with a phase marker for Core-managed copy rows:
+    /// `copy_send_started` remains false for every pre-send failure (removed
+    /// node, schedulability, authority resolution, endpoint resolution,
+    /// connect, generation lookup, dispatch-attempt accounting) and flips true
+    /// only immediately before the copy RPC. `handle_dispatch_error` uses it
+    /// to keep those pre-send failures in the bounded retry arm without
+    /// misclassifying post-send transport/timeout outcomes as pre-send.
+    async fn dispatch_operation_phased(
+        &self,
+        row: &AcceptedOperationRow,
+        copy_send_started: &mut bool,
+    ) -> Result<(), ChvError> {
+        *copy_send_started = false;
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
         // node, so it bypasses the single-node resolution below entirely.
@@ -4486,6 +4543,17 @@ impl Orchestrator {
         if Self::requires_schedulable_node(&row.operation_type) {
             self.require_node_schedulable(node_id).await?;
         }
+
+        // Row 10: resolve copy dispatch authority before resolving/connecting
+        // the node or recording a dispatch attempt. A malformed marker or
+        // authority mismatch is a typed pre-send refusal: no client/session is
+        // created, no RPC is sent, and `dispatch_attempts` is not incremented.
+        let copy_authority = match row.operation_type.as_str() {
+            "SnapshotVolume" | "CloneVolume" => {
+                Some(self.volume_copy_dispatch_authority(row, node_id).await?)
+            }
+            _ => None,
+        };
 
         let node_repo = NodeRepository::new(self.pool.clone());
         let resolved = resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await?;
@@ -5132,10 +5200,13 @@ impl Orchestrator {
             // marked Core-managed rows use the direct Core RPCs with the
             // copy-scaled deadline and never enter the legacy replay lane.
             "SnapshotVolume" | "CloneVolume" => {
-                // Resolve the durable authority before any RPC. A mismatch is
-                // a typed pre-send refusal that bypasses ack classification
-                // and never polls a Core execution that was never written.
-                let authority = self.volume_copy_dispatch_authority(row, node_id).await?;
+                let authority = copy_authority.ok_or_else(|| ChvError::Internal {
+                    reason: format!(
+                        "missing pre-resolved copy authority for {} operation {}",
+                        row.operation_type, row.operation_id
+                    ),
+                })?;
+                *copy_send_started = true;
                 self.send_volume_copy_rpc(&mut client, row, node_id, &generation, authority)
                     .await
             }
@@ -7589,6 +7660,11 @@ impl Orchestrator {
                 // shared, but the copy lane's queue/concurrency/admission
                 // budgets and legacy replay metrics never govern a Core row.
                 let deadline = self.legacy_copy_deadline(row);
+                #[cfg(test)]
+                self.core_copy_deadlines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(deadline);
                 match row.operation_type.as_str() {
                     "SnapshotVolume" => {
                         let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
@@ -24433,6 +24509,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("backdate started_at");
+        // A re-dispatch after an earlier recorded attempt may have reached
+        // the agent before the connection was lost; its execution state is
+        // genuinely unknown. A fresh row with zero attempts is instead
+        // provably pre-send and uses bounded retries.
+        sqlx::query("UPDATE operations SET dispatch_attempts = 1 WHERE operation_id = 'op-938-t'")
+            .execute(&pool)
+            .await
+            .expect("record the earlier ambiguous dispatch attempt");
 
         // No socket bound: the connect failure is the transport class.
         let dir = tempfile::tempdir().unwrap();
@@ -25868,6 +25952,14 @@ mod tests {
     async fn transport_unavailable_dispatch_keeps_observing() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-ff", "vol-ff", "op-ff-3").await;
+        // The agent may already hold the execution from an earlier recorded
+        // dispatch (for example, it restarted after accepting the RPC). A
+        // first-dispatch connect failure with zero attempts is instead
+        // provably pre-send and follows the bounded retry policy.
+        sqlx::query("UPDATE operations SET dispatch_attempts = 1 WHERE operation_id = 'op-ff-3'")
+            .execute(&pool)
+            .await
+            .expect("record the earlier ambiguous dispatch attempt");
 
         // A pattern whose socket is never bound: connect fails with
         // BackendUnavailable, the same class as an agent restart.
@@ -33398,6 +33490,80 @@ mod tests {
         assert_snapshot_intent(&pool, "vol-row10-timeout", Some("create")).await;
     }
 
+    /// Row 10: the Core-managed copy send passes the capacity-scaled deadline
+    /// to the Core RPC, not the flat base or the configured ceiling. A 1 GiB
+    /// target gets base 1 s + 1 * 1 s = 2 s, a 2 GiB target gets 3 s, and a
+    /// 100 GiB target is capped at the configured 10 s ceiling.
+    #[tokio::test]
+    async fn core_managed_copy_deadline_uses_target_capacity() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        for (label, capacity_bytes, expected_deadline) in [
+            ("1 GiB", GIB, Duration::from_secs(2)),
+            ("2 GiB", 2 * GIB, Duration::from_secs(3)),
+            ("100 GiB ceiling", 100 * GIB, Duration::from_secs(10)),
+        ] {
+            let pool = create_test_pool().await;
+            let node = "node-row10-capacity";
+            seed_snapshot_op(&pool, node, "vol-row10-capacity", "op-row10-capacity").await;
+            seed_snapshot_intent(
+                &pool,
+                "vol-row10-capacity",
+                "snap-row10-capacity",
+                "op-row10-capacity",
+            )
+            .await;
+            seed_snapshot_operation_name(&pool, "op-row10-capacity", "snap-row10-capacity").await;
+            sqlx::query("UPDATE volumes SET capacity_bytes = ? WHERE volume_id = ?")
+                .bind(capacity_bytes)
+                .bind("vol-row10-capacity")
+                .execute(&pool)
+                .await
+                .expect("set target capacity");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+            let orchestrator = supervised_orchestrator(
+                &pool,
+                &pattern,
+                LegacyCopyConfig {
+                    timeout_base_seconds: 1,
+                    timeout_seconds_per_gib: 1,
+                    timeout_max_seconds: 10,
+                    ..copy_config(4, 1, 8)
+                },
+            );
+
+            orchestrator.tick().await.expect("capacity deadline tick");
+            assert_eq!(
+                agent.snapshot_calls.lock().unwrap().len(),
+                1,
+                "{label}: the copy was sent once"
+            );
+            let deadlines = orchestrator
+                .core_copy_deadlines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            assert_eq!(
+                deadlines,
+                vec![expected_deadline],
+                "{label}: Core copy send must use the capacity-scaled deadline"
+            );
+            let (status, error_code, _, _, _, completed_at) =
+                op_row(&pool, "op-row10-capacity").await;
+            assert_eq!(status, "Succeeded", "{label}");
+            assert_eq!(error_code, None, "{label}");
+            assert!(completed_at.is_some(), "{label}");
+        }
+    }
+
     /// Row 10 / mixed-version: Core-marked rows never enter the legacy lane,
     /// even if a (stale/old) inventory row still advertises
     /// `legacy_copy_replay_v1 = true` or the node later flips to `legacy`.
@@ -33586,6 +33752,12 @@ mod tests {
                 "{}: no replay marker may be sent",
                 case.label
             );
+            assert_eq!(
+                dispatch_attempts(&pool, "op-row10-refusal").await,
+                0,
+                "{}: a pre-send authority refusal must not record a dispatch attempt",
+                case.label
+            );
 
             for attempt in 2..=4 {
                 backdate_next_retry_at(&pool, "op-row10-refusal").await;
@@ -33606,12 +33778,107 @@ mod tests {
                     assert_eq!(retry_count, 3, "{}", case.label);
                     assert!(completed_at.is_some(), "{}", case.label);
                 }
+                assert_eq!(
+                    dispatch_attempts(&pool, "op-row10-refusal").await,
+                    0,
+                    "{}: attempt {attempt} was refused before any RPC",
+                    case.label
+                );
             }
             assert!(
                 agent.snapshot_calls.lock().unwrap().is_empty()
                     && agent.clone_calls.lock().unwrap().is_empty(),
                 "{}: no retry may send a copy RPC",
                 case.label
+            );
+        }
+    }
+
+    /// Row 10: Core-managed copy failures before the RPC (unreachable agent
+    /// connect or dispatch-attempt record failure) stay in the ordinary
+    /// bounded retry arm instead of entering Core observation, and exhaust
+    /// truthfully to `DISPATCH_FAILED`.
+    #[tokio::test]
+    async fn core_copy_pre_send_setup_failure_is_bounded_retry_not_observation() {
+        for mode in ["connect", "record_dispatch_attempt"] {
+            let pool = create_test_pool().await;
+            let node = "node-row10-setup";
+            seed_snapshot_op(&pool, node, "vol-row10-setup", "op-row10-setup").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            if mode == "connect" {
+                // No server is listening on this unique path; connect fails
+                // after authority resolution and before any RPC.
+            } else {
+                spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+                sqlx::query(
+                    "CREATE TRIGGER fail_dispatch_attempt \
+                     BEFORE UPDATE OF dispatch_attempts ON operations \
+                     BEGIN SELECT RAISE(ABORT, 'injected dispatch-attempt failure'); END",
+                )
+                .execute(&pool)
+                .await
+                .expect("install dispatch-attempt failure trigger");
+            }
+            let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+
+            orchestrator
+                .tick()
+                .await
+                .expect("initial setup failure tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-row10-setup").await;
+            assert_eq!(status, "RetryPending", "{mode}");
+            assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"), "{mode}");
+            assert_eq!(retry_count, 1, "{mode}");
+            assert!(next_retry_at.is_some(), "{mode}");
+            assert!(completed_at.is_none(), "{mode}");
+            assert_eq!(
+                dispatch_attempts(&pool, "op-row10-setup").await,
+                0,
+                "{mode}"
+            );
+            assert!(
+                agent.snapshot_calls.lock().unwrap().is_empty()
+                    && agent.clone_calls.lock().unwrap().is_empty(),
+                "{mode}: a pre-send setup failure must not send a copy RPC"
+            );
+
+            for attempt in 2..=4 {
+                backdate_next_retry_at(&pool, "op-row10-setup").await;
+                orchestrator.tick().await.expect("setup failure retry tick");
+                let (status, error_code, _, retry_count, _, completed_at) =
+                    op_row(&pool, "op-row10-setup").await;
+                if attempt <= 3 {
+                    assert_eq!(status, "RetryPending", "{mode}: attempt {attempt}");
+                    assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"), "{mode}");
+                    assert_eq!(retry_count, attempt, "{mode}");
+                } else {
+                    assert_eq!(
+                        status, "Failed",
+                        "{mode}: setup failures must exhaust as bounded retries"
+                    );
+                    assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"), "{mode}");
+                    assert_eq!(retry_count, 3, "{mode}");
+                    assert!(completed_at.is_some(), "{mode}");
+                }
+                assert_eq!(
+                    dispatch_attempts(&pool, "op-row10-setup").await,
+                    0,
+                    "{mode}: attempt {attempt} never reached the RPC"
+                );
+            }
+            assert!(
+                agent.snapshot_calls.lock().unwrap().is_empty()
+                    && agent.clone_calls.lock().unwrap().is_empty(),
+                "{mode}: no retry may send a copy RPC"
             );
         }
     }

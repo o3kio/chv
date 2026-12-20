@@ -600,10 +600,15 @@ journal/observation path; a post-send Core copy timeout stays a truthful
 non-terminal observation with no terminal write and no legacy retry-budget
 consumption.
 
-A pre-send failure (resolve, connect, or dispatch-attempt record) never
-started a copy and uses the ordinary bounded retry policy, which may end in
-`DISPATCH_FAILED`. Deterministic refusals (`UNIMPLEMENTED`, `INVALID_ARGUMENT`,
-stale generation) keep their existing terminal handling.
+A pre-send failure (authority resolution, endpoint resolution, connect, or
+dispatch-attempt record) on a Core-managed copy whose `dispatch_attempts` is
+still zero never started a copy, does not increment `dispatch_attempts`, and
+uses the ordinary bounded retry policy, which may end in `DISPATCH_FAILED`. If
+an earlier dispatch attempt was recorded, a failure before this re-dispatch's
+copy RPC still leaves that earlier execution state unknown and stays in the
+Core observation family instead of consuming the retry budget. Deterministic
+refusals (`UNIMPLEMENTED`, `INVALID_ARGUMENT`, stale generation) keep their
+existing terminal handling.
 
 ### Restart, orphan, and shutdown behaviour
 
