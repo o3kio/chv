@@ -6,6 +6,7 @@ import {
 	buildAttentionItems,
 	buildCapacityOverview,
 	buildFleetBriefing,
+	buildIncidentStatusText,
 	buildOverviewMetrics,
 	classifyCapacityPressure,
 	createOverview,
@@ -15,6 +16,7 @@ import {
 	failedTaskFilterHref,
 	formatRecentTasks,
 	getActiveTopologyResourceIds,
+	hasOverviewAlertFallback,
 	normalizePanelPreferences,
 	selectCriticalPinItems
 } from './dashboard.ts';
@@ -767,5 +769,480 @@ describe('separate failure task acquisition and links', () => {
 		expect(failedTaskFilterHref('Rejected')).toBe('/tasks?status=rejected');
 		expect(failedTaskFilterHref('Conflict')).toBe('/tasks?status=conflict');
 		expect(failedTaskFilterHref('Cancelled')).toBe('/tasks');
+	});
+});
+
+describe('merged monitoring incidents and overview operational alerts', () => {
+	it('renders an independent operational alert alongside a monitoring incident and dedupes the represented monitoring row', () => {
+		const items = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 3,
+				alerts: [
+					{
+						alert_id: 'alert-inc-1',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'critical',
+						source: 'monitoring',
+						target_kind: 'node',
+						target_id: 'node-1'
+					},
+					{
+						alert_id: 'op-cert-1',
+						summary: 'Certificate expires in 2 days',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'operational',
+						target_kind: 'node',
+						target_id: 'node-1'
+					}
+				]
+			},
+			nodes: [node({ id: 'node-1', name: 'hv-01' })],
+			incidents: [
+				incident({
+					alert_id: 'alert-inc-1',
+					message: 'CPU pressure',
+					severity: 'critical',
+					target_kind: 'node',
+					target_id: 'node-1'
+				})
+			],
+			incidentsTotal: 1
+		});
+		const monitoring = items.filter((item) => item.kind === 'incident');
+		expect(monitoring).toHaveLength(1);
+		expect(monitoring[0].title).toBe('CPU pressure');
+		expect(monitoring[0].incidentId).toBe('alert-inc-1');
+
+		const operational = items.filter((item) => item.kind === 'operational-alert');
+		expect(operational).toHaveLength(1);
+		expect(operational[0].title).toBe('Certificate expires in 2 days');
+		expect(operational[0].targetKind).toBe('node');
+		expect(operational[0].targetId).toBe('node-1');
+		expect(operational[0].meta).toContain('Source: operational alert');
+		expect(operational[0].meta).toContain(
+			'Showing 2 overview alert rows of 3 unresolved alerts'
+		);
+		expect(operational[0].meta).toContain('1 matched monitoring incident');
+		expect(operational[0].meta).toContain('1 not included in overview alert rows');
+		expect(operational[0].links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/nodes/node-1', '/alerts', '/events'])
+		);
+	});
+
+	it('does not double-render monitoring-only overview rows (by id or content) and keeps explicit operational duplicates independent', () => {
+		const monitoringOnly = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 2,
+				alerts: [
+					{
+						alert_id: 'alert-1',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'critical',
+						source: 'monitoring'
+					},
+					{
+						alert_id: 'alert-1',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'critical',
+						source: 'monitoring'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [incident({ alert_id: 'alert-1', message: 'CPU pressure' })]
+		});
+		expect(monitoringOnly.filter((item) => item.id.startsWith('incident:'))).toHaveLength(1);
+		expect(monitoringOnly.filter((item) => item.kind === 'operational-alert')).toHaveLength(0);
+		expect(monitoringOnly.some((item) => item.id === 'alert:overview-omitted')).toBe(false);
+		// Two overview rows both matched one loaded monitoring incident; the
+		// count mismatch is disclosed rather than silently dropped.
+		expect(monitoringOnly.find((item) => item.id === 'alert:overview-unresolved-mismatch')).toBeDefined();
+
+		const contentMatch = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [
+					{
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'monitoring'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [
+				incident({ alert_id: 'alert-2', message: 'CPU pressure', severity: 'warning' })
+			]
+		});
+		expect(contentMatch.filter((item) => item.kind === 'incident')).toHaveLength(1);
+		expect(contentMatch.some((item) => item.id.startsWith('alert:'))).toBe(false);
+
+		const sameTextOperational = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [
+					{
+						alert_id: 'op-cpu',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'operational'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [incident({ alert_id: 'alert-3', message: 'CPU pressure', severity: 'warning' })]
+		});
+		expect(sameTextOperational.filter((item) => item.kind === 'incident')).toHaveLength(1);
+		expect(sameTextOperational.filter((item) => item.kind === 'operational-alert')).toHaveLength(1);
+
+		const sameIdOperational = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [
+					{
+						alert_id: 'shared-alert-id',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'operational'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [
+				incident({ alert_id: 'shared-alert-id', message: 'CPU pressure', severity: 'warning' })
+			]
+		});
+		expect(sameIdOperational.filter((item) => item.kind === 'incident')).toHaveLength(1);
+		expect(sameIdOperational.filter((item) => item.kind === 'operational-alert')).toHaveLength(1);
+	});
+
+	it('discloses an overview unresolved total that differs from loaded monitoring incidents', () => {
+		const items = buildAttentionItems({
+			overview: { ...createOverview('ready'), unresolved_alerts: 2, alerts: [] },
+			nodes: [],
+			incidents: [incident({ alert_id: 'alert-1', message: 'CPU pressure' })]
+		});
+		const mismatch = items.find((item) => item.id === 'alert:overview-unresolved-mismatch');
+		expect(mismatch).toBeDefined();
+		expect(mismatch?.title).toContain('Overview reports 2 unresolved alerts');
+		expect(mismatch?.meta).toContain('Supplied alert rows: 0');
+		expect(mismatch?.meta).toContain('Monitoring incidents loaded: 1');
+	});
+});
+
+describe('failure task lookup state without failure candidates', () => {
+	it('emits a loading attention item before declaring failure tasks clear', () => {
+		const items = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			failureTasks: [],
+			failureTasksState: 'loading',
+			failureTasksLoaded: false
+		});
+		const lookup = items.find((item) => item.id === 'task:failure-lookup-loading');
+		expect(lookup).toBeDefined();
+		expect(lookup?.kind).toBe('failed-operation');
+		expect(lookup?.severity).toBe('info');
+		expect(lookup?.title).toBe('Loading failed/rejected/conflict tasks…');
+		expect(lookup?.links.map((link) => link.href)).toContain('/tasks');
+	});
+
+	it('emits error and retained-stale attention items with failed statuses when no candidates exist', () => {
+		const errorItems = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			failureTasks: [],
+			failureTasksTotal: 0,
+			failureTasksState: 'error',
+			failureTasksLoaded: false,
+			failureTasksStale: false,
+			failureTasksFailedStatuses: ['failed', 'rejected', 'conflict']
+		});
+		const unavailable = errorItems.find((item) => item.id === 'task:failure-lookup');
+		expect(unavailable).toBeDefined();
+		expect(unavailable?.title).toBe('Failed/rejected/conflict task lookup unavailable');
+		expect(unavailable?.meta).toContain('failed statuses: failed, rejected, conflict');
+		expect(unavailable?.links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/tasks?status=failed', '/tasks'])
+		);
+
+		const staleItems = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			failureTasks: [],
+			failureTasksTotal: 0,
+			failureTasksState: 'error',
+			failureTasksLoaded: true,
+			failureTasksStale: true,
+			failureTasksFailedStatuses: ['failed', 'rejected', 'conflict']
+		});
+		const stale = staleItems.find((item) => item.id === 'task:failure-lookup');
+		expect(stale?.title).toBe('Failed/rejected/conflict task refresh failed');
+		expect(stale?.meta).toContain('Stale: failure-task refresh failed');
+		expect(stale?.detail).toContain('last successful task acquisition');
+	});
+
+	it('discloses partial status failures alongside surviving rows', () => {
+		const items = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			failureTasks: [
+				{
+					task_id: 'task-failed-1',
+					status: 'Failed',
+					operation: 'CreateVm',
+					resource_kind: 'vm',
+					resource_id: 'vm-1',
+					started_unix_ms: 1
+				} as any
+			],
+			failureTasksTotal: 1,
+			failureTasksState: 'error',
+			failureTasksPartial: true,
+			failureTasksFailedStatuses: ['rejected'],
+			failureTasksLoaded: true,
+			failureTasksStale: false
+		});
+		const taskItem = items.find((item) => item.taskId === 'task-failed-1');
+		expect(taskItem?.meta).toContain('Partial failure: rejected task query failed');
+		expect(items.find((item) => item.id === 'task:failure-lookup')).toBeUndefined();
+
+		const emptyPartial = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			failureTasks: [],
+			failureTasksTotal: 0,
+			failureTasksState: 'error',
+			failureTasksPartial: true,
+			failureTasksFailedStatuses: ['rejected'],
+			failureTasksLoaded: true,
+			failureTasksStale: false
+		});
+		const lookup = emptyPartial.find((item) => item.id === 'task:failure-lookup');
+		expect(lookup?.title).toBe('Failed/rejected/conflict task lookup partially unavailable');
+		expect(lookup?.meta).toContain('Partial failure: rejected task query failed');
+	});
+});
+
+
+describe('incident status copy and overview fallback availability', () => {
+	const emptyReady = createOverview('ready');
+	const alertReady = {
+		...createOverview('ready'),
+		unresolved_alerts: 1,
+		alerts: [{ summary: 'Host unreachable', scope: 'Cluster', severity: 'warning' as const }]
+	};
+
+	it('never claims an overview alert summary is shown when none is available', () => {
+		expect(hasOverviewAlertFallback(emptyReady)).toBe(false);
+		expect(hasOverviewAlertFallback(createOverview('empty'))).toBe(false);
+		expect(hasOverviewAlertFallback(alertReady)).toBe(true);
+
+		const missing = buildIncidentStatusText({
+			overview: emptyReady,
+			incidentsState: 'error',
+			incidentsStale: false,
+			incidentsLoaded: false,
+			incidentsCount: 0
+		});
+		expect(missing).toBe(
+			'Incident details could not be loaded and no overview alert summary is available.'
+		);
+		expect(missing).not.toContain('overview alert summary is shown');
+
+		const visible = buildAttentionItems({
+			overview: emptyReady,
+			nodes: [],
+			incidentsState: 'error',
+			incidentsStale: false,
+			incidentsLoaded: false
+		});
+		const item = visible.find((entry) => entry.id === 'alert:incident-error')!;
+		expect(item.detail).toBe(missing);
+		expect(item.meta).toContain('no incident rows or overview alert summary available');
+	});
+
+	it('uses fallback copy only when overview alert rows or an unresolved total exist', () => {
+		const withAlert = buildIncidentStatusText({
+			overview: alertReady,
+			incidentsState: 'error',
+			incidentsStale: false,
+			incidentsLoaded: false,
+			incidentsCount: 0
+		});
+		expect(withAlert).toBe(
+			'Incident details could not be loaded; overview alert summary is shown instead.'
+		);
+		const fallbackItem = buildAttentionItems({
+			overview: alertReady,
+			nodes: [],
+			incidentsState: 'error',
+			incidentsStale: false,
+			incidentsLoaded: false
+		}).find((entry) => entry.kind === 'incident')!;
+		expect(fallbackItem.meta).toContain('showing overview alert summary');
+		expect(fallbackItem.meta).not.toContain('no overview alert summary is available');
+
+		const staleFallbackCopy = buildIncidentStatusText({
+			overview: alertReady,
+			incidentsState: 'error',
+			incidentsStale: true,
+			incidentsLoaded: true,
+			incidentsCount: 0
+		});
+		expect(staleFallbackCopy).toBe(
+			'Incident refresh failed; showing overview alert summary fallback (stale).'
+		);
+		const staleFallbackItem = buildAttentionItems({
+			overview: alertReady,
+			nodes: [],
+			incidentsState: 'error',
+			incidentsStale: true,
+			incidentsLoaded: true
+		}).find((entry) => entry.kind === 'incident')!;
+		expect(staleFallbackItem.meta).toContain('Stale: incident refresh failed');
+		expect(staleFallbackItem.meta).toContain('showing overview alert summary');
+
+		const loadingFallbackCopy = buildIncidentStatusText({
+			overview: alertReady,
+			incidentsState: 'loading',
+			incidentsLoaded: false,
+			incidentsCount: 0
+		});
+		expect(loadingFallbackCopy).toBe(
+			'Incident details loading; overview alert summary shown.'
+		);
+		const loadingFallbackItem = buildAttentionItems({
+			overview: alertReady,
+			nodes: [],
+			incidentsState: 'loading',
+			incidentsLoaded: false
+		}).find((entry) => entry.kind === 'incident')!;
+		expect(loadingFallbackItem.meta).toContain('Incident details loading');
+		expect(loadingFallbackItem.meta).toContain('overview alert summary shown');
+
+		const loadingNoFallback = buildIncidentStatusText({
+			overview: emptyReady,
+			incidentsState: 'loading',
+			incidentsLoaded: false,
+			incidentsCount: 0
+		});
+		expect(loadingNoFallback).toBe('Loading incident details.');
+		const loadingItems = buildAttentionItems({
+			overview: emptyReady,
+			nodes: [],
+			incidentsState: 'loading',
+			incidentsLoaded: false
+		});
+		expect(loadingItems.find((entry) => entry.id === 'alert:incidents-loading')?.title).toBe(
+			'Loading incident details…'
+		);
+
+		const loadingRetainedEmpty = buildIncidentStatusText({
+			overview: emptyReady,
+			incidentsState: 'loading',
+			incidentsLoaded: true,
+			incidentsCount: 0
+		});
+		expect(loadingRetainedEmpty).toBe(
+			'Refreshing incident details; no current incident details are available.'
+		);
+		const refreshingItems = buildAttentionItems({
+			overview: emptyReady,
+			nodes: [],
+			incidentsState: 'loading',
+			incidentsLoaded: true
+		});
+		const refreshing = refreshingItems.find((entry) => entry.id === 'alert:incidents-loading')!;
+		expect(refreshing.title).toBe('Refreshing incident details…');
+		expect(refreshing.detail).toBe(loadingRetainedEmpty);
+	});
+
+	it('matches visible stale and partial states across ready and empty overviews', () => {
+		for (const overview of [emptyReady, createOverview('empty')]) {
+			const staleCopy = buildIncidentStatusText({
+				overview,
+				incidentsState: 'error',
+				incidentsStale: true,
+				incidentsLoaded: true,
+				incidentsCount: 0
+			});
+			expect(staleCopy).toBe(
+				'Incident details could not be refreshed and no overview alert summary is available (stale).'
+			);
+			const staleItem = buildAttentionItems({
+				overview,
+				nodes: [],
+				incidentsState: 'error',
+				incidentsStale: true,
+				incidentsLoaded: true
+			}).find((entry) => entry.id === 'alert:incident-error')!;
+			expect(staleItem.detail).toBe(staleCopy);
+			expect(staleItem.title).toBe('Incident details unavailable (stale)');
+			expect(buildIncidentStatusText({ overview, incidentsState: 'ready' })).toBe('');
+		}
+		const readyFailures = buildAttentionItems({
+			overview: emptyReady,
+			nodes: [],
+			incidentsState: 'ready',
+			incidentsLoaded: true,
+			failureTasksState: 'error',
+			failureTasksPartial: true,
+			failureTasksFailedStatuses: ['rejected'],
+			failureTasksLoaded: true
+		});
+		expect(readyFailures.find((entry) => entry.id === 'task:failure-lookup')).toBeDefined();
+		expect(
+			buildIncidentStatusText({
+				overview: emptyReady,
+				incidentsState: 'ready',
+				incidentsLoaded: true
+			})
+		).toBe('');
+	});
+});
+
+describe('overview unresolved mismatch disclosure with matched rows', () => {
+	it('discloses a mismatch when every overview row is represented but counts differ', () => {
+		const items = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 2,
+				alerts: [
+					{
+						alert_id: 'alert-1',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'critical',
+						source: 'monitoring'
+					},
+					{
+						alert_id: 'alert-1',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'critical',
+						source: 'monitoring'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [incident({ alert_id: 'alert-1', message: 'CPU pressure' })]
+		});
+		expect(items.filter((item) => item.id.startsWith('incident:'))).toHaveLength(1);
+		const mismatch = items.find((item) => item.id === 'alert:overview-unresolved-mismatch');
+		expect(mismatch?.title).toContain('Overview reports 2 unresolved alerts');
+		expect(mismatch?.detail).toContain('differs from loaded monitoring incident rows');
 	});
 });

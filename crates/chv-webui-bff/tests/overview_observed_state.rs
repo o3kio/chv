@@ -338,6 +338,97 @@ async fn overview_counts_network_and_node_health_case_insensitively() {
 }
 
 #[tokio::test]
+async fn overview_alerts_expose_id_source_and_target_for_merged_triage() {
+    let state = build_state().await;
+    let token = seed_jwt_as(&state, "viewer").await;
+
+    for (alert_id, source, status, severity, kind, resource_id, message) in [
+        (
+            "op-cert-1",
+            "operational",
+            "open",
+            "Warning",
+            "node",
+            "node-1",
+            "Certificate expires in 2 days",
+        ),
+        (
+            "mon-cpu-1",
+            "monitoring",
+            "firing",
+            "Critical",
+            "vm",
+            "vm-1",
+            "Instance CPU pressure",
+        ),
+        (
+            "mon-pending-1",
+            "monitoring",
+            "pending",
+            "Warning",
+            "vm",
+            "vm-2",
+            "Pending CPU pressure",
+        ),
+        (
+            "op-resolved-1",
+            "operational",
+            "resolved",
+            "Warning",
+            "node",
+            "node-1",
+            "Resolved certificate issue",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO alerts \
+             (alert_id, alert_type, severity, resource_kind, resource_id, status, message, source) \
+             VALUES (?, 'test', ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(alert_id)
+        .bind(severity)
+        .bind(kind)
+        .bind(resource_id)
+        .bind(status)
+        .bind(message)
+        .bind(source)
+        .execute(&state.pool)
+        .await
+        .expect("seed alert");
+    }
+
+    let (status, body) = post_overview(&state, &token).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["unresolved_alerts"], 2);
+
+    let alerts = body["alerts"].as_array().expect("alerts array");
+    assert_eq!(
+        alerts.len(),
+        2,
+        "pending and resolved rows are excluded: {body}"
+    );
+    let operational = alerts
+        .iter()
+        .find(|alert| alert["alert_id"] == "op-cert-1")
+        .expect("operational alert present");
+    assert_eq!(operational["source"], "operational");
+    assert_eq!(operational["target_kind"], "node");
+    assert_eq!(operational["target_id"], "node-1");
+    assert_eq!(operational["summary"], "Certificate expires in 2 days");
+    assert_eq!(operational["scope"], "Cluster");
+    assert_eq!(operational["severity"], "warning");
+
+    let monitoring = alerts
+        .iter()
+        .find(|alert| alert["alert_id"] == "mon-cpu-1")
+        .expect("monitoring alert present");
+    assert_eq!(monitoring["source"], "monitoring");
+    assert_eq!(monitoring["target_kind"], "vm");
+    assert_eq!(monitoring["target_id"], "vm-1");
+    assert_eq!(monitoring["severity"], "critical");
+}
+
+#[tokio::test]
 async fn overview_counts_retry_pending_and_awaiting_operator_input_as_active_tasks() {
     let state = build_state().await;
     let token = seed_jwt_as(&state, "viewer").await;

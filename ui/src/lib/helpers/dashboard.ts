@@ -18,9 +18,13 @@ import {
 // ------------------------------------------------------------------
 
 export type OverviewAlert = {
+	alert_id?: string;
 	summary: string;
 	scope: string;
 	severity: 'critical' | 'warning' | 'info';
+	source?: string;
+	target_kind?: string | null;
+	target_id?: string | null;
 };
 
 export type OverviewTask = {
@@ -111,9 +115,13 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 		maintenance_nodes: res.maintenance_nodes ?? 0,
 		capacity_hotspots: res.capacity_hotspots ?? 0,
 		alerts: (res.alerts ?? []).map((alert) => ({
+			...(alert.alert_id ? { alert_id: alert.alert_id } : {}),
 			summary: alert.summary,
 			scope: alert.scope,
-			severity: alert.severity as OverviewAlert['severity']
+			severity: alert.severity as OverviewAlert['severity'],
+			...(alert.source ? { source: alert.source } : {}),
+			...(alert.target_kind ? { target_kind: alert.target_kind } : {}),
+			...(alert.target_id ? { target_id: alert.target_id } : {})
 		})),
 		recent_tasks: (res.recent_tasks ?? []).map((task) => ({
 			task_id: task.task_id,
@@ -729,7 +737,12 @@ export function buildCapacityOverview(
 // Actionable attention items
 // ------------------------------------------------------------------
 
-export type AttentionItemKind = 'failed-operation' | 'incident' | 'freshness' | 'capacity';
+export type AttentionItemKind =
+	| 'failed-operation'
+	| 'operational-alert'
+	| 'incident'
+	| 'freshness'
+	| 'capacity';
 export type AttentionSeverity = 'critical' | 'warning' | 'info';
 
 export interface AttentionLink {
@@ -755,6 +768,52 @@ export interface AttentionItem {
 
 export type TriageFetchState = 'idle' | 'loading' | 'ready' | 'error';
 
+/** True when the overview response itself carries any alert summary signal. */
+export function hasOverviewAlertFallback(overview: OverviewModel): boolean {
+	return Math.max(0, overview.unresolved_alerts || 0) > 0 || overview.alerts.length > 0;
+}
+
+export interface IncidentStatusCopyInput {
+	overview: OverviewModel;
+	incidentsState?: TriageFetchState;
+	incidentsStale?: boolean;
+	incidentsLoaded?: boolean;
+	incidentsCount?: number;
+}
+
+/**
+ * Screen-reader/status copy for dashboard incident acquisition. Derived from
+ * the actual overview fallback availability so a zero-alert overview never
+ * claims an alert summary is shown.
+ */
+export function buildIncidentStatusText(input: IncidentStatusCopyInput): string {
+	const state = input.incidentsState ?? 'idle';
+	if (state !== 'loading' && state !== 'error') return '';
+	const fallbackAvailable = hasOverviewAlertFallback(input.overview);
+	const count = input.incidentsCount ?? 0;
+	if (state === 'loading') {
+		if (count > 0) return 'Refreshing incident details; showing retained incident details.';
+		if (fallbackAvailable) return 'Incident details loading; overview alert summary shown.';
+		return input.incidentsLoaded
+			? 'Refreshing incident details; no current incident details are available.'
+			: 'Loading incident details.';
+	}
+	const stale = input.incidentsStale === true;
+	if (count > 0) {
+		return stale
+			? 'Incident refresh failed; showing last successfully loaded incident details (stale).'
+			: 'Incident detail request failed; showing retained incident details.';
+	}
+	if (fallbackAvailable) {
+		return stale
+			? 'Incident refresh failed; showing overview alert summary fallback (stale).'
+			: 'Incident details could not be loaded; overview alert summary is shown instead.';
+	}
+	return stale
+		? 'Incident details could not be refreshed and no overview alert summary is available (stale).'
+		: 'Incident details could not be loaded and no overview alert summary is available.';
+}
+
 export interface BuildAttentionInput {
 	overview: OverviewModel;
 	nodes: NodeWithResources[];
@@ -768,6 +827,8 @@ export interface BuildAttentionInput {
 	failureTasksState?: TriageFetchState;
 	failureTasksStale?: boolean;
 	failureTasksLoaded?: boolean;
+	failureTasksPartial?: boolean;
+	failureTasksFailedStatuses?: string[];
 	nowMs?: number;
 	acquisitionStale?: boolean;
 	liveDegraded?: boolean;
@@ -784,9 +845,10 @@ const SEVERITY_ORDER: Record<AttentionSeverity, number> = {
 
 const KIND_ORDER: Record<AttentionItemKind, number> = {
 	'failed-operation': 0,
-	incident: 1,
-	freshness: 2,
-	capacity: 3
+	'operational-alert': 1,
+	incident: 2,
+	freshness: 3,
+	capacity: 4
 };
 
 export function resourceHref(kind: string, id: string): string | null {
@@ -824,64 +886,158 @@ export function failedTaskFilterHref(status: string | null | undefined): string 
 	return '/tasks';
 }
 
+function normalizeAlertText(value: string | null | undefined): string {
+	return (value ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function alertTarget(
+	alert: OverviewAlert,
+	nodes: NodeWithResources[]
+): { kind: string; id: string } | null {
+	const kind = alert.target_kind?.trim();
+	const id = alert.target_id?.trim();
+	if (kind && id) return { kind, id };
+	const scope = alert.scope?.trim();
+	if (!scope || scope.toLowerCase() === 'cluster') return null;
+	const node = nodes.find(
+		(candidate) =>
+			candidate.id === scope || candidate.name === scope || candidate.hostname === scope
+	);
+	return node ? { kind: 'node', id: node.id } : null;
+}
+
 function addAlertItems(
 	items: AttentionItem[],
 	overview: OverviewModel,
-	input: BuildAttentionInput
+	input: BuildAttentionInput,
+	activeIncidents: Incident[]
 ): void {
-	const shownRows = overview.alerts.length;
+	const rawRows = overview.alerts.length;
 	const unresolved = Math.max(0, overview.unresolved_alerts || 0);
-	const totalSignals = Math.max(unresolved, shownRows);
-	const omitted = Math.max(0, totalSignals - shownRows);
+	const totalSignals = Math.max(unresolved, rawRows);
+	const omitted = Math.max(0, totalSignals - rawRows);
+	const incidentIds = new Set(activeIncidents.map((incident) => incident.alert_id).filter(Boolean));
+	const incidentSignatures = activeIncidents.map((incident) => ({
+		text: normalizeAlertText(incident.message),
+		severity: alertSeverity(incident.severity)
+	}));
+	const isRepresentedByIncident = (alert: OverviewAlert): boolean => {
+		const source = (alert.source ?? '').trim().toLowerCase();
+		// An explicitly operational alert is independent even when its text
+		// or id resembles a monitoring incident signal.
+		if (source === 'operational') return false;
+		const id = alert.alert_id?.trim();
+		if (id && incidentIds.has(id)) return true;
+		const text = normalizeAlertText(alert.summary);
+		if (!text) return false;
+		const severity = alertSeverity(alert.severity);
+		return incidentSignatures.some(
+			(signature) => signature.text === text && signature.severity === severity
+		);
+	};
+	const nonRepresented = overview.alerts.filter((alert) => !isRepresentedByIncident(alert));
+	const matchedRows = rawRows - nonRepresented.length;
 	const visibilityNote =
 		totalSignals > 0
-			? `Showing ${shownRows} of ${totalSignals} unresolved alerts${
-					omitted > 0 ? ` · ${omitted} not included in overview alert rows` : ''
-				}`
+			? matchedRows > 0
+				? `Showing ${rawRows} overview alert rows of ${totalSignals} unresolved alerts · ${matchedRows} matched monitoring incident${matchedRows === 1 ? '' : 's'}${
+						omitted > 0 ? ` · ${omitted} not included in overview alert rows` : ''
+					}`
+				: `Showing ${rawRows} of ${totalSignals} unresolved alerts${
+						omitted > 0 ? ` · ${omitted} not included in overview alert rows` : ''
+					}`
 			: null;
+	const hasActiveIncidents = activeIncidents.length > 0;
+	const fallbackAvailable = hasOverviewAlertFallback(overview);
 	const stateNote =
 		input.incidentsState === 'loading'
-			? 'Incident details loading; overview alert summary shown'
+			? hasActiveIncidents
+				? 'Refreshing incident details; showing retained incident details'
+				: fallbackAvailable
+					? 'Incident details loading; overview alert summary shown'
+					: input.incidentsLoaded
+						? 'Refreshing incident details; no current incident details are available'
+						: 'Loading incident details'
 			: input.incidentsState === 'error'
-				? input.incidentsStale
-					? 'Stale: incident refresh failed; showing overview alert summary'
-					: 'Incident detail request failed; showing overview alert summary'
+				? hasActiveIncidents
+					? input.incidentsStale
+						? 'Stale: incident refresh failed; showing retained incident details'
+						: 'Incident detail request failed; showing retained incident details'
+					: fallbackAvailable
+						? input.incidentsStale
+							? 'Stale: incident refresh failed; showing overview alert summary'
+							: 'Incident detail request failed; showing overview alert summary'
+						: null
 				: null;
 	const grouped = new Map<string, OverviewAlert[]>();
-	for (const alert of overview.alerts) {
-		const key = `${alert.severity}:${alert.scope}:${alert.summary}`;
+	for (const alert of nonRepresented) {
+		const source = (alert.source ?? '').trim().toLowerCase() || 'overview';
+		const id = alert.alert_id?.trim();
+		const key = id
+			? `${source}:id:${id}`
+			: `${source}:${alert.severity}:${alert.scope}:${alert.summary}`;
 		const existing = grouped.get(key);
 		if (existing) existing.push(alert);
 		else grouped.set(key, [alert]);
 	}
 	for (const [key, alerts] of grouped) {
 		const first = alerts[0];
+		const source = (first.source ?? '').trim().toLowerCase();
+		const operational = source === 'operational';
+		const target = alertTarget(first, input.nodes);
+		const links: AttentionLink[] = [];
+		if (target) {
+			const href = targetHref(target.kind, target.id);
+			if (href && href !== '#') {
+				links.push({
+					label: `Open ${resourceLabel(target.kind)} ${target.id}`,
+					href
+				});
+			}
+		}
+		if (operational) {
+			links.push({ label: 'Open alert center', href: '/alerts' });
+			links.push({ label: 'Review events', href: '/events' });
+		} else {
+			links.push({ label: 'Open incidents', href: '/alerts?tab=incidents' });
+		}
+		const sourceMeta = operational
+			? 'Source: operational alert · overview API'
+			: source && source !== 'overview'
+				? `Source: ${source} alert · overview API`
+				: 'source: overview alerts';
 		const baseMeta =
 			alerts.length > 1
-				? `${alerts.length} duplicate signals grouped · scope ${first.scope}`
-				: `Scope: ${first.scope} · source: overview alerts`;
+				? `${alerts.length} duplicate signals grouped · scope ${first.scope}${
+						operational || (source && source !== 'overview') ? ` · ${sourceMeta}` : ''
+					}`
+				: `Scope: ${first.scope} · ${sourceMeta}`;
 		items.push({
 			id: `alert:${key}`,
-			kind: 'incident',
+			kind: operational ? 'operational-alert' : 'incident',
 			severity: alertSeverity(first.severity),
 			title: first.summary,
-			detail: `Unresolved alert reported on ${first.scope}. Open incident context for details.`,
+			detail: operational
+				? `Unresolved operational alert reported on ${first.scope}. Review events or open the affected resource for details.`
+				: `Unresolved alert reported on ${first.scope}. Open incident context for details.`,
 			meta: [baseMeta, visibilityNote, stateNote].filter(Boolean).join(' · '),
-			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			links,
 			count: alerts.length,
 			grouped: alerts.length > 1,
-			incidentId: null
+			targetKind: target?.kind,
+			targetId: target?.id,
+			incidentId: operational ? null : (first.alert_id ?? null)
 		});
 	}
-	if (grouped.size === 0 && overview.unresolved_alerts > 0) {
+	if (grouped.size === 0 && unresolved > 0 && activeIncidents.length === 0) {
 		items.push({
 			id: 'alert:unresolved-summary',
 			kind: 'incident',
 			severity: 'warning',
-			title: `${overview.unresolved_alerts} unresolved incident${overview.unresolved_alerts === 1 ? '' : 's'} reported`,
+			title: `${unresolved} unresolved incident${unresolved === 1 ? '' : 's'} reported`,
 			detail: 'Incident detail rows were not supplied on this response; open Alerts for incident context.',
 			meta: [
-				`Count: ${overview.unresolved_alerts}`,
+				`Count: ${unresolved}`,
 				'source: overview API',
 				visibilityNote,
 				stateNote
@@ -889,40 +1045,121 @@ function addAlertItems(
 				.filter(Boolean)
 				.join(' · '),
 			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
-			count: overview.unresolved_alerts,
-			grouped: false,
-			incidentId: null
-		});
-	} else if (grouped.size === 0 && input.incidentsState === 'error') {
-		items.push({
-			id: 'alert:incident-error',
-			kind: 'incident',
-			severity: 'warning',
-			title: 'Incident details unavailable',
-			detail: 'Monitoring incident details could not be loaded and no overview alert summary was supplied.',
-			meta: 'Source: monitoring incidents API · incident detail request failed',
-			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
-			count: 1,
+			count: unresolved,
 			grouped: false,
 			incidentId: null
 		});
 	} else if (
 		grouped.size === 0 &&
-		input.incidentsState === 'loading' &&
-		!input.incidentsLoaded
+		unresolved > 0 &&
+		activeIncidents.length > 0 &&
+		rawRows === 0 &&
+		unresolved !== activeIncidents.length
 	) {
 		items.push({
-			id: 'alert:incidents-loading',
+			id: 'alert:overview-unresolved-mismatch',
 			kind: 'incident',
-			severity: 'info',
-			title: 'Loading incident details…',
-			detail: 'Checking monitoring incidents before declaring the fleet clear.',
-			meta: 'Source: monitoring incidents API',
+			severity: 'warning',
+			title: `Overview reports ${unresolved} unresolved alert${unresolved === 1 ? '' : 's'} (no overview alert rows supplied)`,
+			detail: `Monitoring incident rows loaded: ${activeIncidents.length}. The overview unresolved alert total differs from loaded monitoring incident rows.`,
+			meta: [
+				`Count: ${unresolved}`,
+				'source: overview API',
+				`Supplied alert rows: ${rawRows}`,
+				`Monitoring incidents loaded: ${activeIncidents.length}`
+			].join(' · '),
 			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
-			count: 1,
+			count: unresolved,
 			grouped: false,
 			incidentId: null
 		});
+	} else if (
+		grouped.size === 0 &&
+		unresolved > 0 &&
+		activeIncidents.length > 0 &&
+		rawRows > 0 &&
+		omitted > 0
+	) {
+		items.push({
+			id: 'alert:overview-omitted',
+			kind: 'incident',
+			severity: 'warning',
+			title: `${omitted} additional unresolved alert${omitted === 1 ? '' : 's'} not included in overview rows`,
+			detail: `The overview reports ${totalSignals} unresolved alerts but supplied ${rawRows} rows; ${matchedRows} matched loaded monitoring incidents.`,
+			meta: [
+				`Showing ${rawRows} of ${totalSignals} unresolved alerts`,
+				`${omitted} not included in overview alert rows`,
+				'source: overview API'
+			].join(' · '),
+			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			count: omitted,
+			grouped: false,
+			incidentId: null
+		});
+	} else if (
+		grouped.size === 0 &&
+		unresolved > 0 &&
+		activeIncidents.length > 0 &&
+		rawRows > 0 &&
+		unresolved !== activeIncidents.length
+	) {
+		items.push({
+			id: 'alert:overview-unresolved-mismatch',
+			kind: 'incident',
+			severity: 'warning',
+			title: `Overview reports ${unresolved} unresolved alert${unresolved === 1 ? '' : 's'}; ${activeIncidents.length} monitoring incident row${activeIncidents.length === 1 ? '' : 's'} loaded`,
+			detail: `All ${rawRows} supplied overview alert rows matched loaded monitoring incidents, but the overview unresolved total (${unresolved}) differs from loaded monitoring incident rows (${activeIncidents.length}).`,
+			meta: [
+				`Count: ${unresolved}`,
+				'source: overview API',
+				`Supplied alert rows: ${rawRows}`,
+				`Monitoring incidents loaded: ${activeIncidents.length}`
+			].join(' · '),
+			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			count: unresolved,
+			grouped: false,
+			incidentId: null
+		});
+	} else if (grouped.size === 0 && unresolved === 0) {
+		if (input.incidentsState === 'error' && activeIncidents.length === 0) {
+			items.push({
+				id: 'alert:incident-error',
+				kind: 'incident',
+				severity: 'warning',
+				title: input.incidentsStale
+					? 'Incident details unavailable (stale)'
+					: 'Incident details unavailable',
+				detail: input.incidentsStale
+					? 'Incident details could not be refreshed and no overview alert summary is available (stale).'
+					: 'Incident details could not be loaded and no overview alert summary is available.',
+				meta: input.incidentsStale
+					? 'Source: monitoring incidents API · stale: incident refresh failed; no current incident rows or overview alert summary available'
+					: 'Source: monitoring incidents API · incident detail request failed; no incident rows or overview alert summary available',
+				links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+				count: 1,
+				grouped: false,
+				incidentId: null
+			});
+		} else if (input.incidentsState === 'loading' && activeIncidents.length === 0) {
+			items.push({
+				id: 'alert:incidents-loading',
+				kind: 'incident',
+				severity: 'info',
+				title: input.incidentsLoaded
+					? 'Refreshing incident details…'
+					: 'Loading incident details…',
+				detail: input.incidentsLoaded
+					? 'Refreshing incident details; no current incident details are available.'
+					: 'Loading incident details; checking monitoring incidents before declaring the fleet clear.',
+				meta: `Source: monitoring incidents API · ${
+					input.incidentsLoaded ? 'refreshing incident details' : 'loading incident details'
+				}`,
+				links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+				count: 1,
+				grouped: false,
+				incidentId: null
+			});
+		}
 	}
 }
 
@@ -983,7 +1220,9 @@ function addIncidentItems(
 			input.incidentsStale
 				? 'Stale: incident refresh failed; showing last successful incident details'
 				: null,
-			input.incidentsState === 'loading' ? 'Refreshing incident details' : null
+			input.incidentsState === 'loading'
+				? 'Refreshing incident details; showing retained incident details'
+				: null
 		].filter(Boolean);
 		items.push({
 			id: `incident:${key}`,
@@ -1018,11 +1257,26 @@ function addFailedOperationItems(
 		failureTotal > failureRowsCount
 			? `Showing ${failureRowsCount} of ${failureTotal} failed/rejected/conflict tasks (bounded)`
 			: null;
+	const failedStatuses = (input.failureTasksFailedStatuses ?? [])
+		.map((status) => status.trim())
+		.filter(Boolean);
+	const failedStatusList = failedStatuses.length
+		? failedStatuses.join(', ')
+		: 'failed, rejected, conflict';
+	const partialFailure = input.failureTasksPartial === true;
 	const failureLookupNote =
 		input.failureTasksState === 'error'
-			? input.failureTasksStale
-				? 'Stale: failure-task refresh failed; showing last successful failure tasks'
-				: 'Failure-task lookup unavailable; showing overview recent tasks'
+			? partialFailure
+				? input.failureTasksStale
+					? `Partial failure: ${failedStatusList} task query failed; showing fresh rows for other statuses and retained stale rows for ${failedStatusList}`
+					: `Partial failure: ${failedStatusList} task query failed; showing rows for other statuses`
+				: input.failureTasksStale
+					? `Stale: failure-task refresh failed; showing last successful failure tasks${
+							failedStatuses.length ? ` · failed statuses: ${failedStatusList}` : ''
+						}`
+					: `Failure-task lookup unavailable; showing overview recent tasks${
+							failedStatuses.length ? ` · failed statuses: ${failedStatusList}` : ''
+						}`
 			: input.failureTasksState === 'loading'
 				? 'Loading failed/rejected/conflict tasks'
 				: null;
@@ -1056,6 +1310,7 @@ function addFailedOperationItems(
 		candidates.push({ task, source: 'overview recent tasks' });
 	}
 
+	let addedFailureItems = 0;
 	for (const { task, source } of candidates) {
 		const status = normalizeTaskStatus(task.status);
 		const meta = getTaskStatusMeta(task.status);
@@ -1102,6 +1357,50 @@ function addFailedOperationItems(
 			targetKind: task.resource_kind,
 			targetId: task.resource_id,
 			taskId: task.task_id || null
+		});
+		addedFailureItems += 1;
+	}
+	if (addedFailureItems > 0) return;
+	if (input.failureTasksState === 'error') {
+		items.push({
+			id: 'task:failure-lookup',
+			kind: 'failed-operation',
+			severity: 'warning',
+			title: partialFailure
+				? 'Failed/rejected/conflict task lookup partially unavailable'
+				: input.failureTasksStale
+					? 'Failed/rejected/conflict task refresh failed'
+					: 'Failed/rejected/conflict task lookup unavailable',
+			detail: partialFailure
+				? `Some task status queries failed (${failedStatusList}); other status rows were checked${
+						input.failureTasksStale
+							? ' and previously loaded rows were retained as stale'
+							: ''
+					}.`
+				: input.failureTasksStale
+					? 'Showing the last successful task acquisition; newer failed, rejected, or conflict tasks may be missing.'
+					: 'Could not load failed, rejected, or conflict tasks; failed operations may be missing.',
+			meta: [failureLookupNote, 'Source: tasks API (failed, rejected, conflict)']
+				.filter(Boolean)
+				.join(' · '),
+			links: [
+				{ label: 'Review failed tasks', href: '/tasks?status=failed' },
+				{ label: 'Review tasks', href: '/tasks' }
+			],
+			count: 1,
+			grouped: false
+		});
+	} else if (input.failureTasksState === 'loading') {
+		items.push({
+			id: 'task:failure-lookup-loading',
+			kind: 'failed-operation',
+			severity: 'info',
+			title: 'Loading failed/rejected/conflict tasks…',
+			detail: 'Checking separate task queries before declaring failed operations clear.',
+			meta: 'Source: tasks API (failed, rejected, conflict) · Loading failed/rejected/conflict tasks',
+			links: [{ label: 'Review tasks', href: '/tasks' }],
+			count: 1,
+			grouped: false
 		});
 	}
 }
@@ -1216,9 +1515,11 @@ export function buildAttentionItems(input: BuildAttentionInput): AttentionItem[]
 			input.incidentsTotal ?? activeIncidents.length,
 			input
 		);
-	} else {
-		addAlertItems(items, input.overview, input);
 	}
+	// Overview alert rows and monitoring incidents are different sources:
+	// merge them, skipping only overview rows already represented by a
+	// loaded monitoring incident (matching alert id or content/severity).
+	addAlertItems(items, input.overview, input, activeIncidents);
 	addFreshnessItems(items, input);
 	addCapacityItems(
 		items,

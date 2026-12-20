@@ -27,6 +27,7 @@
 		buildAttentionItems,
 		buildCapacityOverview,
 		buildFleetBriefing,
+		buildIncidentStatusText,
 		dashboardPanelStorageKey,
 		defaultPanelCollapsedState,
 		defaultPanelState,
@@ -88,24 +89,29 @@
 			capacity
 		})
 	);
+	const triageResolvedSuccessfully = $derived(
+		dashboardTriage.incidentsState === 'ready' &&
+			dashboardTriage.failureTasksState === 'ready' &&
+			!dashboardTriage.incidentsStale &&
+			!dashboardTriage.failureTasksStale
+	);
+	const showEmptyInfrastructure = $derived(
+		overview.state === 'empty' &&
+			inventory.nodes.length === 0 &&
+			incidents.length === 0 &&
+			dashboardTriage.failureTasks.length === 0 &&
+			triageResolvedSuccessfully
+	);
 	const incidentStatusText = $derived.by(() => {
 		if (!browser || authExpired) return '';
 		if (overview.state !== 'ready' && overview.state !== 'empty') return '';
-		if (dashboardTriage.incidentsState === 'loading' && !dashboardTriage.incidentsLoaded) {
-			return 'Loading incident details.';
-		}
-		if (dashboardTriage.incidentsState === 'error') {
-			if (dashboardTriage.incidentsStale && dashboardTriage.incidents.length > 0) {
-				return 'Incident refresh failed; showing last successfully loaded incident details (stale).';
-			}
-			if (dashboardTriage.incidentsStale && dashboardTriage.incidentsLoaded) {
-				return overview.unresolved_alerts > 0 || overview.alerts.length > 0
-					? 'Incident refresh failed; showing overview alert summary fallback (stale).'
-					: 'Incident refresh failed; no current incident details are available (stale).';
-			}
-			return 'Incident details could not be loaded; overview alert summary is shown instead.';
-		}
-		return '';
+		return buildIncidentStatusText({
+			overview,
+			incidentsState: dashboardTriage.incidentsState,
+			incidentsStale: dashboardTriage.incidentsStale,
+			incidentsLoaded: dashboardTriage.incidentsLoaded,
+			incidentsCount: dashboardTriage.incidents.length
+		});
 	});
 	const pinnedItems = $derived(
 		selectCriticalPinItems(attentionItems, panelVisible.attention, panelCollapsed.attention)
@@ -195,7 +201,7 @@
 		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
 		<LoadingState title="Loading overview..." />
-	{:else if overview.state === 'empty' && inventory.nodes.length === 0 && incidents.length === 0 && dashboardTriage.failureTasks.length === 0}
+	{:else if showEmptyInfrastructure}
 		<EmptyInfrastructureState
 			title="No resources yet"
 			description="No clouds or hosts have been reported yet."

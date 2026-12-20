@@ -61,7 +61,15 @@ export type OverviewResponse = {
 	unresolved_alerts?: number;
 	maintenance_nodes?: number;
 	capacity_hotspots?: number;
-	alerts?: { summary: string; scope: string; severity: string }[];
+	alerts?: {
+		alert_id?: string;
+		summary: string;
+		scope: string;
+		severity: string;
+		source?: string;
+		target_kind?: string | null;
+		target_id?: string | null;
+	}[];
 	recent_tasks?: RecentTask[];
 };
 

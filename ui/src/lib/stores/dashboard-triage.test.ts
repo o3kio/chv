@@ -197,6 +197,157 @@ describe('DashboardTriageStore', () => {
 		await vi.waitFor(() => expect(liveState.markAuthExpired).toHaveBeenCalled());
 	});
 
+
+	it('surfaces loading and all-status failure states when failure candidates are empty', async () => {
+		const pending: Array<{
+			status: string;
+			resolve: (value: ReturnType<typeof taskResponse>) => void;
+			reject: (reason: unknown) => void;
+		}> = [];
+		vi.mocked(listTasks).mockImplementation(
+			(req) =>
+				new Promise((resolve, reject) => {
+					pending.push({
+						status: String(req.filters.status),
+						resolve,
+						reject
+					});
+				})
+		);
+		dashboardTriage.sync('1000:0', false);
+		await vi.waitFor(() => expect(pending).toHaveLength(3));
+		expect(dashboardTriage.failureTasksState).toBe('loading');
+		expect(dashboardTriage.failureTasksLoaded).toBe(false);
+		expect(dashboardTriage.failureTasks).toEqual([]);
+
+		for (const entry of pending) {
+			entry.reject(new Error(`${entry.status} query offline`));
+		}
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('error'));
+		expect(dashboardTriage.failureTasks).toEqual([]);
+		expect(dashboardTriage.failureTasksTotal).toBe(0);
+		expect(dashboardTriage.failureTasksLoaded).toBe(false);
+		expect(dashboardTriage.failureTasksStale).toBe(false);
+		expect(dashboardTriage.failureTasksPartial).toBe(false);
+		expect(dashboardTriage.failureTasksFailedStatuses.sort()).toEqual([
+			'conflict',
+			'failed',
+			'rejected'
+		]);
+		expect(dashboardTriage.attentionInput.failureTasksState).toBe('error');
+		expect(dashboardTriage.attentionInput.failureTasksFailedStatuses).toHaveLength(3);
+	});
+
+	it('retains a prior empty failure acquisition as stale when a later refresh fails', async () => {
+		vi.mocked(listTasks).mockResolvedValue(taskResponse([]));
+		dashboardTriage.sync('1000:0', false);
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('ready'));
+		expect(dashboardTriage.failureTasksLoaded).toBe(true);
+		expect(dashboardTriage.failureTasksStale).toBe(false);
+		expect(dashboardTriage.failureTasks).toEqual([]);
+
+		vi.mocked(listTasks).mockRejectedValue(new Error('tasks offline'));
+		dashboardTriage.sync('2000:0', false);
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('error'));
+		expect(dashboardTriage.failureTasks).toEqual([]);
+		expect(dashboardTriage.failureTasksLoaded).toBe(true);
+		expect(dashboardTriage.failureTasksStale).toBe(true);
+		expect(dashboardTriage.failureTasksPartial).toBe(false);
+		expect(dashboardTriage.failureTasksFailedStatuses.sort()).toEqual([
+			'conflict',
+			'failed',
+			'rejected'
+		]);
+	});
+
+	it('preserves successful status rows and stale retained rows when one of three status queries fails', async () => {
+		vi.mocked(listTasks).mockImplementation(async (req) => {
+			if (req.filters.status === 'failed') {
+				return taskResponse([task({ task_id: 'failed-old', finished_unix_ms: 100 })], 4);
+			}
+			if (req.filters.status === 'rejected') {
+				return taskResponse(
+					[task({ task_id: 'rejected-old', status: 'Rejected', finished_unix_ms: 200 })],
+					2
+				);
+			}
+			return taskResponse([task({ task_id: 'conflict-old', status: 'Conflict' })], 1);
+		});
+		dashboardTriage.sync('1000:0', false);
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('ready'));
+		expect(dashboardTriage.failureTasksTotal).toBe(7);
+
+		vi.mocked(listTasks).mockImplementation(async (req) => {
+			if (req.filters.status === 'failed') {
+				throw new Error('failed status offline');
+			}
+			if (req.filters.status === 'rejected') {
+				return taskResponse(
+					[task({ task_id: 'rejected-new', status: 'Rejected', finished_unix_ms: 400 })],
+					3
+				);
+			}
+			return taskResponse([task({ task_id: 'conflict-new', status: 'Conflict' })], 1);
+		});
+		dashboardTriage.sync('2000:0', false);
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('error'));
+
+		expect(dashboardTriage.failureTasksPartial).toBe(true);
+		expect(dashboardTriage.failureTasksStale).toBe(true);
+		expect(dashboardTriage.failureTasksLoaded).toBe(true);
+		expect(dashboardTriage.failureTasksFailedStatuses).toEqual(['failed']);
+		expect(dashboardTriage.failureTasks.map((row) => row.task_id).sort()).toEqual([
+			'conflict-new',
+			'failed-old',
+			'rejected-new'
+		]);
+		// Retained failed status total (4) + fresh rejected (3) + conflict (1).
+		expect(dashboardTriage.failureTasksTotal).toBe(8);
+		expect(dashboardTriage.attentionInput.failureTasksPartial).toBe(true);
+		expect(dashboardTriage.attentionInput.failureTasksFailedStatuses).toEqual(['failed']);
+
+		// A later full success clears partial/stale state and replaces retained rows.
+		vi.mocked(listTasks).mockImplementation(async (req) => {
+			if (req.filters.status === 'failed') {
+				return taskResponse(
+					[task({ task_id: 'failed-new', finished_unix_ms: 500 })],
+					1
+				);
+			}
+			return taskResponse([], 0);
+		});
+		dashboardTriage.sync('3000:0', false);
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('ready'));
+		expect(dashboardTriage.failureTasksPartial).toBe(false);
+		expect(dashboardTriage.failureTasksStale).toBe(false);
+		expect(dashboardTriage.failureTasksFailedStatuses).toEqual([]);
+		expect(dashboardTriage.failureTasks.map((row) => row.task_id)).toEqual(['failed-new']);
+		expect(dashboardTriage.failureTasksTotal).toBe(1);
+	});
+
+	it('reports partial failure without stale retention when the failed status has never loaded', async () => {
+		vi.mocked(listTasks).mockImplementation(async (req) => {
+			if (req.filters.status === 'failed') {
+				throw new Error('failed status offline');
+			}
+			if (req.filters.status === 'rejected') {
+				return taskResponse(
+					[task({ task_id: 'rejected-1', status: 'Rejected' })],
+					1
+				);
+			}
+			return taskResponse([], 0);
+		});
+		dashboardTriage.sync('1000:0', false);
+		await vi.waitFor(() => expect(dashboardTriage.failureTasksState).toBe('error'));
+		expect(dashboardTriage.failureTasksPartial).toBe(true);
+		expect(dashboardTriage.failureTasksStale).toBe(false);
+		expect(dashboardTriage.failureTasksLoaded).toBe(true);
+		expect(dashboardTriage.failureTasksFailedStatuses).toEqual(['failed']);
+		expect(dashboardTriage.failureTasks.map((row) => row.task_id)).toEqual(['rejected-1']);
+		expect(dashboardTriage.failureTasksTotal).toBe(1);
+	});
+
 	it('discards late incident results after reset clears session state', async () => {
 		let resolveIncident!: (value: { incidents: Incident[]; total: number }) => void;
 		vi.mocked(listIncidents).mockReturnValueOnce(

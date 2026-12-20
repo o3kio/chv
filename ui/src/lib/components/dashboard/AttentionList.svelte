@@ -19,6 +19,7 @@
 
 	const kindLabels: Record<AttentionItem['kind'], string> = {
 		'failed-operation': 'Failed operation',
+		'operational-alert': 'Operational alert',
 		incident: 'Unresolved incident',
 		freshness: 'Freshness / updates',
 		capacity: 'Allocation pressure'

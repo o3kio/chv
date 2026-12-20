@@ -248,6 +248,13 @@ interface FixtureOptions {
 		{ status?: number; items?: unknown[]; total_items?: number; body?: unknown }
 	>;
 	tasksDefault?: { status?: number; items?: unknown[]; total_items?: number; body?: unknown };
+	taskHandler?: (args: {
+		status?: string;
+		body: Record<string, any>;
+		call: number;
+	}) =>
+		| Promise<{ status?: number; body: unknown }>
+		| { status?: number; body: unknown };
 }
 
 function monitoringHealth(overrides: Record<string, unknown> = {}) {
@@ -330,6 +337,15 @@ async function installFixtures(page: Page, options: FixtureOptions) {
 		options.taskRequests?.push(body);
 		const filters = (body.filters ?? {}) as Record<string, unknown>;
 		const statusKey = typeof filters.status === 'string' ? filters.status : undefined;
+		if (options.taskHandler) {
+			const result = await options.taskHandler({
+				status: statusKey,
+				body,
+				call: options.taskRequests?.length ?? 1
+			});
+			await json(route, result.status ?? 200, result.body);
+			return;
+		}
 		const config =
 			(statusKey ? options.taskResponses?.[statusKey] : undefined) ?? options.tasksDefault;
 		if (config) {
@@ -1118,6 +1134,342 @@ test.describe('UX13 actionable fleet triage', () => {
 		await expect(
 			page.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
 		).toHaveCount(3);
+	});
+
+	test('monitoring incidents and operational overview alerts merge without double rendering', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const incidentRequests = { count: 0 };
+		await installFixtures(page, {
+			overview: makeOverview({
+				unresolved_alerts: 3,
+				alerts: [
+					{
+						alert_id: 'alert-cpu-1',
+						summary: 'Node CPU allocation saturated',
+						scope: 'Cluster',
+						severity: 'critical',
+						source: 'monitoring',
+						target_kind: 'node',
+						target_id: 'node-1'
+					},
+					{
+						alert_id: 'op-cert-1',
+						summary: 'Certificate expires in 2 days',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'operational',
+						target_kind: 'node',
+						target_id: 'node-1'
+					}
+				]
+			}),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidentRequests,
+			incidents: [
+				makeIncident({
+					alert_id: 'alert-cpu-1',
+					message: 'Node CPU allocation saturated',
+					target_kind: 'node',
+					target_id: 'node-1',
+					node_id: 'node-1'
+				})
+			]
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => incidentRequests.count).toBe(1);
+		const monitoring = page
+			.locator('[data-testid="attention-item"][data-kind="incident"]')
+			.filter({ hasText: 'Node CPU allocation saturated' });
+		await expect(monitoring).toHaveCount(1);
+		await expect(monitoring).toContainText('Source: monitoring incidents API');
+
+		const operational = page.locator(
+			'[data-testid="attention-item"][data-kind="operational-alert"]'
+		);
+		await expect(operational).toHaveCount(1);
+		await expect(operational).toContainText('Certificate expires in 2 days');
+		await expect(operational).toContainText('Source: operational alert');
+		await expect(operational).toContainText('Showing 2 overview alert rows of 3 unresolved alerts');
+		await expect(operational).toContainText('1 matched monitoring incident');
+		await expect(operational).toContainText('1 not included in overview alert rows');
+		await expect(operational.getByRole('link', { name: 'Open host node-1' })).toHaveAttribute(
+			'href',
+			'/nodes/node-1'
+		);
+		await expect(operational.getByRole('link', { name: 'Open alert center' })).toHaveAttribute(
+			'href',
+			'/alerts'
+		);
+		await expect(operational.getByRole('link', { name: 'Review events' })).toHaveAttribute(
+			'href',
+			'/events'
+		);
+		await expectResponsiveAndAccessible(page, 'merged operational alert');
+	});
+
+	test('empty failure candidates still surface task lookup failure', async ({ page }) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const taskRequests: Array<Record<string, unknown>> = [];
+		await installFixtures(page, {
+			overview: makeOverview(),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			taskRequests,
+			taskResponses: {
+				failed: { status: 503, body: { message: 'failed query offline' } },
+				rejected: { status: 503, body: { message: 'rejected query offline' } },
+				conflict: { status: 503, body: { message: 'conflict query offline' } }
+			}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => taskRequests.length).toBeGreaterThanOrEqual(3);
+		const lookup = page
+			.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+			.filter({ hasText: 'Failed/rejected/conflict task lookup unavailable' });
+		await expect(lookup).toHaveCount(1);
+		await expect(lookup).toContainText('failed statuses: failed, rejected, conflict');
+		await expect(lookup.getByRole('link', { name: 'Review failed tasks' })).toHaveAttribute(
+			'href',
+			'/tasks?status=failed'
+		);
+		await expect(page.getByTestId('incident-status')).toHaveCount(0);
+	});
+
+	test('partial failure keeps surviving status rows and discloses which status failed', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const taskRequests: Array<Record<string, unknown>> = [];
+		await installFixtures(page, {
+			overview: makeOverview(),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			taskRequests,
+			taskResponses: {
+				failed: { status: 503, body: { message: 'failed query offline' } },
+				rejected: {
+					items: [
+						makeTask('task-rejected', 'Rejected', {
+							operation: 'ResizeVm',
+							summary: 'Rejected resize',
+							resource_id: 'vm-1'
+						})
+					]
+				},
+				conflict: {
+					items: [
+						makeTask('task-conflict', 'Conflict', {
+							operation: 'MigrateVm',
+							summary: 'Conflicting migration',
+							resource_id: 'vm-1'
+						})
+					]
+				}
+			}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect.poll(() => taskRequests.length).toBeGreaterThanOrEqual(3);
+		const rejected = page
+			.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+			.filter({ hasText: 'Task task-rejected' });
+		const conflict = page
+			.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+			.filter({ hasText: 'Task task-conflict' });
+		await expect(rejected).toContainText('Partial failure: failed task query failed');
+		await expect(rejected).toContainText('showing rows for other statuses');
+		await expect(conflict).toContainText('Partial failure: failed task query failed');
+		await expect(page.getByTestId('incident-status')).toHaveCount(0);
+	});
+
+	test('empty overview waits for pending incident and failure lookups before empty-state', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		let releaseIncidents!: () => void;
+		let releaseTasks!: () => void;
+		const incidentGate = new Promise<void>((resolve) => {
+			releaseIncidents = resolve;
+		});
+		const taskGate = new Promise<void>((resolve) => {
+			releaseTasks = resolve;
+		});
+		const incidentRequests = { count: 0 };
+		const taskRequests: Array<Record<string, unknown>> = [];
+		await installFixtures(page, {
+			overview: emptyOverview(),
+			nodes: EMPTY_LIST,
+			vms: EMPTY_LIST,
+			incidentRequests,
+			incidentHandler: async () => {
+				await incidentGate;
+				return { body: { incidents: [], total: 0 } };
+			},
+			taskRequests,
+			taskHandler: async () => {
+				await taskGate;
+				return {
+					body: {
+						items: [],
+						page: { page: 1, page_size: 50, total_items: 0 },
+						filters: { applied: {} }
+					}
+				};
+			}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => incidentRequests.count).toBeGreaterThanOrEqual(1);
+		await expect.poll(() => taskRequests.length).toBeGreaterThanOrEqual(3);
+		await expect(page.getByText('No resources yet', { exact: true })).toHaveCount(0);
+		await expect(
+			page
+				.locator('[data-testid="attention-item"][data-kind="incident"]')
+				.filter({ hasText: 'Loading incident details' })
+		).toBeVisible();
+		await expect(
+			page
+				.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+				.filter({ hasText: 'Loading failed/rejected/conflict tasks' })
+		).toBeVisible();
+		await expect(page.getByTestId('incident-status')).toContainText('Loading incident details.');
+		await expect(page.getByTestId('incident-status')).not.toContainText(
+			'overview alert summary'
+		);
+
+		releaseIncidents();
+		releaseTasks();
+		await expect(page.getByText('No resources yet', { exact: true })).toBeVisible();
+		await expect(page.getByTestId('capacity-panel')).toHaveCount(0);
+	});
+
+	test('empty overview surfaces failed triage lookups instead of a quiet empty fleet', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const incidentRequests = { count: 0 };
+		const taskRequests: Array<Record<string, unknown>> = [];
+		await installFixtures(page, {
+			overview: emptyOverview(),
+			nodes: EMPTY_LIST,
+			vms: EMPTY_LIST,
+			incidentRequests,
+			incidentHandler: () => ({
+				status: 503,
+				body: { message: 'monitoring incident query unavailable' }
+			}),
+			taskRequests,
+			taskResponses: {
+				failed: { status: 503, body: { message: 'failed query offline' } },
+				rejected: { status: 503, body: { message: 'rejected query offline' } },
+				conflict: { status: 503, body: { message: 'conflict query offline' } }
+			}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => incidentRequests.count).toBe(1);
+		await expect.poll(() => taskRequests.length).toBeGreaterThanOrEqual(3);
+		await expect(page.getByText('No resources yet', { exact: true })).toHaveCount(0);
+		const incidentItem = page.locator('[data-testid="attention-item"][data-kind="incident"]');
+		await expect(incidentItem).toHaveCount(1);
+		await expect(incidentItem).toContainText('Incident details unavailable');
+		await expect(incidentItem).toContainText(
+			'Incident details could not be loaded and no overview alert summary is available.'
+		);
+		await expect(
+			page
+				.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+				.filter({ hasText: 'Failed/rejected/conflict task lookup unavailable' })
+		).toBeVisible();
+		await expect(page.getByTestId('incident-status')).toContainText(
+			'Incident details could not be loaded and no overview alert summary is available.'
+		);
+		await expect(page.getByTestId('incident-status')).not.toContainText(
+			'overview alert summary is shown instead'
+		);
+	});
+
+	test('zero-alert overview distinguishes initial incident failure from retained stale empty failure', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const incidentRequests = { count: 0 };
+		await installFixtures(page, {
+			overview: makeOverview({ unresolved_alerts: 0, alerts: [] }),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidentRequests,
+			incidentHandler: () => ({
+				status: 503,
+				body: { message: 'monitoring incident query unavailable' }
+			})
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => incidentRequests.count).toBe(1);
+		const failureItem = page.locator(
+			'[data-testid="attention-item"][data-kind="incident"]'
+		);
+		await expect(failureItem).toHaveCount(1);
+		await expect(failureItem).toContainText(
+			'Incident details could not be loaded and no overview alert summary is available.'
+		);
+		await expect(page.getByTestId('incident-status')).toContainText(
+			'Incident details could not be loaded and no overview alert summary is available.'
+		);
+		await expect(page.getByTestId('incident-status')).not.toContainText(
+			'overview alert summary is shown instead'
+		);
+
+		// A prior successful empty incident acquisition followed by refresh
+		// failure is disclosed as stale, still without inventing a summary.
+		const staleIncidentRequests = { count: 0 };
+		await page.unroute('**/v1/monitoring/alerts');
+		await page.route('**/v1/monitoring/alerts', async (route) => {
+			staleIncidentRequests.count += 1;
+			if (staleIncidentRequests.count === 1) {
+				await json(route, 200, { incidents: [], total: 0 });
+				return;
+			}
+			await json(route, 503, { message: 'monitoring incident query unavailable' });
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect.poll(() => staleIncidentRequests.count).toBe(1);
+		await expect(page.getByTestId('incident-status')).toHaveCount(0);
+		await page.getByTestId('refresh-data').click();
+		await expect.poll(() => staleIncidentRequests.count).toBeGreaterThanOrEqual(2);
+		const staleItem = page.locator('[data-testid="attention-item"][data-kind="incident"]');
+		await expect(staleItem).toHaveCount(1);
+		await expect(staleItem).toContainText('Incident details unavailable (stale)');
+		await expect(staleItem).toContainText(
+			'Incident details could not be refreshed and no overview alert summary is available (stale).'
+		);
+		await expect(page.getByTestId('incident-status')).toContainText(
+			'Incident details could not be refreshed and no overview alert summary is available (stale).'
+		);
 	});
 
 	test('dashboard treats RetryPending and AwaitingOperatorInput as active in changes and topology', async ({

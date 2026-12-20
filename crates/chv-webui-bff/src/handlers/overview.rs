@@ -189,9 +189,13 @@ pub async fn get_overview(
     let alerts_rows = sqlx::query_as::<_, AlertRow>(
         r#"
         SELECT
+            alert_id,
             message AS summary,
             'Cluster' AS scope,
-            severity
+            severity,
+            source,
+            resource_kind AS target_kind,
+            resource_id AS target_id
         FROM alerts
         WHERE status IN ('open','firing')
         ORDER BY opened_at DESC
@@ -209,9 +213,13 @@ pub async fn get_overview(
         .into_iter()
         .map(|r| {
             json!({
+                "alert_id": r.alert_id,
                 "summary": r.summary,
                 "scope": r.scope,
                 "severity": r.severity.to_lowercase(),
+                "source": r.source,
+                "target_kind": r.target_kind,
+                "target_id": r.target_id,
             })
         })
         .collect();
@@ -289,9 +297,13 @@ pub async fn get_overview(
 
 #[derive(sqlx::FromRow)]
 struct AlertRow {
+    alert_id: String,
     summary: String,
     scope: String,
     severity: String,
+    source: String,
+    target_kind: Option<String>,
+    target_id: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]

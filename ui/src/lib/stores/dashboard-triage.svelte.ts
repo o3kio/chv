@@ -48,12 +48,17 @@ export class DashboardTriageStore {
 	failureTasksState = $state<TriageFetchState>('idle');
 	failureTasksStale = $state(false);
 	failureTasksLoaded = $state(false);
+	failureTasksPartial = $state(false);
+	failureTasksFailedStatuses = $state<string[]>([]);
 
 	private lastKey = '';
 	private generation = 0;
 	private incidentSeq = 0;
 	private failureSeq = 0;
 	private failureController: AbortController | null = null;
+	private failureRowsByStatus = new Map<string, TaskListItem[]>();
+	private failureTotalsByStatus = new Map<string, number>();
+	private failureLoadedStatuses = new Set<string>();
 
 	/** Reactive bundle consumed by dashboard attention helpers. */
 	get attentionInput() {
@@ -67,7 +72,9 @@ export class DashboardTriageStore {
 			failureTasksTotal: this.failureTasksTotal,
 			failureTasksState: this.failureTasksState,
 			failureTasksStale: this.failureTasksStale,
-			failureTasksLoaded: this.failureTasksLoaded
+			failureTasksLoaded: this.failureTasksLoaded,
+			failureTasksPartial: this.failureTasksPartial,
+			failureTasksFailedStatuses: this.failureTasksFailedStatuses
 		};
 	}
 
@@ -108,6 +115,11 @@ export class DashboardTriageStore {
 		this.failureTasksState = 'idle';
 		this.failureTasksStale = false;
 		this.failureTasksLoaded = false;
+		this.failureTasksPartial = false;
+		this.failureTasksFailedStatuses = [];
+		this.failureRowsByStatus.clear();
+		this.failureTotalsByStatus.clear();
+		this.failureLoadedStatuses.clear();
 	}
 
 	private cancelInFlight(): void {
@@ -177,7 +189,7 @@ export class DashboardTriageStore {
 			!controller.signal.aborted;
 		this.failureTasksState = 'loading';
 		try {
-			const responses = await Promise.all(
+			const settled = await Promise.allSettled(
 				ATTENTION_FAILURE_STATUS_FILTERS.map((status) =>
 					listTasks(
 						{
@@ -191,17 +203,45 @@ export class DashboardTriageStore {
 				)
 			);
 			if (!isCurrent()) return;
-			let total = 0;
+			const authRejection = settled.find(
+				(result): result is PromiseRejectedResult =>
+					result.status === 'rejected' && isAuthExpiryError(result.reason)
+			);
+			if (authRejection) {
+				liveState.markAuthExpired();
+				return;
+			}
+			const failedStatuses: string[] = [];
+			let anySuccess = false;
+			settled.forEach((result, index) => {
+				const status = ATTENTION_FAILURE_STATUS_FILTERS[index];
+				if (result.status === 'fulfilled') {
+					anySuccess = true;
+					const response = result.value;
+					const items = Array.isArray(response?.items)
+						? response.items.slice(0, MAX_ATTENTION_FAILURE_TASKS)
+						: [];
+					const rows = items.filter(
+						(row): row is TaskListItem =>
+							Boolean(row) && typeof row.task_id === 'string' && row.task_id.length > 0
+					);
+					this.failureRowsByStatus.set(status, rows);
+					this.failureTotalsByStatus.set(
+						status,
+						finiteTotal(response?.page?.total_items, items.length)
+					);
+					this.failureLoadedStatuses.add(status);
+				} else {
+					failedStatuses.push(status);
+				}
+			});
 			const byId = new Map<string, TaskListItem>();
-			for (const response of responses) {
-				const items = Array.isArray(response?.items)
-					? response.items.slice(0, MAX_ATTENTION_FAILURE_TASKS)
-					: [];
-				total += finiteTotal(response?.page?.total_items, items.length);
-				for (const row of items) {
-					if (row && typeof row.task_id === 'string' && row.task_id) {
-						byId.set(row.task_id, row);
-					}
+			let total = 0;
+			for (const status of ATTENTION_FAILURE_STATUS_FILTERS) {
+				if (!this.failureLoadedStatuses.has(status)) continue;
+				total += this.failureTotalsByStatus.get(status) ?? 0;
+				for (const row of this.failureRowsByStatus.get(status) ?? []) {
+					byId.set(row.task_id, row);
 				}
 			}
 			const merged = Array.from(byId.values())
@@ -209,9 +249,13 @@ export class DashboardTriageStore {
 				.slice(0, MAX_ATTENTION_FAILURE_TASKS);
 			this.failureTasks = merged;
 			this.failureTasksTotal = total;
-			this.failureTasksLoaded = true;
-			this.failureTasksStale = false;
-			this.failureTasksState = 'ready';
+			this.failureTasksLoaded = this.failureLoadedStatuses.size > 0;
+			this.failureTasksStale = failedStatuses.some((status) =>
+				this.failureLoadedStatuses.has(status)
+			);
+			this.failureTasksFailedStatuses = failedStatuses;
+			this.failureTasksPartial = failedStatuses.length > 0 && anySuccess;
+			this.failureTasksState = failedStatuses.length === 0 ? 'ready' : 'error';
 		} catch (err) {
 			if (!isCurrent()) return;
 			if (isAuthExpiryError(err)) {
@@ -219,6 +263,7 @@ export class DashboardTriageStore {
 				return;
 			}
 			this.failureTasksState = 'error';
+			this.failureTasksPartial = false;
 			if (this.failureTasksLoaded) {
 				this.failureTasksStale = true;
 			} else {

@@ -396,6 +396,14 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		});
 		await mockApiResponse(page, '**/v1/nodes', emptyList);
 		await mockApiResponse(page, '**/v1/vms', emptyList);
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
+		await page.route(/\/v1\/tasks(\?.*)?$/, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(emptyList)
+			})
+		);
 
 		await page.goto('/');
 		await waitForHydration(page);
