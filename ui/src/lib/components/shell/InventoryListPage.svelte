@@ -154,8 +154,17 @@
 			{/if}
 		</section>
 
-		<aside class="flex flex-col gap-4">
+		<aside class="support-area">
 			{@render sidebar()}
 		</aside>
 	</main>
 </div>
+
+<style>
+	.support-area {
+		display: flex;
+		flex-direction: column;
+		gap: 1rem;
+		min-width: 0;
+	}
+</style>

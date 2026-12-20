@@ -1,8 +1,17 @@
 import type { NodeWithResources, VM } from '#lib/api/types.ts';
+import type { Incident } from '#lib/bff/alerting.ts';
 import type { OverviewResponse } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
-import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
-import { describeNodeObservation } from '#lib/webui/freshness.ts';
+import { targetHref } from '#lib/alerts/rules.ts';
+import { formatBytes } from '#lib/monitoring/format.ts';
+import { getTaskStatusMeta, normalizeTaskStatus, taskDetailHref } from '#lib/webui/tasks.ts';
+import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
+import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+import {
+	describeNodeObservation,
+	formatAgeSeconds,
+	observationAgeSecondsAt
+} from '#lib/webui/freshness.ts';
 
 // ------------------------------------------------------------------
 // Overview model types
@@ -140,21 +149,58 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 // Panel helpers
 // ------------------------------------------------------------------
 
-export type PanelId = 'briefing' | 'attention' | 'pipeline';
+export type PanelId = 'briefing' | 'attention' | 'pipeline' | 'capacity' | 'topology';
 
 export const dashboardPanelStorageKey = 'chv.fleet-overview.panels.v1';
 
 export const defaultPanelState: Record<PanelId, boolean> = {
 	briefing: true,
 	attention: true,
-	pipeline: true
+	pipeline: true,
+	capacity: true,
+	topology: true
+};
+
+export const defaultPanelCollapsedState: Record<PanelId, boolean> = {
+	briefing: false,
+	attention: false,
+	pipeline: false,
+	capacity: false,
+	topology: true
 };
 
 export const dashboardPanels: { id: PanelId; label: string }[] = [
-	{ id: 'briefing', label: 'Summary' },
 	{ id: 'attention', label: 'Needs attention' },
-	{ id: 'pipeline', label: 'Active tasks' }
+	{ id: 'pipeline', label: 'Active changes' },
+	{ id: 'briefing', label: 'Summary' },
+	{ id: 'capacity', label: 'Capacity' },
+	{ id: 'topology', label: 'Topology' }
 ];
+
+export interface PanelPreferences {
+	visible: Record<PanelId, boolean>;
+	collapsed: Record<PanelId, boolean>;
+}
+
+/** Normalize stored panel preferences, preserving unknown/new panel defaults. */
+export function normalizePanelPreferences(raw: unknown): PanelPreferences {
+	const visible = { ...defaultPanelState };
+	const collapsed = { ...defaultPanelCollapsedState };
+	if (!raw || typeof raw !== 'object') return { visible, collapsed };
+	const record = raw as {
+		visible?: Partial<Record<PanelId, unknown>>;
+		collapsed?: Partial<Record<PanelId, unknown>>;
+	};
+	for (const panel of dashboardPanels) {
+		const visibleValue = record.visible?.[panel.id];
+		if (typeof visibleValue === 'boolean') visible[panel.id] = visibleValue;
+		const collapsedValue = record.collapsed?.[panel.id];
+		if (typeof collapsedValue === 'boolean') collapsed[panel.id] = collapsedValue;
+	}
+	// Visibility and collapse are independent controls: a panel may stay
+	// collapsed across hide/show cycles, and topology starts collapsed.
+	return { visible, collapsed };
+}
 
 // ------------------------------------------------------------------
 // Display helpers
@@ -264,12 +310,12 @@ export function buildFleetBriefing(
 	return [
 		{
 			label: 'Host reporting',
-			value: `${nodes.length} hosts`,
+			value: `${overview.nodes_total || nodes.length} hosts`,
 			note: hostNote
 		},
 		{
 			label: 'Instance state',
-			value: `Observed: ${overview.vms_observed_running} running of ${overview.vms_total || vms.length}`,
+			value: `Observed: ${overview.vms_observed_running} running of ${overview.vms_total || vms.length} · Desired: ${overview.vms_desired_running} running`,
 			note:
 				overview.unresolved_alerts > 0
 					? `${overview.unresolved_alerts} unresolved alerts`
@@ -286,4 +332,764 @@ export function buildFleetBriefing(
 					: 'No recent tasks'
 		}
 	];
+}
+
+// ------------------------------------------------------------------
+// Overview metric provenance
+// ------------------------------------------------------------------
+
+export interface OverviewMetric {
+	id: string;
+	label: string;
+	value: number;
+	unit?: string;
+	color: 'primary' | 'accent' | 'success' | 'danger' | 'neutral' | 'warning';
+	scope: string;
+	note: string;
+}
+
+/**
+ * Global overview counts with explicit desired/observed and missing-observation
+ * provenance. The overview API's counts are fleet-wide, never filtered/page
+ * counts (inventory pages label their own page counts separately).
+ */
+export function buildOverviewMetrics(overview: OverviewModel): OverviewMetric[] {
+	return [
+		{
+			id: 'hosts',
+			label: 'Hosts',
+			value: overview.nodes_total,
+			color: 'primary',
+			scope: 'Global · all hosts',
+			note:
+				overview.nodes_degraded > 0
+					? `${overview.nodes_degraded} degraded · source: overview API`
+					: 'Source: overview API'
+		},
+		{
+			id: 'observed-running',
+			label: 'Observed Running',
+			value: overview.vms_observed_running,
+			unit: `of ${overview.vms_total} instances`,
+			color: 'accent',
+			scope: 'Observed · Global',
+			note:
+				overview.vms_observed_unknown > 0
+					? `Agent-reported observation · ${overview.vms_observed_unknown} without an observation`
+					: 'Agent-reported runtime observation'
+		},
+		{
+			id: 'desired-running',
+			label: 'Desired Running',
+			value: overview.vms_desired_running,
+			unit: `of ${overview.vms_total} instances`,
+			color: 'primary',
+			scope: 'Desired · Global',
+			note: 'Control-plane desired projection, not an observation'
+		},
+		{
+			id: 'unobserved',
+			label: 'Without Observation',
+			value: overview.vms_observed_unknown,
+			unit: `of ${overview.vms_total} instances`,
+			color: overview.vms_observed_unknown > 0 ? 'warning' : 'neutral',
+			scope: 'Observed · Global',
+			note:
+				overview.vms_observed_unknown > 0
+					? 'Missing telemetry: no agent observation reported'
+					: 'All instances have an observation'
+		}
+	];
+}
+
+export interface ActiveChangesSummary {
+	activeTotal: number;
+	recentShown: number;
+	recentTotal: number;
+	scopeLabel: string;
+	source: string;
+}
+
+/**
+ * Label the global active-task count separately from the recent-task rows
+ * shown on the overview panel; the panel is never a filtered inventory count.
+ */
+export function buildActiveChangesSummary(
+	overview: OverviewModel,
+	recentShown: number,
+	recentLimit = 4
+): ActiveChangesSummary {
+	const recentTotal = overview.recent_tasks.length;
+	return {
+		activeTotal: overview.active_tasks,
+		recentShown: Math.min(recentShown, recentLimit, recentTotal),
+		recentTotal,
+		scopeLabel: 'Global fleet count',
+		source: 'overview API · recent operations are not filtered'
+	};
+}
+
+// ------------------------------------------------------------------
+// Capacity / allocation provenance
+// ------------------------------------------------------------------
+
+export const CAPACITY_PRESSURE_WARNING_RATIO = 0.8;
+export const CAPACITY_PRESSURE_CRITICAL_RATIO = 0.9;
+
+export type CapacityPressureLevel = 'normal' | 'warning' | 'critical' | 'unknown';
+
+export interface CapacityPressure {
+	level: CapacityPressureLevel;
+	ratio: number | null;
+}
+
+/**
+ * Classify committed allocation against reported capacity. This is placement
+ * allocation — not live utilization — and missing/invalid values stay unknown.
+ */
+export function classifyCapacityPressure(
+	committed: number | null | undefined,
+	total: number | null | undefined
+): CapacityPressure {
+	if (
+		committed === null ||
+		committed === undefined ||
+		total === null ||
+		total === undefined ||
+		!Number.isFinite(committed) ||
+		!Number.isFinite(total) ||
+		committed < 0 ||
+		total <= 0
+	) {
+		return { level: 'unknown', ratio: null };
+	}
+	const ratio = committed / total;
+	if (ratio >= CAPACITY_PRESSURE_CRITICAL_RATIO) return { level: 'critical', ratio };
+	if (ratio >= CAPACITY_PRESSURE_WARNING_RATIO) return { level: 'warning', ratio };
+	return { level: 'normal', ratio };
+}
+
+export interface CapacityHotspot {
+	id: string;
+	nodeId: string;
+	nodeName: string;
+	resource: 'cpu' | 'memory';
+	committed: number;
+	total: number;
+	ratio: number;
+	level: 'warning' | 'critical';
+	sampleAgeSeconds: number | null;
+	label: string;
+	detail: string;
+}
+
+export interface CapacityCard {
+	id: 'cpu-allocation' | 'memory-allocation';
+	label: string;
+	value: string;
+	unit: string;
+	ratio: number | null;
+	ratioLabel: string;
+	level: CapacityPressureLevel;
+	sampleAgeSeconds: number | null;
+	sampleAgeLabel: string;
+	source: string;
+	detail: string;
+	missingHosts: number;
+	missingTelemetry: boolean;
+}
+
+export interface CapacityOverview {
+	cards: CapacityCard[];
+	hotspots: CapacityHotspot[];
+	reportingHosts: number;
+	totalHosts: number;
+	missingHosts: number;
+	utilizationStatus: 'not_reported';
+}
+
+function finiteNumber(value: unknown): number | null {
+	return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function placementAgeSeconds(
+	node: NodeWithResources,
+	nowMs: number
+): number | null {
+	const placement = node.placement ?? null;
+	return observationAgeSecondsAt(
+		placement?.evidence_age_seconds ?? node.observation_age_seconds,
+		node.metadata_received_at_ms,
+		nowMs
+	);
+}
+
+function formatPercent(ratio: number | null): string {
+	if (ratio === null || !Number.isFinite(ratio)) return 'Not reported';
+	return `${(ratio * 100).toFixed(1)}%`;
+}
+
+function formatCount(value: number): string {
+	return new Intl.NumberFormat('en-US').format(value);
+}
+
+/**
+ * Build capacity/allocation cards from the node placement projection. The
+ * projection reports host capacity and committed allocation only; live
+ * utilization is not part of the overview contract and is explicitly marked
+ * missing rather than inferred.
+ */
+export function buildCapacityOverview(
+	nodes: NodeWithResources[],
+	nowMs: number = Date.now()
+): CapacityOverview {
+	let cpuCommitted = 0;
+	let cpuTotal = 0;
+	let cpuReported = false;
+	let cpuMissing = 0;
+	const cpuMissingNodeIds = new Set<string>();
+	let memoryCommitted = 0;
+	let memoryTotal = 0;
+	let memoryReported = false;
+	let memoryMissing = 0;
+	const memoryMissingNodeIds = new Set<string>();
+	let reportingHosts = 0;
+	let cpuOldestSampleAge: number | null = null;
+	let memoryOldestSampleAge: number | null = null;
+	const hotspots: CapacityHotspot[] = [];
+
+	const noteAge = (current: number | null, age: number | null): number | null => {
+		if (age === null) return current;
+		return current === null ? age : Math.max(current, age);
+	};
+
+	for (const node of nodes) {
+		const placement = node.placement ?? null;
+		const age = placementAgeSeconds(node, nowMs);
+
+		const cpuThreads = finiteNumber(placement?.cpu_threads);
+		const cpuAllocated = finiteNumber(placement?.cpu_committed);
+		const memTotal = finiteNumber(placement?.memory_bytes);
+		const memAllocated = finiteNumber(placement?.memory_committed);
+		let nodeReported = false;
+
+		if (cpuThreads !== null && cpuThreads > 0 && cpuAllocated !== null && cpuAllocated >= 0) {
+			cpuReported = true;
+			nodeReported = true;
+			cpuTotal += cpuThreads;
+			cpuCommitted += cpuAllocated;
+			cpuOldestSampleAge = noteAge(cpuOldestSampleAge, age);
+			const pressure = classifyCapacityPressure(cpuAllocated, cpuThreads);
+			if (pressure.level === 'warning' || pressure.level === 'critical') {
+				hotspots.push({
+					id: `capacity:cpu:${node.id}`,
+					nodeId: node.id,
+					nodeName: node.name,
+					resource: 'cpu',
+					committed: cpuAllocated,
+					total: cpuThreads,
+					ratio: pressure.ratio ?? 0,
+					level: pressure.level,
+					sampleAgeSeconds: age,
+					label: 'CPU allocation',
+					detail: `${formatCount(cpuAllocated)} / ${formatCount(cpuThreads)} threads committed (${formatPercent(pressure.ratio)}; not live utilization)`
+				});
+			}
+		} else {
+			cpuMissing += 1;
+			cpuMissingNodeIds.add(node.id);
+		}
+
+		if (memTotal !== null && memTotal > 0 && memAllocated !== null && memAllocated >= 0) {
+			memoryReported = true;
+			nodeReported = true;
+			memoryTotal += memTotal;
+			memoryCommitted += memAllocated;
+			memoryOldestSampleAge = noteAge(memoryOldestSampleAge, age);
+			const pressure = classifyCapacityPressure(memAllocated, memTotal);
+			if (pressure.level === 'warning' || pressure.level === 'critical') {
+				hotspots.push({
+					id: `capacity:memory:${node.id}`,
+					nodeId: node.id,
+					nodeName: node.name,
+					resource: 'memory',
+					committed: memAllocated,
+					total: memTotal,
+					ratio: pressure.ratio ?? 0,
+					level: pressure.level,
+					sampleAgeSeconds: age,
+					label: 'Memory allocation',
+					detail: `${formatBytes(memAllocated)} / ${formatBytes(memTotal)} committed (${formatPercent(pressure.ratio)}; not live utilization)`
+				});
+			}
+		} else {
+			memoryMissing += 1;
+			memoryMissingNodeIds.add(node.id);
+		}
+
+		if (nodeReported) reportingHosts += 1;
+	}
+
+	const source = 'Node placement projection (control-plane reported allocation)';
+	const sampleAgeText = (age: number | null): string =>
+		age === null ? 'Sample age: not reported' : `Sample age: ${formatAgeSeconds(age)}`;
+	const utilizationNote = 'Live utilization telemetry: not reported by the overview contract.';
+
+	const cpuLevel = classifyCapacityPressure(
+		cpuReported ? cpuCommitted : null,
+		cpuReported ? cpuTotal : null
+	);
+	const memoryLevel = classifyCapacityPressure(
+		memoryReported ? memoryCommitted : null,
+		memoryReported ? memoryTotal : null
+	);
+
+	const cards: CapacityCard[] = [
+		{
+			id: 'cpu-allocation',
+			label: 'CPU allocation',
+			value: cpuReported
+				? `${formatCount(cpuCommitted)} / ${formatCount(cpuTotal)} threads`
+				: 'Not reported',
+			unit: 'committed / total threads',
+			ratio: cpuLevel.ratio,
+			ratioLabel: cpuReported
+				? `${formatPercent(cpuLevel.ratio)} committed · ${cpuLevel.level}`
+				: 'Missing telemetry',
+			level: cpuLevel.level,
+			sampleAgeSeconds: cpuOldestSampleAge,
+			sampleAgeLabel: sampleAgeText(cpuOldestSampleAge),
+			source,
+			detail: cpuReported
+				? `Committed allocation, not live utilization. ${utilizationNote}${cpuMissing > 0 ? ` ${cpuMissing} of ${nodes.length} hosts have no CPU placement capacity report.` : ''}`
+				: `Missing telemetry: no host placement CPU capacity report was supplied. ${utilizationNote}`,
+			missingHosts: cpuMissing,
+			missingTelemetry: !cpuReported
+		},
+		{
+			id: 'memory-allocation',
+			label: 'Memory allocation',
+			value: memoryReported
+				? `${formatBytes(memoryCommitted)} / ${formatBytes(memoryTotal)}`
+				: 'Not reported',
+			unit: 'committed / total memory',
+			ratio: memoryLevel.ratio,
+			ratioLabel: memoryReported
+				? `${formatPercent(memoryLevel.ratio)} committed · ${memoryLevel.level}`
+				: 'Missing telemetry',
+			level: memoryLevel.level,
+			sampleAgeSeconds: memoryOldestSampleAge,
+			sampleAgeLabel: sampleAgeText(memoryOldestSampleAge),
+			source,
+			detail: memoryReported
+				? `Committed allocation, not live utilization. ${utilizationNote}${memoryMissing > 0 ? ` ${memoryMissing} of ${nodes.length} hosts have no memory placement capacity report.` : ''}`
+				: `Missing telemetry: no host placement memory capacity report was supplied. ${utilizationNote}`,
+			missingHosts: memoryMissing,
+			missingTelemetry: !memoryReported
+		}
+	];
+
+	const missingHostIds = new Set([...cpuMissingNodeIds, ...memoryMissingNodeIds]);
+	return {
+		cards,
+		hotspots,
+		reportingHosts,
+		totalHosts: nodes.length,
+		missingHosts: missingHostIds.size,
+		utilizationStatus: 'not_reported'
+	};
+}
+
+// ------------------------------------------------------------------
+// Actionable attention items
+// ------------------------------------------------------------------
+
+export type AttentionItemKind = 'failed-operation' | 'incident' | 'freshness' | 'capacity';
+export type AttentionSeverity = 'critical' | 'warning' | 'info';
+
+export interface AttentionLink {
+	label: string;
+	href: string;
+}
+
+export interface AttentionItem {
+	id: string;
+	kind: AttentionItemKind;
+	severity: AttentionSeverity;
+	title: string;
+	detail: string;
+	meta: string;
+	links: AttentionLink[];
+	count: number;
+	grouped: boolean;
+	targetKind?: string;
+	targetId?: string;
+	incidentId?: string | null;
+	taskId?: string | null;
+}
+
+export interface BuildAttentionInput {
+	overview: OverviewModel;
+	nodes: NodeWithResources[];
+	incidents?: Incident[];
+	incidentsTotal?: number;
+	nowMs?: number;
+	acquisitionStale?: boolean;
+	liveDegraded?: boolean;
+	liveLabel?: string;
+	authExpired?: boolean;
+	capacity?: CapacityOverview;
+}
+
+const SEVERITY_ORDER: Record<AttentionSeverity, number> = {
+	critical: 0,
+	warning: 1,
+	info: 2
+};
+
+const KIND_ORDER: Record<AttentionItemKind, number> = {
+	'failed-operation': 0,
+	incident: 1,
+	freshness: 2,
+	capacity: 3
+};
+
+export function resourceHref(kind: string, id: string): string | null {
+	const trimmedId = id?.trim();
+	if (!trimmedId) return null;
+	const normalized = (kind ?? '').trim().toLowerCase();
+	if (normalized.includes('vm')) return `/vms/${encodeURIComponent(trimmedId)}`;
+	if (normalized.includes('volume')) return `/volumes/${encodeURIComponent(trimmedId)}`;
+	if (normalized.includes('network')) return `/networks/${encodeURIComponent(trimmedId)}`;
+	if (normalized.includes('node') || normalized.includes('host')) {
+		return `/nodes/${encodeURIComponent(trimmedId)}`;
+	}
+	return null;
+}
+
+function resourceLabel(kind: string): string {
+	const normalized = (kind ?? '').trim().toLowerCase();
+	if (normalized.includes('vm')) return 'instance';
+	if (normalized.includes('volume')) return 'volume';
+	if (normalized.includes('network')) return 'network';
+	if (normalized.includes('node') || normalized.includes('host')) return 'host';
+	return normalized || 'resource';
+}
+
+function alertSeverity(severity: string): AttentionSeverity {
+	if (severity === 'critical' || severity === 'warning' || severity === 'info') return severity;
+	return 'warning';
+}
+
+function addAlertItems(
+	items: AttentionItem[],
+	overview: OverviewModel
+): void {
+	const grouped = new Map<string, OverviewAlert[]>();
+	for (const alert of overview.alerts) {
+		const key = `${alert.severity}:${alert.scope}:${alert.summary}`;
+		const existing = grouped.get(key);
+		if (existing) existing.push(alert);
+		else grouped.set(key, [alert]);
+	}
+	for (const [key, alerts] of grouped) {
+		const first = alerts[0];
+		items.push({
+			id: `alert:${key}`,
+			kind: 'incident',
+			severity: alertSeverity(first.severity),
+			title: first.summary,
+			detail: `Unresolved alert reported on ${first.scope}. Open incident context for details.`,
+			meta:
+				alerts.length > 1
+					? `${alerts.length} duplicate signals grouped · scope ${first.scope}`
+					: `Scope: ${first.scope} · source: overview alerts`,
+			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			count: alerts.length,
+			grouped: alerts.length > 1,
+			incidentId: null
+		});
+	}
+	if (grouped.size === 0 && overview.unresolved_alerts > 0) {
+		items.push({
+			id: 'alert:unresolved-summary',
+			kind: 'incident',
+			severity: 'warning',
+			title: `${overview.unresolved_alerts} unresolved incident${overview.unresolved_alerts === 1 ? '' : 's'} reported`,
+			detail: 'Incident detail rows were not supplied on this response; open Alerts for incident context.',
+			meta: `Count: ${overview.unresolved_alerts} · source: overview API`,
+			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			count: overview.unresolved_alerts,
+			grouped: false,
+			incidentId: null
+		});
+	}
+}
+
+function addIncidentItems(
+	items: AttentionItem[],
+	incidents: Incident[],
+	incidentsTotal: number
+): void {
+	const active = incidents.filter((incident) => incident.status !== 'resolved');
+	if (active.length === 0) return;
+	const grouped = new Map<string, Incident[]>();
+	for (const incident of active) {
+		const key =
+			incident.dedup_key?.trim() ||
+			`${incident.rule_id ?? 'rule'}:${incident.target_kind}:${incident.target_id}:${incident.message}`;
+		const existing = grouped.get(key);
+		if (existing) existing.push(incident);
+		else grouped.set(key, [incident]);
+	}
+	for (const [key, group] of grouped) {
+		const first = group[0];
+		const severity = group.reduce<AttentionSeverity>(
+			(worst, incident) =>
+				SEVERITY_ORDER[alertSeverity(incident.severity)] < SEVERITY_ORDER[worst]
+					? alertSeverity(incident.severity)
+					: worst,
+			'info'
+		);
+		const target = `${first.target_kind}/${first.target_id}`;
+		const targetLink = targetHref(first.target_kind, first.target_id);
+		const links: AttentionLink[] = [];
+		if (targetLink && targetLink !== '#') {
+			links.push({
+				label: `Open ${resourceLabel(first.target_kind)} ${first.target_id}`,
+				href: targetLink
+			});
+		}
+		links.push({ label: 'Open incidents', href: '/alerts?tab=incidents' });
+		if (first.target_kind === 'node') {
+			links.push({
+				label: 'Investigate monitoring',
+				href: `/nodes/${encodeURIComponent(first.target_id)}?tab=monitoring`
+			});
+		} else if (first.target_kind === 'vm') {
+			links.push({
+				label: 'Investigate monitoring',
+				href: `/vms/${encodeURIComponent(first.target_id)}?tab=metrics`
+			});
+		}
+		const metaParts = [
+			group.length > 1 ? `${group.length} duplicate signals grouped` : null,
+			`Target ${target}`,
+			`Status ${first.status}`,
+			first.rule_id ? `Rule ${first.rule_id}` : null,
+			incidentsTotal > active.length ? `Showing ${active.length} of ${incidentsTotal} unresolved` : null
+		].filter(Boolean);
+		items.push({
+			id: `incident:${key}`,
+			kind: 'incident',
+			severity,
+			title: first.message,
+			detail: first.last_observed
+				? `Last observed: ${first.last_observed}`
+				: 'Last observed measurement was not reported.',
+			meta: metaParts.join(' · '),
+			links,
+			count: group.length,
+			grouped: group.length > 1,
+			targetKind: first.target_kind,
+			targetId: first.target_id,
+			incidentId: first.alert_id
+		});
+	}
+}
+
+function addFailedOperationItems(
+	items: AttentionItem[],
+	overview: OverviewModel
+): void {
+	const seen = new Set<string>();
+	for (const task of overview.recent_tasks) {
+		const status = normalizeTaskStatus(task.status);
+		const failed = status === 'failed' || status === 'rejected' || status === 'conflict';
+		if (!failed) continue;
+		if (task.task_id && seen.has(task.task_id)) continue;
+		if (task.task_id) seen.add(task.task_id);
+		const meta = getTaskStatusMeta(task.status);
+		const cause = getTaskFailureCause(task);
+		const code = sanitizeDiagnosticText(cause?.code ?? null);
+		const message = sanitizeDiagnosticText(cause?.message ?? null);
+		const operation = task.operation || task.summary || 'Operation';
+		const links: AttentionLink[] = [];
+		const targetLink = resourceHref(task.resource_kind, task.resource_id);
+		if (targetLink) {
+			links.push({
+				label: `Open ${resourceLabel(task.resource_kind)} ${task.resource_id}`,
+				href: targetLink
+			});
+		}
+		if (task.task_id) {
+			links.push({ label: 'View task detail', href: taskDetailHref(task.task_id) });
+		}
+		links.push({ label: 'Review failed tasks', href: '/tasks?status=failed' });
+		const detailParts = [
+			task.resource_id ? `${task.resource_kind}/${task.resource_id}` : null,
+			message,
+			!message && code ? `Failure code ${code}` : null,
+			!message && !code ? 'No failure cause recorded.' : null
+		].filter(Boolean);
+		const metaParts = [
+			code ? `Cause ${code}` : null,
+			task.task_id ? `Task ${task.task_id}` : null,
+			`Status ${meta.label}`,
+			'Source: overview recent tasks'
+		].filter(Boolean);
+		items.push({
+			id: `task:${task.task_id || `${operation}:${task.resource_kind}:${task.resource_id}`}`,
+			kind: 'failed-operation',
+			severity: status === 'rejected' ? 'warning' : 'critical',
+			title: `${operation} ${meta.label.toLowerCase()}`,
+			detail: detailParts.join(' · '),
+			meta: metaParts.join(' · '),
+			links,
+			count: 1,
+			grouped: false,
+			targetKind: task.resource_kind,
+			targetId: task.resource_id,
+			taskId: task.task_id || null
+		});
+	}
+}
+
+function addFreshnessItems(
+	items: AttentionItem[],
+	input: BuildAttentionInput
+): void {
+	if (input.authExpired) {
+		items.push({
+			id: 'freshness:auth',
+			kind: 'freshness',
+			severity: 'critical',
+			title: 'Session expired — live updates unavailable',
+			detail: 'Sign in again to resume fleet refreshes and live task updates.',
+			meta: 'Source: live update status',
+			links: [
+				{ label: 'Sign in again', href: '/login' },
+				{ label: 'Review incidents', href: '/alerts?tab=incidents' }
+			],
+			count: 1,
+			grouped: false
+		});
+		return;
+	}
+	if (input.acquisitionStale) {
+		items.push({
+			id: 'freshness:stale',
+			kind: 'freshness',
+			severity: 'warning',
+			title: 'Data may be stale — refresh unavailable',
+			detail: 'Showing last known fleet overview. Host observations may be outdated; review state before acting.',
+			meta: 'Source: last successful overview fetch · live update status',
+			links: [
+				{ label: 'Review hosts', href: '/nodes' },
+				{ label: 'Review instances', href: '/vms' }
+			],
+			count: 1,
+			grouped: false
+		});
+	}
+	if (input.liveDegraded) {
+		items.push({
+			id: 'freshness:live',
+			kind: 'freshness',
+			severity: 'warning',
+			title: 'Live updates degraded',
+			detail:
+				input.liveLabel ??
+				'Live task updates are unavailable; falling back to polling. Task changes may be delayed.',
+			meta: 'Source: live task update status',
+			links: [
+				{ label: 'Review tasks', href: '/tasks' },
+				{ label: 'Review failed tasks', href: '/tasks?status=failed' }
+			],
+			count: 1,
+			grouped: false
+		});
+	}
+}
+
+function addCapacityItems(
+	items: AttentionItem[],
+	capacity: CapacityOverview
+): void {
+	for (const hotspot of capacity.hotspots) {
+		const targetLink = resourceHref('node', hotspot.nodeId);
+		const links: AttentionLink[] = [];
+		if (targetLink) {
+			links.push({ label: `Open host ${hotspot.nodeId}`, href: targetLink });
+			links.push({
+				label: 'Inspect host monitoring',
+				href: `/nodes/${encodeURIComponent(hotspot.nodeId)}?tab=monitoring`
+			});
+		}
+		const ageLabel =
+			hotspot.sampleAgeSeconds === null
+				? 'Sample age: not reported'
+				: `Sample age: ${formatAgeSeconds(hotspot.sampleAgeSeconds)}`;
+		items.push({
+			id: hotspot.id,
+			kind: 'capacity',
+			severity: hotspot.level === 'critical' ? 'critical' : 'warning',
+			title: `${hotspot.nodeName} ${hotspot.label.toLowerCase()} at ${formatPercent(hotspot.ratio)}`,
+			detail: hotspot.detail,
+			meta: `${ageLabel} · Source: node placement projection`,
+			links,
+			count: 1,
+			grouped: false,
+			targetKind: 'node',
+			targetId: hotspot.nodeId
+		});
+	}
+}
+
+/**
+ * Build the default-overview attention list in priority order: failed
+ * operations and unresolved incidents, degraded freshness/live updates, then
+ * capacity allocation pressure. Duplicate incident signals are grouped by
+ * their dedup key; independent incidents stay separate.
+ */
+export function buildAttentionItems(input: BuildAttentionInput): AttentionItem[] {
+	const items: AttentionItem[] = [];
+	addFailedOperationItems(items, input.overview);
+	const activeIncidents = (input.incidents ?? []).filter(
+		(incident) => incident.status !== 'resolved'
+	);
+	if (activeIncidents.length > 0) {
+		addIncidentItems(items, activeIncidents, input.incidentsTotal ?? activeIncidents.length);
+	} else {
+		addAlertItems(items, input.overview);
+	}
+	addFreshnessItems(items, input);
+	addCapacityItems(
+		items,
+		input.capacity ?? buildCapacityOverview(input.nodes, input.nowMs ?? Date.now())
+	);
+	return items
+		.map((item, index) => ({ item, index }))
+		.sort((a, b) => {
+			const kind = KIND_ORDER[a.item.kind] - KIND_ORDER[b.item.kind];
+			if (kind !== 0) return kind;
+			const severity = SEVERITY_ORDER[a.item.severity] - SEVERITY_ORDER[b.item.severity];
+			if (severity !== 0) return severity;
+			return a.index - b.index;
+		})
+		.map(({ item }) => item);
+}
+
+/**
+ * Critical indicators stay visible even if customization hides or collapses
+ * the customizable attention panel. Capacity warnings are not pinned unless
+ * they cross the critical pressure threshold.
+ */
+export function selectCriticalPinItems(
+	items: AttentionItem[],
+	attentionVisible: boolean,
+	attentionCollapsed: boolean
+): AttentionItem[] {
+	if (attentionVisible && !attentionCollapsed) return [];
+	return items.filter((item) => item.kind !== 'capacity' || item.severity === 'critical');
 }

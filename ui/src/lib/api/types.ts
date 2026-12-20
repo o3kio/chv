@@ -199,11 +199,19 @@ export interface NodeWithResources extends Node {
   metadata_received_at_ms?: number | null;
   /** Maintenance flag supplied by the BFF. */
   maintenance?: boolean;
-  /** Placement projection supplied by the BFF (derived health + observation ages). */
+  /** Placement projection supplied by the BFF (derived health, capacity, observation ages). */
   placement?: {
+    schedulable?: boolean;
     derived_health?: string | null;
     evidence_age_seconds?: number | null;
     inventory_age_seconds?: number | null;
+    /** Reported host capacity and committed allocation (not live utilization). */
+    cpu_threads?: number | null;
+    memory_bytes?: number | null;
+    cpu_committed?: number | null;
+    memory_committed?: number | null;
+    cpu_free?: number | null;
+    memory_free?: number | null;
   } | null;
 }
 

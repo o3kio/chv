@@ -1,6 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import type { NodeWithResources } from '#lib/api/types.ts';
-import { buildFleetBriefing, createOverview } from './dashboard.ts';
+import type { Incident } from '#lib/bff/alerting.ts';
+import {
+	buildActiveChangesSummary,
+	buildAttentionItems,
+	buildCapacityOverview,
+	buildFleetBriefing,
+	buildOverviewMetrics,
+	classifyCapacityPressure,
+	createOverview,
+	dashboardPanelStorageKey,
+	defaultPanelCollapsedState,
+	defaultPanelState,
+	normalizePanelPreferences,
+	selectCriticalPinItems
+} from './dashboard.ts';
 
 const overview = {
 	...createOverview('ready'),
@@ -107,5 +121,372 @@ describe('buildFleetBriefing observation freshness', () => {
 			'1 hosts have no observation age'
 		);
 		expect(hostNote(buildFleetBriefing(overview, [], [], receivedAt))).toBe('No hosts reported');
+	});
+});
+
+function incident(overrides: Partial<Incident> = {}): Incident {
+	return {
+		alert_id: 'alert-1',
+		status: 'firing',
+		severity: 'critical',
+		rule_id: 'rule-1',
+		rule_revision: 1,
+		dedup_key: 'rule-1:vm:vm-1',
+		target_kind: 'vm',
+		target_id: 'vm-1',
+		node_id: 'node-1',
+		message: 'CPU pressure',
+		last_observed: '0.94 (vm.cpu.capacity_ratio)',
+		opened_at: '2026-12-20T00:00:00Z',
+		acknowledged_at: null,
+		acknowledged_by: null,
+		silenced_until_ms: null,
+		silenced_by: null,
+		pending_since_ms: null,
+		first_occurrence_ms: null,
+		last_occurrence_ms: null,
+		evidence_from_ms: null,
+		evidence_to_ms: null,
+		resolved_at: null,
+		...overrides
+	};
+}
+
+describe('overview metric provenance and counts', () => {
+	it('labels global counts, observed vs desired state and missing observations', () => {
+		const model = {
+			...createOverview('ready'),
+			nodes_total: 3,
+			nodes_degraded: 1,
+			vms_total: 5,
+			vms_observed_running: 2,
+			vms_desired_running: 4,
+			vms_observed_unknown: 2
+		};
+		const metrics = buildOverviewMetrics(model);
+		const hosts = metrics.find((metric) => metric.id === 'hosts')!;
+		const observed = metrics.find((metric) => metric.id === 'observed-running')!;
+		const desired = metrics.find((metric) => metric.id === 'desired-running')!;
+		const unobserved = metrics.find((metric) => metric.id === 'unobserved')!;
+
+		expect(hosts.scope).toContain('Global');
+		expect(hosts.value).toBe(3);
+		expect(hosts.note).toContain('source: overview API');
+		expect(observed.scope).toContain('Observed');
+		expect(observed.unit).toBe('of 5 instances');
+		expect(observed.note).toContain('2 without an observation');
+		expect(desired.scope).toContain('Desired');
+		expect(desired.note).toContain('not an observation');
+		expect(unobserved.value).toBe(2);
+		expect(unobserved.note).toContain('Missing telemetry');
+	});
+
+	it('separates the global active-task count from recent operations shown', () => {
+		const summary = buildActiveChangesSummary(
+			{
+				...createOverview('ready'),
+				active_tasks: 7,
+				recent_tasks: [1, 2, 3, 4, 5, 6].map((index) => ({
+					task_id: `task-${index}`,
+					status: 'Running',
+					summary: 'Start',
+					resource_kind: 'vm',
+					resource_id: 'vm-1',
+					operation: 'Start',
+					started_unix_ms: 1
+				}))
+			},
+			4,
+			4
+		);
+		expect(summary).toEqual({
+			activeTotal: 7,
+			recentShown: 4,
+			recentTotal: 6,
+			scopeLabel: 'Global fleet count',
+			source: 'overview API · recent operations are not filtered'
+		});
+	});
+});
+
+describe('capacity and allocation truthfulness', () => {
+	it('classifies pressure thresholds and treats invalid/missing values as unknown', () => {
+		expect(classifyCapacityPressure(null, 10)).toEqual({ level: 'unknown', ratio: null });
+		expect(classifyCapacityPressure(1, 0)).toEqual({ level: 'unknown', ratio: null });
+		expect(classifyCapacityPressure(0, 10).level).toBe('normal');
+		expect(classifyCapacityPressure(7.9, 10).level).toBe('normal');
+		expect(classifyCapacityPressure(8, 10).level).toBe('warning');
+		expect(classifyCapacityPressure(8.99, 10).level).toBe('warning');
+		expect(classifyCapacityPressure(9, 10).level).toBe('critical');
+		expect(classifyCapacityPressure(10, 10).level).toBe('critical');
+	});
+
+	it('reports missing capacity telemetry explicitly instead of inventing numbers', () => {
+		const empty = buildCapacityOverview([]);
+		expect(empty.cards).toHaveLength(2);
+		expect(empty.cards.every((card) => card.missingTelemetry)).toBe(true);
+		expect(empty.cards.every((card) => card.value === 'Not reported')).toBe(true);
+		expect(empty.cards.every((card) => card.sampleAgeLabel === 'Sample age: not reported')).toBe(
+			true
+		);
+		expect(empty.cards[0].detail).toContain('Missing telemetry');
+		expect(empty.cards[0].detail).toContain('Live utilization telemetry: not reported');
+		expect(empty.cards[0].source).toContain('Node placement projection');
+		expect(empty.utilizationStatus).toBe('not_reported');
+
+		const partial = buildCapacityOverview([
+			node({
+				id: 'node-reported',
+				name: 'hv-reported',
+				metadata_received_at_ms: 1_000_000,
+				placement: {
+					evidence_age_seconds: 125,
+					cpu_threads: 16,
+					cpu_committed: 4,
+					memory_bytes: 1024,
+					memory_committed: 1024
+				}
+			}),
+			node({ id: 'node-missing', name: 'hv-missing', placement: null })
+		], 1_000_000);
+		expect(partial.reportingHosts).toBe(1);
+		expect(partial.totalHosts).toBe(2);
+		expect(partial.missingHosts).toBe(1);
+		expect(partial.cards[0].missingTelemetry).toBe(false);
+		expect(partial.cards[0].value).toBe('4 / 16 threads');
+		expect(partial.cards[0].sampleAgeLabel).toBe('Sample age: 2m ago');
+		expect(partial.cards[0].detail).toContain('1 of 2 hosts have no CPU placement capacity report');
+		expect(partial.cards[1].detail).toContain('not live utilization');
+	});
+
+	it('emits pressure hotspots with units and sample age at warning and critical thresholds', () => {
+		const overview = buildCapacityOverview([
+			node({
+				id: 'node-a',
+				name: 'hv-a',
+				metadata_received_at_ms: 1_000_000,
+				placement: {
+					evidence_age_seconds: 10,
+					cpu_threads: 10,
+					cpu_committed: 8,
+					memory_bytes: 1024,
+					memory_committed: 921.6
+				}
+			})
+		], 1_000_000);
+		expect(overview.hotspots).toHaveLength(2);
+		const cpu = overview.hotspots.find((hotspot) => hotspot.resource === 'cpu')!;
+		const memory = overview.hotspots.find((hotspot) => hotspot.resource === 'memory')!;
+		expect(cpu.level).toBe('warning');
+		expect(cpu.detail).toContain('8 / 10 threads');
+		expect(cpu.detail).toContain('not live utilization');
+		expect(cpu.sampleAgeSeconds).toBe(10);
+		expect(memory.level).toBe('critical');
+		expect(memory.detail).toContain('922 B / 1.0 KiB committed');
+		expect(memory.detail).toContain('not live utilization');
+		expect(overview.cards.find((card) => card.id === 'cpu-allocation')?.level).toBe('warning');
+		expect(overview.cards.find((card) => card.id === 'memory-allocation')?.level).toBe('critical');
+	});
+});
+
+describe('actionable attention items', () => {
+	it('groups duplicate incident signals without hiding independent incidents', () => {
+		const items = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			incidents: [
+				incident({ alert_id: 'alert-1', dedup_key: 'dup', message: 'CPU pressure' }),
+				incident({ alert_id: 'alert-2', dedup_key: 'dup', message: 'CPU pressure' }),
+				incident({
+					alert_id: 'alert-3',
+					dedup_key: 'independent',
+					severity: 'warning',
+					target_kind: 'node',
+					target_id: 'node-1',
+					message: 'Disk latency'
+				})
+			],
+			incidentsTotal: 3
+		});
+		const incidentItems = items.filter((item) => item.kind === 'incident');
+		expect(incidentItems).toHaveLength(2);
+		const grouped = incidentItems.find((item) => item.grouped)!;
+		expect(grouped.count).toBe(2);
+		expect(grouped.meta).toContain('2 duplicate signals grouped');
+		expect(grouped.links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/vms/vm-1', '/alerts?tab=incidents', '/vms/vm-1?tab=metrics'])
+		);
+		const independent = incidentItems.find((item) => !item.grouped)!;
+		expect(independent.title).toBe('Disk latency');
+		expect(independent.links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/nodes/node-1', '/alerts?tab=incidents', '/nodes/node-1?tab=monitoring'])
+		);
+	});
+
+	it('links failed operations, degraded live updates and capacity pressure to investigation routes', () => {
+		const model = {
+			...createOverview('ready'),
+			recent_tasks: [
+				{
+					task_id: 'task-failed',
+					status: 'Failed',
+					summary: 'Create vm-1',
+					resource_kind: 'vm',
+					resource_id: 'vm-1',
+					operation: 'Create',
+					started_unix_ms: 1,
+					error_code: 'PLACEMENT_FAILED',
+					error_message: 'No host with enough capacity'
+				}
+			]
+		};
+		const capacity = buildCapacityOverview([
+			node({
+				id: 'node-hot',
+				name: 'hv-hot',
+				placement: {
+					evidence_age_seconds: 5,
+					cpu_threads: 10,
+					cpu_committed: 9,
+					memory_bytes: 100,
+					memory_committed: 10
+				}
+			})
+		], 1_000_000);
+		const items = buildAttentionItems({
+			overview: model,
+			nodes: [],
+			liveDegraded: true,
+			liveLabel: 'Live updates unavailable/polling',
+			capacity
+		});
+		const failed = items.find((item) => item.kind === 'failed-operation')!;
+		expect(failed.severity).toBe('critical');
+		expect(failed.links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/vms/vm-1', '/tasks/task-failed', '/tasks?status=failed'])
+		);
+		expect(failed.meta).toContain('Cause PLACEMENT_FAILED');
+		expect(failed.detail).toContain('No host with enough capacity');
+
+		const freshness = items.find((item) => item.kind === 'freshness')!;
+		expect(freshness.title).toBe('Live updates degraded');
+		expect(freshness.links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/tasks', '/tasks?status=failed'])
+		);
+
+		const hotspot = items.find((item) => item.kind === 'capacity')!;
+		expect(hotspot.severity).toBe('critical');
+		expect(hotspot.meta).toContain('Sample age');
+		expect(hotspot.meta).toContain('Source: node placement projection');
+		expect(hotspot.links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/nodes/node-hot', '/nodes/node-hot?tab=monitoring'])
+		);
+
+		// Kind priority: failed operations, then freshness, then capacity.
+		expect(items.map((item) => item.kind).slice(0, 3)).toEqual([
+			'failed-operation',
+			'freshness',
+			'capacity'
+		]);
+	});
+
+	it('keeps critical indicators pinned when attention is hidden or collapsed', () => {
+		const items = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			liveDegraded: true,
+			capacity: buildCapacityOverview([
+				node({
+					id: 'node-warn',
+					name: 'hv-warn',
+					placement: {
+						evidence_age_seconds: 0,
+						cpu_threads: 10,
+						cpu_committed: 8,
+						memory_bytes: 100,
+						memory_committed: 10
+					}
+				}),
+				node({
+					id: 'node-crit',
+					name: 'hv-crit',
+					placement: {
+						evidence_age_seconds: 0,
+						cpu_threads: 10,
+						cpu_committed: 10,
+						memory_bytes: 100,
+						memory_committed: 10
+					}
+				})
+			])
+		});
+		expect(selectCriticalPinItems(items, true, false)).toEqual([]);
+		const pinnedCollapsed = selectCriticalPinItems(items, true, true);
+		expect(pinnedCollapsed.some((item) => item.kind === 'freshness')).toBe(true);
+		expect(
+			pinnedCollapsed.some((item) => item.kind === 'capacity' && item.severity === 'critical')
+		).toBe(true);
+		expect(
+			pinnedCollapsed.some((item) => item.kind === 'capacity' && item.severity === 'warning')
+		).toBe(false);
+		const pinnedHidden = selectCriticalPinItems(items, false, false);
+		expect(pinnedHidden.length).toBe(pinnedCollapsed.length);
+	});
+});
+
+describe('dashboard panel preferences', () => {
+	it('keeps topology collapsed by default and normalizes malformed stored preferences', () => {
+		expect(dashboardPanelStorageKey).toBe('chv.fleet-overview.panels.v1');
+		expect(defaultPanelCollapsedState.topology).toBe(true);
+		expect(defaultPanelState.topology).toBe(true);
+
+		expect(normalizePanelPreferences(null)).toEqual({
+			visible: { ...defaultPanelState },
+			collapsed: { ...defaultPanelCollapsedState }
+		});
+		expect(normalizePanelPreferences('bad')).toEqual({
+			visible: { ...defaultPanelState },
+			collapsed: { ...defaultPanelCollapsedState }
+		});
+		expect(
+			normalizePanelPreferences({
+				visible: { attention: false, topology: 'yes' },
+				collapsed: { attention: true, topology: false }
+			})
+		).toEqual({
+			visible: { ...defaultPanelState, attention: false },
+			collapsed: { ...defaultPanelCollapsedState, attention: true, topology: false }
+		});
+	});
+});
+
+describe('overview alert fallback attention items', () => {
+	it('groups identical overview alerts and keeps a truthful unresolved summary when detail rows are absent', () => {
+		const model = {
+			...createOverview('ready'),
+			unresolved_alerts: 3,
+			alerts: [
+				{ summary: 'Host unreachable', scope: 'node-1', severity: 'critical' as const },
+				{ summary: 'Host unreachable', scope: 'node-1', severity: 'critical' as const }
+			]
+		};
+		const items = buildAttentionItems({ overview: model, nodes: [] });
+		const grouped = items.filter((item) => item.kind === 'incident');
+		expect(grouped).toHaveLength(1);
+		expect(grouped[0].count).toBe(2);
+		expect(grouped[0].grouped).toBe(true);
+		expect(grouped[0].meta).toContain('2 duplicate signals grouped');
+		expect(grouped[0].links).toEqual([
+			expect.objectContaining({ label: 'Open incidents', href: '/alerts?tab=incidents' })
+		]);
+
+		const summaryItems = buildAttentionItems({
+			overview: { ...createOverview('ready'), unresolved_alerts: 3, alerts: [] },
+			nodes: []
+		});
+		expect(summaryItems).toHaveLength(1);
+		expect(summaryItems[0].title).toBe('3 unresolved incidents reported');
+		expect(summaryItems[0].count).toBe(3);
+		expect(summaryItems[0].meta).toContain('source: overview API');
 	});
 });

@@ -3,20 +3,7 @@
 	display: flex;
 	flex-direction: column;
 	gap: 0.75rem;
-}
-
-.cockpit-layout {
-	display: flex;
-	flex-direction: column;
-	gap: 0.75rem;
-	flex: 1;
-	min-height: 0;
-}
-
-.cockpit-metrics {
-	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-	gap: 0.75rem;
+	min-width: 0;
 }
 
 .dashboard-panel-bar {
@@ -79,27 +66,44 @@
 	padding: 0;
 }
 
-.cockpit-briefing-grid {
-	display: grid;
-	grid-template-columns: minmax(0, 1.3fr) minmax(18rem, 0.9fr);
-	gap: 0.75rem;
+.panel-icon-button:focus-visible,
+.dashboard-panel-bar button:focus-visible {
+	outline: 2px solid var(--content-focus);
+	outline-offset: 2px;
 }
 
-.cockpit-briefing-grid--single {
-	grid-template-columns: 1fr;
+.cockpit-triage {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	min-width: 0;
+}
+
+.cockpit-observed {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+	gap: 0.75rem;
+	align-items: start;
+	min-width: 0;
+}
+
+.cockpit-observed > *,
+.cockpit-monitoring {
+	min-width: 0;
 }
 
 .briefing-grid {
 	display: grid;
-	gap: 0.75rem;
-	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 0.55rem;
+	grid-template-columns: 1fr;
 }
 
 .briefing-card {
-	padding: 0.85rem 0.9rem;
+	padding: 0.65rem 0.75rem;
 	border-radius: var(--radius-sm);
 	border: 1px solid var(--shell-line);
 	background: var(--shell-surface-muted);
+	min-width: 0;
 }
 
 .briefing-label {
@@ -112,34 +116,18 @@
 }
 
 .briefing-value {
-	margin: 0.45rem 0 0;
+	margin: 0.35rem 0 0;
 	font-size: var(--chv-text-lg);
 	font-weight: 700;
 	color: var(--shell-text);
+	overflow-wrap: anywhere;
 }
 
 .briefing-note {
-	margin: 0.3rem 0 0;
+	margin: 0.25rem 0 0;
 	font-size: var(--chv-text-xs);
 	line-height: 1.5;
 	color: var(--shell-text-secondary);
-}
-
-.cockpit-workspace {
-	display: grid;
-	grid-template-columns: minmax(0, 1.65fr) minmax(19rem, 0.85fr);
-	gap: 0.75rem;
-	align-items: start;
-	flex: 1;
-	min-height: 0;
-}
-
-.cockpit-workspace--compact-rail {
-	grid-template-columns: minmax(0, 1fr) minmax(13rem, 0.28fr);
-}
-
-.cockpit-workspace--wide {
-	grid-template-columns: minmax(0, 1fr);
 }
 
 .cockpit-topology {
@@ -154,68 +142,7 @@
 	min-height: 28rem;
 }
 
-.cockpit-rail {
-	display: flex;
-	flex-direction: column;
-	gap: 0.75rem;
-	min-width: 0;
-}
-
-.attention-list {
-	list-style: none;
-	padding: 0;
-	margin: 0;
-	display: flex;
-	flex-direction: column;
-	gap: 0.5rem;
-}
-
-.attention-item {
-	display: flex;
-	flex-direction: column;
-	gap: 0.4rem;
-	padding: 0.7rem 0.75rem;
-	background: var(--bg-surface-muted);
-	border: 1px solid var(--border-subtle);
-	border-radius: var(--radius-sm);
-}
-
-.attention-item__header {
-	display: flex;
-	align-items: center;
-	gap: 0.45rem;
-}
-
-.attention-item p {
-	margin: 0;
-	font-size: var(--chv-text-sm);
-	line-height: 1.45;
-	color: var(--shell-text);
-}
-
-.attention-scope,
-.attention-item span {
-	font-size: var(--chv-text-xs);
-	color: var(--shell-text-muted);
-}
-
-.attention-item--quiet {
-	display: grid;
-	grid-template-columns: auto 1fr;
-	align-items: start;
-	color: var(--color-success);
-}
-
-@media (max-width: 1100px) {
-	.cockpit-briefing-grid,
-	.cockpit-workspace {
-		grid-template-columns: 1fr;
-	}
-
-	.briefing-grid {
-		grid-template-columns: 1fr;
-	}
-
+@media (max-width: 760px) {
 	.cockpit-topology .topology-canvas {
 		min-height: 28rem;
 	}
