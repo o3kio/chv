@@ -643,26 +643,53 @@ after the rc.23 cut, not in rc.22/rc.23):
   membership write, and terminalize `Succeeded` synchronously in the control
   plane with `dispatch_attempts = 0`; no `Accepted` row, orchestrator claim,
   or agent dispatch is created or fabricated. Replay with the same
-  `meta.operation_id` reuses the recorded row. Legacy `Accepted` or retryable
-  `Failed` rows (including `Failed/DISPATCH_FAILED`) complete to `Succeeded`
-  on retry only after the control's state is applied, while
-  `Failed/NODE_REMOVED` stays terminal. Intent or required membership-write
-  failure fails an active row truthfully; `RemoveNode` remains on its own
+  `meta.operation_id` reuses the recorded row. Fresh-id retries from the
+  BFF/WebUI (empty `meta.operation_id` + auto-generation) atomically reuse
+  the newest retryable `Pending`/legacy `Accepted`/`Failed` row for the same
+  node/control and, after the required writes and audit commit succeed,
+  reconcile remaining stale retryable siblings to `Succeeded` for all five
+  controls; a process-wide lock serializes the five handlers across service
+  clones so a retry cannot complete another in-process handler's in-flight
+  `Pending` row before its writes are known committed (the lock is not
+  cross-process; single-writer control-plane deployment is assumed).
+  Legacy `Accepted` or retryable `Failed` rows (including
+  `Failed/DISPATCH_FAILED`) complete to
+  `Succeeded` on retry only after the control's state is applied, while
+  `Failed/NODE_REMOVED` stays terminal. `EnterMaintenance` on an
+  already-Maintenance node re-applies/verifies the membership projection
+  before terminalizing; an already-draining `DrainNode` retry whose
+  `allow_workload_stop=true` `StopVm` journal fails fails its
+  requested/recorded retryable row truthfully as `Failed/DRAIN_BLOCKED`
+  instead of leaving an orphaned claimable row. Already-applied acks return
+  the newest recorded operation id (including strict terminal history) over a
+  synthetic id. Intent or required membership-write failure fails the active
+  or requested row truthfully; `RemoveNode` remains on its own
   removal/tombstone terminalization. Evidence:
   `complete_node_control_succeeded_is_truthful_and_retry_safe`,
+  `fail_node_control_retryable_is_guarded_and_retry_safe`,
+  `create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_terminal`,
   `latest_completable_node_control_operation_skips_strict_terminal_states`,
   `test_node_controls_terminalize_succeeded_without_agent_dispatch`,
   `test_node_controls_terminalize_succeeded_in_core_managed_mode`,
   `test_node_control_idempotent_replay_returns_the_recorded_operation`,
   `test_legacy_node_control_failed_dispatch_retry_terminalizes_succeeded`,
   `test_node_control_retry_of_legacy_accepted_row_completes_succeeded`,
+  `test_node_control_auto_fresh_id_retry_reuses_and_reconciles_stale_rows`,
   `test_node_control_membership_failure_does_not_mark_succeeded`,
   `test_node_control_node_removed_race_preserves_node_removed_outcome`,
+  `test_enter_maintenance_already_maintenance_applies_membership_before_completion`,
+  `test_enter_maintenance_already_maintenance_membership_failure_fails_recorded_rows_truthfully`,
   `test_drain_stop_journal_failure_terminalizes_drain_blocked_and_retry_succeeds`,
+  `test_drain_already_draining_stop_journal_failure_fails_recorded_operation`,
   `test_drain_legacy_failed_dispatch_already_draining_retry_returns_recorded_operation`,
+  `test_already_applied_retry_prefers_newest_recorded_id_including_strict_terminal`,
+  `test_node_control_auto_retry_waits_for_in_flight_handler_before_completing_pending`,
   `server_audit_node_transitions_adopt_outbox_per_rpc`,
   `server_audit_legacy_failed_dispatch_node_control_retry_completes_and_adopts_outbox`,
-  `mutate_node_controls_all_terminalize_succeeded_with_committed_audit`, and
+  `server_audit_enter_maintenance_membership_failure_patches_adopted_outbox_row`,
+  `server_audit_drain_already_draining_stop_journal_failure_fails_recorded_row_and_audits_directly`,
+  `mutate_node_controls_all_terminalize_succeeded_with_committed_audit`,
+  `mutate_node_controls_fresh_auto_retry_reconciles_stale_rows_for_all_five`, and
   `node_control_succeeded_tasks_project_without_active_task_count`. This
   truth slice does not close #1050 and makes no PauseNodeScheduling or
   multi-host evacuation capability claim.

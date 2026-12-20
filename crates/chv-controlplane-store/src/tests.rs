@@ -10248,6 +10248,235 @@ async fn latest_completable_node_control_operation_skips_strict_terminal_states(
 }
 
 #[tokio::test]
+async fn fail_node_control_retryable_is_guarded_and_retry_safe() {
+    use chv_controlplane_types::domain::OperationId;
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+
+    let cases: [(&str, &str, Option<&str>, bool); 7] = [
+        ("op-fail-pending", "Pending", None, true),
+        ("op-fail-accepted", "Accepted", None, true),
+        ("op-fail-dispatch", "Failed", Some("DISPATCH_FAILED"), true),
+        (
+            "op-fail-persistence",
+            "Failed",
+            Some("INTENT_PERSISTENCE_FAILED"),
+            true,
+        ),
+        ("op-fail-succeeded", "Succeeded", None, false),
+        (
+            "op-fail-rejected",
+            "Rejected",
+            Some("AGENT_REJECTED"),
+            false,
+        ),
+        ("op-fail-removed", "Failed", Some("NODE_REMOVED"), false),
+    ];
+    for (id, status, code, _) in cases {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, error_code, error_message, requested_by, completed_at, \
+              requested_at, created_at, updated_at) \
+             VALUES (?, ?, 'node', 'node-fail', 'DrainNode', ?, ?, \
+                     CASE WHEN ? IS NULL THEN NULL ELSE 'original failure' END, \
+                     'legacy', \
+                     CASE WHEN ? IN ('Pending', 'Accepted') THEN NULL \
+                          ELSE '2026-01-01T00:00:00Z' END, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                     '2026-01-01T00:00:00Z')",
+        )
+        .bind(id)
+        .bind(id)
+        .bind(status)
+        .bind(code)
+        .bind(code)
+        .bind(status)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for (id, _, _, expected_changed) in cases {
+        let changed = repo
+            .fail_node_control_retryable(
+                &OperationId::new(id).unwrap(),
+                "DRAIN_BLOCKED",
+                "stop journal failed",
+                Some("operator"),
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed, expected_changed, "{id}: transition guard");
+        let (status, error_code, error_message, completed_at, updated_by): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT status, error_code, error_message, completed_at, updated_by \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if expected_changed {
+            assert_eq!(status, "Failed", "{id}: failed status");
+            assert_eq!(
+                error_code.as_deref(),
+                Some("DRAIN_BLOCKED"),
+                "{id}: requested failure code"
+            );
+            assert_eq!(
+                error_message.as_deref(),
+                Some("stop journal failed"),
+                "{id}: requested failure message"
+            );
+            assert!(completed_at.is_some(), "{id}: completed_at stamped");
+            assert_eq!(updated_by.as_deref(), Some("operator"));
+        } else {
+            assert_ne!(
+                error_code.as_deref(),
+                Some("DRAIN_BLOCKED"),
+                "{id}: strict terminal outcome must stay immutable"
+            );
+            assert_ne!(
+                error_message.as_deref(),
+                Some("stop journal failed"),
+                "{id}: strict terminal message must stay immutable"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_terminal() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-reuse', 'node-reuse', 'node-reuse')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_by, requested_at, created_at, updated_at) \
+         VALUES ('op-reuse-pending', 'legacy:pending', 'node', 'node-reuse', 'DrainNode', \
+                 'Pending', NULL, 'legacy', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let input = |operation_id: &str| AutoOperationCreateInput {
+        operation_id: OperationId::new(operation_id).unwrap(),
+        resource_kind: ResourceKind::Node,
+        resource_id: Some(ResourceId::new("node-reuse").unwrap()),
+        operation_type: "DrainNode".into(),
+        status: OperationStatus::Pending,
+        requested_by: Some("bff".into()),
+        updated_by: None,
+        observed_generation: None,
+        correlation_id: None,
+        requested_unix_ms: 1_000,
+    };
+    let key = || {
+        AutoOperationKey::PerGeneration(Box::new(|generation| {
+            format!("drain-reuse:{}", generation)
+        }))
+    };
+
+    let (reused, generation) = repo
+        .create_or_reuse_auto_node_control_operation(&input("op-reuse-new-1"), key(), "node-reuse")
+        .await
+        .unwrap();
+    assert!(!reused.created);
+    assert_eq!(reused.operation_id.as_str(), "op-reuse-pending");
+    assert_eq!(reused.status, OperationStatus::Pending);
+    let recorded: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations WHERE operation_id = 'op-reuse-pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded,
+        Some(i64::try_from(generation.get()).unwrap()),
+        "reusing a legacy row reserves and records one generation"
+    );
+    let recorded_key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM operations WHERE operation_id = 'op-reuse-pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded_key, "legacy:pending",
+        "reuse keeps the legacy key resolvable"
+    );
+    let sequence_after_first = sequence_value(&pool).await;
+
+    // The next fresh auto retry reuses the same row and recorded generation
+    // without burning another sequence number.
+    let (again, again_generation) = repo
+        .create_or_reuse_auto_node_control_operation(&input("op-reuse-new-2"), key(), "node-reuse")
+        .await
+        .unwrap();
+    assert!(!again.created);
+    assert_eq!(again.operation_id.as_str(), "op-reuse-pending");
+    assert_eq!(again_generation.get(), generation.get());
+    assert_eq!(sequence_value(&pool).await, sequence_after_first);
+
+    // A completed row is strict terminal: the next request mints a fresh row.
+    assert!(repo
+        .complete_node_control_succeeded(&reused.operation_id, None, 2_000)
+        .await
+        .unwrap());
+    let (fresh, fresh_generation) = repo
+        .create_or_reuse_auto_node_control_operation(&input("op-reuse-fresh"), key(), "node-reuse")
+        .await
+        .unwrap();
+    assert!(fresh.created);
+    assert_eq!(fresh.operation_id.as_str(), "op-reuse-fresh");
+    assert!(fresh_generation.get() > generation.get());
+
+    // Failed/NODE_REMOVED is strict terminal too, even when it is the newest
+    // row; a fresh request still creates a new operation instead of reusing it.
+    sqlx::query(
+        "UPDATE operations \
+         SET status = 'Failed', error_code = 'NODE_REMOVED', error_message = 'removed' \
+         WHERE operation_id = 'op-reuse-fresh'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (after_removed, after_removed_generation) = repo
+        .create_or_reuse_auto_node_control_operation(
+            &input("op-reuse-after-removed"),
+            key(),
+            "node-reuse",
+        )
+        .await
+        .unwrap();
+    assert!(after_removed.created);
+    assert_eq!(
+        after_removed.operation_id.as_str(),
+        "op-reuse-after-removed"
+    );
+    assert!(after_removed_generation.get() > fresh_generation.get());
+}
+
+#[tokio::test]
 async fn tombstone_node_without_certificate_serial_skips_revocation() {
     let test_db = TestDb::new().await;
     let pool = test_db.pool.clone();

@@ -477,6 +477,30 @@ WHERE operation_id = $1
   )
 "#;
 
+/// Guarded failure for a synchronous control-plane-only node control. Only an
+/// active row or a legacy retryable failure (anything except `NODE_REMOVED`)
+/// may transition to the requested failure code; a completed/strict terminal
+/// row is never overwritten. Returns whether the row transitioned so callers
+/// append exactly one `OperationFailed` event for a real transition.
+const FAIL_NODE_CONTROL_RETRYABLE_SQL: &str = r#"
+UPDATE operations
+SET
+    status = 'Failed',
+    error_code = $2,
+    error_message = $3,
+    updated_by = $4,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch'),
+    completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', $5 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+  AND (
+      status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+      OR (
+          status = 'Failed'
+          AND COALESCE(error_code, '') != 'NODE_REMOVED'
+      )
+  )
+"#;
+
 const SELECT_OPERATION_SQL: &str = r#"
 SELECT
     operation_id,
@@ -4257,6 +4281,307 @@ impl OperationRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Guarded failure transition for a synchronous node-control row. See
+    /// [`FAIL_NODE_CONTROL_RETRYABLE_SQL`]; returns `false` when the row is
+    /// already strict terminal (`Succeeded`, `NODE_REMOVED`, etc.).
+    pub async fn fail_node_control_retryable(
+        &self,
+        operation_id: &OperationId,
+        error_code: &str,
+        error_message: &str,
+        updated_by: Option<&str>,
+        updated_unix_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(FAIL_NODE_CONTROL_RETRYABLE_SQL)
+            .bind(operation_id.as_str())
+            .bind(error_code)
+            .bind(error_message)
+            .bind(updated_by)
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Every node-control row for one resource that is still eligible for
+    /// truthful synchronous completion (active or legacy retryable `Failed`).
+    /// Used to reconcile stale sibling rows after the current request's
+    /// required state writes and audit commit succeed.
+    pub async fn completable_node_control_operation_ids(
+        &self,
+        operation_type: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> Result<Vec<String>, StoreError> {
+        let ids = sqlx::query_scalar::<_, String>(
+            r#"
+            SELECT operation_id
+            FROM operations
+            WHERE operation_type = $1
+              AND resource_kind = $2
+              AND resource_id = $3
+              AND (
+                  status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+                  OR (
+                      status = 'Failed'
+                      AND COALESCE(error_code, '') != 'NODE_REMOVED'
+                  )
+              )
+            ORDER BY rowid ASC
+            "#,
+        )
+        .bind(operation_type)
+        .bind(resource_kind)
+        .bind(resource_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(ids)
+    }
+
+    /// Newest recorded operation row (any status) for one node-control
+    /// resource. Unlike [`Self::latest_completable_control_plane_operation_id`]
+    /// this deliberately includes strict terminal rows (`Rejected`,
+    /// `Cancelled`, `Stale`, `Conflict`, `Failed/NODE_REMOVED`) so an already
+    /// applied retry can return the recorded operation id instead of a
+    /// synthetic id.
+    pub async fn latest_recorded_control_plane_operation(
+        &self,
+        operation_type: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> Result<Option<RecordedControlPlaneOperation>, StoreError> {
+        let row = sqlx::query_as::<_, RecordedControlPlaneOperation>(
+            r#"
+            SELECT operation_id, status, error_code, desired_generation
+            FROM operations
+            WHERE operation_type = $1
+              AND resource_kind = $2
+              AND resource_id = $3
+            ORDER BY rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(operation_type)
+        .bind(resource_kind)
+        .bind(resource_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Newest recorded operation id (any status) for one node-control
+    /// resource, used as the ack fallback when no completable row exists.
+    pub async fn latest_recorded_control_plane_operation_id(
+        &self,
+        operation_type: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .latest_recorded_control_plane_operation(operation_type, resource_kind, resource_id)
+            .await?
+            .map(|row| row.operation_id))
+    }
+
+    /// Recorded operation row for a caller-supplied idempotency key,
+    /// restricted to the expected node-control type and resource so a replay
+    /// of an unrelated operation id is never mistaken for this control.
+    pub async fn recorded_control_plane_operation_by_key(
+        &self,
+        idempotency_key: &str,
+        operation_type: &str,
+        resource_kind: &str,
+        resource_id: &str,
+    ) -> Result<Option<RecordedControlPlaneOperation>, StoreError> {
+        let row = sqlx::query_as::<_, RecordedControlPlaneOperation>(
+            r#"
+            SELECT operation_id, status, error_code, desired_generation
+            FROM operations
+            WHERE idempotency_key = $1
+              AND operation_type = $2
+              AND resource_kind = $3
+              AND resource_id = $4
+            LIMIT 1
+            "#,
+        )
+        .bind(idempotency_key)
+        .bind(operation_type)
+        .bind(resource_kind)
+        .bind(resource_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Auto-generation node-control create that reuses a recorded row instead
+    /// of minting a duplicate on a retry from a caller with no operation id
+    /// (the BFF/WebUI shape).
+    ///
+    /// The selection, replay and insert run inside one `BEGIN IMMEDIATE`
+    /// transaction:
+    /// - an existing active or legacy retryable (`Failed` except
+    ///   `NODE_REMOVED`) row for the same node/control is reused so the
+    ///   retry addresses the recorded operation instead of minting a
+    ///   duplicate. Strict terminal rows (`Succeeded`, `Rejected`,
+    ///   `Cancelled`, `Stale`, `Conflict`, `Failed/NODE_REMOVED`) are never
+    ///   reused for a fresh transition; repeated transitions still journal a
+    ///   new row.
+    /// - a legacy row with no recorded generation reserves one in this
+    ///   transaction and records it on the reused row while keeping the
+    ///   legacy idempotency key resolvable; the sequence advance and row
+    ///   update commit atomically.
+    /// - with no reusable row, a fresh generation-derived key and `Pending`
+    ///   row are inserted under the node admission guard.
+    pub async fn create_or_reuse_auto_node_control_operation(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        type Row = (String, String, Option<i64>, String, Option<String>);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let existing = sqlx::query_as::<_, Row>(
+            r#"
+            SELECT operation_id, status, desired_generation, operation_type, resource_id
+            FROM operations
+            WHERE operation_type = $1
+              AND resource_kind = $2
+              AND resource_id = $3
+              AND (
+                  status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+                  OR (
+                      status = 'Failed'
+                      AND COALESCE(error_code, '') != 'NODE_REMOVED'
+                  )
+              )
+            ORDER BY rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(input.operation_type.as_str())
+        .bind(input.resource_kind.as_str())
+        .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((operation_id, status, desired_generation, operation_type, resource_id)) =
+            existing
+        {
+            let receipt = OperationReceipt {
+                operation_id: OperationId::new(operation_id).map_err(|e| {
+                    StoreError::InvalidConfiguration {
+                        reason: e.to_string(),
+                    }
+                })?,
+                status: status
+                    .parse()
+                    .map_err(|e: _| StoreError::InvalidConfiguration {
+                        reason: format!("invalid operation status in database: {e}"),
+                    })?,
+                operation_type,
+                resource_id: resource_id.map(ResourceId::new).transpose().map_err(|e| {
+                    StoreError::InvalidConfiguration {
+                        reason: format!("invalid operation resource id in database: {e}"),
+                    }
+                })?,
+                created: false,
+            };
+            let generation = match desired_generation {
+                Some(generation) => {
+                    let generation = u64::try_from(generation).map_err(|_| {
+                        StoreError::InvalidConfiguration {
+                            reason: format!(
+                                "recorded generation for operation '{}' is negative",
+                                receipt.operation_id
+                            ),
+                        }
+                    })?;
+                    tx.rollback().await?;
+                    Generation::new(generation)
+                }
+                None => {
+                    let generation = allocate_generation(&mut tx).await?;
+                    // Record the generation that this retried request will
+                    // persist into the node desired state. The legacy row
+                    // keeps its original idempotency key (so explicit
+                    // `request:<id>` replays still resolve), but the journal
+                    // now reflects the generation it actually carried.
+                    sqlx::query(
+                        "UPDATE operations SET desired_generation = $2 \
+                         WHERE operation_id = $1 AND desired_generation IS NULL",
+                    )
+                    .bind(receipt.operation_id.as_str())
+                    .bind(generation_to_i64(generation)?)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    generation
+                }
+            };
+            return Ok((receipt, generation));
+        }
+
+        let (idempotency_key, generation) = match key {
+            AutoOperationKey::Fixed(key) => {
+                if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
+                    let (receipt, generation) = auto_replay_receipt(row)?;
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (key, generation)
+            }
+            AutoOperationKey::PerGeneration(build) => {
+                let generation = allocate_generation(&mut tx).await?;
+                (build(generation), generation)
+            }
+        };
+
+        let insert = sqlx::query(INSERT_OPERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(idempotency_key.as_str())
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(generation)?))
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(Option::<&str>::None)
+            .bind(input.requested_unix_ms)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+        if insert.rows_affected() == 0 {
+            if let Some(row) = select_operation_by_key(&mut tx, &idempotency_key).await? {
+                let (receipt, generation) = auto_replay_receipt(row)?;
+                tx.rollback().await?;
+                return Ok((receipt, generation));
+            }
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+        tx.commit().await?;
+        Ok((
+            OperationReceipt {
+                operation_id: input.operation_id.clone(),
+                status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
+                created: true,
+            },
+            generation,
+        ))
+    }
+
     /// Newest operation for one resource that is either already `Succeeded`
     /// or still eligible for truthful control-plane completion. Used to
     /// resolve the recorded operation on an idempotent node-control retry
@@ -5529,6 +5854,17 @@ pub struct AutoOperationCreateInput {
     pub observed_generation: Option<Generation>,
     pub correlation_id: Option<String>,
     pub requested_unix_ms: i64,
+}
+
+/// Recorded node-control operation snapshot for an already-applied retry.
+/// `status` and `error_code` are raw database values so callers can preserve
+/// strict terminal outcomes while still returning the recorded operation id.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RecordedControlPlaneOperation {
+    pub operation_id: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    pub desired_generation: Option<i64>,
 }
 
 #[derive(Clone)]

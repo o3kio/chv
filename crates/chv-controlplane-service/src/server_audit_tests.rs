@@ -2538,6 +2538,184 @@ async fn server_audit_node_transition_post_commit_failure_patches_the_committed_
 }
 
 #[tokio::test]
+async fn server_audit_enter_maintenance_membership_failure_patches_adopted_outbox_row() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_node_desired_state(&db.pool, "node-a", "TenantReady", 1, false, None).await;
+    sqlx::query(
+        "CREATE TRIGGER fail_grpc_membership_update \
+         BEFORE UPDATE OF membership_state ON nodes \
+         WHEN OLD.node_id = 'node-a' \
+         BEGIN \
+             SELECT RAISE(ABORT, 'simulated membership write failure'); \
+         END",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("install membership failure trigger");
+
+    let server = adopted_lifecycle_server(&db);
+    let op = "op-maint-membership-failure";
+    let status = server
+        .enter_maintenance(node_transition_request(
+            proto::EnterMaintenanceRequest {
+                meta: Some(node_transition_meta("node-a", op)),
+                node_id: "node-a".into(),
+                reason: "upgrade".into(),
+                force: false,
+            },
+            "node-a",
+            op,
+        ))
+        .await
+        .expect_err("membership write failure must fail the RPC");
+    assert_eq!(status.code(), Code::Internal);
+
+    // The intent committed (state + evidence) before the membership write
+    // failed; the operation must be failed truthfully, not left Pending.
+    let desired_state: String =
+        sqlx::query_scalar("SELECT desired_state FROM node_desired_state WHERE node_id = 'node-a'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("read desired state");
+    assert_eq!(desired_state, "Maintenance");
+    let operation_rows: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT status, error_code, completed_at FROM operations \
+         WHERE operation_type = 'EnterMaintenance' AND resource_kind = 'node' \
+           AND resource_id = 'node-a'",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("operation rows query");
+    assert_eq!(
+        operation_rows.len(),
+        1,
+        "exactly one EnterMaintenance operation row"
+    );
+    let (operation_status, error_code, completed_at) = &operation_rows[0];
+    assert_eq!(operation_status.as_str(), "Failed");
+    assert_eq!(error_code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
+    assert!(completed_at.is_some());
+
+    // The committed outbox row is the only evidence (no direct duplicate) and
+    // the adapter patches its commit-time success prediction to failed/500.
+    assert!(
+        audit_rows(&db.pool).await.is_empty(),
+        "a committed outbox row suppresses the direct insert"
+    );
+    let rows = outbox_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1, "exactly one outbox row");
+    assert_eq!(rows[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = rows[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "EnterMaintenance");
+    assert_eq!(payload.outcome, "failed");
+    assert_eq!(payload.status_code, 500);
+    assert_eq!(payload.operation_id.as_deref(), Some(op));
+
+    let dispatched = dispatch_one(&db, rows[0].created_at_ms).await;
+    assert_eq!(dispatched.len(), 1, "dispatch writes exactly one audit row");
+    assert_eq!(dispatched[0].audit_id, rows[0].audit_id);
+    assert_eq!(dispatched[0].outcome, "failed");
+    assert_eq!(dispatched[0].status_code, 500);
+}
+
+#[tokio::test]
+async fn server_audit_drain_already_draining_stop_journal_failure_fails_recorded_row_and_audits_directly(
+) {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_node_desired_state(&db.pool, "node-a", "Draining", 1, false, None).await;
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-a', 'node-a', 'vm-a')")
+        .execute(&db.pool)
+        .await
+        .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id) \
+         VALUES ('vm-a', 1, 'Running', 'node-a')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed vm desired state");
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, node_id) \
+         VALUES ('vm-a', 1, 'Running', 'healthy', 'node-a')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed vm observed state");
+    let op = "op-drain-already-fail";
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at) \
+         VALUES (?, ?, 'node', 'node-a', 'DrainNode', 'Pending', 'test-user', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(op)
+    .bind(format!("request:{op}"))
+    .execute(&db.pool)
+    .await
+    .expect("seed pending drain operation");
+    sqlx::query(
+        "CREATE TRIGGER fail_grpc_drain_stop_journal \
+         BEFORE INSERT ON operations \
+         WHEN NEW.operation_type = 'StopVm' AND NEW.resource_id = 'vm-a' \
+         BEGIN \
+             SELECT RAISE(ABORT, 'simulated StopVm journal failure'); \
+         END",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("install StopVm journal failure trigger");
+
+    let server = adopted_lifecycle_server(&db);
+    let status = server
+        .drain_node(node_transition_request(
+            proto::DrainNodeRequest {
+                meta: Some(node_transition_meta("node-a", op)),
+                node_id: "node-a".into(),
+                allow_workload_stop: true,
+            },
+            "node-a",
+            op,
+        ))
+        .await
+        .expect_err("failed StopVm journal must block the already-draining retry");
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert!(status.message().contains("DRAIN_BLOCKED"));
+
+    // The recorded row is failed truthfully instead of staying claimable.
+    let (operation_status, error_code, completed_at): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, error_code, completed_at FROM operations WHERE operation_id = ?",
+        )
+        .bind(op)
+        .fetch_one(&db.pool)
+        .await
+        .expect("operation row exists");
+    assert_eq!(operation_status, "Failed");
+    assert_eq!(error_code.as_deref(), Some("DRAIN_BLOCKED"));
+    assert!(completed_at.is_some());
+
+    // This branch does not adopt the audit ticket (no state changed), so the
+    // adapter records exactly one direct failed row and enqueues nothing.
+    assert!(
+        outbox_rows(&db.pool).await.is_empty(),
+        "no outbox row exists for an already-draining failure"
+    );
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1, "exactly one direct failed audit row");
+    assert_eq!(rows[0].action, "DrainNode");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(
+        rows[0].status_code, 412,
+        "gRPC FailedPrecondition maps to 412 (non-2xx)"
+    );
+}
+
+#[tokio::test]
 async fn server_audit_node_transition_oversized_payload_rolls_back_the_intent() {
     let db = TestDb::new().await;
     seed_node(&db, "node-a", None).await;

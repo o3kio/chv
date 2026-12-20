@@ -655,7 +655,29 @@ is created for async dispatch. A retry of a caller-supplied
 `meta.operation_id` reuses the recorded row, and a legacy `Accepted` or
 retryable `Failed` row from the old accept-for-dispatch model (including
 `Failed/DISPATCH_FAILED`) is terminalized `Succeeded` only after the
-control's state is applied; `Failed/NODE_REMOVED` remains terminal.
+control's state is applied; `Failed/NODE_REMOVED` remains terminal. A
+fresh-id BFF/WebUI retry (empty `meta.operation_id` plus the
+auto-generation handoff) atomically reuses the newest retryable row for
+the same node/control instead of minting a duplicate (reserving and
+recording a generation for a legacy row with none), and after the state
+writes and audit commit succeed reconciles any remaining stale retryable
+sibling rows for that node/control to `Succeeded`; strict terminal rows
+(`Succeeded`, `Rejected`, `Cancelled`, `Stale`, `Conflict`,
+`Failed/NODE_REMOVED`) are never reused or rewritten. An
+already-applied retry (`DrainNode` on Draining, `EnterMaintenance` on
+Maintenance) applies/verifies the required membership write when
+applicable and returns the newest recorded operation id — including a
+strict terminal history row — over a synthetic id (synthetic only when no
+row exists). The five handlers serialize on a process-wide lock across
+service clones so an in-process retry cannot complete another handler's
+in-flight `Pending` row before its required writes are known committed;
+this lock is not cross-process, so a second control-plane process writing
+the same database remains outside the guarantee (single-writer
+control-plane deployment assumption). `DrainNode` on an already-draining
+node with `allow_workload_stop=true` fails its requested/recorded
+retryable row truthfully as `Failed/DRAIN_BLOCKED` when a `StopVm` journal
+write fails, leaving no claimable row, and its audit is one direct failed
+row (no state changed).
 
 Journal-anchoring these five (putting the outbox row in the operation
 INSERT) was **rejected** for this slice: that row commits before the
@@ -683,19 +705,25 @@ INSERT. Everything else in these five handlers is outside it, by design:
   operation status** (`Pending`, which neither the dispatcher nor the
   reaper claims as an async node-control operation). The audit evidence
   is correct; a retry of the control completes the journal truthfully
-  (including legacy `Accepted`/`Failed/DISPATCH_FAILED` rows). No
-  `Accepted` row is left for the orchestrator to dispatch.
+  (including legacy `Accepted`/`Failed/DISPATCH_FAILED` rows and fresh
+  BFF/WebUI auto-shape retries that reconcile stale retryable siblings
+  for all five controls). No `Accepted` row is left for the orchestrator
+  to dispatch.
 - An **intent failure** keeps the existing `Failed` operation journal and
   `OperationFailed` event and produces **exactly one direct failed audit
   row**; the intent transaction (including the enqueue) rolled back, so
   no outbox row exists.
 - A **non-crash failure of the required follow-up state write** (for
-  example the membership projection after the intent commit) returns an
-  error, fails an active operation truthfully
+  example the membership projection after the intent commit, or the
+  re-applied membership projection on an already-Maintenance
+  `EnterMaintenance` retry) returns an error and fails the active or
+  requested recorded operation truthfully
   (`Failed/INTENT_PERSISTENCE_FAILED`, or preserves a terminal
-  `Failed/NODE_REMOVED`), and patches the already-committed row to
-  `failed` with the error's non-2xx status; the applied intent state and
-  its evidence stay (evidence is not retracted).
+  `Failed/NODE_REMOVED`). When the intent committed it patches the
+  already-committed outbox row to `failed` with the error's non-2xx
+  status; the applied intent state and its evidence stay (evidence is not
+  retracted). The already-Maintenance branch changes no intent and so
+  writes one direct failed row when it has no adopted outbox row.
 - Adoption is **per-RPC**. At the time of PR 3c, the other lifecycle
   RPCs (for example `PowerButtonVm` and `MigrateVm`) remained post-hoc
   with their original crash window; later slices adopt `MigrateVm`,
@@ -1207,8 +1235,10 @@ The contract adoption relies on:
     between journal and intent leaves no state change and no audit row
     (the pre-existing window); a crash after the intent commit leaves the
     applied state and its `success` row with a possibly stale `Pending`
-    operation that a retry completes synchronously. They never leave an
-    `Accepted` row for agent dispatch (P5-L1). Coupling the journal
+    operation that a retry completes synchronously (fresh auto-shape
+    retries reconcile stale retryable siblings for all five controls).
+    They never leave an `Accepted` row for agent dispatch (P5-L1).
+    Coupling the journal
     instead was rejected: it would record a `success` audit row for a
     scheduling change a later crash prevented (false evidence), not merely
     missing evidence.

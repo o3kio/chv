@@ -20215,7 +20215,41 @@ impl NodeControlUnderTest {
         node_id: &str,
         caller_operation_id: &str,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-        let meta = Some(e02_meta(caller_operation_id, node_id));
+        self.call_with_meta(
+            service,
+            node_id,
+            Some(e02_meta(caller_operation_id, node_id)),
+        )
+        .await
+    }
+
+    /// The BFF/WebUI request shape: no caller operation id and the reserved
+    /// auto-generation handoff.
+    async fn call_auto(
+        self,
+        service: &LifecycleServiceImplementation,
+        node_id: &str,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+        self.call_with_meta(
+            service,
+            node_id,
+            Some(proto::RequestMeta {
+                operation_id: String::new(),
+                requested_by: "bff-operator".into(),
+                target_node_id: node_id.into(),
+                desired_state_version: chv_controlplane_store::DESIRED_GENERATION_AUTO.into(),
+                request_unix_ms: 1000,
+            }),
+        )
+        .await
+    }
+
+    async fn call_with_meta(
+        self,
+        service: &LifecycleServiceImplementation,
+        node_id: &str,
+        meta: Option<proto::RequestMeta>,
+    ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         match self {
             Self::Pause => {
                 service
@@ -20343,6 +20377,26 @@ async fn assert_node_control_operation_succeeded(
     operation_type: &str,
     resource_id: &str,
 ) {
+    assert_node_control_operation_succeeded_with_failed_events(
+        pool,
+        operation_id,
+        operation_type,
+        resource_id,
+        0,
+    )
+    .await;
+}
+
+/// Like [`assert_node_control_operation_succeeded`], but allows a retried
+/// legacy failure row to retain the genuine `OperationFailed` event from the
+/// attempt it supersedes.
+async fn assert_node_control_operation_succeeded_with_failed_events(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    resource_id: &str,
+    expected_failed_events: i64,
+) {
     let (status, error_code, error_message, completed_at, dispatch_attempts): (
         String,
         Option<String>,
@@ -20372,8 +20426,8 @@ async fn assert_node_control_operation_succeeded(
     .await
     .unwrap();
     assert_eq!(
-        failed_events, 0,
-        "{operation_type}: a CP-only success must not emit OperationFailed"
+        failed_events, expected_failed_events,
+        "{operation_type}: unexpected OperationFailed event count"
     );
     let claimable: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM operations \
@@ -20398,20 +20452,46 @@ async fn seed_legacy_failed_node_control_operation(
     node_id: &str,
     code: &str,
 ) {
+    seed_legacy_node_control_operation(
+        pool,
+        operation_id,
+        operation_type,
+        node_id,
+        "Failed",
+        Some(code),
+        Some(&format!("request:{operation_id}")),
+    )
+    .await;
+}
+
+async fn seed_legacy_node_control_operation(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    node_id: &str,
+    status: &str,
+    error_code: Option<&str>,
+    idempotency_key: Option<&str>,
+) {
     sqlx::query(
         "INSERT INTO operations \
          (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
           status, error_code, error_message, requested_by, completed_at, \
           requested_at, created_at, updated_at) \
-         VALUES (?, ?, 'node', ?, ?, 'Failed', ?, 'legacy failure', 'legacy', \
-                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
-                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+         VALUES (?, ?, 'node', ?, ?, ?, ?, \
+                 CASE WHEN ? IS NULL THEN NULL ELSE 'legacy failure' END, 'legacy', \
+                 CASE WHEN ? IN ('Pending', 'Accepted', 'Running', 'RetryPending') \
+                      THEN NULL ELSE '2026-01-01T00:00:00Z' END, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
     )
     .bind(operation_id)
-    .bind(format!("request:{operation_id}"))
+    .bind(idempotency_key.unwrap_or(operation_id))
     .bind(node_id)
     .bind(operation_type)
-    .bind(code)
+    .bind(status)
+    .bind(error_code)
+    .bind(error_code)
+    .bind(status)
     .execute(pool)
     .await
     .unwrap();
@@ -20619,35 +20699,380 @@ async fn test_legacy_node_control_failed_dispatch_retry_terminalizes_succeeded()
 
 #[tokio::test]
 async fn test_node_control_retry_of_legacy_accepted_row_completes_succeeded() {
+    for rpc in NodeControlUnderTest::ALL {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let node_id = format!("node-legacy-accepted-{}", rpc.slug());
+        rpc.seed_applied(&pool, &node_id).await;
+        let legacy_id = format!("{}-legacy-accepted", rpc.operation_type());
+        let key = format!("request:{legacy_id}");
+        seed_legacy_node_control_operation(
+            &pool,
+            &legacy_id,
+            rpc.operation_type(),
+            &node_id,
+            "Accepted",
+            None,
+            Some(&key),
+        )
+        .await;
+
+        let service = e02_service(&pool);
+        let ack = rpc
+            .call(&service, &node_id, &legacy_id)
+            .await
+            .unwrap_or_else(|e| panic!("{rpc:?}: legacy accepted retry failed: {e:?}"));
+        let result = ack.result.expect("legacy accepted ack result");
+        assert_eq!(
+            result.operation_id, legacy_id,
+            "{rpc:?}: retry must return the recorded legacy operation"
+        );
+        assert_node_control_operation_succeeded(&pool, &legacy_id, rpc.operation_type(), &node_id)
+            .await;
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE operation_type = ? AND resource_kind = 'node' AND resource_id = ?",
+        )
+        .bind(rpc.operation_type())
+        .bind(&node_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "{rpc:?}: no duplicate row is journaled");
+        rpc.assert_applied(&pool, &node_id).await;
+
+        // The same legacy Accepted retry on a node whose target state has not
+        // applied yet must apply the state writes before terminalizing it.
+        let fresh_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let fresh_pool = fresh_db.pool.clone();
+        let fresh_node_id = format!("node-la-fresh-{}", rpc.slug());
+        rpc.seed(&fresh_pool, &fresh_node_id).await;
+        let fresh_legacy_id = format!("{}-legacy-accepted-fresh", rpc.operation_type());
+        let fresh_key = format!("request:{fresh_legacy_id}");
+        seed_legacy_node_control_operation(
+            &fresh_pool,
+            &fresh_legacy_id,
+            rpc.operation_type(),
+            &fresh_node_id,
+            "Accepted",
+            None,
+            Some(&fresh_key),
+        )
+        .await;
+        let fresh_service = e02_service(&fresh_pool);
+        let fresh_ack = rpc
+            .call(&fresh_service, &fresh_node_id, &fresh_legacy_id)
+            .await
+            .unwrap_or_else(|e| panic!("{rpc:?}: fresh legacy accepted retry failed: {e:?}"));
+        assert_eq!(
+            fresh_ack.result.expect("fresh ack result").operation_id,
+            fresh_legacy_id,
+            "{rpc:?}: fresh retry must return the recorded legacy operation"
+        );
+        assert_node_control_operation_succeeded(
+            &fresh_pool,
+            &fresh_legacy_id,
+            rpc.operation_type(),
+            &fresh_node_id,
+        )
+        .await;
+        let fresh_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE operation_type = ? AND resource_kind = 'node' AND resource_id = ?",
+        )
+        .bind(rpc.operation_type())
+        .bind(&fresh_node_id)
+        .fetch_one(&fresh_pool)
+        .await
+        .unwrap();
+        assert_eq!(fresh_count, 1, "{rpc:?}: fresh retry journals one row");
+        rpc.assert_applied(&fresh_pool, &fresh_node_id).await;
+    }
+}
+
+#[tokio::test]
+async fn test_node_control_auto_fresh_id_retry_reuses_and_reconciles_stale_rows() {
+    for rpc in NodeControlUnderTest::ALL {
+        // A stale Pending row from an interrupted attempt on a node whose
+        // target state has not applied yet is reused and completed after the
+        // fresh auto request's own writes.
+        {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let pool = test_db.pool.clone();
+            let node_id = format!("node-auto-pending-{}", rpc.slug());
+            rpc.seed(&pool, &node_id).await;
+            let stale_id = format!("{}-stale-pending", rpc.operation_type());
+            seed_legacy_node_control_operation(
+                &pool,
+                &stale_id,
+                rpc.operation_type(),
+                &node_id,
+                "Pending",
+                None,
+                None,
+            )
+            .await;
+
+            let service = e02_service(&pool);
+            let ack = rpc
+                .call_auto(&service, &node_id)
+                .await
+                .unwrap_or_else(|e| panic!("{rpc:?}: auto retry failed: {e:?}"));
+            let result = ack.result.expect("auto retry ack result");
+            assert_eq!(
+                result.operation_id, stale_id,
+                "{rpc:?}: fresh auto retry must reuse the stale Pending row"
+            );
+            assert_node_control_operation_succeeded(
+                &pool,
+                &stale_id,
+                rpc.operation_type(),
+                &node_id,
+            )
+            .await;
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM operations \
+                 WHERE operation_type = ? AND resource_kind = 'node' AND resource_id = ?",
+            )
+            .bind(rpc.operation_type())
+            .bind(&node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(count, 1, "{rpc:?}: fresh retry must not duplicate the row");
+            rpc.assert_applied(&pool, &node_id).await;
+        }
+
+        // Every stale retryable sibling (Pending, legacy Accepted, legacy
+        // Failed) is reconciled once the already-applied/fresh request's
+        // required writes succeed.
+        {
+            let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+            let pool = test_db.pool.clone();
+            let node_id = format!("node-auto-siblings-{}", rpc.slug());
+            rpc.seed_applied(&pool, &node_id).await;
+            let pending_id = format!("{}-auto-stale-pending", rpc.operation_type());
+            let accepted_id = format!("{}-auto-stale-accepted", rpc.operation_type());
+            let failed_id = format!("{}-auto-stale-failed", rpc.operation_type());
+            for (id, status, code) in [
+                (pending_id.as_str(), "Pending", None),
+                (accepted_id.as_str(), "Accepted", None),
+                (failed_id.as_str(), "Failed", Some("DISPATCH_FAILED")),
+            ] {
+                seed_legacy_node_control_operation(
+                    &pool,
+                    id,
+                    rpc.operation_type(),
+                    &node_id,
+                    status,
+                    code,
+                    None,
+                )
+                .await;
+            }
+
+            let service = e02_service(&pool);
+            let ack = rpc
+                .call_auto(&service, &node_id)
+                .await
+                .unwrap_or_else(|e| panic!("{rpc:?}: auto sibling retry failed: {e:?}"));
+            let result = ack.result.expect("auto sibling ack result");
+            assert_eq!(
+                result.operation_id, failed_id,
+                "{rpc:?}: ack must report the newest recorded retryable row"
+            );
+            for id in [&pending_id, &accepted_id, &failed_id] {
+                assert_node_control_operation_succeeded(&pool, id, rpc.operation_type(), &node_id)
+                    .await;
+            }
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM operations \
+                 WHERE operation_type = ? AND resource_kind = 'node' AND resource_id = ?",
+            )
+            .bind(rpc.operation_type())
+            .bind(&node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                count, 3,
+                "{rpc:?}: reconciliation must complete siblings without creating a duplicate"
+            );
+            rpc.assert_applied(&pool, &node_id).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_enter_maintenance_already_maintenance_applies_membership_before_completion() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
-    let node_id = "node-legacy-accepted";
-    NodeControlUnderTest::Pause
+    let node_id = "node-maint-membership-repair";
+    NodeControlUnderTest::EnterMaintenance
         .seed_applied(&pool, node_id)
         .await;
-    let legacy_id = "PauseNodeScheduling-legacy-accepted";
-    sqlx::query(
-        "INSERT INTO operations \
-         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
-          status, requested_by, requested_at, created_at, updated_at) \
-         VALUES (?, ?, 'node', ?, 'PauseNodeScheduling', 'Accepted', 'legacy', \
-                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    // Desired state is Maintenance but the membership projection drifted.
+    sqlx::query("UPDATE nodes SET membership_state = 'cordoned' WHERE node_id = ?")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let stale_id = "EnterMaintenance-stale-pending";
+    let key = format!("request:{stale_id}");
+    seed_legacy_node_control_operation(
+        &pool,
+        stale_id,
+        "EnterMaintenance",
+        node_id,
+        "Pending",
+        None,
+        Some(&key),
     )
-    .bind(legacy_id)
-    .bind(format!("request:{legacy_id}"))
-    .bind(node_id)
+    .await;
+
+    let service = e02_service(&pool);
+    let ack = NodeControlUnderTest::EnterMaintenance
+        .call(&service, node_id, stale_id)
+        .await
+        .expect("already-maintenance retry succeeds");
+    let result = ack.result.unwrap();
+    assert_eq!(result.operation_id, stale_id);
+    let membership: String =
+        sqlx::query_scalar("SELECT membership_state FROM nodes WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        membership, "maintenance",
+        "already-maintenance retry must repair the membership projection"
+    );
+    assert_node_control_operation_succeeded(&pool, stale_id, "EnterMaintenance", node_id).await;
+}
+
+#[tokio::test]
+async fn test_enter_maintenance_already_maintenance_membership_failure_fails_recorded_rows_truthfully(
+) {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-maint-membership-fail";
+    NodeControlUnderTest::EnterMaintenance
+        .seed_applied(&pool, node_id)
+        .await;
+    sqlx::query("UPDATE nodes SET membership_state = 'cordoned' WHERE node_id = ?")
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let requested_id = "EnterMaintenance-membership-fail-requested";
+    let requested_key = format!("request:{requested_id}");
+    seed_legacy_node_control_operation(
+        &pool,
+        requested_id,
+        "EnterMaintenance",
+        node_id,
+        "Pending",
+        None,
+        Some(&requested_key),
+    )
+    .await;
+    let sibling_id = "EnterMaintenance-membership-fail-sibling";
+    seed_legacy_node_control_operation(
+        &pool,
+        sibling_id,
+        "EnterMaintenance",
+        node_id,
+        "Pending",
+        None,
+        None,
+    )
+    .await;
+    sqlx::query(
+        "CREATE TRIGGER fail_membership_update \
+         BEFORE UPDATE OF membership_state ON nodes \
+         WHEN OLD.node_id = 'node-maint-membership-fail' \
+         BEGIN \
+             SELECT RAISE(ABORT, 'simulated membership write failure'); \
+         END",
+    )
     .execute(&pool)
     .await
     .unwrap();
 
     let service = e02_service(&pool);
-    let ack = NodeControlUnderTest::Pause
-        .call(&service, node_id, legacy_id)
+    let error = NodeControlUnderTest::EnterMaintenance
+        .call(&service, node_id, requested_id)
         .await
-        .expect("legacy accepted retry succeeds");
-    let result = ack.result.unwrap();
-    assert_eq!(result.operation_id, legacy_id);
-    assert_node_control_operation_succeeded(&pool, legacy_id, "PauseNodeScheduling", node_id).await;
+        .expect_err("membership write failure must fail the already-maintenance retry");
+    assert!(matches!(error, ControlPlaneServiceError::Store(_)));
+
+    let (status, error_code, completed_at): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, error_code, completed_at FROM operations WHERE operation_id = ?",
+        )
+        .bind(requested_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(error_code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
+    assert!(completed_at.is_some());
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+    )
+    .bind(requested_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(failed_events, 1);
+    // The sibling Pending row must not be completed before the membership
+    // write is known to have committed.
+    let sibling_status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+            .bind(sibling_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(sibling_status, "Pending");
+    let membership: String =
+        sqlx::query_scalar("SELECT membership_state FROM nodes WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(membership, "cordoned");
+
+    // Once the membership write can apply, a fresh auto retry completes the
+    // retryable rows truthfully (including the earlier failed attempt).
+    sqlx::query("DROP TRIGGER fail_membership_update")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let retry = NodeControlUnderTest::EnterMaintenance
+        .call_auto(&service, node_id)
+        .await
+        .expect("retry after membership write recovers succeeds");
+    let retry_result = retry.result.unwrap();
+    assert_eq!(
+        retry_result.operation_id, sibling_id,
+        "ack reports the newest recorded row"
+    );
+    assert_node_control_operation_succeeded_with_failed_events(
+        &pool,
+        requested_id,
+        "EnterMaintenance",
+        node_id,
+        1,
+    )
+    .await;
+    assert_node_control_operation_succeeded(&pool, sibling_id, "EnterMaintenance", node_id).await;
+    let membership: String =
+        sqlx::query_scalar("SELECT membership_state FROM nodes WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(membership, "maintenance");
 }
 
 #[tokio::test]
@@ -20954,6 +21379,283 @@ async fn test_drain_legacy_failed_dispatch_already_draining_retry_returns_record
         "existing ack summary preserved"
     );
     assert_node_control_operation_succeeded(&pool, legacy_id, "DrainNode", node_id).await;
+}
+
+#[tokio::test]
+async fn test_drain_already_draining_stop_journal_failure_fails_recorded_operation() {
+    for auto_request in [false, true] {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let suffix = if auto_request { "auto" } else { "explicit" };
+        let node_id = format!("node-drain-already-fail-{suffix}");
+        let vm_id = format!("vm-drain-already-fail-{suffix}");
+        NodeControlUnderTest::Drain
+            .seed_applied(&pool, &node_id)
+            .await;
+        seed_e02_vm(&pool, &vm_id, &node_id, "Running", Some("Running")).await;
+        let recorded_id = format!("DrainNode-recorded-{suffix}");
+        let key = format!("request:{recorded_id}");
+        // Explicit retries name the pending row; the BFF/WebUI auto shape
+        // has no caller id and must resolve the recorded legacy failure.
+        let (status, code, idempotency_key) = if auto_request {
+            ("Failed", Some("DISPATCH_FAILED"), None)
+        } else {
+            ("Pending", None, Some(key.as_str()))
+        };
+        seed_legacy_node_control_operation(
+            &pool,
+            &recorded_id,
+            "DrainNode",
+            &node_id,
+            status,
+            code,
+            idempotency_key,
+        )
+        .await;
+        sqlx::query(
+            "CREATE TRIGGER fail_drain_stop_journal \
+             BEFORE INSERT ON operations \
+             WHEN NEW.operation_type = 'StopVm' \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'simulated StopVm journal failure'); \
+             END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let service = e02_service(&pool);
+        let error = if auto_request {
+            NodeControlUnderTest::Drain
+                .call_auto(&service, &node_id)
+                .await
+                .expect_err("failed StopVm journal must block the already-draining retry")
+        } else {
+            NodeControlUnderTest::Drain
+                .call(&service, &node_id, &recorded_id)
+                .await
+                .expect_err("failed StopVm journal must block the already-draining retry")
+        };
+        assert!(
+            matches!(
+                error,
+                ControlPlaneServiceError::ClusterApi { status: 409, ref code, .. }
+                    if code == "DRAIN_BLOCKED"
+            ),
+            "{suffix}: expected DRAIN_BLOCKED, got {error:?}"
+        );
+
+        let (status, error_code, error_message, completed_at, dispatch_attempts) =
+            read_node_control_operation(&pool, &recorded_id).await;
+        assert_eq!(status, "Failed", "{suffix}: recorded row must fail");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("DRAIN_BLOCKED"),
+            "{suffix}: recorded row must carry DRAIN_BLOCKED"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("failed to journal StopVm")),
+            "{suffix}: failure message must explain the StopVm journal failure"
+        );
+        assert!(
+            completed_at.is_some(),
+            "{suffix}: failure must stamp completed_at"
+        );
+        assert_eq!(dispatch_attempts, 0);
+        let failed_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE operation_id = ? AND event_type = 'OperationFailed'",
+        )
+        .bind(&recorded_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            failed_events, 1,
+            "{suffix}: exactly one OperationFailed event for the transition"
+        );
+        let claimable: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE operation_type = 'DrainNode' AND resource_kind = 'node' \
+               AND resource_id = ? \
+               AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')",
+        )
+        .bind(&node_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            claimable, 0,
+            "{suffix}: failed retry must not leave a claimable DrainNode row"
+        );
+        let desired_state: String =
+            sqlx::query_scalar("SELECT desired_state FROM node_desired_state WHERE node_id = ?")
+                .bind(&node_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(desired_state, "Draining");
+        let stop_ops: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE operation_type = 'StopVm' AND resource_id = ?",
+        )
+        .bind(&vm_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stop_ops, 0);
+    }
+}
+
+#[tokio::test]
+async fn test_already_applied_retry_prefers_newest_recorded_id_including_strict_terminal() {
+    for rpc in [
+        NodeControlUnderTest::Drain,
+        NodeControlUnderTest::EnterMaintenance,
+    ] {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let node_id = format!("node-recorded-ack-{}", rpc.slug());
+        rpc.seed_applied(&pool, &node_id).await;
+        let old_id = format!("{}-old-succeeded", rpc.operation_type());
+        let rejected_id = format!("{}-newest-rejected", rpc.operation_type());
+        seed_legacy_node_control_operation(
+            &pool,
+            &old_id,
+            rpc.operation_type(),
+            &node_id,
+            "Succeeded",
+            None,
+            None,
+        )
+        .await;
+        seed_legacy_node_control_operation(
+            &pool,
+            &rejected_id,
+            rpc.operation_type(),
+            &node_id,
+            "Rejected",
+            Some("AGENT_REJECTED"),
+            None,
+        )
+        .await;
+
+        let service = e02_service(&pool);
+        let ack = rpc
+            .call_auto(&service, &node_id)
+            .await
+            .unwrap_or_else(|e| panic!("{rpc:?}: already-applied retry failed: {e:?}"));
+        assert_eq!(
+            ack.result.expect("ack result").operation_id,
+            rejected_id,
+            "{rpc:?}: ack must prefer the newest recorded row even when strict terminal"
+        );
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT operation_id, status, error_code FROM operations \
+             WHERE operation_type = ? AND resource_kind = 'node' AND resource_id = ? \
+             ORDER BY rowid ASC",
+        )
+        .bind(rpc.operation_type())
+        .bind(&node_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (old_id.clone(), "Succeeded".to_string(), None),
+                (
+                    rejected_id.clone(),
+                    "Rejected".to_string(),
+                    Some("AGENT_REJECTED".to_string())
+                ),
+            ],
+            "{rpc:?}: strict terminal rows stay immutable and no duplicate is inserted"
+        );
+
+        // With no recorded row at all the already-applied branch still returns
+        // a synthetic id and journals nothing.
+        let empty_node = format!("node-recorded-ack-empty-{}", rpc.slug());
+        rpc.seed_applied(&pool, &empty_node).await;
+        let empty_ack = rpc
+            .call_auto(&service, &empty_node)
+            .await
+            .unwrap_or_else(|e| panic!("{rpc:?}: empty already-applied retry failed: {e:?}"));
+        let synthetic = empty_ack.result.expect("ack result").operation_id;
+        assert!(
+            synthetic.starts_with(&format!("{}-", rpc.operation_type())),
+            "{rpc:?}: expected synthetic id, got {synthetic}"
+        );
+        let empty_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE operation_type = ? AND resource_kind = 'node' AND resource_id = ?",
+        )
+        .bind(rpc.operation_type())
+        .bind(&empty_node)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            empty_count, 0,
+            "{rpc:?}: already-applied mutation journals no new operation row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_node_control_auto_retry_waits_for_in_flight_handler_before_completing_pending() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_id = "node-control-serialized-retry";
+    NodeControlUnderTest::Pause.seed(&pool, node_id).await;
+    let stale_id = "PauseNodeScheduling-in-flight-pending";
+    seed_legacy_node_control_operation(
+        &pool,
+        stale_id,
+        "PauseNodeScheduling",
+        node_id,
+        "Pending",
+        None,
+        None,
+    )
+    .await;
+
+    let service = e02_service(&pool);
+    // Hold the process-wide node-control serialization lock to represent a
+    // concurrent handler still running its required state writes. A fresh
+    // auto retry must wait rather than reconcile/complete the in-flight
+    // Pending row before those writes are known committed.
+    let guard = crate::lifecycle::node_control_serial_lock_for_test()
+        .lock()
+        .await;
+    let retry_service = service.clone();
+    let retry_node = node_id.to_string();
+    let retry = tokio::spawn(async move {
+        NodeControlUnderTest::Pause
+            .call_auto(&retry_service, &retry_node)
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let status_while_locked: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+            .bind(stale_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        status_while_locked, "Pending",
+        "a concurrent retry must not complete an in-flight Pending row"
+    );
+    drop(guard);
+
+    let ack = tokio::time::timeout(std::time::Duration::from_secs(5), retry)
+        .await
+        .expect("retry must not deadlock on the node-control lock")
+        .expect("retry task panicked")
+        .expect("retry succeeds once the in-flight handler releases the lock");
+    assert_eq!(ack.result.expect("ack result").operation_id, stale_id);
+    assert_node_control_operation_succeeded(&pool, stale_id, "PauseNodeScheduling", node_id).await;
 }
 
 #[tokio::test]
