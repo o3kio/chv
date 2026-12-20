@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 560,
-  "startedAt": "2026-12-20T10:41:41.785Z",
-  "finishedAt": "2026-12-20T10:41:42.345Z",
+  "durationMs": 557,
+  "startedAt": "2026-12-20T11:00:45.004Z",
+  "finishedAt": "2026-12-20T11:00:45.561Z",
   "checks": [
     {
       "name": "page1-truthful-summary",

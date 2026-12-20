@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 723,
-  "startedAt": "2026-12-20T10:41:55.889Z",
-  "finishedAt": "2026-12-20T10:41:56.612Z",
+  "durationMs": 743,
+  "startedAt": "2026-12-20T11:00:59.020Z",
+  "finishedAt": "2026-12-20T11:00:59.763Z",
   "checks": [
     {
       "name": "create-prerequisites",

@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 681,
-  "startedAt": "2026-12-20T10:41:43.772Z",
-  "finishedAt": "2026-12-20T10:41:44.453Z",
+  "durationMs": 679,
+  "startedAt": "2026-12-20T11:00:46.909Z",
+  "finishedAt": "2026-12-20T11:00:47.588Z",
   "checks": [
     {
       "name": "tray-failure-cause",

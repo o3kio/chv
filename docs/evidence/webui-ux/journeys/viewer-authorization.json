@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 689,
-  "startedAt": "2026-12-20T10:42:04.346Z",
-  "finishedAt": "2026-12-20T10:42:05.035Z",
+  "durationMs": 709,
+  "startedAt": "2026-12-20T11:01:07.466Z",
+  "finishedAt": "2026-12-20T11:01:08.175Z",
   "checks": [
     {
       "name": "viewer-bulk-disabled",
@@ -25,7 +25,7 @@
     "roleAuthorization": {
       "status": "passed",
       "source": "assertion",
-      "detail": "Viewer bulk actions disabled with shared role reason; detail lifecycle/Migrate/Delete disabled/aria-disabled; keyboard activation produced no dialog and zero mutation/network write requests."
+      "detail": "Client-side role gating only: viewer chv_role cookie disabled bulk actions with shared role reason and detail lifecycle/Migrate/Delete disabled/aria-disabled; keyboard activation produced no dialog and browser issued zero mutation/network write requests. Mocked BFF responses are identical across roles; server-side authorization enforcement was not tested."
     }
   },
   "sessionMetrics": {

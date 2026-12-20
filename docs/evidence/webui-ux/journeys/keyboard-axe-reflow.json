@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "1440x900",
   "status": "passed",
-  "durationMs": 11783,
-  "startedAt": "2026-12-20T10:42:05.087Z",
-  "finishedAt": "2026-12-20T10:42:16.870Z",
+  "durationMs": 11881,
+  "startedAt": "2026-12-20T11:01:08.232Z",
+  "finishedAt": "2026-12-20T11:01:20.113Z",
   "checks": [
     {
       "name": "tray-keyboard-focus",

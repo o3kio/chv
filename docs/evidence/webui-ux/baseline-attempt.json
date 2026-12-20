@@ -6,16 +6,17 @@
     "subject": "docs(release): record rc.23 passing exact-tag lanes (#1113)"
   },
   "status": "attempted-failed-with-blockers",
-  "attemptedAt": "2026-12-20T10:32:17.350Z",
-  "finishedAt": "2026-12-20T10:33:23.318Z",
+  "attemptedAt": "2026-12-20T10:57:40.530Z",
+  "finishedAt": "2026-12-20T10:58:46.800Z",
   "isolatedWorktree": "/tmp/opencode/ux16-baseline",
   "isolationMethod": "git worktree add --detach /tmp/opencode/ux16-baseline 14606b13ee6d929d64630612c2a175d8642f3665 (removed afterwards; no release refs/tags or host state modified)",
   "harness": {
-    "description": "The new qualification spec/fixtures/runner were copied into an isolated checkout of baseline commit 14606b13ee6d; baseline application source was not modified. A temporary harness Playwright config pointed Playwright at the runner-started preview on port 4651 (the baseline config hardcodes port 4173) and reduced expect/action/test timeouts (expect 500ms, action 2000ms, test 20s, screenshot-matrix 60s) to bound the baseline attempt. Post-change qualification uses the standard spec timeouts.",
+    "description": "The updated qualification spec/fixtures/runner (including shared PNG signature/IHDR dimension verification and blocking screenshot-matrix failure semantics) were copied into an isolated checkout of baseline commit 14606b13ee6d; baseline application source was not modified. A temporary harness Playwright config pointed Playwright at the runner-started preview on port 4651 (the baseline config hardcodes port 4173) and reduced expect/action/navigation/test timeouts (expect 500ms, action 2000ms, navigation 5000ms, test 20s, screenshot-matrix 60s) to bound the baseline attempt. Post-change qualification uses the standard spec timeouts.",
     "copiedFiles": [
       "ui/tests/e2e/ux16-qualification-fixtures.ts",
       "ui/tests/e2e/ux16-operator-qualification.spec.ts (timeouts reduced only in the baseline copy)",
       "ui/scripts/ux16-qualification.mjs",
+      "ui/scripts/ux16-qualification-lib.mjs",
       "ui/playwright.ux16.baseline.config.ts (temporary baseline harness config)"
     ],
     "runCommand": "node ui/scripts/ux16-qualification.mjs --out=/tmp/opencode/ux16-baseline-out --port=4651 --skip-build --config=/tmp/opencode/ux16-baseline/ui/playwright.ux16.baseline.config.ts",
@@ -33,10 +34,10 @@
     },
     {
       "label": "qualification-playwright",
-      "command": "/tmp/opencode/ux16-baseline/ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --config=/tmp/opencode/ux16-baseline/ui/playwright.ux16.baseline.config.ts --reporter=json --workers=1 --output=/tmp/ux16-qualification-IhGGLG/test-results",
+      "command": "/tmp/opencode/ux16-baseline/ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --config=/tmp/opencode/ux16-baseline/ui/playwright.ux16.baseline.config.ts --reporter=json --workers=1 --output=/tmp/ux16-qualification-KibZka/test-results",
       "cwd": "/tmp/opencode/ux16-baseline/ui",
       "exitCode": 1,
-      "durationMs": 65108,
+      "durationMs": 65285,
       "env": {
         "PLAYWRIGHT_BASE_URL": "http://localhost:4651",
         "PLAYWRIGHT_PORT": "4651",
@@ -48,25 +49,26 @@
     }
   ],
   "summary": {
-    "startedAt": "2026-12-20T10:32:17.350Z",
-    "finishedAt": "2026-12-20T10:33:23.318Z",
-    "durationMs": 65968,
+    "startedAt": "2026-12-20T10:57:40.530Z",
+    "finishedAt": "2026-12-20T10:58:46.800Z",
+    "durationMs": 66270,
     "totalTests": 12,
-    "passedTests": 1,
-    "failedTests": 11,
+    "passedTests": 0,
+    "failedTests": 12,
     "skippedTests": 0,
     "playwrightExitCode": 1,
     "playwrightStats": {
-      "startTime": "2026-12-20T10:32:18.702Z",
-      "duration": 64590.195,
-      "expected": 1,
+      "startTime": "2026-12-20T10:57:42.004Z",
+      "duration": 64771.399,
+      "expected": 0,
       "skipped": 0,
-      "unexpected": 11,
+      "unexpected": 12,
       "flaky": 0
     },
     "consequenceChecklist": {
-      "passed": 1,
+      "passed": 0,
       "observed-unresolved": 0,
+      "blocked": 1,
       "pending": 0,
       "total": 1
     },
@@ -82,10 +84,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 1000,
+      "playwrightDurationMs": 1005,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\n  - waiting for getByRole('dialog', { name: 'Command palette' })\n    7 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"",
+      "error": "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\n  - waiting for getByRole('dialog', { name: 'Command palette' })\n    6 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -95,10 +97,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 815,
+      "playwrightDurationMs": 819,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')",
+      "error": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -108,10 +110,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 799,
+      "playwrightDurationMs": 797,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \"stale observation\"\nReceived string:    \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\nTimeout: 500ms\n\nCall log:\n  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\n  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\n    6 \u00d7 locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">\u2026</tr>\n      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"",
+      "error": "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \"stale observation\"\nReceived string:    \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\nTimeout: 500ms\n\nCall log:\n  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\n  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\n    6 \u00d7 locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">\u2026</tr>\n      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -121,10 +123,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 794,
+      "playwrightDurationMs": 796,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\n  - waiting for getByTestId('task-tray-panel')",
+      "error": "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\n  - waiting for getByTestId('task-tray-panel')\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -134,10 +136,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 877,
+      "playwrightDurationMs": 876,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\n    7 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"",
+      "error": "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\n    7 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -147,10 +149,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 2367,
+      "playwrightDurationMs": 2376,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: /create instance/i })",
+      "error": "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: /create instance/i })\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -160,10 +162,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 798,
+      "playwrightDurationMs": 800,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')",
+      "error": "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -173,10 +175,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 2393,
+      "playwrightDurationMs": 2381,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })",
+      "error": "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -186,10 +188,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 903,
+      "playwrightDurationMs": 930,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \"Desired (applied):\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\n  - waiting for getByTestId('drift-desired-observed')",
+      "error": "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \"Desired (applied):\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\n  - waiting for getByTestId('drift-desired-observed')\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -199,10 +201,10 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 2375,
+      "playwrightDurationMs": 2395,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })",
+      "error": "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
@@ -212,28 +214,28 @@
       "status": "failed",
       "playwrightStatus": "failed",
       "resultStatus": "failed",
-      "playwrightDurationMs": 838,
+      "playwrightDurationMs": 849,
       "metricDurationMs": null,
       "metricAvailable": false,
-      "error": "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')",
+      "error": "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n",
       "consequenceChecklist": {},
       "sessionMetrics": null
     },
     {
       "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
       "journeyId": "screenshot-matrix",
-      "status": "passed",
-      "playwrightStatus": "passed",
-      "resultStatus": "passed",
-      "playwrightDurationMs": 43966,
-      "metricDurationMs": 43859,
+      "status": "failed",
+      "playwrightStatus": "failed",
+      "resultStatus": "failed",
+      "playwrightDurationMs": 43886,
+      "metricDurationMs": 43717,
       "metricAvailable": true,
-      "error": "",
+      "error": "Error: blocked expected screenshots must be zero\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: 0\nReceived: 36",
       "consequenceChecklist": {
         "screenshotsBothThemesWidths": {
-          "status": "passed",
-          "source": "assertion",
-          "detail": "6 actual PNG screenshots were produced across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 36 capture blocker(s) recorded."
+          "status": "blocked",
+          "source": "observed-output",
+          "detail": "Required screenshot evidence incomplete: 6/42 captured, 36 blocked, 0 missing."
         }
       },
       "sessionMetrics": {
@@ -296,157 +298,196 @@
     "verifiedCapturedCount": 6,
     "reportedBlockedCount": 36,
     "actualPngFiles": 6,
-    "note": "6 baseline captures were produced in the temporary baseline output directory (4 architecture drift panel captures plus 2 640px/2x dashboard/instance-detail captures that only asserted shell visibility/overflow). 36 required captures were blocked because baseline commit 14606b13ee6d lacks the post-UX dashboard/instances pagination/disclosure/task-detail/migrate selectors and features. Baseline PNGs are not part of the post-change screenshot inventory; full blocker details are in baseline-results.json.",
+    "missingCount": 0,
+    "invalidCount": 0,
+    "dimensionMismatchCount": 0,
+    "note": "6 baseline captures were produced in the temporary baseline output directory (4 architecture drift panel captures plus 2 640px/2x dashboard/instance-detail captures that only asserted shell visibility/overflow) and were verified on disk as valid PNGs with matching IHDR dimensions. 36 required captures were blocked because baseline commit 14606b13ee6d lacks the post-UX dashboard/instances pagination/disclosure/task-detail/migrate selectors and features. The updated screenshot-matrix journey therefore failed and marked its consequence checklist item blocked instead of passed. Baseline PNGs are not part of the post-change screenshot inventory; full blocker details are in baseline-results.json.",
     "blockers": [
       {
         "name": "ux16-light-1440-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-light-1440-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-light-1440-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-light-1440-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-light-1280-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-light-1280-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-light-1280-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-light-1280-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-light-1024-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-light-1024-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-light-1024-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-light-1024-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-light-390-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-light-390-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-light-390-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-light-390-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-dark-1440-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-dark-1440-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-dark-1440-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-dark-1440-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-dark-1280-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-dark-1280-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-dark-1280-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-dark-1280-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-dark-1024-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-dark-1024-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-dark-1024-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-dark-1024-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-dark-390-dashboard",
-        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')"
+        "status": "blocked",
+        "error": "expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n"
       },
       {
         "name": "ux16-dark-390-instances",
-        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n"
       },
       {
         "name": "ux16-dark-390-instance-detail",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n"
       },
       {
         "name": "ux16-dark-390-task-detail",
-        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')"
+        "status": "blocked",
+        "error": "expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n"
       },
       {
         "name": "ux16-light-1440-migrate-dialog",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n"
       },
       {
         "name": "ux16-light-390-migrate-dialog",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n"
       },
       {
         "name": "ux16-dark-1440-migrate-dialog",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n"
       },
       {
         "name": "ux16-dark-390-migrate-dialog",
-        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })"
+        "status": "blocked",
+        "error": "locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n"
       }
     ]
   },
   "taskMetrics": {
     "status": "unavailable-blocked-for-most-journeys",
-    "detail": "11 of 12 baseline test cases failed before completing their journey, so baseline completion, navigation/click counts and consequence checklists are unavailable for those journeys. The screenshot-matrix test completed with machine-derived sessionMetrics/consequenceChecklist but produced only 6/42 required captures (36 explicit blockers). Baseline timings above are Playwright test durations measured under reduced harness timeouts; they are not human task times and are not directly comparable to post-change wall-clock test durations."
+    "detail": "11 of 12 baseline test cases failed before completing their journey, so baseline completion, navigation/click counts and consequence checklists are unavailable for those journeys. The screenshot-matrix test wrote machine-derived sessionMetrics/consequenceChecklist, but failed because only 6/42 required captures were produced (36 explicit blockers) and its checklist item is blocked. Baseline timings are Playwright test durations measured under reduced harness timeouts; they are not human task times and are not directly comparable to post-change wall-clock test durations."
   },
   "failuresAndUnresolvedFindings": [
     {
@@ -455,8 +496,8 @@
       "testTitle": "single search entry finds a loaded instance and routes in one activation",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('dialog', { name: 'Command palette' })\u001b[22m\n\u001b[2m    7 \u00d7 locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('dialog', { name: 'Command palette' })\u001b[22m\n\u001b[2m    7 \u00d7 locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n\n\n  308 | \t\tawait page.keyboard.press('Control+k');\n  309 | \t\tconst palette = page.getByRole('dialog', { name: 'Command palette' });\n> 310 | \t\tawait expect(palette).toHaveCount(1);\n      | \t\t                      ^\n  311 | \t\tawait expect(palette).toBeVisible();\n  312 | \t\tconst input = palette.getByRole('textbox', { name: 'Command search' });\n  313 | \t\tawait expect(input).toBeFocused();\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:310:25"
+        "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\n  - waiting for getByRole('dialog', { name: 'Command palette' })\n    6 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"\n",
+        "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  getByRole('dialog', { name: 'Command palette' })\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" getByRole('dialog', { name: 'Command palette' }) with timeout 500ms\n  - waiting for getByRole('dialog', { name: 'Command palette' })\n    6 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"\n\n\n  335 | \t\tawait page.keyboard.press('Control+k');\n  336 | \t\tconst palette = page.getByRole('dialog', { name: 'Command palette' });\n> 337 | \t\tawait expect(palette).toHaveCount(1);\n      | \t\t                      ^\n  338 | \t\tawait expect(palette).toBeVisible();\n  339 | \t\tconst input = palette.getByRole('textbox', { name: 'Command search' });\n  340 | \t\tawait expect(input).toBeFocused();\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:337:25"
       ]
     },
     {
@@ -465,8 +506,8 @@
       "testTitle": "120-record inventory paginates with truthful observed and desired summary",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n\n\n  383 | \t\tconst observedUnknown = page1.filter((vm) => vm.observed_power_state === null).length;\n  384 |\n> 385 | \t\tawait expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');\n      | \t\t                                                   ^\n  386 | \t\tawait expect(page.getByRole('link', { name: 'service-001', exact: true })).toBeVisible();\n  387 | \t\tconst tableRows = page.locator('tbody tr');\n  388 | \t\tawait expect(tableRows).toHaveCount(50);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:385:54"
+        "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n",
+        "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n\n\n  410 | \t\tconst observedUnknown = page1.filter((vm) => vm.observed_power_state === null).length;\n  411 |\n> 412 | \t\tawait expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');\n      | \t\t                                                   ^\n  413 | \t\tawait expect(page.getByRole('link', { name: 'service-001', exact: true })).toBeVisible();\n  414 | \t\tconst tableRows = page.locator('tbody tr');\n  415 | \t\tawait expect(tableRows).toHaveCount(50);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:412:54"
       ]
     },
     {
@@ -475,8 +516,8 @@
       "testTitle": "stale/unknown state is explained and offline refresh recovers honestly",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \u001b[32m\"stale\u001b[7m observation\u001b[27m\"\u001b[39m\nReceived string:    \u001b[31m\"\u001b[7mhv-\u001b[27mstale\u001b[7mdefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\u001b[27m\"\u001b[39m\nTimeout: 500ms\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\u001b[22m\n\u001b[2m    6 \u00d7 locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">\u2026</tr>\u001b[22m\n\u001b[2m      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \u001b[32m\"stale\u001b[7m observation\u001b[27m\"\u001b[39m\nReceived string:    \u001b[31m\"\u001b[7mhv-\u001b[27mstale\u001b[7mdefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\u001b[27m\"\u001b[39m\nTimeout: 500ms\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\u001b[22m\n\u001b[2m    6 \u00d7 locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">\u2026</tr>\u001b[22m\n\u001b[2m      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\u001b[22m\n\n\n  454 | \t\tconst table = page.getByRole('table');\n  455 | \t\tconst staleRow = table.getByRole('row').filter({ hasText: 'hv-stale' });\n> 456 | \t\tawait expect(staleRow).toContainText('stale observation');\n      | \t\t                       ^\n  457 | \t\tawait expect(staleRow).toContainText('2m ago (stale)');\n  458 | \t\tawait expect(staleRow.locator('[data-tone=\"healthy\"]')).toHaveCount(0);\n  459 | \t\tawait expect(staleRow.locator('[data-tone=\"warning\"]')).toHaveCount(2);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:456:26"
+        "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \"stale observation\"\nReceived string:    \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\nTimeout: 500ms\n\nCall log:\n  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\n  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\n    6 \u00d7 locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">\u2026</tr>\n      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\n",
+        "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\nExpected substring: \"stale observation\"\nReceived string:    \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\nTimeout: 500ms\n\nCall log:\n  - Expect \"toContainText\" getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' }) with timeout 500ms\n  - waiting for getByRole('table').getByRole('row').filter({ hasText: 'hv-stale' })\n    6 \u00d7 locator resolved to <tr class=\"hover:bg-[rgba(143,90,42,0.02)] \">\u2026</tr>\n      - unexpected value \"hv-staledefaultTenantReady128512 GiB20 TiBKVMv0.4.0-rc.23\"\n\n\n  481 | \t\tconst table = page.getByRole('table');\n  482 | \t\tconst staleRow = table.getByRole('row').filter({ hasText: 'hv-stale' });\n> 483 | \t\tawait expect(staleRow).toContainText('stale observation');\n      | \t\t                       ^\n  484 | \t\tawait expect(staleRow).toContainText('2m ago (stale)');\n  485 | \t\tawait expect(staleRow.locator('[data-tone=\"healthy\"]')).toHaveCount(0);\n  486 | \t\tawait expect(staleRow.locator('[data-tone=\"warning\"]')).toHaveCount(2);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:483:26"
       ]
     },
     {
@@ -485,8 +526,8 @@
       "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-tray-panel')\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-tray-panel')\u001b[22m\n\n\n  575 |\n  576 | \t\tconst panel = page.getByTestId('task-tray-panel');\n> 577 | \t\tawait expect(panel).toBeVisible();\n      | \t\t                    ^\n  578 | \t\tconst failure = panel\n  579 | \t\t\t.getByTestId('task-tray-failure-item')\n  580 | \t\t\t.filter({ hasText: 'task-failed-047' });\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:577:23"
+        "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\n  - waiting for getByTestId('task-tray-panel')\n",
+        "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('task-tray-panel')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('task-tray-panel') with timeout 500ms\n  - waiting for getByTestId('task-tray-panel')\n\n\n  602 |\n  603 | \t\tconst panel = page.getByTestId('task-tray-panel');\n> 604 | \t\tawait expect(panel).toBeVisible();\n      | \t\t                    ^\n  605 | \t\tconst failure = panel\n  606 | \t\t\t.getByTestId('task-tray-failure-item')\n  607 | \t\t\t.filter({ hasText: 'task-failed-047' });\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:604:23"
       ]
     },
     {
@@ -495,8 +536,8 @@
       "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\u001b[22m\n\u001b[2m    7 \u00d7 locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveCount\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: \u001b[32m1\u001b[39m\nReceived: \u001b[31m0\u001b[39m\nTimeout:  500ms\n\nCall log:\n\u001b[2m  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\u001b[22m\n\u001b[2m    7 \u00d7 locator resolved to 0 elements\u001b[22m\n\u001b[2m      - unexpected value \"0\"\u001b[22m\n\n\n  697 |\n  698 | \t\tconst disclosures = page.locator('details[data-testid=\"expert-disclosure\"]');\n> 699 | \t\tawait expect(disclosures).toHaveCount(1);\n      | \t\t                          ^\n  700 | \t\tconst disclosure = disclosures.first();\n  701 | \t\tawait expect(disclosure).not.toHaveAttribute('open', '');\n  702 | \t\tawait disclosure.locator('summary').click();\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:699:29"
+        "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\n    7 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"\n",
+        "Error: expect(locator).toHaveCount(expected) failed\n\nLocator:  locator('details[data-testid=\"expert-disclosure\"]')\nExpected: 1\nReceived: 0\nTimeout:  500ms\n\nCall log:\n  - Expect \"toHaveCount\" locator('details[data-testid=\"expert-disclosure\"]') with timeout 500ms\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]')\n    7 \u00d7 locator resolved to 0 elements\n      - unexpected value \"0\"\n\n\n  724 |\n  725 | \t\tconst disclosures = page.locator('details[data-testid=\"expert-disclosure\"]');\n> 726 | \t\tawait expect(disclosures).toHaveCount(1);\n      | \t\t                          ^\n  727 | \t\tconst disclosure = disclosures.first();\n  728 | \t\tawait expect(disclosure).not.toHaveAttribute('open', '');\n  729 | \t\tawait disclosure.locator('summary').click();\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:726:29"
       ]
     },
     {
@@ -505,8 +546,8 @@
       "testTitle": "guided image provisioning preserves input on cancel and emits exact payload without persisting secrets",
       "status": "failed",
       "errors": [
-        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /create instance/i })\u001b[22m\n",
-        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: /create instance/i })\u001b[22m\n\n\n  935 | \t\tawait gotoQualificationPage(page, '/vms');\n  936 |\n> 937 | \t\tawait page.getByRole('button', { name: /create instance/i }).click();\n      | \t\t                                                             ^\n  938 | \t\tconst step1 = page.getByRole('dialog', { name: 'Create instance \u2014 Step 1 of 3' });\n  939 | \t\tawait expect(step1).toBeVisible();\n  940 | \t\tawait expect(page.locator('#vm-image')).toHaveValue('');\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:937:64"
+        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: /create instance/i })\n",
+        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: /create instance/i })\n\n\n  953 | \t\tawait gotoQualificationPage(page, '/vms');\n  954 |\n> 955 | \t\tawait page.getByRole('button', { name: /create instance/i }).click();\n      | \t\t                                                             ^\n  956 | \t\tconst step1 = page.getByRole('dialog', { name: 'Create instance \u2014 Step 1 of 3' });\n  957 | \t\tawait expect(step1).toBeVisible();\n  958 | \t\tawait expect(page.locator('#vm-image')).toHaveValue('');\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:955:64"
       ]
     },
     {
@@ -515,8 +556,8 @@
       "testTitle": "bulk start is bounded to concurrency 3 and queued submissions can be stopped before sending",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n\n\n  1095 | \t\t}\n  1096 | \t\tawait gotoQualificationPage(page, '/vms');\n> 1097 | \t\tawait expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');\n       | \t\t                                                   ^\n  1098 | \t\tfor (const item of selected) {\n  1099 | \t\t\tawait rowCheckbox(page, item.vmId, item.name).check();\n  1100 | \t\t}\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1097:54"
+        "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n",
+        "Error: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n\n\n  1113 | \t\t}\n  1114 | \t\tawait gotoQualificationPage(page, '/vms');\n> 1115 | \t\tawait expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');\n       | \t\t                                                   ^\n  1116 | \t\tfor (const item of selected) {\n  1117 | \t\t\tawait rowCheckbox(page, item.vmId, item.name).check();\n  1118 | \t\t}\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1115:54"
       ]
     },
     {
@@ -525,8 +566,8 @@
       "testTitle": "bulk partial failure retries only rejected item and graceful shutdown never forces power-off",
       "status": "failed",
       "errors": [
-        "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\u001b[22m\n",
-        "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\u001b[22m\n\n\n  1220 | \t\tawait gotoQualificationPage(page, '/vms');\n  1221 | \t\tfor (const item of startIds) {\n> 1222 | \t\t\tawait rowCheckbox(page, item.vmId, item.name).check();\n       | \t\t\t                                              ^\n  1223 | \t\t}\n  1224 | \t\tawait page.getByTestId('bulk-start-button').click();\n  1225 | \t\tawait expect(\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1222:50"
+        "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\n",
+        "TimeoutError: locator.check: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select service-005 (vm-005)' })\n\n\n  1238 | \t\tawait gotoQualificationPage(page, '/vms');\n  1239 | \t\tfor (const item of startIds) {\n> 1240 | \t\t\tawait rowCheckbox(page, item.vmId, item.name).check();\n       | \t\t\t                                              ^\n  1241 | \t\t}\n  1242 | \t\tawait page.getByTestId('bulk-start-button').click();\n  1243 | \t\tawait expect(\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1240:50"
       ]
     },
     {
@@ -535,8 +576,8 @@
       "testTitle": "architecture drift shows desired vs observed, manual reconciliation guidance, and non-auto-apply refresh",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \u001b[32m\"Desired (applied):\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('drift-desired-observed')\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoContainText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \u001b[32m\"Desired (applied):\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('drift-desired-observed')\u001b[22m\n\n\n  1325 | \t\tawait expect(page.getByTestId('drift-status-banner')).toContainText('2 drift findings.');\n  1326 | \t\tawait expect(page.getByTestId('drift-total-count')).toContainText('2');\n> 1327 | \t\tawait expect(page.getByTestId('drift-desired-observed')).toContainText(\n       | \t\t                                                         ^\n  1328 | \t\t\t'Desired (applied):'\n  1329 | \t\t);\n  1330 | \t\tawait expect(page.getByTestId('drift-desired-observed')).toContainText(\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1327:60"
+        "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \"Desired (applied):\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\n  - waiting for getByTestId('drift-desired-observed')\n",
+        "Error: expect(locator).toContainText(expected) failed\n\nLocator: getByTestId('drift-desired-observed')\nExpected substring: \"Desired (applied):\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toContainText\" getByTestId('drift-desired-observed') with timeout 500ms\n  - waiting for getByTestId('drift-desired-observed')\n\n\n  1343 | \t\tawait expect(page.getByTestId('drift-status-banner')).toContainText('2 drift findings.');\n  1344 | \t\tawait expect(page.getByTestId('drift-total-count')).toContainText('2');\n> 1345 | \t\tawait expect(page.getByTestId('drift-desired-observed')).toContainText(\n       | \t\t                                                         ^\n  1346 | \t\t\t'Desired (applied):'\n  1347 | \t\t);\n  1348 | \t\tawait expect(page.getByTestId('drift-desired-observed')).toContainText(\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1345:60"
       ]
     },
     {
@@ -545,8 +586,8 @@
       "testTitle": "viewer role cannot initiate bulk, migrate, or delete mutations",
       "status": "failed",
       "errors": [
-        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\u001b[22m\n",
-        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\u001b[22m\n\n\n  1413 | \t\t});\n  1414 | \t\tawait gotoQualificationPage(page, '/vms');\n> 1415 | \t\tawait page.getByRole('checkbox', { name: 'Select all instances on this page' }).click();\n       | \t\t                                                                                ^\n  1416 | \t\tawait expect(page.getByTestId('bulk-start-button')).toBeDisabled();\n  1417 | \t\tawait expect(page.getByTestId('bulk-shutdown-button')).toBeDisabled();\n  1418 | \t\tawait expect(page.getByTestId('bulk-skipped-start')).toHaveCount(50);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1415:83"
+        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\n",
+        "TimeoutError: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('checkbox', { name: 'Select all instances on this page' })\n\n\n  1431 | \t\t});\n  1432 | \t\tawait gotoQualificationPage(page, '/vms');\n> 1433 | \t\tawait page.getByRole('checkbox', { name: 'Select all instances on this page' }).click();\n       | \t\t                                                                                ^\n  1434 | \t\tawait expect(page.getByTestId('bulk-start-button')).toBeDisabled();\n  1435 | \t\tawait expect(page.getByTestId('bulk-shutdown-button')).toBeDisabled();\n  1436 | \t\tawait expect(page.getByTestId('bulk-skipped-start')).toHaveCount(50);\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1433:83"
       ]
     },
     {
@@ -555,8 +596,18 @@
       "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
       "status": "failed",
       "errors": [
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n",
-        "Error: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n\n\n  1476 |\n  1477 | \t\tawait gotoQualificationPage(page, '/');\n> 1478 | \t\tawait expect(page.getByTestId('overview-metric-hosts')).toBeVisible();\n       | \t\t                                                        ^\n  1479 |\n  1480 | \t\t// Keyboard: tray toggle Enter/Escape focus restoration.\n  1481 | \t\tconst trayToggle = page.getByTestId('task-tray-toggle');\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1478:59"
+        "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n",
+        "Error: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n\n\n  1494 |\n  1495 | \t\tawait gotoQualificationPage(page, '/');\n> 1496 | \t\tawait expect(page.getByTestId('overview-metric-hosts')).toBeVisible();\n       | \t\t                                                        ^\n  1497 |\n  1498 | \t\t// Keyboard: tray toggle Enter/Escape focus restoration.\n  1499 | \t\tconst trayToggle = page.getByTestId('task-tray-toggle');\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1496:59"
+      ]
+    },
+    {
+      "kind": "journey-failed",
+      "journeyId": "screenshot-matrix",
+      "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
+      "status": "failed",
+      "errors": [
+        "Error: blocked expected screenshots must be zero\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: 0\nReceived: 36",
+        "Error: blocked expected screenshots must be zero\n\nexpect(received).toBe(expected) // Object.is equality\n\nExpected: 0\nReceived: 36\n\n  1910 | \t\t\texpectedScreenshotCount\n  1911 | \t\t);\n> 1912 | \t\texpect(blockedCount, 'blocked expected screenshots must be zero').toBe(0);\n       | \t\t                                                                  ^\n  1913 | \t\texpect(capturedCount, 'captured expected screenshots').toBe(expectedScreenshotCount);\n  1914 | \t});\n  1915 | });\n    at /tmp/opencode/ux16-baseline/ui/tests/e2e/ux16-operator-qualification.spec.ts:1912:69"
       ]
     },
     {
@@ -565,11 +616,15 @@
       "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
       "id": "screenshot-capture-blockers",
       "status": "blocked",
-      "detail": "36 screenshot capture(s) failed: ux16-light-1440-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-1440-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-1440-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-1440-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-1280-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-1280-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-1280-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-1280-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-1024-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-1024-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-1024-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-1024-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-390-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-light-390-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-light-390-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-light-390-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-1440-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-1440-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-1440-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-1440-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-1280-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-1280-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-1280-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-1280-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-1024-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-1024-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-1024-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-1024-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-dark-390-dashboard: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoBeVisible\u001b[2m(\u001b[22m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('overview-metric-hosts')\u001b[22m\n; ux16-dark-390-instances: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveText\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \u001b[32m\"Page 1 of 3\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('pager-page-label')\u001b[22m\n; ux16-dark-390-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\u001b[22m\n; ux16-dark-390-task-detail: \u001b[2mexpect(\u001b[22m\u001b[31mlocator\u001b[39m\u001b[2m).\u001b[22mtoHaveAttribute\u001b[2m(\u001b[22m\u001b[32mexpected\u001b[39m\u001b[2m)\u001b[22m failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \u001b[32m\"ready\"\u001b[39m\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n\u001b[2m  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\u001b[22m\n\u001b[2m  - waiting for getByTestId('task-detail-page')\u001b[22m\n; ux16-light-1440-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n; ux16-light-390-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n; ux16-dark-1440-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n; ux16-dark-390-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n\u001b[2m  - waiting for getByRole('button', { name: 'More actions' })\u001b[22m\n"
+      "detail": "36 screenshot capture(s) failed and 0 missing: ux16-light-1440-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-light-1440-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-light-1440-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-light-1440-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-light-1280-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-light-1280-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-light-1280-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-light-1280-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-light-1024-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-light-1024-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-light-1024-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-light-1024-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-light-390-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-light-390-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-light-390-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-light-390-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-dark-1440-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-dark-1440-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-dark-1440-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-dark-1440-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-dark-1280-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-dark-1280-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-dark-1280-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-dark-1280-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-dark-1024-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-dark-1024-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-dark-1024-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-dark-1024-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-dark-390-dashboard: expect(locator).toBeVisible() failed\n\nLocator: getByTestId('overview-metric-hosts')\nExpected: visible\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toBeVisible\" getByTestId('overview-metric-hosts') with timeout 500ms\n  - waiting for getByTestId('overview-metric-hosts')\n; ux16-dark-390-instances: expect(locator).toHaveText(expected) failed\n\nLocator: getByTestId('pager-page-label')\nExpected: \"Page 1 of 3\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveText\" getByTestId('pager-page-label') with timeout 500ms\n  - waiting for getByTestId('pager-page-label')\n; ux16-dark-390-instance-detail: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for locator('details[data-testid=\"expert-disclosure\"]').locator('summary')\n; ux16-dark-390-task-detail: expect(locator).toHaveAttribute(expected) failed\n\nLocator: getByTestId('task-detail-page')\nExpected: \"ready\"\nTimeout: 500ms\nError: element(s) not found\n\nCall log:\n  - Expect \"toHaveAttribute\" getByTestId('task-detail-page') with timeout 500ms\n  - waiting for getByTestId('task-detail-page')\n; ux16-light-1440-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n; ux16-light-390-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n; ux16-dark-1440-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n; ux16-dark-390-migrate-dialog: locator.click: Timeout 2000ms exceeded.\nCall log:\n  - waiting for getByRole('button', { name: 'More actions' })\n"
     },
     {
       "kind": "screenshot-count-mismatch",
-      "detail": "Expected 42 screenshots, verified 6 captured files on disk, 36 blocked."
+      "detail": "Expected 42 screenshots, verified 6 captured PNG files on disk, 36 blocked."
+    },
+    {
+      "kind": "screenshot-verification-failed",
+      "detail": "Screenshot verification found 0 missing, 0 invalid PNG, 0 dimension mismatch, and 36 reported blocked capture(s)."
     },
     {
       "kind": "playwright-nonzero-exit",
@@ -579,6 +634,7 @@
   "fullResultsArtifact": "docs/evidence/webui-ux/baseline-results.json",
   "notes": [
     "Busy/blocked baseline features observed from measured failures: no command-palette dialog, no 120-record pagination pager/legend, no freshness labels, no task tray panel, no technical-details disclosure, no guided create instance entry clickable in this fixture, no bulk action bar, and no drift desired/observed panel text.",
+    "The updated harness records 0/12 passing baseline journeys; the screenshot matrix fails with 36 blockers and its checklist entry is blocked, while its 6 actual captures passed PNG signature/IHDR dimension verification.",
     "No baseline timings, pass rates, or improvements are inferred beyond this actual run.",
     "The post-change run is measured separately against the tested commit recorded in results.json."
   ]

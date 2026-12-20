@@ -1,24 +1,24 @@
 # P4-UX16 / #1133 WebUI Operator Qualification Evidence
 
-> **Scope caveat:** these are mocked browser tests and deterministic route assertions. They are **not production proof** and do not exercise a live control plane, agent, or Cloud Hypervisor host. Automated route-click counts and wall-clock test durations are also **not** human usability, comprehension, or time-on-task measurements.
+> **Scope caveat:** these are mocked browser tests and deterministic route assertions. They are **not production proof** and do not exercise a live control plane, agent, or Cloud Hypervisor host. Automated route-click counts and wall-clock test durations are also **not** human usability, comprehension, or time-on-task measurements. Role journeys exercise client-side `chv_role` cookie UI gating only against identical mocked responses; server-side authorization is not tested.
 
 ## Status
 
 | Item | Result |
 |---|---|
-| Implementation / tested commit | `3dd4bcc6adfacdd64ff9477427ca90040487c4d6` — `test(ui): add reproducible UX16 operator qualification journeys` (branch `test/ux16-operator-evidence`, base `df87b1daa76dcbf74789c914798cca881a3732f3`) |
-| Automated qualification | **12/12 journeys passed**; Playwright 48.85 s, full runner 63.19 s |
-| Consequence checklist | 21 passed, 1 observed-unresolved, 1 pending (23 total) |
-| Screenshot inventory | **42/42 expected actual PNG files verified on disk**, 0 capture blockers |
-| Baseline `14606b13ee6d` | Attempted in an isolated checkout: **1 passed / 11 failed**; only 6/42 captures produced, 36 explicit blockers |
-| Unresolved product finding | `VmTechnicalDetails` rendered raw failed-task `error_message` markers; see [Failures and unresolved findings](#failures-and-unresolved-findings) |
+| Implementation / tested commit | `e2b9ab7f9d1b345922de07df880267f090ba5924` — `fix(ux16): capture clean worktree state before regenerating outputs` (branch `test/ux16-operator-evidence`, base `df87b1daa76dcbf74789c914798cca881a3732f3`; includes `64e82dc6b1fcd1125eaf65a5154309452af0e5ff`, which hardens evidence verification and failure redaction) |
+| Automated qualification | **12/12 journeys passed**; Playwright 48.58 s, full runner 63.28 s |
+| Consequence checklist | 22 passed, 0 observed-unresolved, 0 blocked, 1 pending (23 total) |
+| Screenshot inventory | **42/42 expected actual PNG files verified on disk by signature + IHDR dimensions**, 0 blockers, 0 missing, 0 invalid, 0 dimension mismatches |
+| Baseline `14606b13ee6d` | Attempted in an isolated checkout with the updated harness: **0 passed / 12 failed**; only 6/42 captures verified, 36 explicit blockers; screenshot-matrix failed and its checklist item is blocked |
+| Unresolved product findings | **None in this run** — technical-details recorded-failure redaction was fixed with the shared sanitizer; see [Verification notes and limitations](#verification-notes-and-limitations) |
 | Human usability study | **PENDING — NOT RUN** (0 participants recruited/completed) |
 | Manual keyboard / screen-reader verification | **PENDING — NOT RUN** |
 | Color contrast qualification | **Not claimed** — Axe `color-contrast` disabled (owned by UX02 / #1119) |
 
 ## Tested commit and reproduction
 
-The recorded run started from a clean worktree at `3dd4bcc6adfacdd64ff9477427ca90040487c4d6` (the only excluded local entry was the untracked dependency symlink `ui/node_modules`, which is not committed).
+The recorded run started from a clean worktree at `e2b9ab7f9d1b345922de07df880267f090ba5924` (`worktreeCleanAtStart: true`, no dirty entries). The gitignored local dependency directory `ui/node_modules` is not committed.
 
 ```bash
 export PATH=/tmp/opencode/node22/bin:$PATH
@@ -31,52 +31,60 @@ After this evidence directory is committed, the runner can be re-run with the de
 node ui/scripts/ux16-qualification.mjs
 ```
 
-The runner builds the UI, starts an isolated preview server on port 4650 (failing if the port is occupied), runs only `tests/e2e/ux16-operator-qualification.spec.ts` with the Playwright JSON reporter (`--workers=1`), and writes `results.json`, `journeys/*.json`, and `screenshots/*.png`.
+The runner snapshots repository cleanliness before touching output directories, builds the UI, starts an isolated preview server on port 4650 (failing if the port is occupied), runs only `tests/e2e/ux16-operator-qualification.spec.ts` with the Playwright JSON reporter (`--workers=1`), verifies every reported PNG on disk by signature and IHDR dimensions, and writes `results.json`, `journeys/*.json`, and `screenshots/*.png`. Missing, blocked, invalid, or dimension-mismatched required screenshots fail the screenshot-matrix test and make the runner exit nonzero.
 
 Recorded commands (Node `v22.24.0`, Linux x64):
 
 | Step | Command | Result | Duration |
 |---|---|---|---|
-| Build | `npm --prefix ui run build` | exit 0 | 13,459 ms |
-| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 821 ms |
-| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 48,854 ms |
+| Build | `npm --prefix ui run build` | exit 0 | 13,378 ms |
+| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 819 ms |
+| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 49,011 ms |
+
+Additional validation performed on the tested implementation (real non-symlinked `ui/node_modules`):
+
+- `npm --prefix ui run check` — exit 0, 0 errors / 0 warnings; Svelte size guard passed (301 components, 23 ratcheting legacy entries).
+- `npm --prefix ui test` — 154 test files / 1,362 tests passed, including VM/volume/host technical-details sanitizer component tests and UX16 PNG/blocker verification helper tests.
+- `npm --prefix ui run build` — exit 0.
+- Targeted Playwright regressions — 121 passed (`ux11`, `ux12`, `ux13`, `ux15`, unified search/commands, inventory pagination, update freshness, task tray/detail, bulk actions, architecture drift, `vms.spec.ts`, `nodes.spec.ts`; `--workers=4`), plus UX16 12/12 through the qualification runner.
+- `make docs-check` — exit 0; `git diff --check` — exit 0.
 
 Artifacts:
 
 - `docs/evidence/webui-ux/results.json` — machine-derived run record, journey results, commands, checklist, screenshot verification, baseline record, human-study pending status.
 - `docs/evidence/webui-ux/journeys/*.json` — one metric file per journey (checks, assertions, consequence checklist, browser instrumentation, observed mutations).
 - `docs/evidence/webui-ux/screenshots/` — 42 actual PNG captures.
-- `docs/evidence/webui-ux/baseline-attempt.json` and `baseline-results.json` — measured baseline attempt and its raw runner results.
-- `ui/scripts/ux16-qualification.mjs` — reproducible runner.
+- `docs/evidence/webui-ux/baseline-attempt.json` and `baseline-results.json` — measured baseline attempt with the updated harness and its raw runner results.
+- `ui/scripts/ux16-qualification.mjs` and `ui/scripts/ux16-qualification-lib.mjs` — reproducible runner and PNG/blocking-failure verification helpers.
 - `ui/tests/e2e/ux16-qualification-fixtures.ts` and `ui/tests/e2e/ux16-operator-qualification.spec.ts` — deterministic fixture, mocks, journeys, and assertions.
 
 ## Fixture and dataset
 
 All tests run against a deterministic Playwright-routed BFF/API fixture with fixed clock `2026-12-20T12:00:00.000Z` and no live backend mutation:
 
-- **120 instances** (`vm-001`…`vm-120`) across 3 paginated pages, with mixed observed/desired/failed/unobserved states, capabilities, and roles; truthful per-page summaries.
+- **120 instances** (`vm-001`…`vm-120`) across 3 paginated pages, with mixed observed/desired/failed/unobserved states and capabilities; truthful per-page summaries.
 - **Target instance `vm-047` `checkout-api-047`** on `node-2`: 2 volumes (`checkout-root` 80 GiB `vda`, `checkout-data` 200 GiB `vdb`), 2 NICs (`default-net` net-1 DHCP `10.20.0.47`, `tenant-backend` net-2 Static `10.30.0.47`), 2 snapshots, and failed task `task-failed-047` with sensitive-looking diagnostic markers.
 - **Unobserved/stale instance `vm-063` `ledger-worker-063`** on `node-3` (`desired=Running`, `observed=null`, source `desired`).
 - **4 hosts**: `node-1`/`hv-01` and `node-2`/`hv-02` healthy/schedulable, `node-3`/`hv-stale` stale, `node-4`/`hv-unknown` unknown with null ages preserved.
-- Delayed and failed mutation gates for bounded concurrency/partial failure, role-specific responses for admin/operator/viewer, drift report fixture, and deterministic tasks/events.
+- Delayed and failed mutation gates for bounded concurrency/partial failure, drift report fixture, and deterministic tasks/events. Role selection is **client-side only**: the fixture sets the `chv_role` cookie consumed by UI gating, while all mocked BFF/API responses are identical across roles and do not enforce server-side authorization.
 - Waits use hydration/visible-outcome assertions; no fixed sleeps or `waitForTimeout` in the qualification spec/fixtures.
 
 ## Automated journey results
 
 | Journey | Persona / role | Status | Metric ms | Playwright ms | Clicks | Key activations | History navigations |
 |---|---|---|---:|---:|---:|---:|---:|
-| `search-single-entry` | novice-infrastructure / admin | passed | 588 | 675 | 1 | 3 | 2 |
-| `inventory-pagination-120` | novice-infrastructure / admin | passed | 560 | 607 | 2 | 0 | 4 |
-| `stale-unknown-offline` | novice-infrastructure / admin | passed | 1,321 | 1,373 | 4 | 0 | 5 |
-| `failed-task-diagnosis` | expert-operator / admin | passed | 681 | 731 | 4 | 4 | 4 |
-| `technical-details-migrate-delete` | expert-operator / operator | passed | 11,334 | 11,382 | 14 | 2 | 1 |
-| `guided-create-from-image` | novice-infrastructure / operator | passed | 723 | 771 | 5 | 1 | 1 |
-| `bulk-bounded-concurrency` | expert-operator / operator | passed | 6,049 | 6,098 | 9 | 1 | 1 |
-| `bulk-partial-failure-shutdown` | expert-operator / admin | passed | 1,007 | 1,057 | 12 | 0 | 1 |
-| `architecture-drift` | expert-operator / operator | passed | 472 | 523 | 2 | 0 | 1 |
-| `viewer-authorization` | cross-role / viewer | passed | 689 | 736 | 2 | 2 | 2 |
-| `keyboard-axe-reflow` | cross-role / admin | passed | 11,783 | 11,840 | 4 | 4 | 16 |
-| `screenshot-matrix` | cross-role / admin | passed | 11,836 | 11,900 | 20 | 0 | 42 |
+| `search-single-entry` | novice-infrastructure / admin | passed | 615 | 702 | 1 | 3 | 2 |
+| `inventory-pagination-120` | novice-infrastructure / admin | passed | 557 | 605 | 2 | 0 | 4 |
+| `stale-unknown-offline` | novice-infrastructure / admin | passed | 1,243 | 1,294 | 4 | 0 | 5 |
+| `failed-task-diagnosis` | expert-operator / admin | passed | 679 | 729 | 4 | 4 | 4 |
+| `technical-details-migrate-delete` | expert-operator / operator | passed | 11,327 | 11,374 | 14 | 2 | 1 |
+| `guided-create-from-image` | novice-infrastructure / operator | passed | 743 | 796 | 5 | 1 | 1 |
+| `bulk-bounded-concurrency` | expert-operator / operator | passed | 6,066 | 6,115 | 9 | 1 | 1 |
+| `bulk-partial-failure-shutdown` | expert-operator / admin | passed | 969 | 1,018 | 12 | 0 | 1 |
+| `architecture-drift` | expert-operator / operator | passed | 460 | 514 | 2 | 0 | 1 |
+| `viewer-authorization` | cross-role / viewer | passed | 709 | 757 | 2 | 2 | 2 |
+| `keyboard-axe-reflow` | cross-role / admin | passed | 11,881 | 11,944 | 4 | 4 | 16 |
+| `screenshot-matrix` | cross-role / admin | passed | 11,897 | 11,965 | 20 | 0 | 42 |
 
 > Click, key-activation, and history-navigation counts are machine instrumentation from automated route-click journeys (`sessionStorage['__ux16_metrics']`). They are **not** human usability, effort, or task-time measurements and must not be cited as such.
 
@@ -86,7 +94,7 @@ All tests run against a deterministic Playwright-routed BFF/API fixture with fix
 - **Pagination and truthful summaries:** 120 records render across 3 pages of 50; page 1 reports 36 observed vs 40 desired running and 4 without observation; failed filter returns 10 rows with truthful page summary.
 - **Unknown/stale/offline explainability:** stale host and detail are labeled stale observation; unobserved host says `Not observed` (never `Offline`); unobserved instance row shows `Running (desired)` + `pending-observation`; detail explains desired projection vs missing agent observation. A failed refresh retains last-known metrics and a stale notice, then clears it on successful refresh.
 - **Failed operation in one activation:** expanded tray exposes the failure cause; one keyboard activation on the tray task link opens canonical task detail, and one activation on the resource timeline link opens the same task detail. Sanitized tray/task-detail/timeline/related-events assertions confirm fixture password/token/session/PATH markers are absent there.
-- **Technical details disclosure:** attachments and placement are inspected through the single Technical details disclosure (one disclosure element, 2 volume links, 2 network links, host `node-2` link). Raw failure message leakage is recorded as unresolved below.
+- **Technical details disclosure:** attachments and placement are inspected through the single Technical details disclosure (one disclosure element, 2 volume links, 2 network links, host `node-2` link). Recorded failure diagnostics use the shared `sanitizeDiagnosticText` helper from `ui/src/lib/webui/task-detail.ts` in `VmTechnicalDetails`, `VolumeTechnicalDetails`, and `HostTechnicalDetails`: fixture password/bearer/session/PATH markers are absent while complete non-sensitive placement failure prose remains rendered as selectable text. Component tests cover secret/session/PATH/raw-env redaction, normal failure preservation, and text-only rendering; `technicalDetailsRedaction` passed.
 - **Migration:** `VmMigrateModal` shows the full-transfer downtime warning, requires disabled-by-default `pause_first`, excludes current/non-schedulable hosts, and sends `{vm_id:'vm-047', action:'migrate', target_node_id:'node-1', pause_first:true, force:false}` only after cancel/Escape checks issue zero mutations.
 - **Delete typed-confirmation cancel safety:** delete requires the exact instance name; mismatched confirmation keeps submit disabled; Cancel and Escape issue zero delete requests.
 - **Guided provisioning:** 3-step create requires a deliberate ready-image choice, explains prerequisites, preserves inputs after discard-cancel, reviews exact configuration, and sends the explicit image/network/placement payload. Closing a dirty wizard requires confirmation and Keep editing preserves values. Delayed submit gates then reports terminal success with reference. Cloud-init SSH key/userdata are absent from browser storage, cookies, URL, console, and post-submit state.
@@ -106,7 +114,7 @@ Derived from actual assertions and observed run output (full entries in `results
 | stale-unknown-offline | offlineRetainsLastKnown | passed | Failed refresh keeps metrics plus stale notice; success clears notice. |
 | failed-task-diagnosis | failedOperationOneActivation | passed | Tray cause plus one-activation tray and resource-timeline routes to same task detail. |
 | failed-task-diagnosis | failureDiagnosisRedaction | passed | Sanitized tray/task-detail/timeline/events omit fixture secret markers. |
-| technical-details-migrate-delete | technicalDetailsRedaction | **observed-unresolved** | `VmTechnicalDetails` `recorded-failures` rendered 4 raw fixture secret markers. |
+| technical-details-migrate-delete | technicalDetailsRedaction | passed | `VmTechnicalDetails` recorded failures sanitized password/bearer/session/PATH markers via shared helper while preserving complete non-sensitive prose as text. |
 | technical-details-migrate-delete | technicalDetailsOneDisclosure | passed | One disclosure exposed 2 volumes, 2 networks, host `node-2`. |
 | technical-details-migrate-delete | migrateDowntimeWarning | passed | Downtime warning, required pause-first, valid targets, cancel/Escape zero mutation, exact payload. |
 | technical-details-migrate-delete | deleteTypedConfirmationSafety | passed | Exact-name requirement; mismatch disabled; cancel/Escape zero delete requests. |
@@ -116,16 +124,16 @@ Derived from actual assertions and observed run output (full entries in `results
 | bulk-bounded-concurrency | bulkBoundedNoAccidentalSubmit | passed | Review dialog Cancel focus, Escape 0 requests, stop-at-3/2 queued, stop queued unsent, in-flight completes. |
 | bulk-partial-failure-shutdown | bulkUnsavedRetryAndGracefulShutdown | passed | Truthful 2/1 result, canonical link, retry rejected only, `force:false` shutdown. |
 | architecture-drift | driftDesiredObservedNonAutoApply | passed | Desired vs observed values, manual/non-auto-apply text, refresh `force_refresh:true` only. |
-| viewer-authorization | roleAuthorization | passed | Viewer bulk disabled with role reason; detail lifecycle/Migrate/Delete disabled; keyboard activation opens no dialog and sends zero writes. |
+| viewer-authorization | roleAuthorization | passed | Client-side role gating only: viewer `chv_role` cookie disabled bulk with role reason and detail lifecycle/Migrate/Delete; keyboard activation opens no dialog and issues zero writes. Responses identical across roles; no server-side authz claim. |
 | keyboard-axe-reflow | keyboardAndFocus | passed | Tray Enter/Escape, palette Ctrl+K/Escape, bulk dialog Cancel focus/Escape verified via keyboard. |
 | keyboard-axe-reflow | accessibilityAxe | passed | 7 Axe runs, 0 violations (`color-contrast` excluded, not claimed). |
 | keyboard-axe-reflow | reflowAndZoomEquivalence | passed | No page overflow at 390px, 640px zoom-equivalent, and CDP 640 CSS px / 2x DPR. |
 | keyboard-axe-reflow | manualKeyboardScreenReader | **pending** | PENDING — manual keyboard/screen-reader verification not run. |
-| screenshot-matrix | screenshotsBothThemesWidths | passed | 42 actual PNGs across themes/widths/zoom; 0 blockers. |
+| screenshot-matrix | screenshotsBothThemesWidths | passed | 42 actual PNGs across themes/widths/zoom verified by signature/IHDR dimensions; 0 blockers. |
 
-## Authorization results
+## Client-side role gating results (not server-side authorization)
 
-The `viewer-authorization` journey passed: viewer bulk actions are disabled with the shared role explanation; instance detail lifecycle, Migrate, and Delete controls are disabled/`aria-disabled`; keyboard activation opens no dialog and produces zero mutation/network write requests. Admin and operator write journeys exercised the enabled paths separately.
+The `viewer-authorization` journey passed against the client-side role cookie: with `chv_role=viewer`, bulk actions are disabled with the shared role explanation; instance detail lifecycle, Migrate, and Delete controls are disabled/`aria-disabled`; keyboard activation opens no dialog and produces zero mutation/network write requests. The fixture sets only the `chv_role` cookie consumed by the UI; mocked BFF/API responses are identical for admin, operator, and viewer. Admin and operator journeys exercise the enabled UI paths separately, but **server-side authorization enforcement is not verified** by this evidence.
 
 ## Keyboard, Axe, and reflow results
 
@@ -147,9 +155,11 @@ The `viewer-authorization` journey passed: viewer bulk actions are disabled with
 - **Reflow/zoom:** 11 checks across `/`, `/vms`, `/vms/vm-047`, `/tasks/task-failed-047` at 390×844, 640×800, and 640×800 at 2x DPR all recorded `documentScrollWidth === documentClientWidth === bodyScrollWidth === innerWidth` (no page-level horizontal overflow).
 - **Manual keyboard/screen-reader verification remains PENDING — NOT RUN**; automated Axe/keyboard checks do not replace it.
 
-## Screenshot inventory
+## Screenshot inventory and PNG verification
 
-All files live under `docs/evidence/webui-ux/screenshots/`. The runner verified each reported file exists, is non-empty, and has PNG dimensions matching recorded metadata (42 actual PNG files, 42 verified captured, 0 blocked, 0 unreported files).
+All files live under `docs/evidence/webui-ux/screenshots/`. The runner decodes the 8-byte PNG signature and the IHDR width/height from each file on disk, compares those dimensions against the expected viewport dimensions and the recorded `pixelWidth`/`pixelHeight` metadata, and counts only fully verified captures. The screenshot-matrix journey records 0 blockers and the qualification runner exits nonzero if any required screenshot is missing, blocked, invalid, or dimension-mismatched. Verification helper tests live in `ui/src/lib/webui/ux16-qualification-lib.test.ts`.
+
+Recorded verification: **42 actual PNG files, 42 verified captured, 0 blocked, 0 missing, 0 invalid, 0 dimension mismatches, 0 unreported files**.
 
 | Group | Files | Count | Dimensions |
 |---|---|---:|---|
@@ -161,7 +171,7 @@ Captures use animations disabled. Light and dark theme captures were verified di
 
 ## Baseline attempt (`14606b13ee6d`)
 
-Baseline commit `14606b13ee6d929d64630612c2a175d8642f3665` (`docs(release): record rc.23 passing exact-tag lanes (#1113)`) was checked out in a temporary isolated git worktree at `/tmp/opencode/ux16-baseline` (removed after the attempt; release refs/tags and host state were not modified). The new spec/fixtures/runner were copied in without modifying baseline application source. Because the baseline `ui/playwright.config.ts` hardcodes port 4173, a temporary harness config pointed Playwright at the runner preview on port 4651 and reduced `expect`/action/test timeouts (`expect` 500 ms, action 2000 ms, test 20 s, screenshot matrix 60 s) to bound the attempt. The baseline UI build succeeded (12.2 s); the recorded attempt ran with `--skip-build`.
+Baseline commit `14606b13ee6d929d64630612c2a175d8642f3665` (`docs(release): record rc.23 passing exact-tag lanes (#1113)`) was checked out in a temporary isolated git worktree at `/tmp/opencode/ux16-baseline` (removed after the attempt; release refs/tags and host state were not modified). The updated spec/fixtures/runner (including shared PNG verification and blocking screenshot-matrix failure semantics) were copied in without modifying baseline application source. Because the baseline `ui/playwright.config.ts` hardcodes port 4173, a temporary harness config pointed Playwright at the runner preview on port 4651 and reduced `expect`/action/navigation/test timeouts (`expect` 500 ms, action 2000 ms, navigation 5000 ms, test 20 s, screenshot-matrix 60 s) to bound the attempt. The baseline UI build succeeded; the recorded attempt ran with `--skip-build`.
 
 Recorded command:
 
@@ -173,20 +183,20 @@ node ui/scripts/ux16-qualification.mjs \
 
 Measured outcome (`baseline-attempt.json`, raw in `baseline-results.json`):
 
-- Preview ready in 806 ms; Playwright ran 65.1 s with exit code 1.
-- **1/12 passed** (`screenshot-matrix`), **11/12 failed**. Failures occurred before journey completion (missing command palette dialog, pager label, freshness labels, task tray panel, technical-details disclosure, guided create controls, bulk action bar, drift desired/observed text, etc.).
-- Because 11 journeys failed before completion, baseline completion counts, click/navigation metrics, and consequence checklist entries are **unavailable/blocked for those journeys** and are not inferred.
-- `screenshot-matrix` produced only **6/42** required captures (4 drift-panel captures plus 2 640px/2x dashboard/instance-detail captures) and recorded **36 explicit blockers** for missing baseline selectors/features. Those baseline PNGs are not part of the post-change inventory; blockers are enumerated in `baseline-results.json`/`baseline-attempt.json`.
+- Preview ready in 806 ms; Playwright ran 64.77 s with exit code 1; full runner 66.27 s.
+- **0/12 passed**, **12/12 failed**. Eleven journeys failed before completion (missing command palette dialog, pager label, freshness labels, task tray panel, technical-details disclosure, guided create controls, bulk action bar, drift desired/observed text, etc.).
+- `screenshot-matrix` produced only **6/42** required captures (4 drift-panel captures plus 2 640px/2x dashboard/instance-detail captures) and recorded **36 explicit blockers** for missing baseline selectors/features. The updated screenshot-matrix test failed and marked its consequence checklist item **blocked** rather than passed. The 6 actual baseline captures passed PNG signature/IHDR dimension verification; they are not part of the post-change inventory. Blockers are enumerated in `baseline-results.json`/`baseline-attempt.json`.
+- Because the 11 non-screenshot journeys failed before completion and `screenshot-matrix` failed on 36 blockers, baseline completion counts, click/navigation metrics, and consequence checklist entries are **unavailable/blocked for those journeys** and are not inferred.
 - Baseline timings were measured under reduced harness timeouts and failure short-circuiting; they are **not** directly comparable to post-change wall-clock durations and are not human task times.
 
-## Failures and unresolved findings
+## Verification notes and limitations
 
-1. **Observed unresolved — raw failure diagnostics in `VmTechnicalDetails`:** within the technical-details disclosure, the `recorded-failures` surface rendered the raw `task.error_message` markers `qual-password-secret-047`, `qual-bearer-secret-047`, `qual-session-secret-047`, and `/usr/local/sbin` without client sanitization. The journey records `technical-details-raw-failure-message` as `observed-unresolved` instead of asserting redaction. Sanitized tray, task-detail, timeline, and related-events assertions remain separately verified. This leak requires follow-up and is not fixed in this slice.
+1. **Technical-details failure redaction (resolved in this review cycle):** the earlier qualification run recorded raw `task.error_message` markers in `VmTechnicalDetails` `recorded-failures`. That finding is fixed in `64e82dc6`: VM, volume, and host technical-details surfaces now sanitize recorded failure diagnostics with the shared `sanitizeDiagnosticText` helper from `ui/src/lib/webui/task-detail.ts` (rendered as text only). Component tests assert password/bearer/session/PATH/raw-env redaction and preservation of complete non-sensitive prose. The UX16 journey now asserts the markers are absent and normal failure prose is present; `technicalDetailsRedaction` is **passed**, and there are no `observed-unresolved` checklist entries or unresolved product findings in this run.
 2. **Color contrast not qualified:** Axe `color-contrast` is disabled in UX16 and owned by UX02 / #1119; no contrast claim is made.
 3. **Axe incomplete items:** 1 incomplete item each on dashboard 1440, task detail 1440, and dashboard 640px zoom-equivalent requires manual review.
 4. **Manual keyboard and screen-reader verification pending:** not run.
 5. **Human usability study pending:** no participants recruited or run; see below.
-6. **Mocked environment limitation:** all automated journey assertions run against Playwright route mocks in a preview build. They are not production proof and do not validate real backend, authorization enforcement server-side, or Cloud Hypervisor behavior.
+6. **Mocked environment and client-role limitation:** all automated journey assertions run against Playwright route mocks in a preview build. They are not production proof and do not validate real backend, server-side authorization enforcement, or Cloud Hypervisor behavior. Role journeys only verify client-side UI gating from the `chv_role` cookie while responses stay identical.
 7. **Baseline limitations:** baseline results are an attempted run with many blocked journeys/captures under a bounded harness, not a full baseline measurement.
 
 ## Human usability study protocol and targets

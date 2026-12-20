@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 1007,
-  "startedAt": "2026-12-20T10:42:02.761Z",
-  "finishedAt": "2026-12-20T10:42:03.768Z",
+  "durationMs": 969,
+  "startedAt": "2026-12-20T11:01:05.931Z",
+  "finishedAt": "2026-12-20T11:01:06.900Z",
   "checks": [
     {
       "name": "partial-failure-results",

@@ -8,17 +8,17 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 11334,
-  "startedAt": "2026-12-20T10:41:44.504Z",
-  "finishedAt": "2026-12-20T10:41:55.838Z",
+  "durationMs": 11327,
+  "startedAt": "2026-12-20T11:00:47.636Z",
+  "finishedAt": "2026-12-20T11:00:58.963Z",
   "checks": [
     {
       "name": "technical-disclosure-content",
       "detail": "One disclosure contained stable IDs, host link, state source, snapshots=2, 2 volume attachments with devices, 2 NICs with addresses"
     },
     {
-      "name": "technical-details-raw-failure-leak",
-      "detail": "observed unsanitized markers: qual-password-secret-047, qual-bearer-secret-047, qual-session-secret-047, /usr/local/sbin"
+      "name": "technical-details-failure-redaction",
+      "detail": "recorded-failures preserved complete placement failure prose and omitted password/bearer/session/PATH markers"
     },
     {
       "name": "migrate-modal-warning",
@@ -47,9 +47,9 @@
   ],
   "consequenceChecklist": {
     "technicalDetailsRedaction": {
-      "status": "observed-unresolved",
-      "source": "observed-output",
-      "detail": "Observed unresolved leak in VmTechnicalDetails recorded-failures (4 fixture secret markers rendered raw). Sanitized tray/task-detail surfaces remain verified separately."
+      "status": "passed",
+      "source": "assertion",
+      "detail": "VmTechnicalDetails recorded-failures sanitized fixture password/bearer/session/PATH markers while preserving complete non-sensitive failure prose as text."
     },
     "technicalDetailsOneDisclosure": {
       "status": "passed",
@@ -99,13 +99,7 @@
       }
     ]
   },
-  "unresolvedFindings": [
-    {
-      "id": "technical-details-raw-failure-message",
-      "status": "observed-unresolved",
-      "detail": "VmTechnicalDetails recorded-failures rendered unsanitized error_message markers: qual-password-secret-047, qual-bearer-secret-047, qual-session-secret-047, /usr/local/sbin"
-    }
-  ],
+  "unresolvedFindings": [],
   "screenshots": [],
   "extra": {}
 }
