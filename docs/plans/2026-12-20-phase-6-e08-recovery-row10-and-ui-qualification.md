@@ -267,8 +267,8 @@ cargo test -p <package>
 cargo clippy -p <package> --all-targets -- -D warnings
 # Proto changes: never hand-edit gen/rust; run workspace build
 cargo build --workspace
-buf lint
-buf breaking --against '../.git#ref=refs/remotes/origin/main,subdir=proto'
+(cd proto && buf lint)
+(cd proto && buf breaking --against '../.git#ref=refs/remotes/origin/main,subdir=proto')
 
 # Migration changes (additive only; never edit shipped migrations)
 ./scripts/check-migrations-unique.sh
