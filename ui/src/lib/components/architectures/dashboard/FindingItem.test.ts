@@ -76,4 +76,50 @@ describe('FindingItem', () => {
 		rerender({ finding: { ...BASE_FINDING, severity: 'info' } });
 		expect(container.querySelector('.finding-info')).not.toBeNull();
 	});
+
+	it('renders plain cause, exact diagnostic, safe step and schema evidence', () => {
+		const { getByTestId } = render(FindingItem, {
+			props: {
+				finding: BASE_FINDING,
+				schemaEvidence: {
+					apiVersion: 'chv.kubedo.io/v1alpha1',
+					kind: 'CHVArchitecture',
+					architectureVersion: 2
+				}
+			}
+		});
+
+		expect(getByTestId('finding-cause').textContent).toContain('not valid CIDR notation');
+		expect(getByTestId('finding-safe-step').textContent).toContain('Use 10.0.0.0/24');
+		expect(getByTestId('finding-diagnostic').textContent).toBe(
+			'INVALID_CIDR @ networks[0].cidr · networks/lan'
+		);
+		expect(getByTestId('finding-schema-evidence').textContent).toBe(
+			'CHVArchitecture · chv.kubedo.io/v1alpha1 · architecture v2'
+		);
+	});
+
+	it('emits rich finding selection for resource and field links', async () => {
+		const onSelectFinding = vi.fn();
+		const { getByTestId } = render(FindingItem, {
+			props: { finding: BASE_FINDING, onSelectFinding }
+		});
+
+		await fireEvent.click(getByTestId('finding-resource-ref'));
+		expect(onSelectFinding).toHaveBeenCalledWith(BASE_FINDING);
+
+		onSelectFinding.mockClear();
+		await fireEvent.click(getByTestId('finding-field-link'));
+		expect(onSelectFinding).toHaveBeenCalledWith(BASE_FINDING);
+	});
+
+	it('falls back to onSelectField for field-link clicks', async () => {
+		const onSelectField = vi.fn();
+		const { getByTestId } = render(FindingItem, {
+			props: { finding: BASE_FINDING, onSelectField }
+		});
+
+		await fireEvent.click(getByTestId('finding-field-link'));
+		expect(onSelectField).toHaveBeenCalledWith('networks[0].cidr', 'networks/lan');
+	});
 });

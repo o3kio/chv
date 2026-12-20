@@ -97,9 +97,21 @@ const MOCK_CONFIG: NetboxConfigResponse = {
 	updated_at: NOW
 };
 
+interface QueuedResponse {
+	status: number;
+	body: unknown;
+	gate?: Promise<void>;
+	started?: () => void;
+	done?: () => void;
+}
+
 class FakeNetboxBackend {
 	architectures: MockArch[] = [];
 	private idCounter = 0;
+	configById = new Map<string, NetboxConfigResponse | null>();
+	configGetOverrides = new Map<string, QueuedResponse[]>();
+	upsertOverrides: QueuedResponse[] = [];
+	runsById = new Map<string, NetboxRunSummaryResponse[]>();
 
 	// Latest recorded request bodies (the wire-level assertions).
 	lastConfigGetBody: { id?: string } | null = null;
@@ -196,6 +208,19 @@ async function installArchitectureMocks(page: Page, backend: FakeNetboxBackend) 
 		await json(route, 200, { architecture: arch });
 	});
 
+	await page.route('**/v1/architectures/drift', async (route) =>
+		json(route, 200, {
+			drift_report_id: null,
+			status: 'unknown',
+			findings: [],
+			summary: { total: 0, by_type: {} },
+			baseline_version_id: 'ver-1',
+			computed_at: NOW,
+			cache_hit: false,
+			error_message: null
+		})
+	);
+
 	// Sidebar fetches that must not 404.
 	await page.route('**/v1/nodes', async (route) =>
 		json(route, 200, { items: [], page: { page: 1, page_size: 50, total_items: 0 } })
@@ -217,10 +242,25 @@ async function installNetboxMocks(
 			body: JSON.stringify(body)
 		});
 
-	const configResponse = 'config' in options ? options.config : MOCK_CONFIG;
+	const defaultConfigResponse = 'config' in options ? options.config : MOCK_CONFIG;
 
 	await page.route('**/v1/architectures/netbox/config/get', async (route) => {
-		backend.lastConfigGetBody = route.request().postDataJSON() as { id?: string };
+		const body = route.request().postDataJSON() as { id?: string };
+		backend.lastConfigGetBody = body;
+		const override = body.id
+			? backend.configGetOverrides.get(body.id)?.shift()
+			: undefined;
+		if (override) {
+			override.started?.();
+			if (override.gate) await override.gate;
+			await json(route, override.status, override.body);
+			override.done?.();
+			return;
+		}
+		const configResponse =
+			body.id && backend.configById.has(body.id)
+				? backend.configById.get(body.id)
+				: defaultConfigResponse;
 		if (!configResponse) {
 			await json(route, 404, { message: 'no config', code: 'NETBOX_NOT_CONFIGURED' });
 			return;
@@ -231,6 +271,17 @@ async function installNetboxMocks(
 
 	await page.route('**/v1/architectures/netbox/config/upsert', async (route) => {
 		backend.lastUpsertBody = route.request().postDataJSON() as Record<string, unknown>;
+		const override = backend.upsertOverrides.shift();
+		if (override) {
+			override.started?.();
+			if (override.gate) await override.gate;
+			await json(route, override.status, override.body);
+			override.done?.();
+			return;
+		}
+		const id = backend.lastUpsertBody?.id as string | undefined;
+		const configResponse =
+			id && backend.configById.has(id) ? backend.configById.get(id) : defaultConfigResponse;
 		await json(route, 200, configResponse ?? MOCK_CONFIG);
 	});
 
@@ -266,7 +317,11 @@ async function installNetboxMocks(
 	});
 
 	await page.route('**/v1/architectures/netbox/runs/list', async (route) => {
-		await json(route, 200, { runs: backend.runs });
+		const body = route.request().postDataJSON() as { id?: string };
+		const runs = body.id && backend.runsById.has(body.id)
+			? backend.runsById.get(body.id)!
+			: backend.runs;
+		await json(route, 200, { runs });
 	});
 
 	await page.route('**/v1/architectures/netbox/runs/get', async (route) => {
@@ -673,5 +728,209 @@ test.describe('Architecture Designer — NetBox projection tab', () => {
 			.inputValue()
 			.catch(() => '');
 		expect(tokenValue).toBe('');
+	});
+
+	test('netbox architecture switch hides A config/runs while B is delayed and surfaces B error', async ({ page }) => {
+		const backend = new FakeNetboxBackend([], []);
+		const alpha = backend.create({ name: 'alpha' });
+		const bravo = backend.create({ name: 'bravo' });
+		bravo.version_number = 2;
+		const ENDPOINT_A = 'https://netbox-alpha.example.internal';
+		const ENDPOINT_B = 'https://netbox-bravo.example.internal';
+		backend.configById.set(alpha.id, {
+			...MOCK_CONFIG,
+			architecture_id: alpha.id,
+			endpoint: ENDPOINT_A
+		});
+		backend.configById.set(bravo.id, {
+			...MOCK_CONFIG,
+			architecture_id: bravo.id,
+			endpoint: ENDPOINT_B
+		});
+		backend.runsById.set(alpha.id, [
+			{
+				...RUN_SUCCEEDED,
+				id: 'netrun-alpha',
+				architecture_id: alpha.id,
+				summary: { create: 9, update: 0, no_op: 0, conflict: 0, stale: 0 }
+			}
+		]);
+		backend.runsById.set(bravo.id, []);
+
+		let releaseB!: () => void;
+		const gateB = new Promise<void>((resolve) => (releaseB = resolve));
+		let markStarted!: () => void;
+		const startedB = new Promise<void>((resolve) => (markStarted = resolve));
+		backend.configGetOverrides.set(bravo.id, [
+			{
+				status: 500,
+				body: { message: 'B netbox config exploded', code: 'INTERNAL' },
+				gate: gateB,
+				started: markStarted
+			}
+		]);
+
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+		await installNetboxMocks(page, backend);
+		await page.goto('/architectures');
+		await page.getByRole('link', { name: /Open architecture alpha/i }).click();
+		await expect(page).toHaveURL(/\/architectures\/arch-1$/);
+		await page.getByTestId('tab-netbox').click();
+		await expect(page.getByTestId('netbox-endpoint-input')).toHaveValue(ENDPOINT_A);
+		await expect(page.getByTestId('netbox-run-row')).toHaveCount(1);
+		await expect(page.getByTestId('netbox-run-row')).toContainText('9 create');
+
+		await page.getByRole('button', { name: /Back to architectures/i }).click();
+		await expect(page).toHaveURL(/\/architectures$/);
+		await page.getByRole('link', { name: /Open architecture bravo/i }).click();
+		await expect(page).toHaveURL(/\/architectures\/arch-2$/);
+		await page.getByTestId('tab-netbox').click();
+		await startedB;
+
+		await expect(page.getByTestId('netbox-config-loading')).toBeVisible();
+		await expect(page.getByTestId('netbox-endpoint-input')).toHaveCount(0);
+		await expect(page.getByText(ENDPOINT_A)).toHaveCount(0);
+		await expect(page.getByTestId('netbox-run-row')).toHaveCount(0);
+		await expect(page.getByText('9 create')).toHaveCount(0);
+
+		releaseB();
+		const errorBanner = page.getByTestId('netbox-config-error-banner');
+		await expect(errorBanner).toBeVisible();
+		await expect(errorBanner).toContainText('B netbox config exploded');
+		await expect(page.getByTestId('netbox-endpoint-input')).toHaveValue('');
+		await expect(page.getByTestId('netbox-config-expected-version')).toContainText('(expected version 2)');
+		await expect(page.getByText(ENDPOINT_A)).toHaveCount(0);
+		await expect(page.getByTestId('netbox-run-row')).toHaveCount(0);
+		await expect(page.getByTestId('netbox-runs-empty')).toBeVisible();
+	});
+
+	test('netbox deferred stale conflict from A after switching to B never flags B', async ({ page }) => {
+		const backend = new FakeNetboxBackend([], []);
+		const alpha = backend.create({ name: 'alpha' });
+		const bravo = backend.create({ name: 'bravo' });
+		alpha.version_number = 3;
+		bravo.version_number = 5;
+		const ENDPOINT_A = 'https://netbox-alpha.example.internal';
+		const ENDPOINT_B = 'https://netbox-bravo.example.internal';
+		backend.configById.set(alpha.id, {
+			...MOCK_CONFIG,
+			architecture_id: alpha.id,
+			endpoint: ENDPOINT_A
+		});
+		backend.configById.set(bravo.id, {
+			...MOCK_CONFIG,
+			architecture_id: bravo.id,
+			endpoint: ENDPOINT_B
+		});
+		backend.runsById.set(alpha.id, []);
+		backend.runsById.set(bravo.id, []);
+
+		let releaseUpsert!: () => void;
+		const gate = new Promise<void>((resolve) => (releaseUpsert = resolve));
+		let markStarted!: () => void;
+		const started = new Promise<void>((resolve) => (markStarted = resolve));
+		let markDone!: () => void;
+		const done = new Promise<void>((resolve) => (markDone = resolve));
+		backend.upsertOverrides.push({
+			status: 409,
+			body: { message: 'stale alpha version', code: 'PLAN_EXPIRED' },
+			gate,
+			started: markStarted,
+			done: markDone
+		});
+
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+		await installNetboxMocks(page, backend);
+		await page.goto('/architectures');
+		await page.getByRole('link', { name: /Open architecture alpha/i }).click();
+		await expect(page).toHaveURL(/\/architectures\/arch-1$/);
+		await page.getByTestId('tab-netbox').click();
+		await expect(page.getByTestId('netbox-endpoint-input')).toHaveValue(ENDPOINT_A);
+		await expect(page.getByTestId('netbox-config-expected-version')).toContainText('(expected version 3)');
+
+		await page.getByTestId('netbox-config-save-button').click();
+		await started;
+		expect(backend.lastUpsertBody?.id).toBe('arch-1');
+		expect(backend.lastUpsertBody?.expected_version).toBe(3);
+
+		await page.getByRole('button', { name: /Back to architectures/i }).click();
+		await expect(page).toHaveURL(/\/architectures$/);
+		await page.getByRole('link', { name: /Open architecture bravo/i }).click();
+		await expect(page).toHaveURL(/\/architectures\/arch-2$/);
+		await page.getByTestId('tab-netbox').click();
+		await expect(page.getByTestId('netbox-endpoint-input')).toHaveValue(ENDPOINT_B);
+		await expect(page.getByTestId('netbox-config-expected-version')).toContainText('(expected version 5)');
+
+		releaseUpsert();
+		await done;
+		// The rejected A save is toasted by mutateWithRefresh; seeing it proves
+		// the deferred rejection reached the client before asserting B is clean.
+		await expect(page.getByText('Failed to save NetBox config')).toBeVisible();
+		await expect(page.getByTestId('stale-version-banner')).toHaveCount(0);
+		await expect(page.getByTestId('netbox-endpoint-input')).toHaveValue(ENDPOINT_B);
+		await expect(page.getByTestId('netbox-config-expected-version')).toContainText('(expected version 5)');
+	});
+
+	test('netbox per-action 403 keeps detail and drafts mounted with inline errors', async ({ page }) => {
+		const backend = new FakeNetboxBackend(
+			[
+				{
+					status: 403,
+					body: {
+						message: 'Production export requires admin',
+						code: 'PRODUCTION_REQUIRES_ADMIN'
+					}
+				}
+			],
+			[]
+		);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+		await installNetboxMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'netbox-forbidden');
+		await page.getByTestId('tab-netbox').click();
+		const endpoint = page.getByTestId('netbox-endpoint-input');
+		await expect(endpoint).toHaveValue('https://netbox.example.internal');
+
+		const EXPORT_DRAFT = 'https://draft-after-export-403.example.internal';
+		await endpoint.fill(EXPORT_DRAFT);
+		await page.getByTestId('netbox-export-button').click();
+
+		const exportBanner = page.getByTestId('netbox-export-error');
+		await expect(exportBanner).toBeVisible();
+		await expect(exportBanner).toHaveAttribute(
+			'data-netbox-error-code',
+			'PRODUCTION_REQUIRES_ADMIN'
+		);
+		await expect(exportBanner).toContainText(/require an admin/i);
+		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
+		await expect(page.getByText('Could not load architecture')).toHaveCount(0);
+		await expect(page.getByTestId('netbox-config-form')).toBeVisible();
+		await expect(endpoint).toHaveValue(EXPORT_DRAFT);
+
+		backend.upsertOverrides.push({
+			status: 403,
+			body: { message: 'delete retention policy requires admin', code: 'FORBIDDEN' }
+		});
+		const SAVE_DRAFT = 'https://draft-after-save-403.example.internal';
+		await endpoint.fill(SAVE_DRAFT);
+		await page.getByTestId('netbox-retention-input').selectOption('delete');
+		await page.getByTestId('netbox-config-save-button').click();
+
+		const saveBanner = page.getByTestId('netbox-save-error');
+		await expect(saveBanner).toBeVisible();
+		await expect(saveBanner).toHaveAttribute('data-netbox-error-code', 'FORBIDDEN');
+		await expect(saveBanner).toContainText('delete retention policy requires admin');
+		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
+		await expect(page.getByText('Could not load architecture')).toHaveCount(0);
+		await expect(page.getByTestId('netbox-config-form')).toBeVisible();
+		await expect(endpoint).toHaveValue(SAVE_DRAFT);
+		await expect(page.getByTestId('netbox-retention-input')).toHaveValue('delete');
+		await expect(page.getByTestId('netbox-config-expected-version')).toContainText(
+			'(expected version 1)'
+		);
 	});
 });

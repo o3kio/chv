@@ -12,6 +12,10 @@ import {
 	type PlanMode
 } from '#lib/bff/architectures.ts';
 import { mutateWithRefresh } from './mutation.svelte';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 
 /**
  * Reactive Svelte 5 runes-based store for Phase 5 apply runs.
@@ -54,7 +58,10 @@ class ArchitectureRunsStore {
 	});
 
 	private pollTimer: ReturnType<typeof setTimeout> | null = null;
-	private pollAbort = false;
+	/** Monotonic token bumped by every pollRun/stopPolling so older ticks are inert. */
+	private pollGeneration = 0;
+	/** Generation token incremented by reset() so late writes are dropped. */
+	private session = 0;
 
 	get currentRun(): ApplyRunDetail | null {
 		return this.state.currentRun;
@@ -86,6 +93,7 @@ class ArchitectureRunsStore {
 		acknowledgedWarnings: boolean,
 		mode: PlanMode = 'apply'
 	): Promise<ApplyRunResult> {
+		const session = this.session;
 		const token = getStoredToken() ?? undefined;
 		const fn = mode === 'destroy' ? bffDestroy : bffApply;
 		const result = await mutateWithRefresh<ApplyRunResult>(
@@ -108,6 +116,9 @@ class ArchitectureRunsStore {
 			}
 		);
 
+		// A session reset while the apply was in flight must not seed state or
+		// navigate the next account to the previous account's run page.
+		if (session !== this.session) return result;
 		// Seed currentRun so the destination page paints without a
 		// round-trip. The polling loop will refresh it on the next tick.
 		this.state.currentRun = {
@@ -137,18 +148,21 @@ class ArchitectureRunsStore {
 	 * rendered.
 	 */
 	async fetchRun(architectureId: string, runId: string): Promise<ApplyRunDetail> {
+		const session = this.session;
 		const token = getStoredToken() ?? undefined;
 		this.state.loading = true;
 		this.state.error = null;
 		try {
 			const run = await getApplyRun(architectureId, runId, token);
-			this.state.currentRun = run;
+			if (session === this.session) this.state.currentRun = run;
 			return run;
 		} catch (err) {
-			this.state.error = err instanceof Error ? err.message : 'Failed to load run';
+			if (session === this.session) {
+				this.state.error = err instanceof Error ? err.message : 'Failed to load run';
+			}
 			throw err;
 		} finally {
-			this.state.loading = false;
+			if (session === this.session) this.state.loading = false;
 		}
 	}
 
@@ -167,14 +181,17 @@ class ArchitectureRunsStore {
 	 */
 	pollRun(architectureId: string, runId: string, intervalMs = DEFAULT_POLL_INTERVAL_MS): void {
 		this.stopPolling();
-		this.pollAbort = false;
+		const session = this.session;
+		const generation = this.pollGeneration;
+		const isCurrent = () => session === this.session && generation === this.pollGeneration;
 		this.state.polling = true;
 
 		const tick = async () => {
-			if (this.pollAbort) return;
+			if (!isCurrent()) return;
 			try {
 				const token = getStoredToken() ?? undefined;
 				const run = await getApplyRun(architectureId, runId, token);
+				if (!isCurrent()) return;
 				this.state.currentRun = run;
 				this.state.error = null;
 				if (isTerminalRunStatus(run.status)) {
@@ -182,13 +199,14 @@ class ArchitectureRunsStore {
 					return;
 				}
 			} catch (err) {
+				if (!isCurrent()) return;
 				// Soft-fail: keep the prior currentRun so the user does not
 				// lose context on a transient network blip; surface the
 				// error message so the page can banner it. We keep polling
 				// to recover automatically.
 				this.state.error = err instanceof Error ? err.message : 'Failed to refresh run';
 			}
-			if (!this.pollAbort) {
+			if (isCurrent()) {
 				this.pollTimer = setTimeout(tick, intervalMs);
 			}
 		};
@@ -200,7 +218,7 @@ class ArchitectureRunsStore {
 	 * Cancel any in-flight polling loop. Idempotent.
 	 */
 	stopPolling(): void {
-		this.pollAbort = true;
+		this.pollGeneration += 1;
 		if (this.pollTimer !== null) {
 			clearTimeout(this.pollTimer);
 			this.pollTimer = null;
@@ -213,6 +231,7 @@ class ArchitectureRunsStore {
 	 * cleanup so the next visit starts fresh.
 	 */
 	reset(): void {
+		this.session += 1;
 		this.stopPolling();
 		this.state.currentRun = null;
 		this.state.error = null;
@@ -221,3 +240,9 @@ class ArchitectureRunsStore {
 }
 
 export const architectureRunsStore = new ArchitectureRunsStore();
+
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureRunsStore.reset();
+});

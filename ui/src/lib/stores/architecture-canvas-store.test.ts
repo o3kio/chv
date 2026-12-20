@@ -24,6 +24,7 @@ vi.mock('#lib/stores/architecture-store.svelte.ts', () => {
 });
 
 import { architectureStore } from '#lib/stores/architecture-store.svelte.ts';
+import { notifySessionReset } from './session-reset.ts';
 import {
 	architectureCanvasStore,
 	type GraphPayload
@@ -34,6 +35,43 @@ const updateMock = architectureStore.update as unknown as ReturnType<typeof vi.f
 beforeEach(() => {
 	architectureCanvasStore.load(null);
 	updateMock.mockReset();
+});
+
+describe('architectureCanvasStore — session reset semantics', () => {
+	it('preserves canvas edits on a non-terminating 403 reset and clears on termination', () => {
+		architectureCanvasStore.addNode('host', { x: 0, y: 0 }, 'draft-host');
+		architectureCanvasStore.selectedNodeId = 'node-host-draft-host';
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: false });
+
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-host-draft-host']);
+		expect(architectureCanvasStore.selectedNodeId).toBe('node-host-draft-host');
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		notifySessionReset({ reason: 'auth', sessionTerminated: true });
+
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureCanvasStore.selectedNodeId).toBeNull();
+		expect(architectureCanvasStore.dirty).toBe(false);
+	});
+});
+
+describe('architectureCanvasStore — reset', () => {
+	it('clears nodes, edges, selection, and dirty state', () => {
+		architectureCanvasStore.addNode('host', { x: 0, y: 0 }, 'h');
+		architectureCanvasStore.addNode('instance', { x: 10, y: 0 }, 'vm');
+		architectureCanvasStore.addEdge('node-instance-vm', 'node-host-h', 'placed_on');
+		architectureCanvasStore.selectedNodeId = 'node-host-h';
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		architectureCanvasStore.reset();
+
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureCanvasStore.edges).toEqual([]);
+		expect(architectureCanvasStore.selectedNodeId).toBeNull();
+		expect(architectureCanvasStore.dirty).toBe(false);
+	});
 });
 
 describe('architectureCanvasStore — node CRUD', () => {
@@ -276,5 +314,43 @@ describe('architectureCanvasStore — persist', () => {
 		updateMock.mockRejectedValueOnce(new Error('boom'));
 		await expect(architectureCanvasStore.persist('arch-1', 7)).rejects.toThrow('boom');
 		expect(architectureCanvasStore.dirty).toBe(true);
+	});
+
+	it('does not clear a new session dirty flag when an earlier persist resolves', async () => {
+		architectureCanvasStore.addNode('host', { x: 0, y: 0 }, 'h-a');
+		let resolveUpdate!: (value: unknown) => void;
+		updateMock.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveUpdate = resolve;
+			})
+		);
+		const pending = architectureCanvasStore.persist('arch-1', 7);
+		const firstPayload = updateMock.mock.calls[0][2] as { design_graph_json: string };
+		expect(JSON.parse(firstPayload.design_graph_json).nodes[0].id).toBe('node-host-h-a');
+
+		// Simulate transitioning to architecture B: load re-keys the session and
+		// B immediately gains unsaved edits.
+		architectureCanvasStore.load(null);
+		architectureCanvasStore.addNode('instance', { x: 10, y: 20 }, 'b-only');
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		resolveUpdate({
+			id: 'arch-1',
+			name: 'a',
+			display_name: null,
+			description: null,
+			environment: null,
+			status: 'draft',
+			owner_user_id: null,
+			last_validation_status: null,
+			last_fleet_check_status: null,
+			version_number: 8,
+			created_at: '',
+			updated_at: '',
+			archived_at: null
+		});
+		await expect(pending).resolves.toMatchObject({ id: 'arch-1' });
+		expect(architectureCanvasStore.dirty).toBe(true);
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-instance-b-only']);
 	});
 });

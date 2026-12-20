@@ -51,6 +51,7 @@ import {
 } from '#lib/bff/architectures.ts';
 import { BFFError } from '#lib/bff/client.ts';
 import { liveState } from './live-state.svelte';
+import { notifySessionReset } from './session-reset.ts';
 import { architectureNetboxStore } from './architecture-netbox-store.svelte';
 import { toast } from './toast.svelte';
 
@@ -439,7 +440,121 @@ describe('architectureNetboxStore', () => {
 		});
 	});
 
+	describe('session reset semantics', () => {
+		it('preserves config, runs, and inline export error on a per-action 403 reset', async () => {
+			architectureNetboxStore.state.config = CONFIG;
+			architectureNetboxStore.state.runs = [RUN];
+			architectureNetboxStore.state.lastArchitectureId = 'arch-1';
+			vi.mocked(exportNetbox).mockImplementation(async () => {
+				notifySessionReset({ reason: 'auth', sessionTerminated: false });
+				throw new BFFError('Production export requires admin', 403, 'PRODUCTION_REQUIRES_ADMIN');
+			});
+
+			await expect(architectureNetboxStore.exportNow('arch-1')).rejects.toMatchObject({
+				code: 'PRODUCTION_REQUIRES_ADMIN'
+			});
+
+			expect(architectureNetboxStore.config).toEqual(CONFIG);
+			expect(architectureNetboxStore.runs).toEqual([RUN]);
+			expect(architectureNetboxStore.state.lastArchitectureId).toBe('arch-1');
+			expect(architectureNetboxStore.exportError).toEqual({
+				code: 'PRODUCTION_REQUIRES_ADMIN',
+				message: 'Production export requires admin'
+			});
+			expect(architectureNetboxStore.exporting).toBe(false);
+		});
+
+		it('preserves config and captures an inline save error on a per-action 403 reset', async () => {
+			architectureNetboxStore.state.config = CONFIG;
+			architectureNetboxStore.state.lastArchitectureId = 'arch-1';
+			vi.mocked(upsertNetboxConfig).mockImplementation(async () => {
+				notifySessionReset({ reason: 'auth', sessionTerminated: false });
+				throw new BFFError('delete retention policy requires admin', 403, 'FORBIDDEN');
+			});
+
+			await expect(
+				architectureNetboxStore.saveConfig('arch-1', 3, {
+					endpoint: 'https://netbox.example.internal',
+					token_secret_ref: 'netbox-arch-1',
+					retention_policy: 'delete',
+					enable_post_apply: false
+				})
+			).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+			expect(architectureNetboxStore.config).toEqual(CONFIG);
+			expect(architectureNetboxStore.state.lastArchitectureId).toBe('arch-1');
+			expect(architectureNetboxStore.saveError).toEqual({
+				code: 'FORBIDDEN',
+				message: 'delete retention policy requires admin'
+			});
+		});
+
+		it('clears config, runs, and action errors on a terminating session reset', async () => {
+			architectureNetboxStore.state.config = CONFIG;
+			architectureNetboxStore.state.runs = [RUN];
+			architectureNetboxStore.state.exportError = {
+				code: 'NETBOX_RUN_ACTIVE',
+				message: 'busy'
+			};
+			architectureNetboxStore.state.saveError = {
+				code: 'FORBIDDEN',
+				message: 'nope'
+			};
+			architectureNetboxStore.state.lastArchitectureId = 'arch-1';
+
+			notifySessionReset({ reason: 'auth', sessionTerminated: true });
+
+			expect(architectureNetboxStore.config).toBeNull();
+			expect(architectureNetboxStore.runs).toEqual([]);
+			expect(architectureNetboxStore.exportError).toBeNull();
+			expect(architectureNetboxStore.saveError).toBeNull();
+			expect(architectureNetboxStore.state.lastArchitectureId).toBeNull();
+		});
+	});
+
 	describe('reset', () => {
+		it('drops an in-flight same-id load from the reset generation', async () => {
+			let resolveOld!: (value: NetboxConfig | null) => void;
+			let resolveFresh!: (value: NetboxConfig | null) => void;
+			vi.mocked(getNetboxConfig)
+				.mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+				.mockReturnValueOnce(new Promise((resolve) => (resolveFresh = resolve)));
+			const OLD_CONFIG: NetboxConfig = { ...CONFIG, endpoint: 'https://old.example.internal' };
+
+			const oldLoad = architectureNetboxStore.loadConfig('arch-1');
+			architectureNetboxStore.reset();
+			const freshLoad = architectureNetboxStore.loadConfig('arch-1');
+			resolveFresh(CONFIG);
+			await freshLoad;
+			resolveOld(OLD_CONFIG);
+			await oldLoad;
+
+			expect(architectureNetboxStore.config).toEqual(CONFIG);
+			architectureNetboxStore.reset();
+		});
+
+		it('drops a late save success from a reset generation', async () => {
+			let resolveSave!: (value: NetboxConfig) => void;
+			vi.mocked(upsertNetboxConfig).mockReturnValueOnce(
+				new Promise((resolve) => (resolveSave = resolve))
+			);
+			vi.mocked(getNetboxConfig).mockResolvedValue(CONFIG);
+
+			const pendingSave = architectureNetboxStore.saveConfig('arch-1', 4, {
+				endpoint: 'https://stale.example.internal',
+				token_secret_ref: 'netbox-arch-1',
+				retention_policy: 'mark_stale',
+				enable_post_apply: false
+			});
+			architectureNetboxStore.reset();
+			await architectureNetboxStore.loadConfig('arch-1');
+			resolveSave({ ...CONFIG, endpoint: 'https://stale.example.internal' });
+			await pendingSave;
+
+			expect(architectureNetboxStore.config).toEqual(CONFIG);
+			architectureNetboxStore.reset();
+		});
+
 		it('returns the store to its initial state', async () => {
 			vi.mocked(getNetboxConfig).mockResolvedValue(CONFIG);
 			vi.mocked(listNetboxRuns).mockResolvedValue([RUN]);

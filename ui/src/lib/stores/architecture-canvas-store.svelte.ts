@@ -2,6 +2,10 @@ import { dump as yamlDump } from 'js-yaml';
 
 import { architectureStore, type Architecture } from './architecture-store.svelte';
 import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
+import {
 	inferEdgeType,
 	isEdgeAllowed,
 	type EdgeType,
@@ -147,6 +151,8 @@ class ArchitectureCanvasStore {
 	edges = $state<CanvasEdge[]>([]);
 	selectedNodeId = $state<string | null>(null);
 	dirty = $state(false);
+	/** Incremented whenever the store is re-keyed/reset so stale persists cannot clear dirty. */
+	private graphSession = 0;
 
 	/**
 	 * Hydrate from a persisted graph blob, or reset to empty when given
@@ -154,6 +160,7 @@ class ArchitectureCanvasStore {
 	 * synced with the server.
 	 */
 	load(graph: GraphPayload | null): void {
+		this.graphSession += 1;
 		if (graph === null) {
 			this.nodes = [];
 			this.edges = [];
@@ -168,6 +175,11 @@ class ArchitectureCanvasStore {
 		}
 		this.selectedNodeId = null;
 		this.dirty = false;
+	}
+
+	/** Drop the graph and any selection/dirty state, invalidating stale persists. */
+	reset(): void {
+		this.load(null);
 	}
 
 	addNode(kind: NodeKind, position: { x: number; y: number }, name: string): void {
@@ -306,15 +318,24 @@ class ArchitectureCanvasStore {
 	 * `StaleVersionError` propagates so the page can render a Reload banner.
 	 */
 	async persist(architectureId: string, expectedVersion: number): Promise<Architecture> {
+		const session = this.graphSession;
 		const graphJson = JSON.stringify(this.serialize());
 		const yamlBlob = this.generateYaml();
 		const arch = await architectureStore.update(architectureId, expectedVersion, {
 			design_graph_json: graphJson,
 			latest_yaml: yamlBlob
 		});
-		this.dirty = false;
+		// A load/reset while this request was in flight belongs to another
+		// architecture session; never clear the new session's dirty state.
+		if (session === this.graphSession) this.dirty = false;
 		return arch;
 	}
 }
 
 export const architectureCanvasStore = new ArchitectureCanvasStore();
+
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureCanvasStore.reset();
+});

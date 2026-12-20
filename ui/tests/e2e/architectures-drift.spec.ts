@@ -90,11 +90,20 @@ interface DriftResponse {
 	error_message: string | null;
 }
 
+interface QueuedDriftResponse {
+	status: number;
+	body: unknown;
+	gate?: Promise<void>;
+	started?: () => void;
+	done?: () => void;
+}
+
 class FakeBackend {
 	architectures: MockArch[] = [];
 	private idCounter = 0;
 	driftQueue: DriftResponse[];
 	lastDriftBody: { id?: string; force_refresh?: boolean } | null = null;
+	driftOverrides = new Map<string, QueuedDriftResponse[]>();
 
 	constructor(initialDrift: DriftResponse[]) {
 		// Each call to /v1/architectures/drift consumes the head of this queue;
@@ -193,6 +202,14 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 	await page.route('**/v1/architectures/drift', async (route) => {
 		const body = route.request().postDataJSON() as { id?: string; force_refresh?: boolean };
 		backend.lastDriftBody = body;
+		const override = body.id ? backend.driftOverrides.get(body.id)?.shift() : undefined;
+		if (override) {
+			override.started?.();
+			if (override.gate) await override.gate;
+			await json(route, override.status, override.body);
+			override.done?.();
+			return;
+		}
 		await json(route, 200, backend.nextDrift());
 	});
 
@@ -288,6 +305,15 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		// Banner reads "No drift detected".
 		await expect(page.getByTestId('drift-status-banner')).toContainText(/no drift detected/i);
 
+		// Desired-vs-observed distinction is explicit and drift never auto-applies.
+		await expect(page.getByTestId('drift-guidance')).toBeVisible();
+		const scope = page.getByTestId('drift-desired-observed');
+		await expect(scope).toContainText(/Desired \(applied\)/i);
+		await expect(scope).toContainText(/Observed \(runtime\)/i);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/never auto-applies/i
+		);
+
 		// And no finding rows are rendered.
 		await expect(page.getByTestId('drift-finding-row')).toHaveCount(0);
 
@@ -333,6 +359,37 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		// Finding messages are visible verbatim.
 		await expect(page.getByText(/VLAN id changed from 100 to 200/i)).toBeVisible();
 		await expect(page.getByText(/host-a cpu_cores reduced from 16 to 8/i)).toBeVisible();
+
+		// Each difference separates applied desired state from observed runtime
+		// and gives manual, non-auto-apply reconciliation guidance.
+		await expect(page.getByTestId('drift-desired-observed')).toContainText(
+			/Desired \(applied\)/i
+		);
+		await expect(page.getByTestId('drift-desired-observed')).toContainText(
+			/Observed \(runtime\)/i
+		);
+		await expect(page.getByTestId('drift-guidance-title')).toContainText(
+			/never auto-applied/i
+		);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/applied desired configuration/i
+		);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/never applied automatically/i
+		);
+		await expect(page.getByTestId('drift-finding-desired-label')).toHaveCount(2);
+		await expect(page.getByTestId('drift-finding-observed-label')).toHaveCount(2);
+		await expect(page.getByTestId('drift-finding-desired-label').first()).toContainText(
+			/Desired \(applied\)/i
+		);
+		await expect(page.getByTestId('drift-finding-observed-label').first()).toContainText(
+			/Observed \(runtime\)/i
+		);
+		const actions = page.getByTestId('drift-finding-action');
+		await expect(actions).toHaveCount(2);
+		await expect(actions.nth(0)).toContainText(/reconcile manually/i);
+		await expect(actions.nth(1)).toContainText(/reconcile manually/i);
+		await expect(actions.nth(0)).toContainText(/review a new plan/i);
 	});
 
 	test('drift-refresh-button-fetches-fresh-report', async ({ page }) => {
@@ -356,6 +413,15 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		// UI updates with the refreshed payload.
 		await expect(page.getByTestId('drift-finding-row')).toHaveCount(1);
 		await expect(page.getByText(/instance web not present in live snapshot/i)).toBeVisible();
+		await expect(page.getByTestId('drift-finding-desired-label')).toContainText(
+			/Desired \(applied\): present/i
+		);
+		await expect(page.getByTestId('drift-finding-observed-label')).toContainText(
+			/Observed \(runtime\): missing/i
+		);
+		await expect(page.getByTestId('drift-finding-action')).toContainText(
+			/do not assume automatic recreation/i
+		);
 
 		// Body of the second call carried force_refresh=true.
 		expect(backend.lastDriftBody?.force_refresh).toBe(true);
@@ -394,5 +460,65 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		await expect(page.getByTestId('drift-finding-row')).toHaveCount(0);
 		await expect(page.getByTestId('drift-empty-state')).toHaveCount(0);
 		await expect(page.getByTestId('drift-status-banner')).toHaveCount(0);
+
+		// Guidance explains the failed check is observational and never auto-reconciles.
+		await expect(page.getByTestId('drift-guidance-title')).toContainText(
+			/drift check could not complete/i
+		);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/no reconciliation is attempted automatically/i
+		);
+	});
+
+	test('drift architecture switch hides A report while B is delayed and surfaces B failure', async ({ page }) => {
+		const backend = new FakeBackend([WITH_FINDINGS]);
+		const alpha = backend.create({ name: 'alpha' });
+		const bravo = backend.create({ name: 'bravo' });
+
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+		await page.goto('/architectures');
+		await page.getByRole('link', { name: /Open architecture alpha/i }).click();
+		await expect(page).toHaveURL(/\/architectures\/arch-1$/);
+		await page.getByTestId('tab-drift').click();
+		await expect(page.getByTestId('drift-finding-row')).toHaveCount(2);
+		await expect(page.getByText(/VLAN id changed from 100 to 200/i)).toBeVisible();
+
+		await page.getByRole('button', { name: /Back to architectures/i }).click();
+		await expect(page).toHaveURL(/\/architectures$/);
+		await page.getByRole('link', { name: /Open architecture bravo/i }).click();
+		await expect(page).toHaveURL(/\/architectures\/arch-2$/);
+
+		let releaseB!: () => void;
+		const gate = new Promise<void>((resolve) => (releaseB = resolve));
+		let markStarted!: () => void;
+		const started = new Promise<void>((resolve) => (markStarted = resolve));
+		let markDone!: () => void;
+		const done = new Promise<void>((resolve) => (markDone = resolve));
+		backend.driftOverrides.set(bravo.id, [
+			{
+				status: 500,
+				body: { message: 'B drift backend exploded', code: 'INTERNAL' },
+				gate,
+				started: markStarted,
+				done: markDone
+			}
+		]);
+
+		await page.getByTestId('tab-drift').click();
+		await started;
+
+		await expect(page.getByText('Computing drift…')).toBeVisible();
+		await expect(page.getByTestId('drift-finding-row')).toHaveCount(0);
+		await expect(page.getByText(/VLAN id changed from 100 to 200/i)).toHaveCount(0);
+
+		releaseB();
+		await done;
+		const banner = page.getByTestId('drift-failed-banner');
+		await expect(banner).toBeVisible();
+		await expect(banner).toContainText('Could not load drift report.');
+		await expect(banner).toContainText('B drift backend exploded');
+		await expect(page.getByTestId('drift-finding-row')).toHaveCount(0);
+		await expect(page.getByText(/VLAN id changed from 100 to 200/i)).toHaveCount(0);
 	});
 });

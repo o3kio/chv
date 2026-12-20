@@ -13,6 +13,8 @@
 	import ArchitectureDetailHeader from './ArchitectureDetailHeader.svelte';
 	import ArchitectureTabs from './ArchitectureTabs.svelte';
 	import ArchitectureOverviewPanel from './ArchitectureOverviewPanel.svelte';
+	import WorkflowGuidance from './WorkflowGuidance.svelte';
+	import FindingContextBar from './FindingContextBar.svelte';
 	import type { ArchitectureDetailController } from '#lib/architectures/detail-controller.svelte.ts';
 
 	interface Props {
@@ -62,15 +64,35 @@
 			<StarterBanner />
 		{/if}
 
-		<ArchitectureMetaPanel
-			architecture={current}
-			onUpdated={(next) => controller.handleUpdated(next)}
-			onStaleVersion={() => controller.handleStaleVersion()}
-		/>
+		{#key current.id}
+			<ArchitectureMetaPanel
+				architecture={current}
+				onUpdated={(next) => controller.handleUpdated(next, current.id)}
+				onStaleVersion={(architectureId) => controller.handleStaleVersion(architectureId)}
+			/>
+		{/key}
 
 		<ArchitectureTabs
 			active={controller.activeTab}
 			onChange={(tab) => (controller.activeTab = tab)}
+		/>
+
+		{#if controller.workflowGuidance}
+			<WorkflowGuidance
+				guidance={controller.workflowGuidance}
+				architectureId={current.id}
+				activeTab={controller.activeTab}
+				onNext={(next) => controller.handleWorkflowNext(next)}
+				onOpenTab={(tab) => controller.handleWorkflowOpen(tab)}
+			/>
+		{/if}
+
+		<FindingContextBar
+			context={controller.linkedFinding}
+			schemaText={controller.schemaEvidenceText}
+			selectedNodeId={controller.selectedNodeId}
+			onOpenTab={(tab) => controller.handleWorkflowOpen(tab)}
+			onClear={() => controller.clearFindingContext()}
 		/>
 
 		{#if controller.activeTab === 'overview'}
@@ -92,6 +114,11 @@
 					loading={controller.yamlLoading}
 					emptyReason={controller.yamlEmptyReason}
 					onGenerate={() => controller.handleGenerateYaml()}
+					onValidate={(yaml) => controller.handleYamlValidate(yaml)}
+					onSave={(yaml) => controller.handleYamlSave(yaml)}
+					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
+					schemaEvidence={controller.schemaEvidence}
+					editor={controller.yamlEditor}
 				/>
 			</div>
 		{:else if controller.activeTab === 'validation'}
@@ -100,6 +127,8 @@
 					result={controller.validationResult}
 					loading={controller.validating}
 					onRevalidate={() => controller.handleRevalidate()}
+					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
+					schemaEvidence={controller.schemaEvidence}
 				/>
 			</div>
 		{:else if controller.activeTab === 'fleet'}
@@ -108,6 +137,8 @@
 					result={controller.fleetResult}
 					loading={controller.fleetLoading}
 					onRefresh={() => controller.handleFleetRefresh()}
+					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
+					schemaEvidence={controller.schemaEvidence}
 				/>
 			</div>
 		{:else if controller.activeTab === 'plan'}
@@ -118,6 +149,8 @@
 					loading={controller.planLoading}
 					discarding={controller.planDiscarding}
 					applying={controller.planApplying}
+					applyError={controller.planApplyError}
+					nowMs={controller.nowMs}
 					onGenerate={(mode) => controller.handlePlanGenerate(mode)}
 					onDiscard={(planId) => controller.handlePlanDiscard(planId)}
 					onApply={(planId, mode, typedName, acknowledgedWarnings) =>
@@ -126,14 +159,18 @@
 			</div>
 		{:else if controller.activeTab === 'drift'}
 			<div id="tab-panel-drift" role="tabpanel" aria-labelledby="tab-drift">
-				<DriftReportPanel architectureId={current.id} />
+				{#key current.id}
+					<DriftReportPanel architectureId={current.id} />
+				{/key}
 			</div>
 		{:else if controller.activeTab === 'netbox'}
 			<div id="tab-panel-netbox" role="tabpanel" aria-labelledby="tab-netbox">
-				<NetboxPanel
-					architecture={current}
-					onStaleVersion={() => controller.handleStaleVersion()}
-				/>
+				{#key current.id}
+					<NetboxPanel
+						architecture={current}
+						onStaleVersion={(architectureId) => controller.handleStaleVersion(architectureId)}
+					/>
+				{/key}
 			</div>
 		{/if}
 	{/if}

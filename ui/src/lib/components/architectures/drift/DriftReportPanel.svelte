@@ -3,6 +3,7 @@
 	import DriftStatusBadge from './DriftStatusBadge.svelte';
 	import DriftSummaryChips from './DriftSummaryChips.svelte';
 	import DriftFindingRow from './DriftFindingRow.svelte';
+	import DriftGuidance from './DriftGuidance.svelte';
 	import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
 	import type { DriftFinding } from '#lib/bff/architectures.ts';
 
@@ -15,33 +16,28 @@
 	// `lastLoadedId` is intentionally NOT `$state` — making it reactive
 	// would cause the effect to re-run after each internal write.
 	let lastLoadedId: string | null = null;
+	// Local mirror of the id this panel has loaded for; derived state stays
+	// empty/loading until it matches so mount never flashes a prior report.
+	let activeId = $state<string | null>(null);
 
-	// Lazy-load on first activation. We key on architectureId so navigating
-	// between architectures triggers a fresh fetch rather than showing the
-	// previous report. When we detect a real id change, reset the store
-	// FIRST so cross-arch navigation does not flash stale findings — then
-	// kick off the fresh refresh.
-	//
-	// We deliberately do NOT register an unmount/cleanup `return` here.
-	// Returning a cleanup that calls `reset()` would race with the
-	// in-flight `refresh()` (cleanup runs synchronously, fetch resolves
-	// asynchronously) and clobber the just-fetched report. Cross-arch
-	// safety is provided by the store's own `lastArchitectureId` guard
-	// (see architecture-drift-store.svelte.ts) and the explicit reset
-	// branch below.
+	// Lazy-load on first activation, keyed on architectureId. Cross-arch
+	// safety uses the store's lastArchitectureId guard plus the explicit
+	// reset below; no unmount cleanup races the in-flight refresh.
 	$effect(() => {
 		if (architectureId && architectureId !== lastLoadedId) {
-			if (lastLoadedId !== null) {
-				architectureDriftStore.reset();
-			}
 			lastLoadedId = architectureId;
+			activeId = architectureId;
+			// Always reset on mount too: a fresh panel must not render a prior
+			// architecture's cached report while B loads or if B fails.
+			architectureDriftStore.reset();
 			void architectureDriftStore.refresh(architectureId, false);
 		}
 	});
 
-	const report = $derived(architectureDriftStore.report);
-	const loading = $derived(architectureDriftStore.loading);
-	const storeError = $derived(architectureDriftStore.error);
+	const currentForId = $derived(activeId === architectureId);
+	const report = $derived(currentForId ? architectureDriftStore.report : null);
+	const loading = $derived(!currentForId || architectureDriftStore.loading);
+	const storeError = $derived(currentForId ? architectureDriftStore.error : null);
 
 	// Group findings by code for the rendered list. Server already returns
 	// them in a stable order; we preserve that order within each group.
@@ -125,10 +121,8 @@
 		</div>
 	</header>
 
-	<!--
-		Status banner is a polite live region so screen readers pick up the
-		"Drifted" / "No drift" / "Check failed" announcement after a refresh.
-	-->
+	<DriftGuidance status={report?.status ?? 'unknown'} />
+
 	{#if report}
 		{#if report.status === 'drifted'}
 			<div

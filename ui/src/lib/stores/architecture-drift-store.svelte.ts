@@ -5,6 +5,10 @@ import {
 } from '#lib/bff/architectures.ts';
 import { getStoredToken } from '#lib/api/client.ts';
 import { mutateWithRefresh } from './mutation.svelte';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 
 /**
  * Reactive Svelte 5 runes-based store for Phase 6 drift detection.
@@ -66,6 +70,9 @@ class ArchitectureDriftStore {
 		return this.state.report?.status ?? 'unknown';
 	}
 
+	/** Generation token incremented by reset() so late same-id writes are dropped. */
+	private session = 0;
+
 	/**
 	 * Fetch the drift report for an architecture.
 	 *
@@ -86,6 +93,10 @@ class ArchitectureDriftStore {
 	 * stay pinned to whatever the most recent in-flight call wrote.
 	 */
 	async refresh(id: string, force = false): Promise<DriftReport | null> {
+		if (this.state.lastArchitectureId !== null && this.state.lastArchitectureId !== id) {
+			this.reset();
+		}
+		const session = this.session;
 		this.state.lastArchitectureId = id;
 		this.state.loading = true;
 		this.state.error = null;
@@ -98,22 +109,22 @@ class ArchitectureDriftStore {
 					errorMessage: 'Failed to load drift report'
 				}
 			);
-			// Drop the result if the store has switched architectures while
-			// this fetch was in flight. The newer caller's loading/state
+			// Drop the result if the store reset or switched architectures
+			// while this fetch was in flight. The newer caller's loading/state
 			// stays untouched.
-			if (this.state.lastArchitectureId !== id) {
+			if (this.session !== session || this.state.lastArchitectureId !== id) {
 				return null;
 			}
 			this.state.report = result;
 			return result;
 		} catch (err) {
-			if (this.state.lastArchitectureId !== id) {
+			if (this.session !== session || this.state.lastArchitectureId !== id) {
 				return null;
 			}
 			this.state.error = err instanceof Error ? err.message : 'Failed to load drift report';
 			return null;
 		} finally {
-			if (this.state.lastArchitectureId === id) {
+			if (this.session === session && this.state.lastArchitectureId === id) {
 				this.state.loading = false;
 			}
 		}
@@ -124,6 +135,7 @@ class ArchitectureDriftStore {
 	 * navigating between architectures does not flash stale findings.
 	 */
 	reset(): void {
+		this.session += 1;
 		this.state.report = null;
 		this.state.loading = false;
 		this.state.error = null;
@@ -132,3 +144,9 @@ class ArchitectureDriftStore {
 }
 
 export const architectureDriftStore = new ArchitectureDriftStore();
+
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureDriftStore.reset();
+});

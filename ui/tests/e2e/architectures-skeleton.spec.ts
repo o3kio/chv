@@ -227,9 +227,15 @@ test.describe('Architecture Designer — Phase 0 skeleton', () => {
 			page.getByTestId('architectures-empty-state')
 		).toBeVisible();
 		await expect(page.getByRole('heading', { name: /no architectures yet/i })).toBeVisible();
+		await expect(page.getByTestId('empty-guidance')).toContainText(/starter topology/i);
+		await expect(page.getByTestId('empty-guidance')).toContainText(/import yaml/i);
+		await expect(page.getByTestId('empty-guidance')).toContainText(/canvas/i);
+		await expect(page.getByTestId('empty-guidance')).toContainText(/validate[\s\S]*fleet check[\s\S]*plan/i);
 
 		await page.getByRole('button', { name: /create your first/i }).click();
 		await expect(page).toHaveURL(/\/architectures\/new$/);
+		await expect(page.getByTestId('start-options')).toBeVisible();
+		await expect(page.getByTestId('starters-empty-guidance')).toBeVisible();
 	});
 
 	test('full create -> detail -> rename -> stale-version flow', async ({ page }) => {

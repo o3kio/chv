@@ -50,10 +50,35 @@ interface UpdateBody {
 	latest_version_id?: string | null;
 }
 
+interface MockFinding {
+	severity: 'error' | 'warning' | 'info';
+	code: string;
+	message: string;
+	path: string;
+	resource_ref: string | null;
+	blocking: boolean;
+	suggestion: string | null;
+}
+
+interface MockValidationResult {
+	status: 'valid' | 'warning' | 'invalid';
+	summary: { errors: number; warnings: number; info: number };
+	findings: MockFinding[];
+}
+
+const VALID_RESULT: MockValidationResult = {
+	status: 'valid',
+	summary: { errors: 0, warnings: 0, info: 0 },
+	findings: []
+};
+
 class FakeBackend {
 	architectures: MockArch[] = [];
 	designGraphJson = new Map<string, string | null>();
 	latestYaml = new Map<string, string | null>();
+	validateYamlResult: MockValidationResult = { ...VALID_RESULT };
+	importYamlResult: MockValidationResult = { ...VALID_RESULT };
+	lastImportYaml: string | null = null;
 	private idCounter = 0;
 
 	create(input: {
@@ -180,6 +205,17 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 			summary: { errors: 0, warnings: 0, info: 0 },
 			findings: []
 		});
+	});
+
+	await page.route('**/v1/architectures/validate-yaml', async (route) => {
+		await json(route, 200, backend.validateYamlResult);
+	});
+
+	await page.route('**/v1/architectures/import-yaml', async (route) => {
+		const body = route.request().postDataJSON() as { id: string; yaml: string };
+		backend.lastImportYaml = body.yaml;
+		backend.latestYaml.set(body.id, body.yaml);
+		await json(route, 200, { result: backend.importYamlResult });
 	});
 
 	// Mocks for unrelated sidebar fetches so they don't 404 noisily.
@@ -456,5 +492,101 @@ test.describe.serial('Architecture Designer — Phase 2 canvas', () => {
 			(v) => v.impact === 'serious' || v.impact === 'critical'
 		);
 		expect(blocking).toEqual([]);
+	});
+
+	test('expert-yaml: diagnostics and editing preserve canvas selection and linked context', async ({
+		page
+	}) => {
+		await createArchitectureAndOpen(page, 'yaml-expert');
+		await dragPaletteTile(page, 'host');
+		const hostNode = page.getByTestId('canvas-node-host').first();
+		await expect(hostNode).toBeVisible();
+		await hostNode.click();
+		await expect(page.getByTestId('canvas-inspector')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('host-1');
+
+		backend.validateYamlResult = {
+			status: 'invalid',
+			summary: { errors: 1, warnings: 0, info: 0 },
+			findings: [
+				{
+					severity: 'error',
+					code: 'INSUFFICIENT_MEMORY',
+					message: 'host lacks free memory for requested instance',
+					path: 'hosts[0].memory_mb',
+					resource_ref: 'hosts/host-1',
+					blocking: true,
+					suggestion: 'reduce host memory reservation'
+				}
+			]
+		};
+
+		// Switch to YAML without clearing the canvas selection.
+		await page.getByTestId('tab-yaml').click();
+		await expect(page.getByTestId('yaml-side-panel')).toBeVisible();
+		await expect(page.getByTestId('yaml-empty')).toBeVisible();
+		await page.getByTestId('yaml-edit-button').click();
+		await expect(page.getByTestId('yaml-editor-section')).toBeVisible();
+		await expect(page.getByTestId('yaml-schema-evidence')).toContainText('CHVArchitecture');
+		await expect(page.getByTestId('yaml-schema-evidence')).toContainText('architecture v1');
+
+		const editedYaml =
+			'apiVersion: chv.kubedo.io/v1beta1\nkind: CHVArchitecture\nmetadata:\n  name: yaml-expert\n';
+		await page.getByTestId('yaml-editor').fill(editedYaml);
+		await page.getByTestId('yaml-edit-validate-button').click();
+
+		// Exact diagnostics, plain cause/safe step and schema evidence.
+		await expect(page.getByTestId('yaml-diagnostic-status')).toHaveText('invalid');
+		await expect(page.getByTestId('finding-code').first()).toHaveText('INSUFFICIENT_MEMORY');
+		await expect(page.getByTestId('finding-cause').first()).toContainText(
+			/does not have enough available memory/i
+		);
+		await expect(page.getByTestId('finding-safe-step').first()).toContainText(
+			'reduce host memory reservation'
+		);
+		await expect(page.getByTestId('finding-diagnostic').first()).toHaveText(
+			'INSUFFICIENT_MEMORY @ hosts[0].memory_mb · hosts/host-1'
+		);
+		await expect(page.getByTestId('finding-schema-evidence').first()).toContainText(
+			'architecture v1'
+		);
+
+		// Diagnostic field link routes to the canvas with the linked node selected.
+		await page.getByTestId('finding-field-link').first().click();
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await expect(page.getByTestId('finding-context-code')).toHaveText('INSUFFICIENT_MEMORY');
+		await expect(page.getByTestId('finding-context-path')).toContainText('hosts[0].memory_mb');
+		await expect(page.getByTestId('finding-context-resource')).toContainText('hosts/host-1');
+		await expect(page.getByTestId('finding-context-node')).toContainText('node-host-host-1');
+		await expect(page.getByTestId('canvas-inspector')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('host-1');
+
+		// Return to expert YAML; the unsaved draft and diagnostics survive the
+		// canvas navigation without needing to re-open the editor or re-fill.
+		await page.getByTestId('finding-context-open-yaml').click();
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await expect(page.getByTestId('yaml-editor-section')).toBeVisible();
+		await expect(page.getByTestId('yaml-edit-button')).toHaveCount(0);
+		await expect(page.getByTestId('yaml-editor')).toHaveValue(editedYaml);
+		await expect(page.getByTestId('yaml-diagnostics')).toBeVisible();
+		await expect(page.getByTestId('yaml-diagnostic-status')).toHaveText('invalid');
+		await expect(page.getByTestId('finding-code').first()).toHaveText('INSUFFICIENT_MEMORY');
+		backend.importYamlResult = { ...VALID_RESULT };
+		await page.getByTestId('yaml-edit-save-button').click();
+		await expect(page.getByTestId('yaml-diagnostics-empty')).toBeVisible();
+		expect(backend.lastImportYaml).toBe(editedYaml);
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await expect(page.getByTestId('finding-context-code')).toHaveText('INSUFFICIENT_MEMORY');
+		await expect(page.getByTestId('finding-context-node')).toContainText('node-host-host-1');
+		await expect(page.getByTestId('finding-context-schema')).toContainText(
+			'chv.kubedo.io/v1beta1'
+		);
+		await expect(page.getByTestId('finding-context-schema')).toContainText('architecture v1');
+
+		// Back on the canvas, the same node is still selected in the inspector.
+		await page.getByTestId('finding-context-open-overview').click();
+		await expect(page.getByTestId('canvas-inspector')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('host-1');
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
 	});
 });

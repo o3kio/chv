@@ -2,10 +2,12 @@
 	import Button from '#lib/components/primitives/Button.svelte';
 	import ValidationFindingsPanel from './ValidationFindingsPanel.svelte';
 	import type {
+		Finding,
 		FleetCheckResult,
 		ValidationResult,
 		ValidationStatus
 	} from '#lib/bff/architectures.ts';
+	import type { SchemaEvidence } from '#lib/architectures/finding-diagnosis.ts';
 
 	interface Props {
 		/** The latest fleet-check result. `null` means "not yet run". */
@@ -14,9 +16,22 @@
 		loading?: boolean;
 		/** Click handler for the "Refresh inventory" button. */
 		onRefresh: () => void;
+		/** Forwarded finding selection callbacks and schema evidence. */
+		onSelectResource?: (resourceRef: string) => void;
+		onSelectField?: (path: string, resourceRef: string | null) => void;
+		onSelectFinding?: (finding: Finding) => void;
+		schemaEvidence?: SchemaEvidence;
 	}
 
-	let { result, loading = false, onRefresh }: Props = $props();
+	let {
+		result,
+		loading = false,
+		onRefresh,
+		onSelectResource,
+		onSelectField,
+		onSelectFinding,
+		schemaEvidence
+	}: Props = $props();
 
 	const errorCount = $derived(
 		result ? result.findings.filter((f) => f.severity === 'error').length : 0
@@ -147,6 +162,10 @@
 				result={adaptedResult}
 				loading={loading}
 				onRevalidate={onRefresh}
+				{onSelectResource}
+				{onSelectField}
+				{onSelectFinding}
+				{schemaEvidence}
 			/>
 		</div>
 	{/if}

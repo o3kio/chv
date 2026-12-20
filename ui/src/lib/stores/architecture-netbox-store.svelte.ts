@@ -16,6 +16,10 @@ import {
 } from '#lib/bff/architectures.ts';
 import { BFFError } from '#lib/bff/client.ts';
 import { mutateWithRefresh } from './mutation.svelte';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener
+} from './session-reset.ts';
 
 /**
  * Reactive Svelte 5 runes-based store for the NetBox projection panel
@@ -86,6 +90,8 @@ interface NetboxState {
 	config: NetboxConfig | null;
 	configLoading: boolean;
 	configError: string | null;
+	/** Code+message of the last failed config save attempt (banner source). */
+	saveError: NetboxActionError | null;
 	dryRunPlan: NetboxProjectionPlan | null;
 	dryRunLoading: boolean;
 	dryRunError: NetboxActionError | null;
@@ -109,6 +115,7 @@ class ArchitectureNetboxStore {
 		config: null,
 		configLoading: false,
 		configError: null,
+		saveError: null,
 		dryRunPlan: null,
 		dryRunLoading: false,
 		dryRunError: null,
@@ -135,6 +142,10 @@ class ArchitectureNetboxStore {
 
 	get configError(): string | null {
 		return this.state.configError;
+	}
+
+	get saveError(): NetboxActionError | null {
+		return this.state.saveError;
 	}
 
 	get dryRunPlan(): NetboxProjectionPlan | null {
@@ -189,13 +200,29 @@ class ArchitectureNetboxStore {
 		return this.state.retryError;
 	}
 
+	/** Generation token incremented by reset() so late same-id writes are dropped. */
+	private session = 0;
+
+	/**
+	 * Pin the store to an architecture before starting a request. Switching
+	 * architectures clears prior panel state synchronously and invalidates
+	 * in-flight requests from the previous architecture session.
+	 */
+	private begin(id: string): number {
+		if (this.state.lastArchitectureId !== null && this.state.lastArchitectureId !== id) {
+			this.reset();
+		}
+		this.state.lastArchitectureId = id;
+		return this.session;
+	}
+
 	/**
 	 * Late-fetch guard, mirroring the drift store: results are dropped
-	 * when the store has switched architectures while a call was in
-	 * flight. Callers SHOULD still `reset()` between architectures.
+	 * when the store has reset or switched architectures while a call was
+	 * in flight.
 	 */
-	private isCurrent(id: string): boolean {
-		return this.state.lastArchitectureId === id;
+	private isCurrent(id: string, session: number): boolean {
+		return this.session === session && this.state.lastArchitectureId === id;
 	}
 
 	/**
@@ -204,20 +231,20 @@ class ArchitectureNetboxStore {
 	 * mode. Only transport failures set `configError`.
 	 */
 	async loadConfig(id: string): Promise<NetboxConfig | null> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		this.state.configLoading = true;
 		this.state.configError = null;
 		try {
 			const config = await getNetboxConfig(id, getStoredToken() ?? undefined);
-			if (!this.isCurrent(id)) return null;
+			if (!this.isCurrent(id, session)) return null;
 			this.state.config = config;
 			return config;
 		} catch (err) {
-			if (!this.isCurrent(id)) return null;
+			if (!this.isCurrent(id, session)) return null;
 			this.state.configError = err instanceof Error ? err.message : 'Failed to load NetBox config';
 			return null;
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.configLoading = false;
 			}
 		}
@@ -234,25 +261,34 @@ class ArchitectureNetboxStore {
 	 * after `mutateWithRefresh` has toasted it.
 	 */
 	async saveConfig(id: string, expectedVersion: number, draft: NetboxConfigDraft): Promise<NetboxConfig> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
+		this.state.saveError = null;
 		const token = getStoredToken() ?? undefined;
-		const config = await mutateWithRefresh<NetboxConfig>(
-			// Flat request — no wrapper; `id` + `expected_version` live at
-			// the top level alongside the config fields (mirrors
-			// architectureStore.update).
-			async () => upsertNetboxConfig({ id, expected_version: expectedVersion, ...draft }, token),
-			{
-				patterns: REFRESH_PATTERNS,
-				detailId: id,
-				successMessage: 'NetBox projection config saved',
-				errorMessage: 'Failed to save NetBox config'
+		try {
+			const config = await mutateWithRefresh<NetboxConfig>(
+				// Flat request — no wrapper; `id` + `expected_version` live at
+				// the top level alongside the config fields (mirrors
+				// architectureStore.update).
+				async () => upsertNetboxConfig({ id, expected_version: expectedVersion, ...draft }, token),
+				{
+					patterns: REFRESH_PATTERNS,
+					detailId: id,
+					successMessage: 'NetBox projection config saved',
+					errorMessage: 'Failed to save NetBox config'
+				}
+			);
+			if (this.isCurrent(id, session)) {
+				this.state.config = config;
+				this.state.configError = null;
+				this.state.saveError = null;
 			}
-		);
-		if (this.isCurrent(id)) {
-			this.state.config = config;
-			this.state.configError = null;
+			return config;
+		} catch (err) {
+			if (this.isCurrent(id, session)) {
+				this.state.saveError = toActionError(err, 'Failed to save NetBox config');
+			}
+			throw err;
 		}
-		return config;
 	}
 
 	/**
@@ -261,7 +297,7 @@ class ArchitectureNetboxStore {
 	 * create mode.
 	 */
 	async deleteConfig(id: string): Promise<void> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		const token = getStoredToken() ?? undefined;
 		await mutateWithRefresh(
 			async () => bffDeleteConfig(id, token),
@@ -272,7 +308,7 @@ class ArchitectureNetboxStore {
 				errorMessage: 'Failed to remove NetBox config'
 			}
 		);
-		if (this.isCurrent(id)) {
+		if (this.isCurrent(id, session)) {
 			this.state.config = null;
 			this.state.dryRunPlan = null;
 		}
@@ -289,20 +325,20 @@ class ArchitectureNetboxStore {
 	 * context.
 	 */
 	async runDryRun(id: string): Promise<NetboxProjectionPlan | null> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		this.state.dryRunLoading = true;
 		this.state.dryRunError = null;
 		try {
 			const plan = await netboxDryRun(id, getStoredToken() ?? undefined);
-			if (!this.isCurrent(id)) return null;
+			if (!this.isCurrent(id, session)) return null;
 			this.state.dryRunPlan = plan;
 			return plan;
 		} catch (err) {
-			if (!this.isCurrent(id)) return null;
+			if (!this.isCurrent(id, session)) return null;
 			this.state.dryRunError = toActionError(err, 'NetBox dry-run failed');
 			return null;
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.dryRunLoading = false;
 			}
 		}
@@ -320,7 +356,7 @@ class ArchitectureNetboxStore {
 	 * re-pins the architecture id.
 	 */
 	async exportNow(id: string): Promise<void> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		this.state.exporting = true;
 		this.state.exportError = null;
 		try {
@@ -334,14 +370,14 @@ class ArchitectureNetboxStore {
 					errorMessage: 'Failed to queue NetBox export'
 				}
 			);
-			await this.refreshRunsIfCurrent(id);
+			await this.refreshRunsIfCurrent(id, session);
 		} catch (err) {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.exportError = toActionError(err, 'Failed to queue NetBox export');
 			}
 			throw err;
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.exporting = false;
 			}
 		}
@@ -357,19 +393,19 @@ class ArchitectureNetboxStore {
 	 * never overwrite architecture B's panel state (the mutation-driven
 	 * twin of the late-fetch guard).
 	 */
-	private async refreshRunsIfCurrent(id: string): Promise<void> {
-		if (!this.isCurrent(id)) return;
+	private async refreshRunsIfCurrent(id: string, session: number): Promise<void> {
+		if (!this.isCurrent(id, session)) return;
 		this.state.runsLoading = true;
 		this.state.runsError = null;
 		try {
 			const runs = await listNetboxRuns(id, undefined, getStoredToken() ?? undefined);
-			if (!this.isCurrent(id)) return;
+			if (!this.isCurrent(id, session)) return;
 			this.state.runs = runs;
 		} catch (err) {
-			if (!this.isCurrent(id)) return;
+			if (!this.isCurrent(id, session)) return;
 			this.state.runsError = err instanceof Error ? err.message : 'Failed to load NetBox runs';
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.runsLoading = false;
 			}
 		}
@@ -377,20 +413,20 @@ class ArchitectureNetboxStore {
 
 	/** List projection runs, newest first. */
 	async loadRuns(id: string): Promise<NetboxRunSummary[]> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		this.state.runsLoading = true;
 		this.state.runsError = null;
 		try {
 			const runs = await listNetboxRuns(id, undefined, getStoredToken() ?? undefined);
-			if (!this.isCurrent(id)) return [];
+			if (!this.isCurrent(id, session)) return [];
 			this.state.runs = runs;
 			return runs;
 		} catch (err) {
-			if (!this.isCurrent(id)) return [];
+			if (!this.isCurrent(id, session)) return [];
 			this.state.runsError = err instanceof Error ? err.message : 'Failed to load NetBox runs';
 			return [];
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.runsLoading = false;
 			}
 		}
@@ -398,20 +434,20 @@ class ArchitectureNetboxStore {
 
 	/** Fetch one full run (plan + per-entry results) for the detail view. */
 	async loadRun(id: string, runId: string): Promise<NetboxRunDetail | null> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		this.state.runLoading = true;
 		this.state.runError = null;
 		try {
 			const run = await getNetboxRun(id, runId, getStoredToken() ?? undefined);
-			if (!this.isCurrent(id)) return null;
+			if (!this.isCurrent(id, session)) return null;
 			this.state.currentRun = run;
 			return run;
 		} catch (err) {
-			if (!this.isCurrent(id)) return null;
+			if (!this.isCurrent(id, session)) return null;
 			this.state.runError = err instanceof Error ? err.message : 'Failed to load NetBox run';
 			return null;
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.runLoading = false;
 			}
 		}
@@ -427,7 +463,7 @@ class ArchitectureNetboxStore {
 	 * success) so the history section can surface it inline.
 	 */
 	async retryRun(id: string, runId: string): Promise<void> {
-		this.state.lastArchitectureId = id;
+		const session = this.begin(id);
 		this.state.retrying = true;
 		this.state.retryError = null;
 		try {
@@ -441,14 +477,14 @@ class ArchitectureNetboxStore {
 					errorMessage: 'Failed to retry NetBox run'
 				}
 			);
-			await this.refreshRunsIfCurrent(id);
+			await this.refreshRunsIfCurrent(id, session);
 		} catch (err) {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.retryError = toActionError(err, 'Failed to retry NetBox run');
 			}
 			throw err;
 		} finally {
-			if (this.isCurrent(id)) {
+			if (this.isCurrent(id, session)) {
 				this.state.retrying = false;
 			}
 		}
@@ -460,9 +496,11 @@ class ArchitectureNetboxStore {
 	 * or runs.
 	 */
 	reset(): void {
+		this.session += 1;
 		this.state.config = null;
 		this.state.configLoading = false;
 		this.state.configError = null;
+		this.state.saveError = null;
 		this.state.dryRunPlan = null;
 		this.state.dryRunLoading = false;
 		this.state.dryRunError = null;
@@ -481,3 +519,9 @@ class ArchitectureNetboxStore {
 }
 
 export const architectureNetboxStore = new ArchitectureNetboxStore();
+
+registerSessionResetListener((options) => {
+	// A per-action 403 must keep the mounted architecture page and its
+	// drafts/config intact; only a full session termination clears the store.
+	if (isSessionTerminatingReset(options)) architectureNetboxStore.reset();
+});

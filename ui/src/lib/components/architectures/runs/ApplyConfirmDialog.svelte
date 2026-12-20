@@ -29,6 +29,8 @@
 		hasDestructiveChanges: boolean;
 		/** Submit-button loading state (parent owns the request). */
 		submitting?: boolean;
+		/** Rejection message from a failed apply/destroy request. */
+		errorMessage?: string | null;
 		onConfirm: (typedName: string, acknowledgedWarnings: boolean) => void;
 		onCancel: () => void;
 	}
@@ -40,6 +42,7 @@
 		warnings,
 		hasDestructiveChanges,
 		submitting = false,
+		errorMessage = null,
 		onConfirm,
 		onCancel
 	}: Props = $props();
@@ -105,6 +108,10 @@
 			You are about to {planMode === 'destroy' ? 'destroy' : 'apply changes to'}
 			<strong>{architectureName}</strong>.
 		</p>
+
+		{#if errorMessage}
+			<p class="rejection" role="alert" data-testid="apply-confirm-error">{errorMessage}</p>
+		{/if}
 
 		{#if warnings.length > 0}
 			<section class="warns" aria-labelledby="apply-warns-heading">

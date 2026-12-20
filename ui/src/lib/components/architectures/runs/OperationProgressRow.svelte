@@ -14,25 +14,44 @@
 		failed: 'Failed',
 		cancelled: 'Cancelled'
 	};
+
+	const guidance = $derived.by<string | null>(() => {
+		if (op.status === 'failed') {
+			return 'This operation failed. Keep its actual failed state when retrying; review the task detail before generating a new plan.';
+		}
+		if (op.status === 'cancelled') {
+			return 'Cancelled before completion — this resource was not applied. Other operations keep their recorded outcomes.';
+		}
+		if (op.status === 'pending') return 'Waiting for earlier operations in the plan.';
+		if (op.status === 'running') return 'In progress — follow the linked task for live updates.';
+		return null;
+	});
 </script>
 
 <li class="row" data-testid="operation-progress-row" data-status={op.status}>
 	<div class="head">
 		<span class="ref" data-testid="operation-progress-ref">{op.resource_ref}</span>
 		<span class="action" data-testid="operation-progress-action">{op.action}</span>
-		<span class="status status-{op.status}" data-testid="operation-progress-status">
+		<span
+			class="status status-{op.status}"
+			data-testid="operation-progress-status"
+			aria-label={`Operation status: ${statusLabel[op.status]}`}
+		>
 			{statusLabel[op.status]}
 		</span>
 	</div>
 	{#if op.status === 'failed' && op.error_message}
 		<p class="err" role="alert" data-testid="operation-progress-error">{op.error_message}</p>
 	{/if}
+	{#if guidance}
+		<p class="guide" data-testid="operation-progress-guidance">{guidance}</p>
+	{/if}
 	{#if op.operation_id}
 		<a
 			class="link"
 			href="/tasks/{encodeURIComponent(op.operation_id)}"
 			data-testid="operation-progress-link"
-			aria-label={`Open task ${op.operation_id}`}
+			aria-label={`View task ${op.operation_id}`}
 		>
 			View task →
 		</a>
@@ -79,6 +98,12 @@
 		margin: 0;
 		font-size: 12px;
 		color: rgb(153, 27, 27);
+	}
+	.guide {
+		margin: 0;
+		font-size: 12px;
+		color: var(--chv-color-neutral-600);
+		line-height: 1.4;
 	}
 	.link {
 		font-size: 12px;

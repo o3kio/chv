@@ -13,9 +13,14 @@
 	import Button from '#lib/components/primitives/Button.svelte';
 	import CreateArchitectureForm from '#lib/components/architectures/dashboard/CreateArchitectureForm.svelte';
 	import ImportYamlDialog from '#lib/components/architectures/dashboard/ImportYamlDialog.svelte';
+	import StartOptions from '#lib/components/architectures/dashboard/StartOptions.svelte';
 	import { architectureStore } from '#lib/stores/architecture-store.svelte.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import type { ValidationResult } from '#lib/bff/architectures.ts';
+	import type { PageData } from './$types';
+
+	let { data }: { data: PageData } = $props();
+	const starters = $derived(data.starters ?? []);
 
 	let importOpen = $state(false);
 
@@ -75,6 +80,7 @@
 		</Button>
 	</div>
 	<CreateArchitectureForm />
+	<StartOptions {starters} onOpenImport={() => (importOpen = true)} />
 </div>
 
 <ImportYamlDialog

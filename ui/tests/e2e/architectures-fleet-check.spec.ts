@@ -58,6 +58,8 @@ class FakeBackend {
 	architectures: MockArch[] = [];
 	private idCounter = 0;
 	fleetResponse: FleetCheckResponse;
+	designGraphJson: string | null = null;
+	latestYaml: string | null = null;
 
 	constructor(initialFleet: FleetCheckResponse) {
 		this.fleetResponse = initialFleet;
@@ -127,8 +129,8 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 		}
 		await json(route, 200, {
 			architecture: arch,
-			design_graph_json: null,
-			latest_yaml: null
+			design_graph_json: backend.designGraphJson,
+			latest_yaml: backend.latestYaml
 		});
 	});
 
@@ -146,6 +148,14 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 
 	await page.route('**/v1/architectures/check-fleet', async (route) => {
 		await json(route, 200, backend.fleetResponse);
+	});
+
+	await page.route('**/v1/architectures/validate', async (route) => {
+		await json(route, 200, {
+			status: 'valid',
+			summary: { errors: 0, warnings: 0, info: 0 },
+			findings: []
+		});
 	});
 
 	// Sidebar fetches that must not 404.
@@ -249,6 +259,26 @@ test.describe('Architecture Designer — Phase 3 fleet check', () => {
 			/host lacks 32GB RAM/i
 		);
 
+		// Plain-language cause + safe next step + exact diagnostic + schema evidence.
+		await expect(page.getByTestId('finding-cause').first()).toContainText(
+			/does not have enough available memory/i
+		);
+		await expect(page.getByTestId('finding-safe-step').first()).toContainText(
+			/reduce instance memory or pick a larger host/i
+		);
+		await expect(page.getByTestId('finding-diagnostic').first()).toContainText(
+			'INSUFFICIENT_MEMORY @ instances[0] · instance/web'
+		);
+		await expect(page.getByTestId('finding-schema-evidence').first()).toContainText(
+			'CHVArchitecture'
+		);
+		await expect(page.getByTestId('finding-schema-evidence').first()).toContainText(
+			'chv.kubedo.io/v1alpha1'
+		);
+		await expect(page.getByTestId('finding-schema-evidence').first()).toContainText(
+			'architecture v1'
+		);
+
 		// Axe scan with errors present — banner still must not introduce
 		// serious/critical violations.
 		const results = await new AxeBuilder({ page })
@@ -260,5 +290,161 @@ test.describe('Architecture Designer — Phase 3 fleet check', () => {
 			(v) => v.impact === 'serious' || v.impact === 'critical'
 		);
 		expect(blocking).toEqual([]);
+	});
+
+	test('workflow-guidance: state-aware sequence and next action advance through validation to fleet check', async ({
+		page
+	}) => {
+		const backend = new FakeBackend(HAPPY_FLEET);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'fleet-guidance');
+
+		const guidance = page.getByTestId('workflow-guidance');
+		await expect(guidance).toBeVisible();
+		await expect(page.getByTestId('workflow-step')).toHaveCount(7);
+		await expect(page.getByTestId('workflow-step-validate')).toHaveAttribute(
+			'data-state',
+			'current'
+		);
+		await expect(page.getByTestId('workflow-next-action')).toHaveText(/run validation/i);
+
+		// Next action runs validation in-place and advances to fleet check.
+		await page.getByTestId('workflow-next-action').click();
+		await expect(page.getByTestId('validation-findings-panel')).toBeVisible();
+		await expect(page.getByTestId('validation-empty')).toBeVisible();
+		await expect(page.getByTestId('workflow-step-validate')).toHaveAttribute(
+			'data-state',
+			'complete'
+		);
+		await expect(page.getByTestId('workflow-step-fleet')).toHaveAttribute(
+			'data-state',
+			'current'
+		);
+		await expect(page.getByTestId('workflow-next-action')).toHaveText(/run fleet check/i);
+
+		// Next action runs the fleet check and advances to plan generation.
+		await page.getByTestId('workflow-next-action').click();
+		await expect(page.getByTestId('fleet-check-panel')).toBeVisible();
+		await expect(page.getByTestId('fleet-status-pill')).toHaveText(/valid/i);
+		await expect(page.getByTestId('workflow-next-action')).toHaveText(/generate plan/i);
+		await expect(page.getByTestId('workflow-alternatives')).toContainText(/yaml/i);
+		await expect(page.getByTestId('workflow-open-yaml')).toBeVisible();
+		await expect(page.getByTestId('workflow-open-runs')).toHaveAttribute(
+			'href',
+			'/architectures/arch-1/runs'
+		);
+
+		// The YAML alternative is reachable without touching the canvas.
+		await page.getByTestId('workflow-open-yaml').click();
+		await expect(page.getByTestId('yaml-side-panel')).toBeVisible();
+		await expect(page.getByTestId('yaml-edit-button')).toBeVisible();
+		await page.getByTestId('workflow-step-create').click();
+		await expect(page.getByTestId('canvas-shell')).toBeVisible();
+		await expect(page.getByTestId('canvas-mode-hint')).toContainText(/canvas/i);
+		await expect(page.getByTestId('canvas-mode-hint')).toContainText(/inspector/i);
+	});
+
+	test('finding-links: resource and field links select canvas context and preserve schema evidence', async ({
+		page
+	}) => {
+		const backend = new FakeBackend(BLOCKED_FLEET);
+		backend.designGraphJson = JSON.stringify({
+			version: '1.0',
+			nodes: [
+				{
+					id: 'node-instance-web',
+					type: 'instance',
+					position: { x: 0, y: 0 },
+					data: { kind: 'instance', name: 'web' }
+				}
+			],
+			edges: []
+		});
+		backend.latestYaml =
+			'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\nmetadata:\n  name: fleet-linked\n';
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'fleet-linked');
+		await page.getByTestId('tab-fleet').click();
+		await page.getByTestId('fleet-refresh-button').click();
+		await expect(page.getByTestId('finding-item').first()).toBeVisible();
+
+		await page.getByTestId('finding-field-link').first().click();
+
+		// Context bar keeps the exact code/path/resource and exposes the selected node.
+		const bar = page.getByTestId('finding-context-bar');
+		await expect(bar).toBeVisible();
+		await expect(page.getByTestId('finding-context-code')).toHaveText('INSUFFICIENT_MEMORY');
+		await expect(page.getByTestId('finding-context-path')).toContainText('instances[0]');
+		await expect(page.getByTestId('finding-context-resource')).toContainText('instance/web');
+		await expect(page.getByTestId('finding-context-node')).toContainText('node-instance-web');
+		await expect(page.getByTestId('finding-context-schema')).toContainText('CHVArchitecture');
+
+		// Selecting the finding routes back to the canvas with the node inspector.
+		await expect(page.getByTestId('canvas-shell')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('web');
+
+		// Back to findings keeps the context; clearing dismisses it.
+		await page.getByTestId('finding-context-back').click();
+		await expect(page.getByTestId('fleet-check-panel')).toBeVisible();
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await page.getByTestId('finding-context-clear').click();
+		await expect(page.getByTestId('finding-context-bar')).toBeHidden();
+	});
+
+	test('finding-links-keyboard: diagnostic links preserve selection and context across YAML without a canvas', async ({
+		page
+	}) => {
+		const backend = new FakeBackend(BLOCKED_FLEET);
+		backend.designGraphJson = JSON.stringify({
+			version: '1.0',
+			nodes: [
+				{
+					id: 'node-instance-web',
+					type: 'instance',
+					position: { x: 0, y: 0 },
+					data: { kind: 'instance', name: 'web' }
+				}
+			],
+			edges: []
+		});
+		backend.latestYaml =
+			'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\nmetadata:\n  name: fleet-keyboard\n';
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'fleet-keyboard');
+		await page.getByTestId('tab-fleet').click();
+		await page.getByTestId('fleet-refresh-button').click();
+		await expect(page.getByTestId('finding-item').first()).toBeVisible();
+
+		// Keyboard activation of the field link routes to the canvas with the node selected.
+		const fieldLink = page.getByTestId('finding-field-link').first();
+		await fieldLink.focus();
+		await page.keyboard.press('Enter');
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector')).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('web');
+		await expect(page.getByTestId('finding-context-node')).toContainText('node-instance-web');
+		await expect(page.getByTestId('finding-context-schema')).toContainText('architecture v1');
+
+		// Keyboard activation of "Edit YAML" keeps the linked finding context and selection.
+		const openYaml = page.getByTestId('finding-context-open-yaml');
+		await openYaml.focus();
+		await page.keyboard.press('Enter');
+		await expect(page.getByTestId('yaml-side-panel')).toBeVisible();
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
+		await expect(page.getByTestId('finding-context-code')).toHaveText('INSUFFICIENT_MEMORY');
+		await expect(page.getByTestId('finding-context-node')).toContainText('node-instance-web');
+		await expect(page.getByTestId('finding-context-schema')).toContainText('CHVArchitecture');
+
+		// Back to findings returns to the source tab while preserving context.
+		await page.getByTestId('finding-context-back').click();
+		await expect(page.getByTestId('fleet-check-panel')).toBeVisible();
+		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
 	});
 });

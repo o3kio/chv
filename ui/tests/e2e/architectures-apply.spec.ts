@@ -116,6 +116,12 @@ class FakeBackend {
 	planResponse: PlanResponse;
 	applyShouldFail: { status: number; code: string; message: string } | null = null;
 	nextRunOverride: ApplyRunDetail | null = null;
+	lastApplyBody: {
+		id: string;
+		plan_id: string;
+		confirmation?: { typed_name?: string };
+		acknowledged_warnings?: boolean;
+	} | null = null;
 
 	constructor(initialPlan: PlanResponse) {
 		this.planResponse = initialPlan;
@@ -241,6 +247,13 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 	});
 
 	await page.route('**/v1/architectures/apply', async (route) => {
+		const body = route.request().postDataJSON() as {
+			id: string;
+			plan_id: string;
+			confirmation?: { typed_name?: string };
+			acknowledged_warnings?: boolean;
+		};
+		backend.lastApplyBody = body;
 		if (backend.applyShouldFail) {
 			await json(route, backend.applyShouldFail.status, {
 				message: backend.applyShouldFail.message,
@@ -248,10 +261,6 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 			});
 			return;
 		}
-		const body = route.request().postDataJSON() as {
-			id: string;
-			plan_id: string;
-		};
 		const result = backend.queueRun(body.id, body.plan_id);
 		await json(route, 200, result);
 	});
@@ -260,7 +269,10 @@ async function installArchitectureMocks(page: Page, backend: FakeBackend) {
 		const body = route.request().postDataJSON() as {
 			id: string;
 			plan_id: string;
+			confirmation?: { typed_name?: string };
+			acknowledged_warnings?: boolean;
 		};
+		backend.lastApplyBody = body;
 		const result = backend.queueRun(body.id, body.plan_id);
 		await json(route, 200, result);
 	});
@@ -392,6 +404,17 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 		const badge = page.getByTestId('run-status-badge');
 		await expect(badge).toBeVisible();
 		await expect(badge).toHaveAttribute('data-status', /^(queued|running)$/);
+
+		// Canonical task links (never /operations/{id}) are visible immediately.
+		await expect(page.getByTestId('run-task-id').locator('a')).toHaveAttribute(
+			'href',
+			'/tasks/task_1'
+		);
+		await expect(page.getByTestId('run-operations-fallback')).toBeVisible();
+		await expect(
+			page.getByTestId('run-operations-fallback').locator('a')
+		).toHaveAttribute('href', '/tasks/task_1');
+		await expect(page.locator('a[href^="/operations/"]')).toHaveCount(0);
 	});
 
 	test('destructive-confirmation: destroy plan requires typed-name, wrong name disables submit', async ({
@@ -405,6 +428,15 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 
 		await page.getByTestId('tab-plan').click();
 		await page.getByTestId('plan-destroy-button').click();
+
+		// Destroy-mode ordering copy describes server removal order rather
+		// than claiming deletes are always globally last.
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(
+			'Server destroy order'
+		);
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(
+			/removals are listed before/i
+		);
 
 		const applyBtn = page.getByTestId('plan-apply-button');
 		await expect(applyBtn).toBeEnabled();
@@ -492,11 +524,20 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 			/1 of 2 operations failed/
 		);
 
-		// Per-op rows render and the failed op surfaces its error.
+		// Per-op rows render and the failed op surfaces its error and actual state.
 		const rows = page.getByTestId('operation-progress-row');
 		await expect(rows).toHaveCount(2);
 		const failedRow = rows.filter({ has: page.getByTestId('operation-progress-error') });
 		await expect(failedRow).toContainText(/host capacity exceeded/);
+		await expect(failedRow).toHaveAttribute('data-status', 'failed');
+		await expect(failedRow.getByTestId('operation-progress-status')).toHaveText(/failed/i);
+		await expect(failedRow.getByTestId('operation-progress-guidance')).toContainText(
+			/this operation failed/i
+		);
+		await expect(rows.nth(0)).toHaveAttribute('data-status', 'succeeded');
+		await expect(page.getByTestId('run-operation-summary')).toContainText(
+			'1 succeeded · 1 failed · 0 cancelled'
+		);
 
 		// Architecture run operations link to the canonical task detail route
 		// (not the legacy /operations/{id} path).
@@ -512,5 +553,188 @@ test.describe('Architecture Designer — Phase 5 apply', () => {
 		await expect(page.getByTestId('operation-progress-link').nth(0)).toContainText('View task');
 		await expect(page.getByRole('heading', { name: 'Tasks', level: 2 })).toBeVisible();
 		await expect(page.locator('a[href^="/operations/"]')).toHaveCount(0);
+	});
+
+	test('warning-confirmation: apply requires explicit warning acknowledgement and sends it', async ({
+		page
+	}) => {
+		const warningPlan: PlanResponse = {
+			...applyPlan(),
+			plan_id: 'plan_warning',
+			summary: { create: 2, update: 0, delete: 0, replace: 0, no_op: 0, warnings: 1 },
+			warnings: ['CAPACITY_HEADROOM_LOW: host-a has 10% headroom remaining']
+		};
+		const backend = new FakeBackend(warningPlan);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'apply-warning');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+		await page.getByTestId('plan-apply-button').click();
+
+		const dialog = page.getByTestId('apply-confirm-dialog');
+		await expect(dialog).toBeVisible();
+		await expect(page.getByTestId('apply-confirm-warning')).toContainText(/CAPACITY_HEADROOM_LOW/);
+
+		const confirmBtn = page.getByTestId('apply-confirm-button');
+		await expect(confirmBtn).toBeDisabled();
+		await page.getByTestId('apply-acknowledge-warnings').check();
+		await expect(confirmBtn).toBeEnabled();
+		await confirmBtn.click();
+
+		await expect(page).toHaveURL(/\/architectures\/arch-1\/runs\/run_1$/);
+		expect(backend.lastApplyBody?.acknowledged_warnings).toBe(true);
+		expect(backend.lastApplyBody?.confirmation).toEqual({});
+	});
+
+	test('apply-expired-server-rejection: PLAN_EXPIRED keeps dialog open and marks plan expired', async ({
+		page
+	}) => {
+		const backend = new FakeBackend(applyPlan());
+		backend.applyShouldFail = {
+			status: 409,
+			code: 'PLAN_EXPIRED',
+			message: 'Plan expired before apply'
+		};
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'apply-expired');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+		await page.getByTestId('plan-apply-button').click();
+		await page.getByTestId('apply-confirm-button').click();
+
+		await expect(page.getByTestId('apply-confirm-dialog')).toBeVisible();
+		await expect(page.getByTestId('apply-confirm-error')).toContainText(
+			'Plan expired before apply'
+		);
+		await expect(page).toHaveURL(/\/architectures\/arch-1$/);
+
+		await page.getByTestId('apply-cancel-button').click();
+		await expect(page.getByTestId('apply-confirm-dialog')).toBeHidden();
+		const banner = page.getByTestId('plan-applicability-banner');
+		await expect(banner).toBeVisible();
+		await expect(banner).toHaveAttribute('data-reason', 'expired');
+		await expect(page.getByTestId('plan-apply-error')).toContainText(
+			'Plan expired before apply'
+		);
+		await expect(page.getByTestId('plan-apply-button')).toBeDisabled();
+	});
+
+	test('apply-failed-plan-rejection: PLAN_NOT_APPLICABLE keeps dialog open with server rejection', async ({
+		page
+	}) => {
+		const backend = new FakeBackend(applyPlan());
+		backend.applyShouldFail = {
+			status: 409,
+			code: 'PLAN_NOT_APPLICABLE',
+			message: 'Plan no longer matches the current architecture version'
+		};
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'apply-not-applicable');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+		await page.getByTestId('plan-apply-button').click();
+		await page.getByTestId('apply-confirm-button').click();
+
+		await expect(page.getByTestId('apply-confirm-dialog')).toBeVisible();
+		await expect(page.getByTestId('apply-confirm-error')).toContainText(
+			'Plan no longer matches the current architecture version'
+		);
+		await expect(page).toHaveURL(/\/architectures\/arch-1$/);
+
+		await page.getByTestId('apply-cancel-button').click();
+		await expect(page.getByTestId('plan-apply-error')).toContainText(
+			'Plan no longer matches the current architecture version'
+		);
+		await expect(page.getByTestId('run-error-banner')).toHaveCount(0);
+	});
+
+	test('failed-and-cancelled-state: run keeps actual per-operation failed and cancelled outcomes', async ({
+		page
+	}) => {
+		const backend = new FakeBackend(applyPlan());
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		backend.nextRunOverride = {
+			id: 'run_1',
+			architecture_id: 'arch-1',
+			architecture_version_id: 'ver_01HX',
+			plan_id: 'plan_01HX',
+			task_id: 'task_failed',
+			status: 'failed',
+			started_at: NOW_ISO(),
+			finished_at: NOW_ISO(),
+			requested_by: 'admin',
+			result_json: JSON.stringify({
+				operations: [
+					{
+						resource_ref: 'instance/web',
+						action: 'create',
+						status: 'failed',
+						error_message: 'network allocation failed',
+						operation_id: 'op_f1'
+					},
+					{
+						resource_ref: 'instance/db',
+						action: 'create',
+						status: 'cancelled',
+						operation_id: 'op_c2'
+					}
+				]
+			}),
+			error_message: 'run failed while allocating network',
+			created_at: NOW_ISO(),
+			updated_at: NOW_ISO()
+		};
+
+		await createArchitectureAndOpen(page, 'apply-failed');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+		await page.getByTestId('plan-apply-button').click();
+		await page.getByTestId('apply-confirm-button').click();
+
+		await expect(page).toHaveURL(/\/architectures\/arch-1\/runs\/run_1$/);
+		await expect(page.getByTestId('run-status-badge')).toHaveAttribute('data-status', 'failed');
+		await expect(page.getByTestId('run-error-banner')).toContainText(
+			'run failed while allocating network'
+		);
+		await expect(page.getByTestId('run-task-id').locator('a')).toHaveAttribute(
+			'href',
+			'/tasks/task_failed'
+		);
+
+		const rows = page.getByTestId('operation-progress-row');
+		await expect(rows).toHaveCount(2);
+		await expect(rows.nth(0)).toHaveAttribute('data-status', 'failed');
+		await expect(rows.nth(0).getByTestId('operation-progress-status')).toHaveText(/failed/i);
+		await expect(rows.nth(0).getByTestId('operation-progress-error')).toHaveText(
+			'network allocation failed'
+		);
+		await expect(rows.nth(0).getByTestId('operation-progress-guidance')).toContainText(
+			/this operation failed/i
+		);
+		await expect(rows.nth(1)).toHaveAttribute('data-status', 'cancelled');
+		await expect(rows.nth(1).getByTestId('operation-progress-status')).toHaveText(/cancelled/i);
+		await expect(rows.nth(1).getByTestId('operation-progress-guidance')).toContainText(
+			/cancelled before completion/i
+		);
+		await expect(rows.nth(1).getByTestId('operation-progress-error')).toHaveCount(0);
+		await expect(page.getByTestId('run-operation-summary')).toContainText(
+			'0 succeeded · 1 failed · 1 cancelled'
+		);
+		await expect(page.getByTestId('operation-progress-link').nth(0)).toHaveAttribute(
+			'href',
+			'/tasks/op_f1'
+		);
+		await expect(page.getByTestId('operation-progress-link').nth(1)).toHaveAttribute(
+			'href',
+			'/tasks/op_c2'
+		);
 	});
 });
