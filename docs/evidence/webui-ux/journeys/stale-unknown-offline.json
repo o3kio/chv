@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 1243,
-  "startedAt": "2026-12-20T11:00:45.614Z",
-  "finishedAt": "2026-12-20T11:00:46.857Z",
+  "durationMs": 1304,
+  "startedAt": "2026-12-20T17:16:24.017Z",
+  "finishedAt": "2026-12-20T17:16:25.321Z",
   "checks": [
     {
       "name": "stale-row",

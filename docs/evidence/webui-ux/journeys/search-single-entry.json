@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 615,
-  "startedAt": "2026-12-20T11:00:44.332Z",
-  "finishedAt": "2026-12-20T11:00:44.947Z",
+  "durationMs": 617,
+  "startedAt": "2026-12-20T17:16:22.715Z",
+  "finishedAt": "2026-12-20T17:16:23.332Z",
   "checks": [
     {
       "name": "single-search-trigger-count",
