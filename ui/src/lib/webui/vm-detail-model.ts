@@ -24,6 +24,6 @@ export type VmDetailModel = {
 	};
 	sections: { id: string; label: string; count?: number }[];
 	recent_tasks: RelatedTask[];
-	configuration: Array<{ label: string; value: string }>;
+	configuration: Array<{ label: string; value: string; subtext?: string }>;
 	consoleUrl?: string;
 };

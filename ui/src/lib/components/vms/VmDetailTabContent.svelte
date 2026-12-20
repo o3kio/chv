@@ -10,7 +10,12 @@
 	import VmTasksTab from '#lib/components/vms/VmTasksTab.svelte';
 	import VmBootLogTab from '#lib/components/vms/VmBootLogTab.svelte';
 	import VmDetailSummaryTab from '#lib/components/vms/VmDetailSummaryTab.svelte';
+	import SectionCard from '#lib/components/shell/SectionCard.svelte';
+	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
+	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
+	import { Activity } from 'lucide-svelte';
 	import { reportedPowerLabel } from '#lib/webui/vm-detail-power.ts';
+	import { taskStatusTone } from '#lib/webui/detail-presentation.ts';
 	import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 	import type { InfrastructureEvent, VmSnapshotItem } from '#lib/bff/types.ts';
 
@@ -51,6 +56,22 @@
 		eventsError,
 		onEnroll
 	}: Props = $props();
+
+	const configProperties = $derived(
+		detail.configuration.map((item) => {
+			if (item.label === 'Instance ID') {
+				return detail.summary.vm_id ? { ...item, copyLabel: 'Instance ID' } : { ...item };
+			}
+			if (item.label === 'Host ID' && detail.summary.node_id) {
+				return { ...item, href: `/nodes/${detail.summary.node_id}`, copyLabel: 'Host ID' };
+			}
+			return { ...item };
+		})
+	);
+
+	const recentTaskTimeline = $derived(
+		detail.recent_tasks.map((task) => ({ ...task, tone: taskStatusTone(task.status) }))
+	);
 </script>
 
 <div style:display={detail.currentTab === 'console' ? 'block' : 'none'}>
@@ -76,6 +97,14 @@
 	/>
 {:else if detail.currentTab === 'events'}
 	<VmTasksTab {eventsLoading} {eventsError} {events} />
+{:else if detail.currentTab === 'configuration'}
+	<SectionCard title="Instance configuration" icon={Activity}>
+		<PropertyGrid properties={configProperties} columns={2} />
+	</SectionCard>
+{:else if detail.currentTab === 'tasks'}
+	<SectionCard title="Instance tasks" icon={Activity}>
+		<TaskTimeline tasks={recentTaskTimeline} />
+	</SectionCard>
 {:else if detail.currentTab === 'metrics'}
 	<VmMetricsTab
 		cpu={detail.summary.cpu}
@@ -111,13 +140,19 @@
 	/>
 {:else if detail.currentTab === 'summary'}
 	<VmDetailSummaryTab
+		vmId={detail.summary.vm_id}
+		name={detail.summary.name}
+		nodeId={detail.summary.node_id}
+		desiredPowerState={detail.summary.desired_power_state}
 		powerState={reportedPowerLabel(detail.summary)}
 		observedPowerState={detail.summary.observed_power_state}
+		powerStateSource={detail.summary.power_state_source}
 		health={detail.summary.health}
 		cpu={detail.summary.cpu}
 		memory={detail.summary.memory}
 		volumes={detail.summary.attached_volumes ?? []}
 		nics={detail.summary.attached_nics ?? []}
 		recentTasks={detail.recent_tasks}
+		snapshotCount={detail.summary.snapshot_count ?? 0}
 	/>
 {/if}

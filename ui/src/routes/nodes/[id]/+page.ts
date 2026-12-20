@@ -3,58 +3,27 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { getNode } from '#lib/bff/nodes.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
-import type { GetNodeResponse, NodePlacementProjection } from '#lib/bff/types.ts';
+import type { GetNodeResponse } from '#lib/bff/types.ts';
+import { resolveDetailTab } from '#lib/webui/detail-presentation.ts';
+import type { NodeDetailModel } from '#lib/webui/node-detail-model.ts';
 
-export type NodeDetailModel = {
-	state: 'ready' | 'empty' | 'error';
-	currentTab: string;
-	summary: {
-		node_id: string;
-		name: string;
-		cluster: string;
-		state: string;
-		health: string;
-		version: string;
-		cpu: string;
-		memory: string;
-		storage: string;
-		network: string;
-		maintenance: boolean;
-		scheduling: boolean;
-		uptime?: string;
-		last_checkin?: string;
-		hypervisor_capabilities?: string[];
-		/** Supplied observation metadata; kept separate from fetch time. */
-		placement?: NodePlacementProjection;
-		/** Client receive time of the supplied observation metadata. */
-		metadata_received_at_ms: number | null;
-	};
-	sections: { id: string; label: string; count?: number }[];
-	hosted_vms: {
-		vm_id: string;
-		name: string;
-		power_state: string;
-		/** #799: CP desired projection (never an observation). */
-		desired_power_state?: string;
-		/** #799: real observation; null when unobserved. */
-		observed_power_state?: string | null;
-		/** #799: where `power_state` came from. */
-		power_state_source?: 'observed' | 'authority' | 'desired' | 'unknown';
-		health: string;
-		cpu: string;
-		memory: string;
-	}[];
-	recent_tasks: {
-		task_id: string;
-		status: string;
-		summary: string;
-		operation: string;
-		started_unix_ms: number;
-		error_code?: string | null;
-		error_message?: string | null;
-	}[];
-	configuration: Array<{ label: string; value: string }>;
-};
+export type { NodeDetailModel } from '#lib/webui/node-detail-model.ts';
+
+const VALID_TABS = ['summary', 'configuration', 'monitoring', 'vms', 'tasks', 'events'] as const;
+
+function buildSections(
+	hostedCount: number,
+	taskCount: number
+): { id: string; label: string; count?: number }[] {
+	return [
+		{ id: 'summary', label: 'Summary' },
+		{ id: 'configuration', label: 'Configuration' },
+		{ id: 'monitoring', label: 'Monitoring' },
+		{ id: 'vms', label: 'Instances', count: hostedCount },
+		{ id: 'tasks', label: 'Tasks', count: taskCount },
+		{ id: 'events', label: 'Events' }
+	];
+}
 
 function mapDetail(
 	res: GetNodeResponse | null,
@@ -77,16 +46,11 @@ function mapDetail(
 				memory: '',
 				storage: '',
 				network: '',
-				maintenance: false,
-				scheduling: false,
+				maintenance: undefined,
+				scheduling: undefined,
 				metadata_received_at_ms: null
 			},
-			sections: [
-				{ id: 'summary', label: 'Summary' },
-				{ id: 'vms', label: 'Instances', count: 0 },
-				{ id: 'tasks', label: 'Tasks', count: 0 },
-				{ id: 'configuration', label: 'Configuration' }
-			],
+			sections: buildSections(0, 0),
 			hosted_vms: [],
 			recent_tasks: [],
 			configuration: [{ label: 'Host ID', value: fallbackId }]
@@ -94,6 +58,8 @@ function mapDetail(
 	}
 
 	const summary = res.summary;
+	const hostedVms = res.hostedVms ?? [];
+	const recentTasks = res.recentTasks ?? [];
 	return {
 		state: res.state ?? 'ready',
 		currentTab,
@@ -108,35 +74,29 @@ function mapDetail(
 			memory: summary.memory,
 			storage: summary.storage,
 			network: summary.network,
-			maintenance: summary.maintenance ?? false,
-			scheduling: summary.scheduling ?? false,
+			maintenance: typeof summary.maintenance === 'boolean' ? summary.maintenance : undefined,
+			scheduling: summary.scheduling,
 			uptime: summary.uptime,
 			last_checkin: summary.last_checkin,
 			hypervisor_capabilities: summary.hypervisor_capabilities,
 			placement: summary.placement,
 			metadata_received_at_ms: receivedAtMs
 		},
-		sections: res.sections ?? [
-			{ id: 'summary', label: 'Summary' },
-			{ id: 'vms', label: 'Instances', count: res.hostedVms?.length ?? 0 },
-			{ id: 'tasks', label: 'Tasks', count: res.recentTasks?.length ?? 0 },
-			{ id: 'configuration', label: 'Configuration' }
-		],
-		hosted_vms: res.hostedVms ?? [],
-		recent_tasks: res.recentTasks ?? [],
+		sections: buildSections(hostedVms.length, recentTasks.length),
+		hosted_vms: hostedVms,
+		recent_tasks: recentTasks,
 		configuration: res.configuration ?? [
 			{ label: 'Host ID', value: summary.node_id },
 			{ label: 'Version', value: summary.version },
 			{ label: 'CPU capacity', value: summary.cpu },
-			{ label: 'Memory capacity', value: summary.memory },
-			{ label: 'Storage backend', value: 'zfs' }
+			{ label: 'Memory capacity', value: summary.memory }
 		]
 	};
 }
 
 export const load: PageLoad = async ({ params, url }) => {
 	const token = getStoredToken() ?? undefined;
-	const currentTab = url.searchParams.get('tab') ?? 'summary';
+	const currentTab = resolveDetailTab(url.searchParams.get('tab'), VALID_TABS);
 	const cacheKey = `nodes:detail:${params.id}`;
 	try {
 		const res = await cachedFetch(

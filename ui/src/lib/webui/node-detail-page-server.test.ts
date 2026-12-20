@@ -80,8 +80,36 @@ describe('node detail page server load', () => {
 		expect(result.detail.state).toBe('ready');
 		expect(result.detail.currentTab).toBe('vms');
 		expect(result.detail.summary.node_id).toBe('node-1');
+		expect(result.detail.summary.maintenance).toBeUndefined();
 		expect(result.detail.hosted_vms).toHaveLength(1);
 		expect(result.requestedNodeId).toBe('node-1');
+	});
+
+	it('preserves an explicit maintenance false from the node detail payload', async () => {
+		const mockedGetNode = vi.mocked(getNode);
+		mockedGetNode.mockResolvedValue({
+			state: 'ready',
+			summary: {
+				node_id: 'node-2',
+				name: 'node-two',
+				cluster: 'cluster-a',
+				state: 'online',
+				health: 'healthy',
+				version: '1.0.0',
+				cpu: '8',
+				memory: '32 GiB',
+				storage: '1 TiB',
+				network: '10 Gbps',
+				maintenance: false
+			}
+		} as import('#lib/bff/types.ts').GetNodeResponse);
+
+		const result = (await load({
+			params: { id: 'node-2' },
+			url: createUrl()
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.summary.maintenance).toBe(false);
 	});
 
 	it('returns error state when getNode throws', async () => {

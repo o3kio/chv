@@ -3,18 +3,17 @@
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { deleteVolume, mutateVolume } from '#lib/bff/volumes.ts';
 	import { buildDeleteVolumePayload } from '#lib/webui/volume-delete.ts';
-	import { buildVolumeDetailView, normalizeTone } from '#lib/webui/volume-detail-view.ts';
+	import { normalizeTone } from '#lib/webui/volume-detail-view.ts';
 	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
-	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
-	import SectionCard from '#lib/components/shell/SectionCard.svelte';
-	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
+	import DetailTabs from '#lib/components/shared/DetailTabs.svelte';
 	import VolumeActions from '#lib/components/volumes/VolumeActions.svelte';
 	import VolumeAttachModal from '#lib/components/volumes/VolumeAttachModal.svelte';
 	import VolumeResizeModal from '#lib/components/volumes/VolumeResizeModal.svelte';
-	import { Database, Box, Activity, Info, AlertTriangle } from 'lucide-svelte';
+	import VolumeDetailContent from '#lib/components/volumes/VolumeDetailContent.svelte';
+	import VolumeDetailAside from '#lib/components/volumes/VolumeDetailAside.svelte';
 	import { goto } from '$app/navigation';
 
 	let { data }: { data: PageData } = $props();
@@ -127,11 +126,6 @@
 			pendingAction = null;
 		}
 	}
-
-	const view = $derived(
-		buildVolumeDetailView(detail.summary, detail.configuration, detail.recent_tasks)
-	);
-
 </script>
 
 <div class="resource-detail">
@@ -145,10 +139,10 @@
 		/>
 	{:else}
 		<ResourceDetailHeader
-			title={detail.summary.name}
-			eyebrow={detail.summary.node_id}
-			statusLabel={detail.summary.status}
-			tone={normalizeTone(detail.summary.status)}
+			title={detail.summary.name || 'Not available'}
+			eyebrow={detail.summary.volume_id ? `Volume ID ${detail.summary.volume_id}` : 'Volume ID not available'}
+			statusLabel={detail.summary.status || 'Not observed'}
+			tone={detail.summary.status ? normalizeTone(detail.summary.status) : 'unknown'}
 			parentLabel="Volumes"
 			parentHref="/volumes"
 			description="Persistent volume."
@@ -167,60 +161,15 @@
 			{/snippet}
 		</ResourceDetailHeader>
 
+		<div class="tabs-area">
+			<DetailTabs tabs={detail.sections} currentId={detail.currentTab} />
+		</div>
+
 		<main class="detail-grid">
 			<section class="detail-main-span">
-				<div class="summary-top">
-					<SectionCard title="Volume summary" icon={Database}>
-						<PropertyGrid properties={[...view.postureProps, ...view.attachmentProps]} columns={4} />
-					</SectionCard>
-				</div>
-
-				<div class="detail-sections">
-					<SectionCard title="Attachment" icon={Box}>
-						{#if !detail.summary.attached_vm_id}
-							<p class="empty-hint">This volume is not attached to an instance.</p>
-						{:else}
-							<div class="attachment-info">
-								<p>
-									Attached to <strong>{detail.summary.attached_vm_name}</strong> as
-									<code>{detail.summary.device_name}</code>.
-								</p>
-								<a href={`/vms/${detail.summary.attached_vm_id}`} class="btn-secondary btn-sm">
-									View instance
-								</a>
-							</div>
-						{/if}
-					</SectionCard>
-
-					<SectionCard title="Recent Activity" icon={Activity}>
-						<TaskTimeline tasks={view.timelineTasks} />
-					</SectionCard>
-
-					<SectionCard title="Configuration" icon={Info}>
-						<PropertyGrid properties={view.configProps} columns={2} />
-					</SectionCard>
-				</div>
+				<VolumeDetailContent {detail} />
 			</section>
-
-			<aside class="detail-side-span">
-				<SectionCard title="Storage backend">
-					<PropertyGrid
-						columns={1}
-						properties={[
-							{ label: 'Volume kind', value: detail.summary.volume_kind || '—' },
-							{ label: 'Storage class', value: detail.summary.storage_class || '—' }
-						]}
-					/>
-					<p class="empty-hint">Storage class selects the backend class for this volume. Volumes are not listed in a separate pool catalog.</p>
-				</SectionCard>
-
-				<SectionCard title="Health" icon={AlertTriangle}>
-					<p class="empty-hint">
-						Control plane reports health as
-						<strong>{detail.summary.health || 'unknown'}</strong>.
-					</p>
-				</SectionCard>
-			</aside>
+			<VolumeDetailAside {detail} />
 		</main>
 	{/if}
 </div>
@@ -244,41 +193,31 @@
 	.resource-detail {
 		display: flex;
 		flex-direction: column;
+		min-width: 0;
+	}
+
+	.tabs-area {
+		margin-bottom: 1rem;
 	}
 
 	.detail-grid {
 		display: grid;
-		grid-template-columns: 1fr 320px;
-		gap: 1.5rem;
-		padding: 1.5rem;
+		grid-template-columns: minmax(0, 1fr) minmax(16rem, 320px);
+		gap: 1rem;
+		align-items: start;
+		min-width: 0;
 	}
 
 	.detail-main-span {
 		display: flex;
 		flex-direction: column;
-		gap: 1.5rem;
-	}
-
-	.detail-sections {
-		display: flex;
-		flex-direction: column;
-		gap: 1.5rem;
-	}
-
-	.summary-top {
-		display: flex;
-		flex-direction: column;
 		gap: 1rem;
+		min-width: 0;
 	}
 
-	.attachment-info {
-		display: flex;
-		flex-direction: column;
-		gap: 0.75rem;
-	}
-
-	.empty-hint {
-		color: var(--color-muted);
-		font-size: 0.875rem;
+	@media (max-width: 1200px) {
+		.detail-grid {
+			grid-template-columns: minmax(0, 1fr);
+		}
 	}
 </style>

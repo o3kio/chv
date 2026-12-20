@@ -151,9 +151,7 @@
 		}
 	}
 
-	const configProps = $derived(
-		detail.configuration.map((c) => ({ label: c.label, value: c.value }))
-	);
+	const configProps = $derived(detail.configuration.map((c) => ({ ...c })));
 </script>
 
 <div class="inventory-page">
@@ -174,7 +172,7 @@
 		/>
 	{:else}
 		<VmDetailHeader
-			title={detail.summary.name}
+			title={detail.summary.name || 'Not available'}
 			eyebrow={`Instance ID ${detail.summary.vm_id}`}
 			statusLabel={reportedPowerLabel(detail.summary)}
 			tone={statusTone(detail.summary)}

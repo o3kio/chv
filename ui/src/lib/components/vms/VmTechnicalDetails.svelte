@@ -1,0 +1,151 @@
+<script lang="ts">
+	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
+	import ExpertDisclosure from '#lib/components/shell/ExpertDisclosure.svelte';
+	import CopyableId from '#lib/components/shell/CopyableId.svelte';
+	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
+	import type { AttachedNic, AttachedVolume, RelatedTask } from '#lib/bff/types.ts';
+	import {
+		formatInterfaceAddresses,
+		recordedFailures,
+		sourceExplanation,
+		taskStatusTone,
+		valueOrNotAvailable
+	} from '#lib/webui/detail-presentation.ts';
+
+	interface Props {
+		vmId?: string;
+		nodeId?: string;
+		powerStateSource?: string;
+		volumes?: AttachedVolume[];
+		nics?: AttachedNic[];
+		recentTasks?: RelatedTask[];
+		snapshotCount?: number;
+	}
+
+	let {
+		vmId = '',
+		nodeId = '',
+		powerStateSource = '',
+		volumes = [],
+		nics = [],
+		recentTasks = [],
+		snapshotCount = 0
+	}: Props = $props();
+
+	const failedTasks = $derived(recordedFailures(recentTasks));
+	const host = $derived(
+		valueOrNotAvailable(nodeId, 'Host placement was not supplied for this instance.')
+	);
+	const instanceId = $derived(valueOrNotAvailable(vmId, 'Instance ID was not supplied.'));
+	const expertProps = $derived([
+		{ label: 'Stable instance ID', ...instanceId, ...(vmId ? { copyLabel: 'Instance ID' } : {}) },
+		{
+			label: 'Stable host ID',
+			...host,
+			...(nodeId ? { href: `/nodes/${nodeId}`, copyLabel: 'Host ID' } : {})
+		},
+		{
+			label: 'State source',
+			value: powerStateSource || 'Not available',
+			subtext: sourceExplanation(powerStateSource)
+		},
+		{ label: 'Snapshots recorded', value: String(snapshotCount) }
+	]);
+</script>
+
+<ExpertDisclosure
+	title="Technical details"
+	description="Stable identifiers, attachments and interface details supplied by the control plane. Missing fields stay explicit."
+>
+	<PropertyGrid properties={expertProps} columns={2} />
+	{#if volumes.length > 0}
+		<div class="expert-list" data-testid="expert-volumes">
+			<h4>Volume attachments</h4>
+			{#each volumes as volume (volume.volume_id)}
+				<div class="expert-row">
+					{#if volume.volume_id}
+						<a href={`/volumes/${volume.volume_id}`}>{volume.name || volume.volume_id}</a>
+						<CopyableId value={volume.volume_id} label="Volume ID" />
+					{:else}
+						<span>Volume not available</span>
+					{/if}
+					<span>
+						{volume.device_name ? `Device ${volume.device_name}` : 'Device not observed'}
+						{volume.read_only ? ' · read only' : ''}
+					</span>
+				</div>
+			{/each}
+		</div>
+	{/if}
+	{#if nics.length > 0}
+		<div class="expert-list" data-testid="expert-nics">
+			<h4>Network interfaces</h4>
+			{#each nics as nic (nic.nic_id || `${nic.network_id}-${nic.mac_address}`)}
+				<div class="expert-row">
+					{#if nic.network_id}
+						<a href={`/networks/${nic.network_id}`}>{nic.network_name || nic.network_id}</a>
+					{:else}
+						<span>{nic.network_name || 'Network not available'}</span>
+					{/if}
+					{#if nic.nic_id}
+						<CopyableId value={nic.nic_id} label="NIC ID" />
+					{:else}
+						<span>NIC ID not available</span>
+					{/if}
+					<span>{formatInterfaceAddresses(nic).value}</span>
+				</div>
+			{/each}
+		</div>
+	{/if}
+	{#if failedTasks.length > 0}
+		<div class="expert-list" data-testid="recorded-failures">
+			<h4>Recorded failures</h4>
+			{#each failedTasks as task (task.task_id)}
+				<div class="expert-row expert-row--failure">
+					<span>{task.summary || task.operation}</span>
+					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
+					{#if task.error_code}<code>{task.error_code}</code>{/if}
+					{#if task.error_message}<span>{task.error_message}</span>{/if}
+				</div>
+			{/each}
+		</div>
+	{/if}
+</ExpertDisclosure>
+
+<style>
+	.expert-list {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		min-width: 0;
+	}
+
+	.expert-list h4 {
+		margin: 0;
+		font-size: var(--chv-text-xs);
+		text-transform: uppercase;
+		letter-spacing: 0.05em;
+		color: var(--shell-text-muted);
+	}
+
+	.expert-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.45rem;
+		min-width: 0;
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
+		overflow-wrap: anywhere;
+	}
+
+	.expert-row a {
+		color: var(--shell-text);
+		font-weight: 600;
+	}
+
+	.expert-row--failure {
+		padding-top: 0.35rem;
+		border-top: 1px solid var(--shell-line);
+	}
+</style>

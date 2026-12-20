@@ -36,7 +36,7 @@
 		open?: boolean;
 		onSuccess?: () => void;
 		editMode?: boolean;
-		network?: NetworkDetailModel;
+		network?: Omit<NetworkDetailModel, 'alerts'> & { alerts?: unknown };
 	}
 
 	let { open = $bindable(false), onSuccess, editMode = false, network }: Props = $props();

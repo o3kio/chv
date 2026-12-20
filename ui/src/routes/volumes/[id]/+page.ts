@@ -2,42 +2,27 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { getVolume } from '#lib/bff/volumes.ts';
 import type { VolumeSummary, RelatedTask } from '#lib/bff/types.ts';
+import { readOnlyPresentation, resolveDetailTab } from '#lib/webui/detail-presentation.ts';
+import { VALID_VOLUME_TABS } from '#lib/webui/volume-detail-view.ts';
+import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 
-export type VolumeDetailModel = {
-	state: 'ready' | 'empty' | 'error';
-	currentTab: string;
-	summary: {
-		volume_id: string;
-		name: string;
-		node_id: string;
-		size: string;
-		capacity_bytes?: number;
-		status: string;
-		/** Contract §4 rule 10: the generation this detail view observed. */
-		desired_generation: number;
-		health: string;
-		attached_vm_id: string;
-		attached_vm_name: string;
-		device_name?: string;
-		read_only?: boolean;
-		volume_kind?: string;
-		storage_class?: string;
-	};
-	sections: { id: string; label: string; count?: number }[];
-	recent_tasks: RelatedTask[];
-	configuration: Array<{ label: string; value: string }>;
-};
+export type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 
 function buildSections(summary: VolumeSummary | null): { id: string; label: string; count?: number }[] {
 	const taskCount = summary?.recent_tasks?.length ?? 0;
 	return [
 		{ id: 'summary', label: 'Summary' },
+		{ id: 'configuration', label: 'Configuration' },
+		{ id: 'monitoring', label: 'Monitoring' },
 		{ id: 'tasks', label: 'Tasks', count: taskCount },
-		{ id: 'configuration', label: 'Configuration' }
+		{ id: 'events', label: 'Events' }
 	];
 }
 
-function buildConfiguration(summary: VolumeSummary): Array<{ label: string; value: string }> {
+function buildConfiguration(
+	summary: VolumeSummary
+): Array<{ label: string; value: string; subtext?: string }> {
+	const readOnly = readOnlyPresentation(summary.read_only);
 	return [
 		{ label: 'Volume ID', value: summary.volume_id },
 		{ label: 'Name', value: summary.name },
@@ -48,8 +33,8 @@ function buildConfiguration(summary: VolumeSummary): Array<{ label: string; valu
 		{ label: 'Volume kind', value: summary.volume_kind },
 		{ label: 'Storage class', value: summary.storage_class },
 		{ label: 'Device', value: summary.device_name },
-		{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' },
-		{ label: 'Attached instance', value: summary.attached_vm_name || summary.attached_vm_id || '-' }
+		{ label: 'Read only', ...readOnly },
+		{ label: 'Attached instance', value: summary.attached_vm_name || summary.attached_vm_id || '' }
 	];
 }
 
@@ -69,7 +54,6 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 				attached_vm_id: '',
 				attached_vm_name: '',
 				device_name: '',
-				read_only: false,
 				volume_kind: '',
 				storage_class: ''
 			},
@@ -96,7 +80,8 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 			device_name: summary.device_name,
 			read_only: summary.read_only,
 			volume_kind: summary.volume_kind,
-			storage_class: summary.storage_class
+			storage_class: summary.storage_class,
+			last_task: summary.last_task
 		},
 		sections: buildSections(summary),
 		recent_tasks: summary.recent_tasks ?? [],
@@ -106,7 +91,7 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 
 export const load: PageLoad = async ({ params, url }) => {
 	const token = getStoredToken() ?? undefined;
-	const currentTab = url.searchParams.get('tab') ?? 'summary';
+	const currentTab = resolveDetailTab(url.searchParams.get('tab'), VALID_VOLUME_TABS);
 	try {
 		const res = await getVolume({ volume_id: params.id }, token);
 		const detail = buildDetailModel(res.summary ?? null, currentTab);

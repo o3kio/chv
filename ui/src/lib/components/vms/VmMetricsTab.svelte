@@ -25,19 +25,19 @@
 	<div class="metrics-grid">
 		<div class="metric-card">
 			<span class="metric-label">vCPUs</span>
-			<span class="metric-value">{cpu || '—'}</span>
+			<span class="metric-value">{cpu || 'Not available'}</span>
 		</div>
 		<div class="metric-card">
 			<span class="metric-label">Allocated memory</span>
-			<span class="metric-value">{memory || '—'}</span>
+			<span class="metric-value">{memory || 'Not available'}</span>
 		</div>
 		<div class="metric-card">
 			<span class="metric-label">Reported power state</span>
-			<span class="metric-value">{powerState || '—'}</span>
+			<span class="metric-value">{powerState || 'Not observed'}</span>
 		</div>
 		<div class="metric-card">
 			<span class="metric-label">Health</span>
-			<span class="metric-value">{health || '—'}</span>
+			<span class="metric-value">{health || 'Not observed'}</span>
 		</div>
 		<div class="metric-card">
 			<span class="metric-label">Attached volumes</span>

@@ -1,167 +1,183 @@
 <script lang="ts">
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
-	import InventoryTable from '#lib/components/shell/InventoryTable.svelte';
-	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
 	import VMMetricsWidget from './VMMetricsWidget.svelte';
-	import { Database, Network, Activity } from 'lucide-svelte';
-	import type { ShellTone } from '#lib/shell/app-shell.ts';
+	import VmTechnicalDetails from './VmTechnicalDetails.svelte';
+	import VmSummaryAttachments from './VmSummaryAttachments.svelte';
+	import { Activity } from 'lucide-svelte';
+	import type { AttachedNic, AttachedVolume, RelatedTask } from '#lib/bff/types.ts';
+	import {
+		activeOperationFromTasks,
+		healthPresentation,
+		notObserved,
+		sourceExplanation,
+		taskStatusTone,
+		valueOrNotAvailable,
+		valueOrNotObserved
+	} from '#lib/webui/detail-presentation.ts';
 
 	interface Props {
+		vmId?: string;
+		name?: string;
+		nodeId?: string;
+		desiredPowerState?: string;
 		powerState: string;
 		/** #799: real observation only; null/undefined when unobserved. */
 		observedPowerState?: string | null;
+		powerStateSource?: string;
 		health: string;
 		cpu: string;
 		memory: string;
-		volumes?: any[];
-		nics?: any[];
-		recentTasks?: any[];
+		volumes?: AttachedVolume[];
+		nics?: AttachedNic[];
+		recentTasks?: RelatedTask[];
+		snapshotCount?: number;
 	}
 
 	let {
+		vmId = '',
+		name = '',
+		nodeId = '',
+		desiredPowerState = '',
 		powerState,
 		observedPowerState = null,
+		powerStateSource = '',
 		health,
 		cpu,
 		memory,
 		volumes = [],
 		nics = [],
-		recentTasks = []
+		recentTasks = [],
+		snapshotCount = 0
 	}: Props = $props();
 
 	// #799: the posture donut counts real observations only.
 	const observed = $derived((observedPowerState ?? 'unknown').toLowerCase());
-
-	function normalizeTone(status: string): ShellTone {
-		const s = status.toLowerCase();
-		if (['running', 'healthy', 'ready', 'active', 'online'].includes(s)) return 'healthy';
-		if (['warning', 'maintenance', 'starting', 'stopping', 'paused', 'rebooting'].includes(s)) return 'warning';
-		if (['failed', 'error', 'critical', 'crashed', 'deleting'].includes(s)) return 'failed';
-		return 'unknown';
-	}
-
-	const volumeColumns = [
-		{ key: 'name', label: 'Volume' },
-		{ key: 'size', label: 'Size', align: 'right' as const },
-		{ key: 'device_name', label: 'Device' },
-		{ key: 'health', label: 'Health', align: 'center' as const }
-	];
-
-	const nicColumns = [
-		{ key: 'network_name', label: 'Network' },
-		{ key: 'ip_address', label: 'IP address' },
-		{ key: 'mac_address', label: 'MAC address' },
-		{ key: 'addressing_mode', label: 'Addressing', align: 'center' as const }
-	];
-
-	const volumeRows = $derived(
-		volumes.map(v => ({
-			...v,
-			health: { label: v.health, tone: normalizeTone(v.health) }
-		}))
+	const healthSignal = $derived(healthPresentation(health));
+	const activeOperation = $derived(activeOperationFromTasks(recentTasks));
+	const host = $derived(
+		valueOrNotAvailable(nodeId, 'Host placement was not supplied for this instance.')
+	);
+	const instanceId = $derived(valueOrNotAvailable(vmId, 'Instance ID was not supplied.'));
+	const desired = $derived(
+		valueOrNotAvailable(
+			desiredPowerState,
+			'No desired power state was supplied by the control plane.'
+		)
+	);
+	const observedState = $derived(
+		valueOrNotObserved(
+			observedPowerState,
+			'No agent observation of runtime power state was recorded.'
+		)
+	);
+	const cpuValue = $derived(
+		valueOrNotAvailable(cpu, 'Configured vCPU allocation was not supplied.')
+	);
+	const memoryValue = $derived(
+		valueOrNotAvailable(memory, 'Configured memory allocation was not supplied.')
 	);
 
-	const nicRows = $derived(
-		nics.map(n => ({
-			...n,
-			ip_address: n.ip_address || 'Unassigned',
-			addressing_mode: {
-				label: n.addressing_mode === 'internal' ? 'DHCP' : 'Static',
-				tone: n.addressing_mode === 'internal' ? 'healthy' : 'warning'
-			}
-		}))
-	);
+	const summaryProps = $derived([
+		{
+			label: 'Instance',
+			value: name || 'Not available',
+			subtext: name ? undefined : 'Instance name was not supplied.'
+		},
+		{
+			label: 'Reported power state',
+			value: powerState || 'Not observed',
+			subtext: powerStateSource
+				? sourceExplanation(powerStateSource)
+				: 'No state source was reported.'
+		},
+		{
+			label: 'Desired power state',
+			value: desired.value,
+			subtext: desired.subtext ?? 'Control-plane desired state; not an observation.'
+		},
+		{
+			label: 'Observed power state',
+			value: observedState.value,
+			subtext: observedState.subtext ?? 'Agent-reported runtime observation.'
+		},
+		{
+			label: 'Health',
+			value: healthSignal.value,
+			tone: healthSignal.rowTone,
+			subtext: healthSignal.subtext ?? 'Reported health signal; never inferred from power state.'
+		},
+		{
+			label: 'Freshness',
+			...notObserved(
+				'Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time.'
+			)
+		},
+		{
+			label: 'Active operation',
+			value: activeOperation.value,
+			subtext: activeOperation.subtext
+		},
+		{
+			label: 'State source',
+			value: powerStateSource || 'Not available',
+			subtext: sourceExplanation(powerStateSource)
+		},
+		{
+			label: 'vCPUs (allocated)',
+			value: cpuValue.value,
+			subtext: cpuValue.subtext ?? 'Configured allocation; utilization is under Monitoring.'
+		},
+		{
+			label: 'Memory (allocated)',
+			value: memoryValue.value,
+			subtext: memoryValue.subtext ?? 'Configured allocation; utilization is under Monitoring.'
+		},
+		{
+			label: 'Instance ID',
+			...instanceId,
+			...(vmId ? { copyLabel: 'Instance ID' } : {})
+		},
+		{
+			label: 'Host',
+			value: host.value,
+			...(nodeId
+				? { href: `/nodes/${nodeId}`, copyLabel: 'Host ID', copyValue: nodeId }
+				: { subtext: host.subtext })
+		}
+	]);
 
 	const timelineTasks = $derived(
-		recentTasks.map(t => ({
-			...t,
-			tone: normalizeTone(t.status)
-		}))
+		recentTasks.map((task) => ({ ...task, tone: taskStatusTone(task.status) }))
 	);
 </script>
 
-<div class="summary-top">
-	<SectionCard title="Instance summary" icon={Activity}>
-		<PropertyGrid
-			properties={[
-				{ label: 'Power state', value: powerState },
-				{ label: 'Health', value: health },
-				{ label: 'vCPUs', value: cpu },
-				{ label: 'Allocated memory', value: memory }
-			]}
-			columns={4}
-		/>
-	</SectionCard>
-</div>
-
-<div class="vital-metrics">
-	<VMMetricsWidget vms={{
-		total: 1,
-		// #799: the posture donut counts real observations only.
-		running: observed === 'running' ? 1 : 0,
-		stopped: observed === 'stopped' ? 1 : 0,
-		error: observed === 'failed' || observed === 'error' ? 1 : health.toLowerCase() === 'error' ? 1 : 0
-	}} />
-</div>
-
-<SectionCard title="Volumes" icon={Database} badgeLabel={String(volumes.length)}>
-	{#if volumes.length === 0}
-		<p class="empty-hint">No volumes are attached to this instance.</p>
-	{:else}
-		<InventoryTable
-			columns={volumeColumns}
-			rows={volumeRows}
-			rowHref={(row) => `/volumes/${row.volume_id}`}
-		>
-			{#snippet cell({ column, row }: { column: any; row: Record<string, unknown> })}
-				{#if column.key === 'name'}
-					<span class="workload-name">{row.name}</span>
-				{:else if column.key === 'health'}
-					<StatusBadge label={(row.health as any).label} tone={(row.health as any).tone} />
-				{:else}
-					<span class="cell-text">{row[column.key]}</span>
-				{/if}
-			{/snippet}
-		</InventoryTable>
-	{/if}
+<SectionCard title="Instance summary" icon={Activity}>
+	<PropertyGrid properties={summaryProps} columns={3} />
 </SectionCard>
 
-<SectionCard title="Networks" icon={Network} badgeLabel={String(nics.length)}>
-	{#if nics.length === 0}
-		<p class="empty-hint">No networks are attached to this instance.</p>
-	{:else}
-		<InventoryTable
-			columns={nicColumns}
-			rows={nicRows}
-		>
-			{#snippet cell({ column, row }: { column: any; row: Record<string, unknown> })}
-				{#if column.key === 'addressing_mode'}
-					<StatusBadge label={(row.addressing_mode as any).label} tone={(row.addressing_mode as any).tone} />
-				{:else}
-					<span class="cell-text">{row[column.key]}</span>
-				{/if}
-			{/snippet}
-		</InventoryTable>
-	{/if}
-</SectionCard>
+<VMMetricsWidget vms={{
+	total: 1,
+	// #799: the posture donut counts real observations only.
+	running: observed === 'running' ? 1 : 0,
+	stopped: observed === 'stopped' ? 1 : 0,
+	error:
+		observed === 'failed' || observed === 'error' || health.toLowerCase() === 'error' ? 1 : 0
+}} />
+
+<VmTechnicalDetails
+	{vmId}
+	{nodeId}
+	{powerStateSource}
+	{volumes}
+	{nics}
+	{recentTasks}
+	{snapshotCount}
+/>
+
+<VmSummaryAttachments {volumes} {nics} />
 
 <SectionCard title="Recent tasks" icon={Activity}>
 	<TaskTimeline tasks={timelineTasks} />
 </SectionCard>
-
-<style>
-	.summary-top,
-	.vital-metrics {
-		display: flex;
-		flex-direction: column;
-	}
-
-	.empty-hint {
-		font-size: var(--chv-text-xs);
-		color: var(--shell-text-muted);
-		text-align: center;
-		padding: 1rem 0;
-	}
-</style>
