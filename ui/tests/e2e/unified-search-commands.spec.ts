@@ -64,6 +64,7 @@ async function installBaseMocks(page: Page, role: 'admin' | 'viewer' = 'admin') 
 		await loginWithRole(page, role);
 	}
 	await mockApiResponse(page, '**/v1/overview', mockOverview);
+	await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 	await mockApiResponse(page, '**/v1/nodes', mockNodes);
 	await mockApiResponse(page, '**/v1/nodes/get', mockNodeDetail);
 	await mockApiResponse(page, '**/v1/vms', mockVms);
@@ -224,6 +225,7 @@ test.describe('Unified search and commands', () => {
 		const vmId = '9b8a7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d';
 		await loginWithRole(page, 'admin');
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await mockApiResponse(page, '**/v1/nodes', {
 			...mockNodes,
 			items: [{ ...mockNodes.items[0], node_id: nodeId, name: 'rack-a' }],
@@ -279,6 +281,7 @@ test.describe('Unified search and commands', () => {
 		// paths and fail on any other mutating request (create/import/mutate/etc.).
 		const readOnlyPostPaths = new Set([
 			'/v1/overview',
+			'/v1/monitoring/alerts',
 			'/v1/nodes',
 			'/v1/nodes/get',
 			'/v1/vms',
@@ -288,12 +291,15 @@ test.describe('Unified search and commands', () => {
 			'/v1/volumes',
 			'/v1/tasks'
 		]);
+		const readRequests: string[] = [];
 		const mutationRequests: string[] = [];
 		page.on('request', (request) => {
 			const method = request.method().toUpperCase();
 			if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return;
 			const path = new URL(request.url()).pathname;
-			if (!readOnlyPostPaths.has(path)) {
+			if (readOnlyPostPaths.has(path)) {
+				readRequests.push(`${method} ${path}`);
+			} else {
 				mutationRequests.push(`${method} ${path}`);
 			}
 		});
@@ -332,6 +338,8 @@ test.describe('Unified search and commands', () => {
 		await expect(page.getByRole('dialog')).toHaveCount(0);
 
 		expect(mutationRequests).toEqual([]);
+		expect(readRequests).toContain('POST /v1/monitoring/alerts');
+		expect(mutationRequests).not.toContain('POST /v1/monitoring/alerts');
 	});
 
 	test('opening a create form from a filtered list preserves the list filters', async ({
@@ -364,6 +372,7 @@ test.describe('Unified search and commands', () => {
 			page: { page: 1, page_size: 100, total_items: 1 }
 		};
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await mockApiResponse(page, '**/v1/nodes', restrictedNodes);
 		await mockApiResponse(page, '**/v1/vms', restrictedVms);
 		await page.route(/\/v1\/tasks\/stream/, async (route) => {

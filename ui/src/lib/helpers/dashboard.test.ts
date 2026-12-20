@@ -873,7 +873,9 @@ describe('merged monitoring incidents and overview operational alerts', () => {
 						summary: 'CPU pressure',
 						scope: 'Cluster',
 						severity: 'warning',
-						source: 'monitoring'
+						source: 'monitoring',
+						target_kind: 'vm',
+						target_id: 'vm-1'
 					}
 				]
 			},
@@ -884,6 +886,26 @@ describe('merged monitoring incidents and overview operational alerts', () => {
 		});
 		expect(contentMatch.filter((item) => item.kind === 'incident')).toHaveLength(1);
 		expect(contentMatch.some((item) => item.id.startsWith('alert:'))).toBe(false);
+
+		const missingTargetContent = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [
+					{
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'monitoring'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [
+				incident({ alert_id: 'alert-2', message: 'CPU pressure', severity: 'warning' })
+			]
+		});
+		expect(missingTargetContent.filter((item) => item.kind === 'incident')).toHaveLength(2);
 
 		const sameTextOperational = buildAttentionItems({
 			overview: {
@@ -926,6 +948,105 @@ describe('merged monitoring incidents and overview operational alerts', () => {
 		});
 		expect(sameIdOperational.filter((item) => item.kind === 'incident')).toHaveLength(1);
 		expect(sameIdOperational.filter((item) => item.kind === 'operational-alert')).toHaveLength(1);
+	});
+
+	it('keeps a distinct alert_id or incompatible target independent from a loaded incident', () => {
+		// Repro A: the overview names alert-vm2 on vm-2 while the only loaded
+		// incident is alert-1 on vm-1 with the same message/severity. Content
+		// fallback must not suppress the distinct overview alert row.
+		const distinctId = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 2,
+				alerts: [
+					{
+						alert_id: 'alert-vm2',
+						source: 'monitoring',
+						target_kind: 'vm',
+						target_id: 'vm-2',
+						summary: 'CPU pressure',
+						severity: 'warning',
+						scope: 'Cluster'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [
+				incident({
+					alert_id: 'alert-1',
+					target_kind: 'vm',
+					target_id: 'vm-1',
+					message: 'CPU pressure',
+					severity: 'warning'
+				})
+			]
+		});
+		expect(distinctId.filter((item) => item.kind === 'incident')).toHaveLength(2);
+		const vm2Row = distinctId.find((item) => item.id.includes('alert-vm2'));
+		expect(vm2Row).toBeDefined();
+		expect(vm2Row?.targetKind).toBe('vm');
+		expect(vm2Row?.targetId).toBe('vm-2');
+		expect(vm2Row?.incidentId).toBe('alert-vm2');
+		expect(vm2Row?.meta).toContain('Source: monitoring alert');
+		expect(vm2Row?.meta).toContain('Showing 1 of 2 unresolved alerts');
+		expect(vm2Row?.meta).toContain('1 not included in overview alert rows');
+		expect(vm2Row?.meta).not.toContain('matched monitoring incident');
+		expect(distinctId.some((item) => item.id === 'incident:rule-1:vm:vm-1')).toBe(true);
+
+		// A matching alert_id with an incompatible target also stays independent.
+		const incompatibleTarget = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [
+					{
+						alert_id: 'alert-1',
+						source: 'monitoring',
+						target_kind: 'node',
+						target_id: 'node-9',
+						summary: 'CPU pressure',
+						severity: 'warning',
+						scope: 'Cluster'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [incident({ alert_id: 'alert-1', message: 'CPU pressure', severity: 'warning' })]
+		});
+		expect(incompatibleTarget.filter((item) => item.kind === 'incident')).toHaveLength(2);
+		expect(incompatibleTarget.some((item) => item.id.includes('alert-1'))).toBe(true);
+	});
+
+	it('does not merge a legacy overview alert without source or alert_id into a monitoring incident', () => {
+		// Repro B: backward-compatible payload missing source/alert_id must not
+		// be silently classified as the loaded monitoring incident.
+		const items = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [
+					{
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'warning'
+					}
+				]
+			},
+			nodes: [],
+			incidents: [
+				incident({
+					alert_id: 'alert-1',
+					message: 'CPU pressure',
+					severity: 'warning'
+				})
+			]
+		});
+		expect(items.filter((item) => item.kind === 'incident')).toHaveLength(2);
+		const legacy = items.find((item) => item.id.startsWith('alert:overview:'));
+		expect(legacy).toBeDefined();
+		expect(legacy?.meta).toContain('source: overview alerts');
+		expect(legacy?.meta).not.toContain('matched monitoring incident');
+		expect(items.some((item) => item.id === 'incident:rule-1:vm:vm-1')).toBe(true);
 	});
 
 	it('discloses an overview unresolved total that differs from loaded monitoring incidents', () => {

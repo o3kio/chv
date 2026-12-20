@@ -916,24 +916,54 @@ function addAlertItems(
 	const unresolved = Math.max(0, overview.unresolved_alerts || 0);
 	const totalSignals = Math.max(unresolved, rawRows);
 	const omitted = Math.max(0, totalSignals - rawRows);
-	const incidentIds = new Set(activeIncidents.map((incident) => incident.alert_id).filter(Boolean));
-	const incidentSignatures = activeIncidents.map((incident) => ({
-		text: normalizeAlertText(incident.message),
-		severity: alertSeverity(incident.severity)
-	}));
+	const alertTargetsCompatible = (alert: OverviewAlert, incident: Incident): boolean => {
+		const alertKind = alert.target_kind?.trim();
+		const alertId = alert.target_id?.trim();
+		if (!alertKind && !alertId) return true;
+		const incidentKind = incident.target_kind?.trim();
+		const incidentId = incident.target_id?.trim();
+		if (alertKind) {
+			if (!incidentKind || alertKind.toLowerCase() !== incidentKind.toLowerCase()) return false;
+		}
+		if (alertId) {
+			if (!incidentId || alertId !== incidentId) return false;
+		}
+		return true;
+	};
 	const isRepresentedByIncident = (alert: OverviewAlert): boolean => {
 		const source = (alert.source ?? '').trim().toLowerCase();
 		// An explicitly operational alert is independent even when its text
 		// or id resembles a monitoring incident signal.
 		if (source === 'operational') return false;
 		const id = alert.alert_id?.trim();
-		if (id && incidentIds.has(id)) return true;
+		if (id) {
+			// Explicit ids are conservative: never fall back to content matching
+			// when an overview row names a different or incompatible alert.
+			return activeIncidents.some(
+				(incident) =>
+					incident.alert_id?.trim() === id && alertTargetsCompatible(alert, incident)
+			);
+		}
+		// Ambiguous legacy rows (no alert_id and no explicit monitoring source)
+		// stay independent so they are not silently folded into an incident.
+		if (source !== 'monitoring') return false;
+		const targetKind = alert.target_kind?.trim();
+		const targetId = alert.target_id?.trim();
+		if (!targetKind || !targetId) return false;
 		const text = normalizeAlertText(alert.summary);
 		if (!text) return false;
 		const severity = alertSeverity(alert.severity);
-		return incidentSignatures.some(
-			(signature) => signature.text === text && signature.severity === severity
-		);
+		return activeIncidents.some((incident) => {
+			const incidentKind = incident.target_kind?.trim();
+			const incidentId = incident.target_id?.trim();
+			if (!incidentKind || !incidentId) return false;
+			return (
+				incidentKind.toLowerCase() === targetKind.toLowerCase() &&
+				incidentId === targetId &&
+				normalizeAlertText(incident.message) === text &&
+				alertSeverity(incident.severity) === severity
+			);
+		});
 	};
 	const nonRepresented = overview.alerts.filter((alert) => !isRepresentedByIncident(alert));
 	const matchedRows = rawRows - nonRepresented.length;

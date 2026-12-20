@@ -42,6 +42,7 @@ export async function mockApiResponse(
 
 export async function setupCommonMocks(page: Page) {
 	await mockApiResponse(page, '/v1/overview', mockOverview);
+	await mockApiResponse(page, '/v1/monitoring/alerts', { incidents: [], total: 0 });
 	await mockApiResponse(page, '/v1/nodes', mockNodes);
 	await mockApiResponse(page, '/v1/vms', mockVms);
 }

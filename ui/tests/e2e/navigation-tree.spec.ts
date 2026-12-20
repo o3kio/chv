@@ -75,6 +75,7 @@ async function setupFleet(
 ) {
 	await loginAsAdmin(page);
 	await mockApiResponse(page, '**/v1/overview', mockOverview);
+	await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 	await mockApiResponse(page, '**/v1/nodes', nodes);
 	await mockApiResponse(page, '**/v1/vms', vms);
 	await page.goto('/');
@@ -262,6 +263,7 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		let fail = true;
 		await loginAsAdmin(page);
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await page.route('**/v1/nodes', async (route) => {
 			if (fail) {
 				await route.fulfill({
@@ -415,6 +417,7 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		let failRefresh = false;
 		await loginAsAdmin(page);
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await mockApiResponse(page, '**/v1/nodes/get', mockNodeDetail);
 		await page.route('**/v1/nodes', async (route) => {
 			if (failRefresh) {
@@ -493,6 +496,7 @@ test.describe('Infrastructure tree search and navigation (#1120)', () => {
 		let releaseRefresh = () => {};
 		await loginAsAdmin(page);
 		await mockApiResponse(page, '**/v1/overview', mockOverview);
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await mockApiResponse(page, '**/v1/nodes/get', mockNodeDetail);
 		await mockApiResponse(page, '**/v1/nodes', multiHostNodes);
 		await page.route('**/v1/vms', async (route) => {

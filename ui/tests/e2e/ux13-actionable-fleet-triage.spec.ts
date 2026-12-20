@@ -1214,6 +1214,66 @@ test.describe('UX13 actionable fleet triage', () => {
 		await expectResponsiveAndAccessible(page, 'merged operational alert');
 	});
 
+	test('distinct alert targets and legacy source-less overview alerts stay independent from monitoring incidents', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		await installFixtures(page, {
+			overview: makeOverview({
+				unresolved_alerts: 3,
+				alerts: [
+					{
+						alert_id: 'alert-vm2',
+						summary: 'CPU pressure',
+						scope: 'Cluster',
+						severity: 'warning',
+						source: 'monitoring',
+						target_kind: 'vm',
+						target_id: 'vm-2'
+					},
+					{
+						summary: 'Legacy pressure',
+						scope: 'Cluster',
+						severity: 'warning'
+					}
+				]
+			}),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidents: [
+				makeIncident({
+					alert_id: 'alert-vm1',
+					dedup_key: 'vm-cpu:vm-1',
+					severity: 'warning',
+					target_kind: 'vm',
+					target_id: 'vm-1',
+					node_id: 'node-1',
+					message: 'CPU pressure'
+				})
+			]
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		const incidentItems = page.locator(
+			'[data-testid="attention-item"][data-kind="incident"]'
+		);
+		await expect(incidentItems).toHaveCount(3);
+		const vm2 = incidentItems.filter({ hasText: 'Open instance vm-2' });
+		await expect(vm2).toHaveCount(1);
+		await expect(vm2).toContainText('Source: monitoring alert');
+		await expect(vm2).toContainText('Showing 2 of 3 unresolved alerts');
+		await expect(vm2).toContainText('1 not included in overview alert rows');
+		await expect(vm2).not.toContainText('matched monitoring incident');
+		await expect(incidentItems.filter({ hasText: 'Open instance vm-1' })).toHaveCount(1);
+		const legacy = incidentItems.filter({ hasText: 'Legacy pressure' });
+		await expect(legacy).toHaveCount(1);
+		await expect(legacy).toContainText('source: overview alerts');
+		await expect(legacy).not.toContainText('matched monitoring incident');
+	});
+
 	test('empty failure candidates still surface task lookup failure', async ({ page }) => {
 		await page.setViewportSize({ width: 1440, height: 900 });
 		await installStreamControl(page, 'open');

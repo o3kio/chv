@@ -7,6 +7,7 @@ test.describe('Navigation & Auth', () => {
 		await mockApiResponse(page, '**/v1/overview', {
 			vms_total: 0, nodes_total: 0, alerts: [], recent_tasks: []
 		});
+		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await page.goto('/');
 	});
 
