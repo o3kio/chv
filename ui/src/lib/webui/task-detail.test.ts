@@ -4594,13 +4594,14 @@ describe('task-get response normalization', () => {
 		});
 		const cleanedNested = sanitizeDiagnosticText(nested);
 		expect(cleanedNested).not.toBeNull();
-		expect(cleanedNested).not.toMatch(/double-token|double-password|\/usr\/bin/);
+		expect(cleanedNested).not.toMatch(/double-token|double-password/);
+		expect(cleanedNested).toContain('/usr/bin');
 		expect(() => JSON.parse(cleanedNested ?? '')).not.toThrow();
 		const nestedOuter = JSON.parse(cleanedNested ?? '') as { message: string };
 		expect(() => JSON.parse(nestedOuter.message)).not.toThrow();
 		expect(JSON.parse(nestedOuter.message)).toEqual({
 			token: '[redacted]',
-			env: '[redacted environment]',
+			env: '/usr/bin',
 			auth: { password: '[redacted]' }
 		});
 
@@ -4651,6 +4652,122 @@ describe('task-get response normalization', () => {
 		const inline = sanitizeDiagnosticText('failure context {"env":{"PATH":"/usr/bin"}} suffix');
 		expect(inline).toContain('[redacted environment]');
 		expect(inline).not.toContain('/usr/bin');
+	});
+
+	it('fails closed with valid JSON on adversarial nesting depth without stack overflow', () => {
+		const inputs = [
+			'['.repeat(5000) + '{"password":"deepsecret0"}' + ']'.repeat(5000),
+			'{"a":'.repeat(5000) + '{"password":"deepsecret0"}' + '}'.repeat(5000),
+			'{"auth":' +
+				'['.repeat(5000) +
+				'{"password":"deepsecret0"}' +
+				']'.repeat(5000) +
+				'}'
+		];
+		for (const input of inputs) {
+			expect(() => sanitizeDiagnosticText(input)).not.toThrow();
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toBeNull();
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+		}
+
+		const normal = '{"one":{"two":{"three":{"password":"small-secret","mode":"oauth"}}}}';
+		const cleanedNormal = sanitizeDiagnosticText(normal);
+		expect(cleanedNormal).not.toContain('small-secret');
+		expect(JSON.parse(cleanedNormal ?? '')).toEqual({
+			one: { two: { three: { password: '[redacted]', mode: 'oauth' } } }
+		});
+	});
+
+	it('recursively sanitizes JSON string values embedded in inline prose fragments', () => {
+		for (const [input, expected, secret] of [
+			[
+				'failure {"message":"function foo { echo SEKRET; }"} suffix',
+				'failure {"message":"[redacted environment dump]"} suffix',
+				'SEKRET'
+			],
+			[
+				'prefix {"message":"printenv","status":"ok"} suffix',
+				'prefix {"message":"[redacted environment dump]","status":"ok"} suffix',
+				'printenv'
+			],
+			[
+				'prefix {"message":"export -p","status":"ok"} suffix',
+				'prefix {"message":"[redacted environment dump]","status":"ok"} suffix',
+				'export -p'
+			],
+			[
+				'prefix {"message":"if true; then echo SEKRET; fi","status":"ok"} suffix',
+				'prefix {"message":"[redacted environment dump]","status":"ok"} suffix',
+				'SEKRET'
+			],
+			[
+				'start {"message":"{\\"password\\":\\"deepsecret0\\"}"} end',
+				'start {"message":"{\\"password\\":\\"[redacted]\\"}"} end',
+				'deepsecret0'
+			],
+			[
+				'before { "message": "printenv", "status": "ok" } after',
+				'before { "message": "[redacted environment dump]", "status": "ok" } after',
+				'printenv'
+			]
+		] as Array<[string, string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain(secret);
+		}
+		for (const preserved of [
+			'ordinary prose with {placeholder} and "quoted {text}" stays',
+			'shell snippet echo {a,b} stays'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts mixed-case and unicode-escaped credential keys while preserving metric exemptions', () => {
+		for (const [input, key] of [
+			['{"pASSWORD":"deepsecret0"}', 'pASSWORD'],
+			['{"\\u0070ASSWORD":"deepsecret0"}', '\\u0070ASSWORD'],
+			['{"tOKEN":"deepsecret0"}', 'tOKEN'],
+			['{"sEcReT":"deepsecret0"}', 'sEcReT'],
+			['{"pASSWORD_hash":"deepsecret0"}', 'pASSWORD_hash'],
+			['{"apiKEY":"deepsecret0"}', 'apiKEY'],
+			['{"privateKEY":"deepsecret0"}', 'privateKEY']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			const parsed = JSON.parse(cleaned ?? '') as Record<string, string>;
+			expect(parsed).toEqual({ [JSON.parse(`"${key}"`)]: '[redacted]' });
+		}
+		for (const preserved of [
+			'{"auth_status":"ok"}',
+			'{"pass_rate":95}',
+			'{"promptTokens":12}',
+			'{"maxApiKeys":4}',
+			'{"token_count":7}',
+			'{"authStatus":"ok"}',
+			'{"passRate":95}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('preserves benign scalar env/environment JSON strings while still redacting assignments', () => {
+		for (const preserved of [
+			'{"env":"production"}',
+			'{"environment":"production"}',
+			'{"env":"/usr/bin"}',
+			'{"message":"{\\"env\\":\\"production\\"}"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		const credentialEnv = sanitizeDiagnosticText('{"env":"password=hunter2"}');
+		expect(credentialEnv).not.toBeNull();
+		expect(credentialEnv).not.toContain('hunter2');
+		expect(() => JSON.parse(credentialEnv ?? '')).not.toThrow();
+		expect(JSON.parse(credentialEnv ?? '')).toEqual({ env: 'password=[redacted]' });
 	});
 
 	it('preserves safe parenthesized relaxed annotations and mode siblings without orphan delimiters', () => {

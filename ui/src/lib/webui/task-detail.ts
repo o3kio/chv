@@ -4236,9 +4236,7 @@ function isSafeRelaxedContainerKey(key: string): boolean {
 	return lower === 'value' || lower === 'name';
 }
 
-function isSensitiveIdentifier(name: string): boolean {
-	if (isRelaxedCredentialKey(name)) return true;
-	const words = splitIdentifierWords(name);
+function identifierWordsAreSensitive(words: string[]): boolean {
 	if (words.length === 0) return false;
 	for (let i = 0; i < words.length; i += 1) {
 		const word = words[i];
@@ -4281,6 +4279,27 @@ function isSensitiveIdentifier(name: string): boolean {
 		return true;
 	}
 	return false;
+}
+
+function isSensitiveIdentifier(name: string): boolean {
+	if (isRelaxedCredentialKey(name)) return true;
+	const words = splitIdentifierWords(name);
+	if (identifierWordsAreSensitive(words)) return true;
+	// Arbitrary mixed-case identifiers (`pASSWORD`, `tOKEN`, `sEcReT`) do not
+	// expose reliable camel-case word boundaries. Re-run the same word rules on
+	// lowercased identifier text and check the collapsed form against exact
+	// credential words/pairs, preserving metric and safe-context exemptions.
+	const lowerWords = splitIdentifierWords(name.toLowerCase());
+	if (
+		lowerWords.join('\u0000') !== words.join('\u0000') &&
+		identifierWordsAreSensitive(lowerWords)
+	) {
+		return true;
+	}
+	const collapsed = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
+	if (!collapsed) return false;
+	if (sensitiveIdentifierWords.has(collapsed)) return true;
+	return sensitiveKeyPairs.some(([first, second]) => collapsed === `${first}${second}`);
 }
 
 function isSensitiveDiagnosticKey(key: string): boolean {
@@ -5967,6 +5986,95 @@ const envBlockJsonKeys = new Set([
 // without allowing unbounded recursion.
 const MAX_SANITIZATION_DEPTH = 16;
 
+// Bound recursive JSON structural rewriting well below the JS call-stack
+// limit. Deeply nested valid JSON fails closed to a safe JSON string marker
+// instead of recursing until RangeError.
+const MAX_JSON_REWRITE_DEPTH = 64;
+
+function exceedsJsonNestingDepth(
+	text: string,
+	start: number,
+	maxDepth: number,
+	end = text.length
+): boolean {
+	let depth = 0;
+	let inString = false;
+	let escaped = false;
+	for (let i = start; i < end && i < text.length; i += 1) {
+		const ch = text[i];
+		if (inString) {
+			if (escaped) {
+				escaped = false;
+				continue;
+			}
+			if (ch === '\\') {
+				escaped = true;
+				continue;
+			}
+			if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') {
+			inString = true;
+			continue;
+		}
+		if (ch === '{' || ch === '[') {
+			depth += 1;
+			if (depth > maxDepth) return true;
+		} else if (ch === '}' || ch === ']') {
+			if (depth > 0) depth -= 1;
+		}
+	}
+	return false;
+}
+
+function sanitizeInlineJsonFragments(text: string, depth: number): string {
+	let result = '';
+	let last = 0;
+	let i = 0;
+	while (i < text.length) {
+		const ch = text[i];
+		if (ch !== '{' && ch !== '[') {
+			i += 1;
+			continue;
+		}
+		const close = findMatchingStructuredClose(text, i);
+		if (close === -1) {
+			i += 1;
+			continue;
+		}
+		const fragmentEnd = close + 1;
+		if (exceedsJsonNestingDepth(text, i, MAX_JSON_REWRITE_DEPTH, fragmentEnd)) {
+			const replacement = JSON.stringify(redactedEnvironmentDump);
+			result += text.slice(last, i) + replacement;
+			last = fragmentEnd;
+			i = fragmentEnd;
+			continue;
+		}
+		const candidate = text.slice(i, fragmentEnd);
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(candidate);
+		} catch {
+			i += 1;
+			continue;
+		}
+		if (parsed === null || typeof parsed !== 'object') {
+			i += 1;
+			continue;
+		}
+		const rewritten = rewriteJsonNormalValue(text, i, depth, 0);
+		if (rewritten.changed) {
+			result += text.slice(last, i) + rewritten.output;
+			last = rewritten.end;
+			i = rewritten.end;
+			continue;
+		}
+		i = fragmentEnd;
+	}
+	return result + text.slice(last);
+}
+
 function sanitizeDecodedJsonString(decoded: string, depth: number): string | null {
 	const sanitized = sanitizeDiagnosticTextAtDepth(decoded, depth);
 	if (sanitized === null || sanitized === decoded) return null;
@@ -6065,9 +6173,18 @@ interface JsonRewriteResult {
 	failed?: boolean;
 }
 
-function rewriteJsonRelaxedValue(text: string, pos: number, depth: number): JsonRewriteResult {
+function rewriteJsonRelaxedValue(
+	text: string,
+	pos: number,
+	depth: number,
+	nestingDepth = 0
+): JsonRewriteResult {
 	const end = findJsonRawValueEnd(text, pos);
 	const raw = text.slice(pos, end);
+	if (nestingDepth > MAX_JSON_REWRITE_DEPTH) {
+		const replacement = JSON.stringify(redactedEnvironmentDump);
+		return { end, output: replacement, changed: replacement !== raw };
+	}
 	const first = text[pos];
 	if (first === '"') {
 		const token = readJsonStringToken(text, pos);
@@ -6110,7 +6227,7 @@ function rewriteJsonRelaxedValue(text: string, pos: number, depth: number): Json
 					changed: replacement !== text.slice(valueStart, valueEnd)
 				};
 			} else {
-				member = rewriteJsonRelaxedValue(text, valueStart, depth);
+				member = rewriteJsonRelaxedValue(text, valueStart, depth, nestingDepth + 1);
 				if (member.failed) return { end, output: '', changed: false, failed: true };
 			}
 			if (member.changed) {
@@ -6139,7 +6256,7 @@ function rewriteJsonRelaxedValue(text: string, pos: number, depth: number): Json
 			i = skipJsonWhitespace(text, i);
 			if (text[i] === ']') break;
 			const valueStart = i;
-			const member = rewriteJsonRelaxedValue(text, valueStart, depth);
+			const member = rewriteJsonRelaxedValue(text, valueStart, depth, nestingDepth + 1);
 			if (member.failed) return { end, output: '', changed: false, failed: true };
 			if (member.changed) {
 				output += text.slice(last, valueStart) + member.output;
@@ -6165,9 +6282,18 @@ function rewriteJsonRelaxedValue(text: string, pos: number, depth: number): Json
 	return { end, output: replacement, changed: replacement !== raw };
 }
 
-function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonRewriteResult {
+function rewriteJsonNormalValue(
+	text: string,
+	pos: number,
+	depth: number,
+	nestingDepth = 0
+): JsonRewriteResult {
 	const end = findJsonRawValueEnd(text, pos);
 	const raw = text.slice(pos, end);
+	if (nestingDepth > MAX_JSON_REWRITE_DEPTH) {
+		const replacement = JSON.stringify(redactedEnvironmentDump);
+		return { end, output: replacement, changed: replacement !== raw };
+	}
 	const first = text[pos];
 	if (first === '"') {
 		const token = readJsonStringToken(text, pos);
@@ -6204,14 +6330,12 @@ function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonR
 			let member: JsonRewriteResult;
 			if (
 				envBlockJsonKeys.has(lowerKey) &&
-				(valueRaw.startsWith('{') ||
-					valueRaw.startsWith('[') ||
-					valueRaw.startsWith('"'))
+				(valueRaw.startsWith('{') || valueRaw.startsWith('['))
 			) {
 				const replacement = JSON.stringify('[redacted environment]');
 				member = { end: valueEnd, output: replacement, changed: replacement !== valueRaw };
 			} else if (isRelaxedCredentialKey(keyToken.value)) {
-				const relaxed = rewriteJsonRelaxedValue(text, valueStart, depth);
+				const relaxed = rewriteJsonRelaxedValue(text, valueStart, depth, nestingDepth + 1);
 				if (relaxed.failed) {
 					const replacement = JSON.stringify('[redacted]');
 					member = {
@@ -6226,7 +6350,7 @@ function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonR
 				const replacement = JSON.stringify('[redacted]');
 				member = { end: valueEnd, output: replacement, changed: replacement !== valueRaw };
 			} else {
-				member = rewriteJsonNormalValue(text, valueStart, depth);
+				member = rewriteJsonNormalValue(text, valueStart, depth, nestingDepth + 1);
 			}
 			if (member.changed) {
 				output += text.slice(last, valueStart) + member.output;
@@ -6254,7 +6378,7 @@ function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonR
 			i = skipJsonWhitespace(text, i);
 			if (text[i] === ']') break;
 			const valueStart = i;
-			const member = rewriteJsonNormalValue(text, valueStart, depth);
+			const member = rewriteJsonNormalValue(text, valueStart, depth, nestingDepth + 1);
 			if (member.changed) {
 				output += text.slice(last, valueStart) + member.output;
 				last = member.end;
@@ -6294,15 +6418,27 @@ function sanitizeDiagnosticTextAtDepth(value: unknown, depth: number): string | 
 	// only independently matched credential/env rules below may redact it.
 	if (isRawShellEnvironmentDump(text)) return redactedEnvironmentDump;
 
+	const jsonStart = skipJsonWhitespace(text, 0);
+	if (
+		(text[jsonStart] === '{' || text[jsonStart] === '[') &&
+		exceedsJsonNestingDepth(text, jsonStart, MAX_JSON_REWRITE_DEPTH)
+	) {
+		// Fail closed with valid JSON rather than recursing through an
+		// adversarial nesting depth and overflowing the stack.
+		return JSON.stringify(redactedEnvironmentDump);
+	}
+
 	// Whole-document JSON is parsed and rewritten in a formatting-preserving
 	// way so redactions keep valid JSON (quoted replacement values, escaped
-	// string contents, nested env/auth blocks). Inline JSON within prose is
-	// handled by the text pipeline below.
+	// string contents, nested env/auth blocks). Inline JSON fragments in prose
+	// go through the same recursive JSON-aware rewrite below.
 	if (depth <= MAX_SANITIZATION_DEPTH && isValidJsonDocumentText(text)) {
 		const jsonText = redactJsonDocumentText(text, depth);
 		const trimmedJson = jsonText.trim();
 		return trimmedJson.length > 0 ? trimmedJson : null;
 	}
+
+	text = sanitizeInlineJsonFragments(text, depth);
 
 	// Secret blocks and inline authorization material.
 	text = text.replace(
