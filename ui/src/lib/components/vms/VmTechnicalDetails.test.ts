@@ -1,0 +1,106 @@
+import { cleanup, render, screen, within } from '@testing-library/svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import VmTechnicalDetails from './VmTechnicalDetails.svelte';
+
+const RAW_FAILURE = [
+	'Placement rejected: no schedulable host has 8 GiB free memory. Desired running, observed stopped.',
+	'Retry after freeing capacity or pinning a host.',
+	'password=qual-password-secret-047',
+	'Authorization: Bearer qual-bearer-secret-047',
+	'CHV_SESSION_TOKEN=qual-session-secret-047',
+	'PATH=/usr/local/sbin:/usr/local/bin:/usr/bin',
+	'failure context {"env":{"PATH":"/opt/qual-secret-path","HOME":"/root/qual-home"}}'
+].join('\n');
+
+const EXPECTED_SECRETS = [
+	'qual-password-secret-047',
+	'qual-bearer-secret-047',
+	'qual-session-secret-047',
+	'/usr/local/sbin',
+	'/opt/qual-secret-path',
+	'/root/qual-home'
+];
+
+describe('VmTechnicalDetails recorded failures', () => {
+	afterEach(() => cleanup());
+
+	it('sanitizes credentials, session tokens, PATH and raw env dumps while preserving complete prose', () => {
+		render(VmTechnicalDetails, {
+			props: {
+				vmId: 'vm-047',
+				nodeId: 'node-2',
+				recentTasks: [
+					{
+						task_id: 'task-failed-047',
+						status: 'Failed',
+						summary: 'Start instance checkout-api-047',
+						operation: 'StartVM',
+						started_unix_ms: 1,
+						error_code: 'PLACEMENT_FAILED',
+						error_message: RAW_FAILURE
+					}
+				]
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		const text = failures.textContent ?? '';
+		expect(text).toContain(
+			'Placement rejected: no schedulable host has 8 GiB free memory. Desired running, observed stopped.'
+		);
+		expect(text).toContain('Retry after freeing capacity or pinning a host.');
+		expect(text).toContain('PLACEMENT_FAILED');
+		for (const secret of EXPECTED_SECRETS) {
+			expect(text).not.toContain(secret);
+		}
+	});
+
+	it('preserves arbitrary non-sensitive command-like diagnostics as selectable text', () => {
+		const command = 'helper --verbose --host example.test failed: retry after freeing capacity';
+		render(VmTechnicalDetails, {
+			props: {
+				vmId: 'vm-047',
+				recentTasks: [
+					{
+						task_id: 'task-command',
+						status: 'Failed',
+						summary: 'Start instance checkout-api-047',
+						operation: 'StartVM',
+						started_unix_ms: 1,
+						error_code: 'PLACEMENT_FAILED',
+						error_message: command
+					}
+				]
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		expect(failures.textContent).toContain(command);
+		expect(within(failures).getByText(command)).toBeTruthy();
+	});
+
+	it('renders HTML-like failure text as text without creating executable elements', () => {
+		render(VmTechnicalDetails, {
+			props: {
+				vmId: 'vm-047',
+				recentTasks: [
+					{
+						task_id: 'task-html',
+						status: 'Failed',
+						summary: 'Start instance checkout-api-047',
+						operation: 'StartVM',
+						started_unix_ms: 1,
+						error_code: 'PLACEMENT_FAILED',
+						error_message: 'Retry failed for <img src=x onerror="window.__xss=1"> command'
+					}
+				]
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		expect(failures.querySelector('img')).toBeNull();
+		expect(failures.textContent).not.toContain('<img');
+		expect(failures.textContent).toContain('PLACEMENT_FAILED');
+		expect((window as unknown as { __xss?: number }).__xss).toBeUndefined();
+	});
+});

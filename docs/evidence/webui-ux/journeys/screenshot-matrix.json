@@ -1,0 +1,534 @@
+{
+  "schema_version": 1,
+  "journeyId": "screenshot-matrix",
+  "testTitle": "both-theme and responsive screenshot matrix plus zoom captures records explicit blockers",
+  "title": "Actual light/dark screenshots at 1440/1280/1024/390 plus 200% zoom/reflow captures",
+  "persona": "cross-role",
+  "role": "admin",
+  "theme": "light",
+  "viewport": "1440x900",
+  "status": "passed",
+  "durationMs": 11897,
+  "startedAt": "2026-12-20T11:01:20.169Z",
+  "finishedAt": "2026-12-20T11:01:32.066Z",
+  "checks": [
+    {
+      "name": "screenshot-captures",
+      "detail": "42/42 screenshots captured; 0 blocked"
+    }
+  ],
+  "consequenceChecklist": {
+    "screenshotsBothThemesWidths": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "42 actual PNG screenshots were produced and dimension-validated across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 0 capture blockers recorded."
+    }
+  },
+  "sessionMetrics": {
+    "clicks": 20,
+    "keydowns": 0,
+    "activations": 20,
+    "keyActivations": 0,
+    "navigations": [
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/",
+      "/vms",
+      "/vms/vm-047",
+      "/tasks/task-failed-047",
+      "/vms/vm-047",
+      "/architectures/arch-qual",
+      "/vms/vm-047",
+      "/architectures/arch-qual",
+      "/vms/vm-047",
+      "/architectures/arch-qual",
+      "/vms/vm-047",
+      "/architectures/arch-qual",
+      "/",
+      "/vms/vm-047"
+    ],
+    "navigationCount": 42,
+    "kind": "automated-route-click-and-key-activation-counts",
+    "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+  },
+  "observedMutationSummary": {
+    "mutateRequests": [],
+    "createRequestCount": 0,
+    "deleteRequestCount": 0,
+    "driftRequests": [
+      {
+        "id": "arch-qual",
+        "force_refresh": false
+      },
+      {
+        "id": "arch-qual",
+        "force_refresh": false
+      },
+      {
+        "id": "arch-qual",
+        "force_refresh": false
+      },
+      {
+        "id": "arch-qual",
+        "force_refresh": false
+      }
+    ],
+    "networkMutations": []
+  },
+  "unresolvedFindings": [],
+  "screenshots": [
+    {
+      "name": "ux16-light-1440-dashboard",
+      "file": "screenshots/ux16-light-1440-dashboard.png",
+      "status": "captured",
+      "bytes": 165661,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-light-1440-instances",
+      "file": "screenshots/ux16-light-1440-instances.png",
+      "status": "captured",
+      "bytes": 200084,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-light-1440-instance-detail",
+      "file": "screenshots/ux16-light-1440-instance-detail.png",
+      "status": "captured",
+      "bytes": 127452,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-light-1440-task-detail",
+      "file": "screenshots/ux16-light-1440-task-detail.png",
+      "status": "captured",
+      "bytes": 147032,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-light-1280-dashboard",
+      "file": "screenshots/ux16-light-1280-dashboard.png",
+      "status": "captured",
+      "bytes": 146296,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-light-1280-instances",
+      "file": "screenshots/ux16-light-1280-instances.png",
+      "status": "captured",
+      "bytes": 159859,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-light-1280-instance-detail",
+      "file": "screenshots/ux16-light-1280-instance-detail.png",
+      "status": "captured",
+      "bytes": 104688,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-light-1280-task-detail",
+      "file": "screenshots/ux16-light-1280-task-detail.png",
+      "status": "captured",
+      "bytes": 121908,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-light-1024-dashboard",
+      "file": "screenshots/ux16-light-1024-dashboard.png",
+      "status": "captured",
+      "bytes": 139068,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-light-1024-instances",
+      "file": "screenshots/ux16-light-1024-instances.png",
+      "status": "captured",
+      "bytes": 128116,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-light-1024-instance-detail",
+      "file": "screenshots/ux16-light-1024-instance-detail.png",
+      "status": "captured",
+      "bytes": 99651,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-light-1024-task-detail",
+      "file": "screenshots/ux16-light-1024-task-detail.png",
+      "status": "captured",
+      "bytes": 109658,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-light-390-dashboard",
+      "file": "screenshots/ux16-light-390-dashboard.png",
+      "status": "captured",
+      "bytes": 77208,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-light-390-instances",
+      "file": "screenshots/ux16-light-390-instances.png",
+      "status": "captured",
+      "bytes": 63542,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-light-390-instance-detail",
+      "file": "screenshots/ux16-light-390-instance-detail.png",
+      "status": "captured",
+      "bytes": 51824,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-light-390-task-detail",
+      "file": "screenshots/ux16-light-390-task-detail.png",
+      "status": "captured",
+      "bytes": 52935,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-dark-1440-dashboard",
+      "file": "screenshots/ux16-dark-1440-dashboard.png",
+      "status": "captured",
+      "bytes": 166880,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-dark-1440-instances",
+      "file": "screenshots/ux16-dark-1440-instances.png",
+      "status": "captured",
+      "bytes": 201545,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-dark-1440-instance-detail",
+      "file": "screenshots/ux16-dark-1440-instance-detail.png",
+      "status": "captured",
+      "bytes": 129143,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-dark-1440-task-detail",
+      "file": "screenshots/ux16-dark-1440-task-detail.png",
+      "status": "captured",
+      "bytes": 149509,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-dark-1280-dashboard",
+      "file": "screenshots/ux16-dark-1280-dashboard.png",
+      "status": "captured",
+      "bytes": 147839,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-dark-1280-instances",
+      "file": "screenshots/ux16-dark-1280-instances.png",
+      "status": "captured",
+      "bytes": 161037,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-dark-1280-instance-detail",
+      "file": "screenshots/ux16-dark-1280-instance-detail.png",
+      "status": "captured",
+      "bytes": 105966,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-dark-1280-task-detail",
+      "file": "screenshots/ux16-dark-1280-task-detail.png",
+      "status": "captured",
+      "bytes": 123763,
+      "width": 1280,
+      "height": 800,
+      "pixelWidth": 1280,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-dark-1024-dashboard",
+      "file": "screenshots/ux16-dark-1024-dashboard.png",
+      "status": "captured",
+      "bytes": 140384,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-dark-1024-instances",
+      "file": "screenshots/ux16-dark-1024-instances.png",
+      "status": "captured",
+      "bytes": 128788,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-dark-1024-instance-detail",
+      "file": "screenshots/ux16-dark-1024-instance-detail.png",
+      "status": "captured",
+      "bytes": 101256,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-dark-1024-task-detail",
+      "file": "screenshots/ux16-dark-1024-task-detail.png",
+      "status": "captured",
+      "bytes": 110927,
+      "width": 1024,
+      "height": 768,
+      "pixelWidth": 1024,
+      "pixelHeight": 768
+    },
+    {
+      "name": "ux16-dark-390-dashboard",
+      "file": "screenshots/ux16-dark-390-dashboard.png",
+      "status": "captured",
+      "bytes": 77607,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-dark-390-instances",
+      "file": "screenshots/ux16-dark-390-instances.png",
+      "status": "captured",
+      "bytes": 64746,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-dark-390-instance-detail",
+      "file": "screenshots/ux16-dark-390-instance-detail.png",
+      "status": "captured",
+      "bytes": 52988,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-dark-390-task-detail",
+      "file": "screenshots/ux16-dark-390-task-detail.png",
+      "status": "captured",
+      "bytes": 54269,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-light-1440-migrate-dialog",
+      "file": "screenshots/ux16-light-1440-migrate-dialog.png",
+      "status": "captured",
+      "bytes": 175960,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-light-1440-drift-panel",
+      "file": "screenshots/ux16-light-1440-drift-panel.png",
+      "status": "captured",
+      "bytes": 156381,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-light-390-migrate-dialog",
+      "file": "screenshots/ux16-light-390-migrate-dialog.png",
+      "status": "captured",
+      "bytes": 66219,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-light-390-drift-panel",
+      "file": "screenshots/ux16-light-390-drift-panel.png",
+      "status": "captured",
+      "bytes": 60211,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-dark-1440-migrate-dialog",
+      "file": "screenshots/ux16-dark-1440-migrate-dialog.png",
+      "status": "captured",
+      "bytes": 174662,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-dark-1440-drift-panel",
+      "file": "screenshots/ux16-dark-1440-drift-panel.png",
+      "status": "captured",
+      "bytes": 159660,
+      "width": 1440,
+      "height": 900,
+      "pixelWidth": 1440,
+      "pixelHeight": 900
+    },
+    {
+      "name": "ux16-dark-390-migrate-dialog",
+      "file": "screenshots/ux16-dark-390-migrate-dialog.png",
+      "status": "captured",
+      "bytes": 66528,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-dark-390-drift-panel",
+      "file": "screenshots/ux16-dark-390-drift-panel.png",
+      "status": "captured",
+      "bytes": 62136,
+      "width": 390,
+      "height": 844,
+      "pixelWidth": 390,
+      "pixelHeight": 844
+    },
+    {
+      "name": "ux16-light-640-2x-dashboard",
+      "file": "screenshots/ux16-light-640-2x-dashboard.png",
+      "status": "captured",
+      "bytes": 85786,
+      "width": 640,
+      "height": 800,
+      "pixelWidth": 640,
+      "pixelHeight": 800
+    },
+    {
+      "name": "ux16-light-640-2x-instance-detail",
+      "file": "screenshots/ux16-light-640-2x-instance-detail.png",
+      "status": "captured",
+      "bytes": 81415,
+      "width": 640,
+      "height": 800,
+      "pixelWidth": 640,
+      "pixelHeight": 800
+    }
+  ],
+  "extra": {
+    "expectedScreenshotCount": 42,
+    "capturedCount": 42,
+    "blockedCount": 0,
+    "missingCount": 0,
+    "blockers": []
+  }
+}

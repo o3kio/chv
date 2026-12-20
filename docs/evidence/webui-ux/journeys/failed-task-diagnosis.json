@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "journeyId": "failed-task-diagnosis",
+  "testTitle": "failed operation is diagnosed from tray and resource timeline in one activation",
+  "title": "Failed operation diagnosed from tray/resource in one activation with bounded event paging",
+  "persona": "expert-operator",
+  "role": "admin",
+  "theme": "light",
+  "viewport": "default",
+  "status": "passed",
+  "durationMs": 679,
+  "startedAt": "2026-12-20T11:00:46.909Z",
+  "finishedAt": "2026-12-20T11:00:47.588Z",
+  "checks": [
+    {
+      "name": "tray-failure-cause",
+      "detail": "PLACEMENT_FAILED Placement rejected: no schedulable host has 8 GiB free memory. Desired running, observed stopped. Retry after freeing capacity or pinning a host. password=[redacted] Authorization: [redacted] [redacted environment entry] [redacted environment entry]"
+    },
+    {
+      "name": "task-detail-summary",
+      "detail": "id=task-failed-047 operation=StartVM target=checkout-api-047 duration=4s code=PLACEMENT_FAILED; secrets absent from body"
+    },
+    {
+      "name": "task-events-paging",
+      "detail": "7 related events paginated 5 + 2, sanitized"
+    },
+    {
+      "name": "resource-timeline-one-activation",
+      "detail": "Resource timeline link navigated directly to /tasks/task-failed-047 via Enter"
+    }
+  ],
+  "consequenceChecklist": {
+    "failedOperationOneActivation": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Expanded tray exposed the failure cause; one keyboard activation on the tray task link opened canonical task detail, and one activation on the resource timeline link returned to the same task detail."
+    },
+    "failureDiagnosisRedaction": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Task detail, tray cause, timeline cause, and paged related events did not render fixture password/token/session/PATH markers."
+    }
+  },
+  "sessionMetrics": {
+    "clicks": 4,
+    "keydowns": 4,
+    "activations": 8,
+    "keyActivations": 4,
+    "navigations": [
+      "/vms",
+      "/tasks/task-failed-047",
+      "/vms/vm-047",
+      "/tasks/task-failed-047"
+    ],
+    "navigationCount": 4,
+    "kind": "automated-route-click-and-key-activation-counts",
+    "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+  },
+  "observedMutationSummary": {
+    "mutateRequests": [],
+    "createRequestCount": 0,
+    "deleteRequestCount": 0,
+    "driftRequests": [],
+    "networkMutations": []
+  },
+  "unresolvedFindings": [],
+  "screenshots": [],
+  "extra": {}
+}
