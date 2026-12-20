@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import type { NetboxConfig, NetboxRetentionPolicy } from '#lib/bff/architectures.ts';
 	import type { NetboxConfigDraft } from '#lib/stores/architecture-netbox-store.svelte.ts';
@@ -47,6 +48,8 @@
 	// successful save, so a fresh config never overwrites in-flight typing.
 	let draftsDirty = $state(false);
 	let seededId = $state<string | null>(null);
+	let alive = true;
+	onDestroy(() => { alive = false; });
 
 	function seed() {
 		draftEndpoint = config?.endpoint ?? '';
@@ -88,6 +91,7 @@
 	async function handleSubmit(event: SubmitEvent) {
 		event.preventDefault();
 		if (saving) return;
+		const submittedId = architectureId;
 		const draft: NetboxConfigDraft = {
 			endpoint: draftEndpoint.trim(),
 			// Write-only semantics: an empty field omits the key entirely,
@@ -104,8 +108,9 @@
 		try {
 			await onSave(draft);
 			// Success: re-seed from the freshly saved summary and drop the
-			// dirty flag so the form reflects the server's truth.
-			seed();
+			// dirty flag so the form reflects the server's truth. A deferred
+			// save from a previous architecture must not re-seed B.
+			if (alive && submittedId === architectureId) seed();
 		} catch {
 			// Stale-version conflict or BFF error: keep the drafts (minus
 			// the already-cleared token) so the operator can retry.
@@ -262,14 +267,7 @@
 <style>
 	.form { display: flex; flex-direction: column; gap: 0.75rem; }
 	.form-heading { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
-	.form-title {
-		margin: 0;
-		font-size: var(--chv-text-sm);
-		font-weight: 700;
-		color: var(--chv-color-neutral-700);
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-	}
+	.form-title { margin: 0; font-size: var(--chv-text-sm); font-weight: 700; color: var(--chv-color-neutral-700); text-transform: uppercase; letter-spacing: 0.04em; }
 	.form-hint { font-size: 12px; color: var(--chv-color-neutral-500); }
 	.field {
 		display: flex;

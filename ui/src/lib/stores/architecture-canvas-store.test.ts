@@ -36,6 +36,23 @@ beforeEach(() => {
 	updateMock.mockReset();
 });
 
+describe('architectureCanvasStore — reset', () => {
+	it('clears nodes, edges, selection, and dirty state', () => {
+		architectureCanvasStore.addNode('host', { x: 0, y: 0 }, 'h');
+		architectureCanvasStore.addNode('instance', { x: 10, y: 0 }, 'vm');
+		architectureCanvasStore.addEdge('node-instance-vm', 'node-host-h', 'placed_on');
+		architectureCanvasStore.selectedNodeId = 'node-host-h';
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		architectureCanvasStore.reset();
+
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureCanvasStore.edges).toEqual([]);
+		expect(architectureCanvasStore.selectedNodeId).toBeNull();
+		expect(architectureCanvasStore.dirty).toBe(false);
+	});
+});
+
 describe('architectureCanvasStore — node CRUD', () => {
 	it('addNode creates a deterministic id and marks dirty', () => {
 		architectureCanvasStore.addNode('host', { x: 10, y: 20 }, 'chv-node-01');

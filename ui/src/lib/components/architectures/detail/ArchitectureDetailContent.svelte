@@ -68,7 +68,7 @@
 			<ArchitectureMetaPanel
 				architecture={current}
 				onUpdated={(next) => controller.handleUpdated(next, current.id)}
-				onStaleVersion={() => controller.handleStaleVersion(current.id)}
+				onStaleVersion={(architectureId) => controller.handleStaleVersion(architectureId)}
 			/>
 		{/key}
 
@@ -159,14 +159,18 @@
 			</div>
 		{:else if controller.activeTab === 'drift'}
 			<div id="tab-panel-drift" role="tabpanel" aria-labelledby="tab-drift">
-				<DriftReportPanel architectureId={current.id} />
+				{#key current.id}
+					<DriftReportPanel architectureId={current.id} />
+				{/key}
 			</div>
 		{:else if controller.activeTab === 'netbox'}
 			<div id="tab-panel-netbox" role="tabpanel" aria-labelledby="tab-netbox">
-				<NetboxPanel
-					architecture={current}
-					onStaleVersion={() => controller.handleStaleVersion()}
-				/>
+				{#key current.id}
+					<NetboxPanel
+						architecture={current}
+						onStaleVersion={(architectureId) => controller.handleStaleVersion(architectureId)}
+					/>
+				{/key}
 			</div>
 		{/if}
 	{/if}

@@ -30,6 +30,8 @@ import {
 } from '#lib/stores/architecture-canvas-store.svelte.ts';
 import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
 import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
+import { architectureNetboxStore } from '#lib/stores/architecture-netbox-store.svelte.ts';
+import { registerSessionResetListener } from '#lib/stores/session-reset.ts';
 import { architectureStore, StaleVersionError } from '#lib/stores/architecture-store.svelte.ts';
 import { YamlEditorState } from '#lib/architectures/yaml-editor-state.svelte.ts';
 import { architectureDesignerCanvasEnabled } from '#lib/feature-flags.ts';
@@ -133,6 +135,7 @@ export class ArchitectureDetailController {
 			}, 1000);
 			return () => clearInterval(interval);
 		});
+		$effect(() => registerSessionResetListener(() => this.resetForSession()));
 		$effect(() => {
 			const detail = this.getDetail();
 			if (detail.state === 'ready') {
@@ -178,12 +181,48 @@ export class ArchitectureDetailController {
 		this.canvasSaving = false;
 		this.cloneError = null;
 		this.cloning = false;
+		// Architecture-scoped singleton stores must not leak A's config/runs or
+		// drift report into B when the route reuses this controller.
+		architectureNetboxStore.reset();
+		architectureDriftStore.reset();
+		architectureRunsStore.reset();
 		// Hydrate/reset the canvas only on architecture-id transitions so
 		// same-id refresh/poll never clobbers selection or unsaved edits.
 		this.lastHydratedId = detail.architecture.id;
 		architectureCanvasStore.load(
 			this.canvasEnabled ? parseGraphBlob(detail.designGraphJson) : null
 		);
+	}
+
+	private resetForSession() {
+		this.generation += 1;
+		this.lastArchitectureId = null;
+		this.current = null;
+		this.staleVersion = false;
+		this.activeTab = 'overview';
+		this.validationResult = null;
+		this.validating = false;
+		this.fleetResult = null;
+		this.fleetLoading = false;
+		this.planResult = null;
+		this.planLoading = false;
+		this.planDiscarding = false;
+		this.planApplying = false;
+		this.planApplyError = null;
+		this.linkedFinding = null;
+		this.yamlEditor.reset();
+		this.yamlContent = null;
+		this.yamlLoading = false;
+		this.yamlEmptyReason = undefined;
+		this.canvasDirty = false;
+		this.canvasSaving = false;
+		this.lastHydratedId = null;
+		this.cloneError = null;
+		this.cloning = false;
+		architectureCanvasStore.reset();
+		architectureNetboxStore.reset();
+		architectureDriftStore.reset();
+		architectureRunsStore.reset();
 	}
 
 	get detail(): ArchitectureDetailModel {

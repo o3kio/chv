@@ -10,7 +10,7 @@
 	interface Props {
 		architecture: Architecture;
 		onUpdated: (next: Architecture) => void;
-		onStaleVersion: () => void;
+		onStaleVersion: (architectureId: string) => void;
 	}
 
 	let { architecture, onUpdated, onStaleVersion }: Props = $props();
@@ -107,7 +107,7 @@
 			if (token !== saveToken || architecture.id !== targetId) return;
 			if (err instanceof StaleVersionError) {
 				// Preserve drafts on conflict (M5); parent renders the stale banner.
-				onStaleVersion();
+				onStaleVersion(targetId);
 			}
 			// Other errors are already toasted by mutateWithRefresh.
 		} finally {

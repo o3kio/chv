@@ -440,6 +440,48 @@ describe('architectureNetboxStore', () => {
 	});
 
 	describe('reset', () => {
+		it('drops an in-flight same-id load from the reset generation', async () => {
+			let resolveOld!: (value: NetboxConfig | null) => void;
+			let resolveFresh!: (value: NetboxConfig | null) => void;
+			vi.mocked(getNetboxConfig)
+				.mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+				.mockReturnValueOnce(new Promise((resolve) => (resolveFresh = resolve)));
+			const OLD_CONFIG: NetboxConfig = { ...CONFIG, endpoint: 'https://old.example.internal' };
+
+			const oldLoad = architectureNetboxStore.loadConfig('arch-1');
+			architectureNetboxStore.reset();
+			const freshLoad = architectureNetboxStore.loadConfig('arch-1');
+			resolveFresh(CONFIG);
+			await freshLoad;
+			resolveOld(OLD_CONFIG);
+			await oldLoad;
+
+			expect(architectureNetboxStore.config).toEqual(CONFIG);
+			architectureNetboxStore.reset();
+		});
+
+		it('drops a late save success from a reset generation', async () => {
+			let resolveSave!: (value: NetboxConfig) => void;
+			vi.mocked(upsertNetboxConfig).mockReturnValueOnce(
+				new Promise((resolve) => (resolveSave = resolve))
+			);
+			vi.mocked(getNetboxConfig).mockResolvedValue(CONFIG);
+
+			const pendingSave = architectureNetboxStore.saveConfig('arch-1', 4, {
+				endpoint: 'https://stale.example.internal',
+				token_secret_ref: 'netbox-arch-1',
+				retention_policy: 'mark_stale',
+				enable_post_apply: false
+			});
+			architectureNetboxStore.reset();
+			await architectureNetboxStore.loadConfig('arch-1');
+			resolveSave({ ...CONFIG, endpoint: 'https://stale.example.internal' });
+			await pendingSave;
+
+			expect(architectureNetboxStore.config).toEqual(CONFIG);
+			architectureNetboxStore.reset();
+		});
+
 		it('returns the store to its initial state', async () => {
 			vi.mocked(getNetboxConfig).mockResolvedValue(CONFIG);
 			vi.mocked(listNetboxRuns).mockResolvedValue([RUN]);

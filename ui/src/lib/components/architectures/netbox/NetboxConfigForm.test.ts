@@ -152,6 +152,46 @@ describe('NetboxConfigForm', () => {
 		expect(queryByTestId('netbox-custom-field-prefix')).toBeNull();
 	});
 
+	it('does not re-seed B drafts from a deferred A save after switching architecture props', async () => {
+		let resolveSave!: () => void;
+		const onSave = vi.fn(
+			() =>
+				new Promise<void>((resolve) => {
+					resolveSave = resolve;
+				})
+		);
+		const rendered = renderForm({ config: CONFIG, onSave });
+		await fireEvent.input(rendered.getByTestId('netbox-endpoint-input'), {
+			target: { value: 'https://a-draft.example.internal' }
+		});
+		await submitForm(rendered.getByTestId);
+
+		await rendered.rerender({
+			architectureId: 'arch-2',
+			config: {
+				...CONFIG,
+				architecture_id: 'arch-2',
+				endpoint: 'https://netbox-b.example.internal',
+				token_secret_ref: 'netbox-arch-2'
+			},
+			expectedVersion: 7,
+			saving: false,
+			deleting: false,
+			onSave,
+			onDelete: vi.fn()
+		});
+		await fireEvent.input(rendered.getByTestId('netbox-endpoint-input'), {
+			target: { value: 'https://b-draft.example.internal' }
+		});
+		resolveSave();
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect((rendered.getByTestId('netbox-endpoint-input') as HTMLInputElement).value).toBe(
+			'https://b-draft.example.internal'
+		);
+	});
+
 	it('keeps the draft fields populated (token excepted) when onSave rejects — the conflict UX contract', async () => {
 		// e.g. a StaleVersionError from a 409 PLAN_EXPIRED conflict: the
 		// form must not eat the operator's typing.

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import NetboxConfigForm from './NetboxConfigForm.svelte';
 	import NetboxDryRunTable from './NetboxDryRunTable.svelte';
@@ -27,77 +28,95 @@
 
 	interface Props {
 		architecture: Architecture;
-		onStaleVersion: () => void;
+		/** Receives the architecture id captured when the save started. */
+		onStaleVersion: (architectureId: string) => void;
 	}
 
 	let { architecture, onStaleVersion }: Props = $props();
 
-	// Lazy-load on first activation, keyed on the architecture id so
-	// navigating between architectures resets and re-fetches (same
-	// pattern + rationale as DriftReportPanel — see the comment there
-	// for why there is deliberately no unmount cleanup racing the
-	// in-flight fetch).
-	let lastLoadedId: string | null = null;
-
-	$effect(() => {
-		const id = architecture.id;
-		if (id && id !== lastLoadedId) {
-			if (lastLoadedId !== null) {
-				architectureNetboxStore.reset();
-			}
-			lastLoadedId = id;
-			void architectureNetboxStore.loadConfig(id);
-			void architectureNetboxStore.loadRuns(id);
-		}
-	});
-
-	const config = $derived(architectureNetboxStore.config);
-	const configLoading = $derived(architectureNetboxStore.configLoading);
-	const configError = $derived(architectureNetboxStore.configError);
-	const dryRunPlan = $derived(architectureNetboxStore.dryRunPlan);
-	const dryRunLoading = $derived(architectureNetboxStore.dryRunLoading);
-	const dryRunError = $derived(architectureNetboxStore.dryRunError);
-	const runs = $derived(architectureNetboxStore.runs);
-	const runsLoading = $derived(architectureNetboxStore.runsLoading);
-	const runsError = $derived(architectureNetboxStore.runsError);
-	const currentRun = $derived(architectureNetboxStore.currentRun);
-	const runLoading = $derived(architectureNetboxStore.runLoading);
-	const exporting = $derived(architectureNetboxStore.exporting);
-	const exportError = $derived(architectureNetboxStore.exportError);
-	const retrying = $derived(architectureNetboxStore.retrying);
-	const retryError = $derived(architectureNetboxStore.retryError);
-
-	// The store exposes no config-saving flag (its mutation path is
-	// fire-and-forget for the flags); the panel owns the button state.
 	let savingConfig = $state(false);
 	let deletingConfig = $state(false);
+	let lifecycle = 0;
+	let lastLoadedId: string | null = null;
+	// Local mirror of the architecture id this panel has reset/loaded for.
+	// Derived state stays empty/loading until it matches so a freshly mounted
+	// panel can never flash the previous architecture's singleton state.
+	let activeId = $state<string | null>(null);
+
+	onDestroy(() => {
+		lifecycle += 1;
+	});
+
+	// Lazy-load on every activation, keyed on the architecture id. Always
+	// reset first (even on a fresh mount, where lastLoadedId is null) so the
+	// singleton store can never flash another architecture's config/runs.
+	$effect(() => {
+		const id = architecture.id;
+		if (!id || id === lastLoadedId) return;
+		lifecycle += 1;
+		savingConfig = false;
+		deletingConfig = false;
+		lastLoadedId = id;
+		activeId = id;
+		architectureNetboxStore.reset();
+		void architectureNetboxStore.loadConfig(id);
+		void architectureNetboxStore.loadRuns(id);
+	});
+
+	const currentForId = $derived(activeId === architecture.id);
+	const config = $derived(currentForId ? architectureNetboxStore.config : null);
+	const configLoading = $derived(!currentForId || architectureNetboxStore.configLoading);
+	const configError = $derived(currentForId ? architectureNetboxStore.configError : null);
+	const dryRunPlan = $derived(currentForId ? architectureNetboxStore.dryRunPlan : null);
+	const dryRunLoading = $derived(currentForId && architectureNetboxStore.dryRunLoading);
+	const dryRunError = $derived(currentForId ? architectureNetboxStore.dryRunError : null);
+	const runs = $derived(currentForId ? architectureNetboxStore.runs : []);
+	const runsLoading = $derived(!currentForId || architectureNetboxStore.runsLoading);
+	const runsError = $derived(currentForId ? architectureNetboxStore.runsError : null);
+	const currentRun = $derived(currentForId ? architectureNetboxStore.currentRun : null);
+	const runLoading = $derived(currentForId && architectureNetboxStore.runLoading);
+	const exporting = $derived(currentForId && architectureNetboxStore.exporting);
+	const exportError = $derived(currentForId ? architectureNetboxStore.exportError : null);
+	const retrying = $derived(currentForId && architectureNetboxStore.retrying);
+	const retryError = $derived(currentForId ? architectureNetboxStore.retryError : null);
+
+	function isCurrent(token: number, id: string): boolean {
+		return token === lifecycle && architecture.id === id;
+	}
 
 	async function handleSaveConfig(draft: NetboxConfigDraft) {
+		const id = architecture.id;
+		const version = architecture.version_number;
+		const token = lifecycle;
 		savingConfig = true;
 		try {
-			await architectureNetboxStore.saveConfig(architecture.id, architecture.version_number, draft);
+			await architectureNetboxStore.saveConfig(id, version, draft);
 		} catch (err) {
+			// A deferred conflict from A must never raise B's stale banner.
+			if (!isCurrent(token, id)) throw err;
 			if (err instanceof StaleVersionError) {
 				// Raise the page's banner; rethrow so the form keeps the
 				// operator's drafts (minus the cleared token).
-				onStaleVersion();
+				onStaleVersion(id);
 			}
 			// Every other failure has already been toasted by
 			// mutateWithRefresh.
 			throw err;
 		} finally {
-			savingConfig = false;
+			if (isCurrent(token, id)) savingConfig = false;
 		}
 	}
 
 	async function handleDeleteConfig() {
+		const id = architecture.id;
+		const token = lifecycle;
 		deletingConfig = true;
 		try {
-			await architectureNetboxStore.deleteConfig(architecture.id);
+			await architectureNetboxStore.deleteConfig(id);
 		} catch {
 			// Toasted by mutateWithRefresh.
 		} finally {
-			deletingConfig = false;
+			if (isCurrent(token, id)) deletingConfig = false;
 		}
 	}
 
@@ -166,15 +185,17 @@
 					testId="netbox-config-error-banner"
 				/>
 			{/if}
-			<NetboxConfigForm
-				architectureId={architecture.id}
-				{config}
-				expectedVersion={architecture.version_number}
-				saving={savingConfig}
-				deleting={deletingConfig}
-				onSave={handleSaveConfig}
-				onDelete={handleDeleteConfig}
-			/>
+			{#key architecture.id}
+				<NetboxConfigForm
+					architectureId={architecture.id}
+					{config}
+					expectedVersion={architecture.version_number}
+					saving={savingConfig}
+					deleting={deletingConfig}
+					onSave={handleSaveConfig}
+					onDelete={handleDeleteConfig}
+				/>
+			{/key}
 		{/if}
 	</section>
 
@@ -244,52 +265,14 @@
 </section>
 
 <style>
-	.panel {
-		display: flex;
-		flex-direction: column;
-		gap: 1rem;
-		padding: 1rem;
-		background: var(--bg-surface);
-		border: 1px solid var(--chv-color-neutral-200);
-		border-radius: var(--radius-sm);
-	}
-	.panel-header {
-		display: flex;
-		justify-content: space-between;
-		align-items: flex-start;
-		gap: 0.75rem;
-		flex-wrap: wrap;
-	}
+	.panel { display: flex; flex-direction: column; gap: 1rem; padding: 1rem; background: var(--bg-surface); border: 1px solid var(--chv-color-neutral-200); border-radius: var(--radius-sm); }
+	.panel-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 0.75rem; flex-wrap: wrap; }
 	.header-left { display: flex; flex-direction: column; gap: 0.25rem; }
 	.header-right { display: flex; align-items: center; gap: 0.5rem; }
-	.panel-title {
-		font-size: var(--chv-text-sm);
-		font-weight: 700;
-		margin: 0;
-		color: var(--chv-color-neutral-700);
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-	}
+	.panel-title { font-size: var(--chv-text-sm); font-weight: 700; margin: 0; color: var(--chv-color-neutral-700); text-transform: uppercase; letter-spacing: 0.04em; }
 	.panel-sub { font-size: 12px; color: var(--chv-color-neutral-500); }
-	.section {
-		display: flex;
-		flex-direction: column;
-		gap: 0.6rem;
-		padding-top: 0.75rem;
-		border-top: 1px solid var(--chv-color-neutral-200);
-	}
-	.section-header {
-		display: flex;
-		justify-content: space-between;
-		align-items: center;
-		gap: 0.5rem;
-		flex-wrap: wrap;
-	}
-	.section-title {
-		margin: 0;
-		font-size: var(--chv-text-sm);
-		font-weight: 700;
-		color: var(--chv-color-neutral-700);
-	}
+	.section { display: flex; flex-direction: column; gap: 0.6rem; padding-top: 0.75rem; border-top: 1px solid var(--chv-color-neutral-200); }
+	.section-header { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+	.section-title { margin: 0; font-size: var(--chv-text-sm); font-weight: 700; color: var(--chv-color-neutral-700); }
 	.hint { margin: 0; font-size: 12px; color: var(--chv-color-neutral-500); }
 </style>

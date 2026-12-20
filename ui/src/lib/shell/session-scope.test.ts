@@ -33,6 +33,10 @@ import { getIsOpen, openCommandPalette } from '#lib/stores/commandPalette.svelte
 import { taskTray } from '#lib/stores/task-tray.svelte.ts';
 import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 import { taskStream } from '#lib/stores/task-stream.svelte.ts';
+import { architectureCanvasStore } from '#lib/stores/architecture-canvas-store.svelte.ts';
+import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
+import { architectureNetboxStore } from '#lib/stores/architecture-netbox-store.svelte.ts';
+import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
 import {
 	addToRecentSearches,
 	buildSearchIndex,
@@ -72,6 +76,78 @@ function seedSessionScopedState() {
 	taskTray.tasks = [{ task_id: 'old-task', status: 'Running' } as any];
 	operationOutcomes.begin({ action: 'CreateVm', targetLabel: 'web-1' });
 	taskStream.status = 'open';
+	architectureCanvasStore.load({
+		version: '1.0',
+		nodes: [
+			{
+				id: 'node-host-old',
+				type: 'host',
+				position: { x: 0, y: 0 },
+				data: { kind: 'host', name: 'old' }
+			}
+		],
+		edges: []
+	});
+	architectureCanvasStore.selectedNodeId = 'node-host-old';
+	architectureCanvasStore.dirty = true;
+	architectureNetboxStore.state.config = {
+		architecture_id: 'arch-1',
+		endpoint: 'https://netbox.example.internal',
+		token_secret_ref: 'netbox-arch-1',
+		token_set: true,
+		retention_policy: 'mark_stale',
+		enable_post_apply: true,
+		custom_field_prefix: 'chv_',
+		site_name: 'dc1',
+		updated_at: '2026-10-08T09:00:00Z'
+	};
+	architectureNetboxStore.state.runs = [
+		{
+			id: 'netrun-1',
+			architecture_id: 'arch-1',
+			trigger: 'manual',
+			status: 'succeeded',
+			mode: 'export',
+			summary: null,
+			error_message: null,
+			attempt_count: 1,
+			requested_by: null,
+			started_at: null,
+			finished_at: null,
+			created_at: '2026-10-08T09:00:00Z'
+		}
+	];
+	architectureNetboxStore.state.runsError = 'old netbox error';
+	architectureNetboxStore.state.lastArchitectureId = 'arch-1';
+	architectureDriftStore.state.report = {
+		drift_report_id: 'drift-1',
+		status: 'drifted',
+		findings: [],
+		summary: { total: 0, by_type: {} },
+		baseline_version_id: 'ver-1',
+		computed_at: '2026-10-08T09:00:00Z',
+		cache_hit: false,
+		error_message: null
+	};
+	architectureDriftStore.state.error = 'old drift error';
+	architectureDriftStore.state.lastArchitectureId = 'arch-1';
+	architectureRunsStore.state.currentRun = {
+		id: 'run-1',
+		architecture_id: 'arch-1',
+		architecture_version_id: 'ver-1',
+		plan_id: 'plan-1',
+		task_id: null,
+		status: 'running',
+		started_at: null,
+		finished_at: null,
+		requested_by: null,
+		result_json: null,
+		error_message: null,
+		created_at: '2026-10-08T09:00:00Z',
+		updated_at: '2026-10-08T09:00:00Z'
+	};
+	architectureRunsStore.state.error = 'old run error';
+	architectureRunsStore.state.loading = true;
 }
 
 function assertSessionScopedStateCleared() {
@@ -99,6 +175,20 @@ function assertSessionScopedStateCleared() {
 	expect(taskTray.updateState).toBe('idle');
 	expect(operationOutcomes.entries).toEqual([]);
 	expect(taskStream.status).toBe('idle');
+	expect(architectureCanvasStore.nodes).toEqual([]);
+	expect(architectureCanvasStore.edges).toEqual([]);
+	expect(architectureCanvasStore.selectedNodeId).toBeNull();
+	expect(architectureCanvasStore.dirty).toBe(false);
+	expect(architectureNetboxStore.config).toBeNull();
+	expect(architectureNetboxStore.runs).toEqual([]);
+	expect(architectureNetboxStore.runsError).toBeNull();
+	expect(architectureNetboxStore.state.lastArchitectureId).toBeNull();
+	expect(architectureDriftStore.report).toBeNull();
+	expect(architectureDriftStore.error).toBeNull();
+	expect(architectureDriftStore.state.lastArchitectureId).toBeNull();
+	expect(architectureRunsStore.currentRun).toBeNull();
+	expect(architectureRunsStore.error).toBeNull();
+	expect(architectureRunsStore.loading).toBe(false);
 }
 
 describe('clearSessionScopedState', () => {
@@ -113,6 +203,10 @@ describe('clearSessionScopedState', () => {
 		taskTray.reset();
 		operationOutcomes.clear();
 		taskStream.resetSession();
+		architectureCanvasStore.reset();
+		architectureNetboxStore.reset();
+		architectureDriftStore.reset();
+		architectureRunsStore.reset();
 	});
 
 	afterEach(() => {
@@ -133,6 +227,25 @@ describe('clearSessionScopedState', () => {
 			items: ['new-account']
 		});
 		expect(newFetcher).toHaveBeenCalledTimes(1);
+	});
+
+	it('clears every architecture designer store on session reset', async () => {
+		seedSessionScopedState();
+
+		await clearSessionScopedState();
+
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureCanvasStore.edges).toEqual([]);
+		expect(architectureCanvasStore.selectedNodeId).toBeNull();
+		expect(architectureCanvasStore.dirty).toBe(false);
+		expect(architectureNetboxStore.config).toBeNull();
+		expect(architectureNetboxStore.runs).toEqual([]);
+		expect(architectureNetboxStore.state.lastArchitectureId).toBeNull();
+		expect(architectureDriftStore.report).toBeNull();
+		expect(architectureDriftStore.state.lastArchitectureId).toBeNull();
+		expect(architectureRunsStore.currentRun).toBeNull();
+		expect(architectureRunsStore.error).toBeNull();
+		expect(architectureRunsStore.loading).toBe(false);
 	});
 
 	it('ignores late fetchInventory and cachedFetch responses that settle after clearSessionScopedState', async () => {

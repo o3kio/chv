@@ -101,6 +101,27 @@ describe('architectureRunsStore apply/destroy', () => {
 		expect(errorSpy).not.toHaveBeenCalled();
 	});
 
+	it('drops a late apply result and navigation after a session reset', async () => {
+		vi.spyOn(liveState, 'invalidateAndRefresh').mockResolvedValue(undefined);
+		let resolveApply!: (value: ApplyRunResult) => void;
+		vi.mocked(bffApply).mockReturnValueOnce(
+			new Promise((resolve) => (resolveApply = resolve))
+		);
+
+		const pending = architectureRunsStore.applyAndNavigate(
+			'arch-1',
+			'plan-1',
+			{ typed_name: 'arch' },
+			true
+		);
+		architectureRunsStore.reset();
+		resolveApply(RUN_RESULT);
+		await pending;
+
+		expect(architectureRunsStore.currentRun).toBeNull();
+		expect(goto).not.toHaveBeenCalled();
+	});
+
 	it('destroy runs use the same run-based path without operation-outcome toasts', async () => {
 		const refreshSpy = vi
 			.spyOn(liveState, 'invalidateAndRefresh')

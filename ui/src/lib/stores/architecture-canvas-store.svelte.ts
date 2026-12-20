@@ -1,6 +1,7 @@
 import { dump as yamlDump } from 'js-yaml';
 
 import { architectureStore, type Architecture } from './architecture-store.svelte';
+import { registerSessionResetListener } from './session-reset.ts';
 import {
 	inferEdgeType,
 	isEdgeAllowed,
@@ -173,6 +174,11 @@ class ArchitectureCanvasStore {
 		this.dirty = false;
 	}
 
+	/** Drop the graph and any selection/dirty state, invalidating stale persists. */
+	reset(): void {
+		this.load(null);
+	}
+
 	addNode(kind: NodeKind, position: { x: number; y: number }, name: string): void {
 		const id = nodeId(kind, name);
 		// Reject duplicate ids quietly — id collisions on (kind, name) are the
@@ -324,3 +330,5 @@ class ArchitectureCanvasStore {
 }
 
 export const architectureCanvasStore = new ArchitectureCanvasStore();
+
+registerSessionResetListener(() => architectureCanvasStore.reset());

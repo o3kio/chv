@@ -29,14 +29,25 @@ vi.mock('#lib/stores/architecture-store.svelte.ts', () => ({
 	StaleVersionError: class StaleVersionError extends Error {}
 }));
 vi.mock('#lib/stores/architecture-runs-store.svelte.ts', () => ({
-	architectureRunsStore: { applyAndNavigate: vi.fn() }
+	architectureRunsStore: { applyAndNavigate: vi.fn(), reset: vi.fn() }
 }));
 vi.mock('#lib/stores/architecture-drift-store.svelte.ts', () => ({
-	architectureDriftStore: { report: null, state: { lastArchitectureId: null } }
+	architectureDriftStore: {
+		report: null,
+		state: { lastArchitectureId: null },
+		reset: vi.fn()
+	}
+}));
+vi.mock('#lib/stores/architecture-netbox-store.svelte.ts', () => ({
+	architectureNetboxStore: { reset: vi.fn() }
 }));
 
 import DetailControllerHarness from '../../../tests/support/DetailControllerHarness.svelte';
 import { architectureCanvasStore } from '#lib/stores/architecture-canvas-store.svelte.ts';
+import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
+import { architectureNetboxStore } from '#lib/stores/architecture-netbox-store.svelte.ts';
+import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
+import { notifySessionReset } from '#lib/stores/session-reset.ts';
 import {
 	architectureStore,
 	StaleVersionError
@@ -188,6 +199,9 @@ describe('ArchitectureDetailController architecture-id transitions', () => {
 		expect(controller.workflowGuidance?.steps.find((s) => s.id === 'review')?.state).toBe(
 			'current'
 		);
+		vi.mocked(architectureNetboxStore.reset).mockClear();
+		vi.mocked(architectureDriftStore.reset).mockClear();
+		vi.mocked(architectureRunsStore.reset).mockClear();
 
 		const second = readyDetail('arch-2', {
 			nodeName: 'new',
@@ -219,6 +233,9 @@ describe('ArchitectureDetailController architecture-id transitions', () => {
 		expect(controller.canvasDirty).toBe(false);
 		expect(architectureCanvasStore.selectedNodeId).toBeNull();
 		expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-instance-new']);
+		expect(architectureNetboxStore.reset).toHaveBeenCalledTimes(1);
+		expect(architectureDriftStore.reset).toHaveBeenCalledTimes(1);
+		expect(architectureRunsStore.reset).toHaveBeenCalledTimes(1);
 		expect(controller.workflowGuidance?.next.stepId).toBe('validate');
 		expect(controller.workflowGuidance?.summary).not.toMatch(/plan is current/i);
 	});
@@ -472,5 +489,54 @@ describe('ArchitectureDetailController architecture-id transitions', () => {
 		expect(controller.current?.display_name).toBe('B renamed');
 		controller.handleStaleVersion('arch-2');
 		expect(controller.staleVersion).toBe(true);
+	});
+
+	it('clears controller-local and architecture-scoped store state on session reset', async () => {
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const first = readyDetail('arch-1', { nodeName: 'old' });
+		const { getByTestId } = render(DetailControllerHarness, {
+			props: { detail: first, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-1'));
+
+		controller.activeTab = 'plan';
+		controller.yamlEditor.open('kind: CHVArchitecture\n# old\n');
+		controller.validationResult = INVALID_VALIDATION;
+		controller.fleetResult = FLEET;
+		controller.planResult = PLAN;
+		controller.linkedFinding = {
+			path: 'instances[0].memory_mb',
+			resourceRef: 'instances/old',
+			sourceTab: 'plan'
+		};
+		controller.staleVersion = true;
+		controller.canvasDirty = true;
+		architectureCanvasStore.selectedNodeId = 'node-instance-old';
+		vi.mocked(architectureNetboxStore.reset).mockClear();
+		vi.mocked(architectureDriftStore.reset).mockClear();
+		vi.mocked(architectureRunsStore.reset).mockClear();
+
+		notifySessionReset();
+
+		expect(controller.current).toBeNull();
+		expect(controller.activeTab).toBe('overview');
+		expect(controller.staleVersion).toBe(false);
+		expect(controller.validationResult).toBeNull();
+		expect(controller.validating).toBe(false);
+		expect(controller.fleetResult).toBeNull();
+		expect(controller.planResult).toBeNull();
+		expect(controller.planApplyError).toBeNull();
+		expect(controller.linkedFinding).toBeNull();
+		expect(controller.yamlEditor.editing).toBe(false);
+		expect(controller.yamlEditor.draft).toBe('');
+		expect(controller.canvasDirty).toBe(false);
+		expect(architectureCanvasStore.nodes).toEqual([]);
+		expect(architectureCanvasStore.selectedNodeId).toBeNull();
+		expect(architectureNetboxStore.reset).toHaveBeenCalled();
+		expect(architectureDriftStore.reset).toHaveBeenCalled();
+		expect(architectureRunsStore.reset).toHaveBeenCalled();
 	});
 });

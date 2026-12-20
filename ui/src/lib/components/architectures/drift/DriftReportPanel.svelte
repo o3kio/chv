@@ -16,23 +16,28 @@
 	// `lastLoadedId` is intentionally NOT `$state` — making it reactive
 	// would cause the effect to re-run after each internal write.
 	let lastLoadedId: string | null = null;
+	// Local mirror of the id this panel has loaded for; derived state stays
+	// empty/loading until it matches so mount never flashes a prior report.
+	let activeId = $state<string | null>(null);
 
 	// Lazy-load on first activation, keyed on architectureId. Cross-arch
 	// safety uses the store's lastArchitectureId guard plus the explicit
 	// reset below; no unmount cleanup races the in-flight refresh.
 	$effect(() => {
 		if (architectureId && architectureId !== lastLoadedId) {
-			if (lastLoadedId !== null) {
-				architectureDriftStore.reset();
-			}
 			lastLoadedId = architectureId;
+			activeId = architectureId;
+			// Always reset on mount too: a fresh panel must not render a prior
+			// architecture's cached report while B loads or if B fails.
+			architectureDriftStore.reset();
 			void architectureDriftStore.refresh(architectureId, false);
 		}
 	});
 
-	const report = $derived(architectureDriftStore.report);
-	const loading = $derived(architectureDriftStore.loading);
-	const storeError = $derived(architectureDriftStore.error);
+	const currentForId = $derived(activeId === architectureId);
+	const report = $derived(currentForId ? architectureDriftStore.report : null);
+	const loading = $derived(!currentForId || architectureDriftStore.loading);
+	const storeError = $derived(currentForId ? architectureDriftStore.error : null);
 
 	// Group findings by code for the rendered list. Server already returns
 	// them in a stable order; we preserve that order within each group.
