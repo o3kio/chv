@@ -263,16 +263,13 @@ async function main() {
 	const playwrightStderrPath = path.join(tempDir, 'playwright-stderr.log');
 	const previewLogPath = path.join(tempDir, 'preview.log');
 
-	fs.mkdirSync(args.out, { recursive: true });
-	fs.rmSync(journeysDir, { recursive: true, force: true });
-	fs.mkdirSync(journeysDir, { recursive: true });
-	if (!args.skipBuild) fs.rmSync(screenshotsDir, { recursive: true, force: true });
-	fs.mkdirSync(screenshotsDir, { recursive: true });
-
 	const startedAt = new Date().toISOString();
 	const startedMs = Date.now();
 	const commands = [];
 
+	// Capture repository state before touching output directories so a clean
+	// start is reported truthfully even when the previous evidence files are
+	// tracked and will be regenerated in place.
 	const head = runCommand('git', ['rev-parse', 'HEAD']);
 	const subject = runCommand('git', ['show', '-s', '--format=%s', 'HEAD']);
 	const status = runCommand('git', ['status', '--porcelain']);
@@ -291,9 +288,15 @@ async function main() {
 		ignoredLocalEntriesAtStart: ignoredLocalEntries,
 		note:
 			ignoredLocalEntries.length > 0
-				? 'Untracked local dependency symlink ui/node_modules is excluded from the clean-tree check and is not committed.'
+				? 'Untracked local dependency entry ui/node_modules (directory or symlink) is excluded from the clean-tree check and is not committed.'
 				: null
 	};
+
+	fs.mkdirSync(args.out, { recursive: true });
+	fs.rmSync(journeysDir, { recursive: true, force: true });
+	fs.mkdirSync(journeysDir, { recursive: true });
+	if (!args.skipBuild) fs.rmSync(screenshotsDir, { recursive: true, force: true });
+	fs.mkdirSync(screenshotsDir, { recursive: true });
 
 	const playwrightBin = path.join(
 		uiDir,
