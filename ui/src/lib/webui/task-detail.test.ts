@@ -5011,6 +5011,66 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts collapsed unknown pass/auth suffixes while preserving plural auth-key metrics', () => {
+		for (const [input, expected] of [
+			['maxpasspin=hunter2', 'maxpasspin=[redacted]'],
+			['maxpasspwd=hunter2', 'maxpasspwd=[redacted]'],
+			['maxpasspin: hunter2', 'maxpasspin: [redacted]'],
+			['maxpassxyz=hunter2', 'maxpassxyz=[redacted]'],
+			['{"maxpasspin":"hunter2"}', '{"maxpasspin":"[redacted]"}'],
+			['{"MAXPASSPIN":"hunter2"}', '{"MAXPASSPIN":"[redacted]"}'],
+			['{"maxpassotp":"hunter2"}', '{"maxpassotp":"[redacted]"}'],
+			['{"maxpassjwt":"hunter2"}', '{"maxpassjwt":"[redacted]"}'],
+			['{"maxpassseed":"hunter2"}', '{"maxpassseed":"[redacted]"}'],
+			['{"maxpasscert":"hunter2"}', '{"maxpasscert":"[redacted]"}'],
+			['{"maxauthpin":"hunter2"}', '{"maxauthpin":"[redacted]"}'],
+			['{"maxauthxyz":"hunter2"}', '{"maxauthxyz":"[redacted]"}']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"maxpasspin\\":\\"hunter2\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"maxpasspin\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('hunter2');
+
+		for (const preserved of [
+			'max_auth_keys=3',
+			'{"max_auth_keys":3}',
+			'MAX_AUTH_KEYS=3',
+			'auth_keys_max=3',
+			'max_api_keys=3',
+			'{"mAX_API_KEYS":4}',
+			'max_pass=5',
+			'{"max_pass":5}',
+			'{"auth_status":"ok"}',
+			'{"auth_mode":"oauth"}',
+			'{"auth_rate":2}',
+			'{"pass_rate":95}',
+			'{"pass_count":1}',
+			'{"pass_ok":true}',
+			'{"pass_used":1}',
+			'{"pass_remaining":5}',
+			'{"pass_ttl":30}',
+			'{"tokenizer":"failed"}',
+			'{"passwordless":true}',
+			'{"secretary":"ok"}',
+			'{"secretive":"ok"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		for (const [input, expected] of [
+			['auth_key=hunter2', 'auth_key=[redacted]'],
+			['{"auth_key":"hunter2"}', '{"auth_key":"[redacted]"}'],
+			['max_auth_key=hunter2', 'max_auth_key=[redacted]'],
+			['auth_keys=hunter2', 'auth_keys=[redacted]']
+		] as Array<[string, string]>) {
+			expect(sanitizeDiagnosticText(input)).toBe(expected);
+		}
+	});
+
 	it('sanitizes JSON array and index fragments while preserving benign bracket prose', () => {
 		for (const [input, expected, forbidden] of [
 			[

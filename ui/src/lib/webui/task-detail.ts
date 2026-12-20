@@ -4288,6 +4288,22 @@ const safeIdentifierLexemes = new Set([
 	'secretaries',
 	'secretarial',
 	'secretive',
+	'author',
+	'authors',
+	'authority',
+	'authorities',
+	'authentic',
+	'authenticity',
+	'authenticate',
+	'authenticated',
+	'authenticates',
+	'authenticating',
+	'authentication',
+	'authentications',
+	'authorize',
+	'authorized',
+	'authorizes',
+	'authorizing',
 	'config',
 	'mode',
 	'enabled',
@@ -4325,6 +4341,39 @@ const passAuthCredentialSuffixWords = new Set([
 	'passwd',
 	'passphrase',
 	'passphrases',
+	'pin',
+	'pins',
+	'pwd',
+	'pwds',
+	'otp',
+	'otps',
+	'jwt',
+	'jwts',
+	'seed',
+	'seeds',
+	'cert',
+	'certs',
+	'certificate',
+	'certificates',
+	'privatekey',
+	'privatekeys',
+	'publickey',
+	'publickeys',
+	'bearer',
+	'basic',
+	'login',
+	'logins',
+	'signature',
+	'signatures',
+	'mac',
+	'macs',
+	'nonce',
+	'nonces',
+	'auth',
+	'access',
+	'refresh',
+	'clientsecret',
+	'clientsecrets',
 	'authorization',
 	'cookie',
 	'cookies',
@@ -4452,7 +4501,12 @@ function maskSafeIdentifierLexemes(normalized: string): string {
 				break;
 			}
 		}
-		if (matched) {
+		if (
+			matched &&
+			!credentialIdentifierStems.some(
+				(stem) => stem.length >= matched.length && normalized.startsWith(stem, index)
+			)
+		) {
 			masked += '\u0000'.repeat(matched.length);
 			index += matched.length;
 			continue;
@@ -4468,6 +4522,12 @@ function normalizedIdentifierContainsCredentialStem(normalized: string): boolean
 	return credentialIdentifierStems.some((stem) => masked.includes(stem));
 }
 
+const collapsedPassAuthCredentialPattern = /(?:passwd|password|passphrase|pass|auth)[a-z0-9]/;
+
+function normalizedIdentifierContainsPassAuthCredential(normalized: string): boolean {
+	return collapsedPassAuthCredentialPattern.test(maskSafeIdentifierLexemes(normalized));
+}
+
 function identifierWordsAreSensitive(words: string[]): boolean {
 	if (words.length === 0) return false;
 	for (let i = 0; i < words.length; i += 1) {
@@ -4480,6 +4540,12 @@ function identifierWordsAreSensitive(words: string[]): boolean {
 			(next === 'word' || next === 'phrase' || next === 'phrases')
 		) {
 			return true;
+		}
+		if (
+			next === 'keys' &&
+			(counterMetricWords.has(previous) || counterMetricWords.has(words[i + 2] ?? ''))
+		) {
+			continue;
 		}
 		const safeContext = word === 'pass' ? passSafeContextWords : authSafeContextWords;
 		let hasSafeContextNeighbor = false;
@@ -4529,6 +4595,20 @@ function identifierWordsAreSensitive(words: string[]): boolean {
 	return false;
 }
 
+function segmentedIdentifierHasPassAuthKeyMetricExemption(words: string[]): boolean {
+	for (let i = 0; i < words.length - 1; i += 1) {
+		if (words[i] !== 'pass' && words[i] !== 'auth') continue;
+		if (words[i + 1] !== 'keys') continue;
+		if (
+			counterMetricWords.has(words[i - 1] ?? '') ||
+			counterMetricWords.has(words[i + 2] ?? '')
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function normalizedIdentifierSensitivity(name: string): boolean | null {
 	const collapsed = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
 	if (!collapsed) return false;
@@ -4542,6 +4622,7 @@ function normalizedIdentifierSensitivity(name: string): boolean | null {
 		if (identifierWordsAreSensitive(segmented)) return true;
 		if (
 			segmented.some((word) => word === 'pass' || word === 'auth') &&
+			!segmentedIdentifierHasPassAuthKeyMetricExemption(segmented) &&
 			normalizedIdentifierContainsCredentialStem(collapsed)
 		) {
 			return true;
@@ -4560,6 +4641,7 @@ function normalizedIdentifierSensitivity(name: string): boolean | null {
 			if (identifierWordsAreSensitive(digitlessSegmented)) return true;
 			if (
 				digitlessSegmented.some((word) => word === 'pass' || word === 'auth') &&
+				!segmentedIdentifierHasPassAuthKeyMetricExemption(digitlessSegmented) &&
 				normalizedIdentifierContainsCredentialStem(withoutDigits)
 			) {
 				return true;
@@ -4572,6 +4654,11 @@ function normalizedIdentifierSensitivity(name: string): boolean | null {
 		(withoutDigits !== collapsed &&
 			normalizedIdentifierContainsCredentialStem(withoutDigits))
 	) {
+		return true;
+	}
+	const fallbackNormalized =
+		withoutDigits && withoutDigits !== collapsed ? withoutDigits : collapsed;
+	if (normalizedIdentifierContainsPassAuthCredential(fallbackNormalized)) {
 		return true;
 	}
 	return null;
