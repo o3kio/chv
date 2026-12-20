@@ -129,6 +129,9 @@ message VmListItem {
   uint32 volume_count = 8;
   uint32 nic_count = 9;
   string last_task = 10;
+  // P5-L4: desired-state generation observed by the caller; 0 when no
+  // desired-state row exists.
+  uint64 desired_generation = 11;
 }
 
 message ListVmsResponse {
@@ -151,6 +154,9 @@ message VmSummary {
   string cpu = 6;
   string memory = 7;
   repeated RelatedTask recent_tasks = 8;
+  // P5-L4: desired-state generation observed by the caller; 0 when no
+  // desired-state row exists.
+  uint64 desired_generation = 9;
 }
 
 message GetVmResponse {

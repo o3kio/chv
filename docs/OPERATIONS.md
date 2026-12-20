@@ -451,7 +451,7 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 
 | Runbook | Scenario |
 |---------|----------|
-| [VM Snapshot Restore](runbooks/vm-snapshot-restore.md) | Restore a stopped VM from a local snapshot (API automated; Core-managed requires API-supplied `expected_generation` from an independently authoritative source; no shipped UI/CLI read path exposes VM `desired_generation`; legacy/UI caveats in the runbook) |
+| [VM Snapshot Restore](runbooks/vm-snapshot-restore.md) | Restore a stopped VM from a local snapshot (API automated; Core-managed requires positive `expected_generation` from the observed VM `desired_generation` exposed via `/v1/vms`, `/v1/vms/get`, `chvctl vm get`, and UI detail; UI restore sends it or fails closed; legacy/narrow-qualification caveats in the runbook) |
 | [Volume Snapshot Restore](runbooks/volume-snapshot-restore.md) | Restore a volume from a local snapshot (local/Ceph automated; LVM/iSCSI manual) |
 | [Backup Artifact Restore](runbooks/backup-artifact-restore.md) | Restore a VM from an externally produced S3/NFS disk artifact (manual; CHV creates none) |
 | [Control Plane DR](runbooks/control-plane-dr.md) | Recover the control plane after host failure or DB corruption |
@@ -769,15 +769,24 @@ qualification is claimed.
   malformed/out-of-range values are `BadRequest`; mutation-service
   `BadRequest`/`Conflict` errors propagate typed (HTTP 400/409), and a final
   artifact symlink is refused for restore.
-- **Stop gate and UI caveat.** Core accept requires desired power
+- **Generation exposure and UI fencing.** `/v1/vms` and `/v1/vms/get`
+  additively expose `desired_generation` as a JSON number (`0` when no
+  desired-state row exists), preserving authentication/authorization and
+  redaction. `chvctl vm get` prints the raw detail response including
+  `summary.desired_generation`; `chvctl vm list` keeps its table columns while
+  structured output carries the additive item field. The UI displays the
+  detail generation read-only and its restore flow sends it as
+  `expected_generation` only when it is a positive safe integer; missing,
+  zero, invalid, or unsafe values fail closed locally before any API call,
+  and stale-generation `409 CONFLICT` errors are surfaced truthfully.
+- **Stop gate and boundary.** Core accept requires desired power
   `Stopped`/`Created` and observed runtime absent/NULL or `Stopped`/`Created`/
   `Shutdown`; the BFF independently rejects `health_status = "Unknown"` and
-  `Running`/`Starting`/`Resuming`. The Web UI currently sends no
-  `expected_generation`, so Core-managed UI restore fails closed; API callers
-  must supply the positive matching value. No supported BFF/CLI read endpoint
-  currently exposes VM `desired_generation`, so only a caller with an
-  independently authoritative value can use the Core-managed path in this
-  slice.
+  `Running`/`Starting`/`Resuming`. Running-VM restore, changed/unmatched
+  attached-disk or device configurations, snapshot-data integrity,
+  guest-memory contents, device/firmware compatibility, and broader
+  snapshot-restore cases remain explicitly unsupported/unqualified and are
+  refused where a gate applies or are not claimed.
 - **Artifact and marker behavior.** Before writing any marker or touching a
   VMM, the runtime confines the snapshot under
   `{runtime_dir}/vms/{vm_id}/snapshots` (no symlink ancestors/leaf, bounded

@@ -19,8 +19,11 @@ export-linked cases remain legacy-only and refused on core-managed nodes.
 Separately, VM snapshot restore (row 4) has a post-rc.23 narrow stopped-VM
 Core-managed artifact qualification (`RestoreSnapshot` with a positive matching
 `expected_generation`, confined structural artifact/config validation, and
-durable restore markers; the UI sends no generation and fails closed there, and
-no integrity/memory/device/firmware or KVM/release qualification is claimed).
+durable restore markers; P5-L4 exposes read-only VM `desired_generation`, and
+the UI sends the observed positive safe-integer value as `expected_generation`
+or fails closed when missing/zero/invalid; running-VM restore,
+changed/unmatched attached-disk or device configurations, and
+integrity/memory/device/firmware or KVM/release qualification are not claimed).
 See `docs/specs/ops/mode-feature-matrix.md` and
 `docs/specs/ops/legacy-authority-retirement.md` for current boundaries.
 

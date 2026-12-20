@@ -11,9 +11,14 @@
 	import { Camera } from 'lucide-svelte';
 	import VmSnapshotsTable from './VmSnapshotsTable.svelte';
 	import VmSnapshotCreateModal from './VmSnapshotCreateModal.svelte';
+	import {
+		MISSING_DESIRED_GENERATION_MESSAGE,
+		buildRestoreSnapshotPayload
+	} from '#lib/webui/snapshot-restore.ts';
 
 	interface Props {
 		vmId: string;
+		desiredGeneration?: number;
 		snapshots?: VmSnapshotItem[];
 		loading?: boolean;
 		error?: string | null;
@@ -21,6 +26,7 @@
 
 	let {
 		vmId,
+		desiredGeneration,
 		snapshots: propSnapshots = [],
 		loading: propLoading = false,
 		error: propError = null
@@ -32,6 +38,7 @@
 	let restoreOpen = $state(false);
 	let restoreTarget = $state<VmSnapshotItem | null>(null);
 	let restoreSubmitting = $state(false);
+	let restoreError = $state<string | null>(null);
 
 	let deleteOpen = $state(false);
 	let deleteTarget = $state<VmSnapshotItem | null>(null);
@@ -49,12 +56,19 @@
 	async function handleRestore() {
 		if (!restoreTarget) return;
 		const target = restoreTarget;
+		const payload = buildRestoreSnapshotPayload(vmId, target.snapshot_id, desiredGeneration);
+		if (!payload) {
+			restoreError = MISSING_DESIRED_GENERATION_MESSAGE;
+			outcomeKey = null;
+			return;
+		}
+		restoreError = null;
 		restoreSubmitting = true;
 		outcomeKey = null;
 		try {
 			const token = getStoredToken() ?? undefined;
 			await mutateWithRefresh(
-				() => restoreSnapshot({ vm_id: vmId, snapshot_id: target.snapshot_id }, token),
+				() => restoreSnapshot(payload, token),
 				{
 					patterns: ['vms:'],
 					throwOnRefreshFailure: true,
@@ -75,6 +89,9 @@
 		} catch (err) {
 			if (isMutationOutcomeError(err) && err.outcomePhase !== 'rejected') {
 				outcomeKey = err.outcomeKey ?? null;
+			} else {
+				restoreError =
+					err instanceof Error && err.message ? err.message : 'Snapshot restore failed';
 			}
 		} finally {
 			restoreSubmitting = false;
@@ -120,6 +137,11 @@
 	{#if outcome}
 		<OperationOutcomeNotice entry={outcome} fallbackTarget={vmId} />
 	{/if}
+	{#if restoreError}
+		<div class="restore-error" role="alert" data-testid="snapshot-restore-error">
+			{restoreError}
+		</div>
+	{/if}
 	<div class="snapshot-header">
 		<Button
 			variant="primary"
@@ -138,6 +160,7 @@
 		{loading}
 		{error}
 		onRestore={(snapshot) => {
+			restoreError = null;
 			restoreTarget = snapshot;
 			restoreOpen = true;
 		}}
@@ -175,5 +198,15 @@
 		display: flex;
 		justify-content: flex-end;
 		margin-bottom: 0.75rem;
+	}
+
+	.restore-error {
+		margin-bottom: 0.75rem;
+		padding: 0.6rem 0.75rem;
+		border: 1px solid var(--color-danger);
+		border-radius: 0.3rem;
+		background: var(--color-danger-light);
+		color: var(--color-danger);
+		font-size: var(--chv-text-sm);
 	}
 </style>

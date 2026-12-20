@@ -213,6 +213,8 @@ export type VmListItem = {
 	power_state: string;
 	/** #799: the control-plane desired power state (projection). */
 	desired_power_state?: string;
+	/** P5-L4: control-plane desired-state generation; 0 when no desired-state row exists. */
+	desired_generation?: number;
 	/** #799: the observed power state; null when there is no real observation. */
 	observed_power_state?: string | null;
 	/** #799: where `power_state` came from. */
@@ -274,6 +276,8 @@ export type VmSummary = {
 	power_state: string;
 	/** #799: the control-plane desired power state (projection). */
 	desired_power_state?: string;
+	/** P5-L4: control-plane desired-state generation; 0 when no desired-state row exists. */
+	desired_generation?: number;
 	/** #799: the observed power state; null when there is no real observation. */
 	observed_power_state?: string | null;
 	/** #799: where `power_state` came from. */
@@ -930,6 +934,8 @@ export type DeleteSnapshotResponse = {
 export type RestoreSnapshotRequest = {
 	vm_id: string;
 	snapshot_id: string;
+	/** P5-L4: VM desired-state generation observed via `/v1/vms/get`; required for Core fencing. */
+	expected_generation: number;
 };
 
 export type RestoreSnapshotResponse = {

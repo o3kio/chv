@@ -213,7 +213,7 @@ sudo chown -R chv:chv /var/lib/chv/agent/vms/<VM_ID>/snapshots/
 # already exists for that confined snapshot directory.
 ```
 
-> **Note:** The backend-for-frontend (BFF) snapshot restore endpoint reads only `snapshot_id` and optional `expected_generation` (not `vm_id`, not a raw filesystem path); it derives the VM from an existing stored snapshot row. There is no supported BFF/CLI route to register a manually placed directory as a new snapshot row. A Core-managed node additionally requires a positive `expected_generation` matching the VM's current desired generation (the UI sends none and fails closed there) and validates the snapshot directory structurally. To restore from a manual path, use the Cloud Hypervisor API directly via the agent socket (see section 6c). See [VM Snapshot Restore](vm-snapshot-restore.md) for authority-mode and qualification caveats.
+> **Note:** The backend-for-frontend (BFF) snapshot restore endpoint reads only `snapshot_id` and optional `expected_generation` (not `vm_id`, not a raw filesystem path); it derives the VM from an existing stored snapshot row. There is no supported BFF/CLI route to register a manually placed directory as a new snapshot row. A Core-managed node additionally requires a positive `expected_generation` matching the VM's current desired generation (read from the observed VM `desired_generation`; the UI sends it or fails closed when missing/zero/invalid) and validates the snapshot directory structurally. To restore from a manual path, use the Cloud Hypervisor API directly via the agent socket (see section 6c). See [VM Snapshot Restore](vm-snapshot-restore.md) for authority-mode and qualification caveats.
 
 ### 6c. Direct Cloud Hypervisor API (last resort)
 

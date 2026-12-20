@@ -115,23 +115,31 @@ qualification is claimed.
   check, so an asynchronous observed-state update cannot race the admission
   pre-check; replay branches return before this fresh-insert gate, so a
   journaled operation remains replayable after later state changes.
-- **BFF route and UI caveat.** `/v1/vms/snapshots/restore` is a `POST` that
-  reads `snapshot_id` and optional `expected_generation` from the payload; it
-  does not read `vm_id` and derives the VM from the stored snapshot row.
-  Absent/null `expected_generation` is forwarded as zero; malformed or
-  non-unsigned-integer values are `BadRequest`, and values that do not fit
-  `i64` (including `i64::MAX + 1` and `u64::MAX`) are rejected before
-  dispatch. Mutation-service typed errors propagate as HTTP 400/409 (including
-  `FailedPrecondition` → 409 `CONFLICT`, `Conflict`, `BadRequest`, and other
-  typed lifecycle classes) instead of being masked as an internal error. The
-  Core-managed accept therefore fails closed when no positive generation is
-  supplied. **The Web UI currently sends only `vm_id` and
-  `snapshot_id` with no `expected_generation`, so Core-managed UI restore
-  fails closed. No supported `/v1/vms`, `/v1/vms/get`, `/v1/tasks`,
-  `/v1/tasks/get`, or `chvctl` read path exposes VM `desired_generation` in
-  this slice, so the Core-managed path is not operator-usable through the
-  shipped UI/CLI; only an API caller that already knows the authoritative
-  matching `expected_generation` can use it.**
+- **BFF route, generation exposure, and UI boundary.**
+  `/v1/vms/snapshots/restore` is a `POST` that reads `snapshot_id` and optional
+  `expected_generation` from the payload; it does not read `vm_id` and derives
+  the VM from the stored snapshot row. Absent/null `expected_generation` is
+  forwarded as zero; malformed or non-unsigned-integer values are `BadRequest`,
+  and values that do not fit `i64` (including `i64::MAX + 1` and `u64::MAX`)
+  are rejected before dispatch. Mutation-service typed errors propagate as
+  HTTP 400/409 (including `FailedPrecondition` → 409 `CONFLICT`, `Conflict`,
+  `BadRequest`, and other typed lifecycle classes) instead of being masked as
+  an internal error. The Core-managed accept therefore fails closed when no
+  positive generation is supplied.
+  For P5-L4, `/v1/vms` and `/v1/vms/get` additively expose
+  `desired_generation` as a JSON number (`COALESCE(vds.desired_generation, 0)`,
+  so a missing desired-state row reads as `0`), with additive proto fields
+  `VmListItem.desired_generation = 11` and `VmSummary.desired_generation = 9`.
+  Reads keep their existing authentication/authorization and redaction
+  behavior. `chvctl vm get` prints the raw detail response, exposing
+  `summary.desired_generation`; `chvctl vm list` keeps its existing table
+  columns, while structured list output carries the additive per-item field.
+  The Web UI displays the detail value read-only and its restore flow computes
+  `expected_generation` from that observed value through
+  `ui/src/lib/webui/snapshot-restore.ts`: missing, zero, negative,
+  non-integer, or unsafe values fail closed locally before any API call, a
+  matching value is forwarded, and a stale-generation `409 CONFLICT` is
+  surfaced truthfully without a success notice.
   Snapshot-artifact path resolution for restore mirrors the strict Core path
   and safe-VM-id shape checks as well as lexical confinement; malformed
   stored rows are server-side corrupt-row `Internal` errors. Restore rejects
@@ -269,7 +277,11 @@ adapter/handler/status/projection/legacy-preservation tests, control-plane
 lifecycle authority/replay/qualification/refusal/stopped-gate/power-gate
 tests, orchestrator dispatch provenance/pre-send refusal/response-loss/status/
 copy-lane tests, CP store replay tests, BFF route/mutation
-`expected_generation` parsing and path-validation tests, and runtime marker/
+`expected_generation` parsing, authorization/ownership, and path-validation
+tests, BFF/CLI generation exposure tests (`vm_observed_state_fields.rs`,
+`cmd/chvctl/tests/contract.rs`), UI restore-generation helper/component tests
+(`snapshot-restore.test.ts`, `VmSnapshots.test.ts`) and detail-load exposure
+tests (`vm-detail-page.test.ts`), and runtime marker/
 fresh-restore/recovery/process resume/stop-delete-clear tests, including
 private staging cleanup, exact-`Paused` enforcement (`Created` rejection),
 custom serial/vsock cleanup, cancellation rollback/teardown, `/proc`-verified
@@ -287,13 +299,15 @@ orphan-delete fallback, hot-remove, and migration-adoption paths described
 above; the compute-update and attach-persistence `vm-config.json` writers
 retain their pre-existing atomic path-based writer, and the vsock monitoring
 relay still directly unlinks its config-derived relay socket. Those remaining
-paths are not claimed as confined in this slice. The Web UI does not send
-`expected_generation`, so Core-managed UI restore fails closed, and no
-supported BFF/CLI read path exposes VM `desired_generation`, so only an API
-caller with an independently authoritative value can use the Core-managed
-path in this slice; snapshots of running VMs,
-integrity/memory/device/firmware compatibility, and a real boot/guest-state
-qualification are not claimed.
+paths are not claimed as confined in this slice. P5-L4 exposed the observed
+VM `desired_generation` through the BFF/CLI/UI and the UI now supplies it as
+`expected_generation` or fails closed when missing/0/invalid; this does not
+broaden the qualified restore cases. Explicit unsupported/unqualified
+boundary: running-VM restore, changed/unmatched attached-disk or device
+configurations, snapshot-data integrity, guest-memory contents,
+device/firmware compatibility, snapshots of running VMs, and real
+boot/guest-state qualification are not implemented or claimed; those cases
+remain unsupported/unqualified and fail closed where they reach a gate.
 Row 4 stays **Open — narrow stopped-VM artifact qualification** until broader
 cases are implemented/qualified or explicitly dispositioned and the legacy
 handler is removed. No KVM/lab/release qualification is claimed and no

@@ -191,12 +191,16 @@ async fn build_state() -> AppState {
     }
 }
 
-/// Seed a viewer JWT (the read routes only require authentication).
-async fn seed_jwt(state: &AppState) -> String {
+/// Seed a JWT for an arbitrary user/role (the read routes only require
+/// authentication, so every role can read).
+async fn seed_jwt_as_user(state: &AppState, user_id: &str, role: &str) -> String {
     sqlx::query(
         "INSERT INTO users (user_id, username, password_hash, role, must_change_password) \
-         VALUES ('u-viewer', 'viewer', 'x', 'viewer', 0)",
+         VALUES (?, ?, 'x', ?, 0)",
     )
+    .bind(user_id)
+    .bind(user_id)
+    .bind(role)
     .execute(&state.pool)
     .await
     .expect("seed user");
@@ -207,9 +211,9 @@ async fn seed_jwt(state: &AppState) -> String {
         .as_secs()
         + 3600;
     let claims = chv_webui_bff::auth::Claims {
-        sub: "u-viewer".to_string(),
-        username: "viewer".to_string(),
-        role: "viewer".to_string(),
+        sub: user_id.to_string(),
+        username: user_id.to_string(),
+        role: role.to_string(),
         exp,
         must_change_password: false,
         aud: None,
@@ -225,6 +229,11 @@ async fn seed_jwt(state: &AppState) -> String {
     .expect("encode test token")
 }
 
+/// Seed a viewer JWT (the read routes only require authentication).
+async fn seed_jwt(state: &AppState) -> String {
+    seed_jwt_as_user(state, "u-viewer", "viewer").await
+}
+
 async fn post_with_token(
     state: AppState,
     path: &str,
@@ -236,6 +245,31 @@ async fn post_with_token(
         .method("POST")
         .uri(path)
         .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, body)
+}
+
+async fn post_anonymous(
+    state: AppState,
+    path: &str,
+    body: &str,
+) -> (StatusCode, serde_json::Value) {
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state);
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -397,6 +431,11 @@ async fn seed_fixture(state: &AppState) {
 }
 
 fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
+    let expected_generation = if vm_id == "vm-bare" { 0 } else { 1 };
+    assert_eq!(
+        vm["desired_generation"], expected_generation,
+        "{vm_id}: desired_generation must be exposed as a JSON number: {vm:?}"
+    );
     match vm_id {
         "vm-healthy" => assert_fields(vm, "Running", "Running", Some("Running"), "observed"),
         "vm-unknown" => assert_fields(vm, "Running", "Running", None, "desired"),
@@ -476,5 +515,122 @@ async fn vm_detail_qualifies_desired_and_observed_power_state() {
             "detail returned the wrong VM: {body}"
         );
         assert_vm(vm_id, &body["summary"]);
+    }
+}
+
+/// P5-L4: VM generation exposure is additive on both list and detail, reads
+/// the desired-state row's generation as a JSON number, reports 0 when no
+/// desired-state row exists, keeps anonymous callers at 401, allows every
+/// authenticated viewer-tier role, and does not leak ownership/internal
+/// columns.
+#[tokio::test]
+async fn vm_generation_exposure_is_authorized_redacted_and_zero_when_missing() {
+    let state = build_state().await;
+    seed_node(&state).await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('vm-gen-42', 'n-1', 'VM gen 42', 'u-owner')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_status, desired_power_state, target_node_id, \
+          cpu_count, memory_bytes, requested_by) \
+         VALUES ('vm-gen-42', 42, 'Active', 'Stopped', 'n-1', 2, 2147483648, 'u-owner')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm desired state");
+    seed_vm_bare(&state, "vm-no-desired").await;
+
+    // Anonymous callers cannot read either route.
+    for (path, body) in [
+        ("/v1/vms", r#"{"page":1,"page_size":50}"#),
+        ("/v1/vms/get", r#"{"vm_id":"vm-gen-42"}"#),
+    ] {
+        let (status, response) = post_anonymous(state.clone(), path, body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{path} must require authentication: {response}"
+        );
+        assert!(
+            response.get("desired_generation").is_none()
+                && response.pointer("/summary/desired_generation").is_none(),
+            "{path}: anonymous refusal must not expose generation: {response}"
+        );
+    }
+
+    for role in ["viewer", "operator", "admin"] {
+        let token = seed_jwt_as_user(&state, &format!("u-read-{role}"), role).await;
+        let (status, list) = post_with_token(
+            state.clone(),
+            "/v1/vms",
+            &token,
+            r#"{"page":1,"page_size":50}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{role} list: {list}");
+        let items = list["items"].as_array().expect("items array");
+        let generated = items
+            .iter()
+            .find(|vm| vm["vm_id"] == "vm-gen-42")
+            .unwrap_or_else(|| panic!("vm-gen-42 missing: {items:?}"));
+        assert_eq!(
+            generated["desired_generation"], 42,
+            "{role} list: {generated}"
+        );
+        let missing = items
+            .iter()
+            .find(|vm| vm["vm_id"] == "vm-no-desired")
+            .unwrap_or_else(|| panic!("vm-no-desired missing: {items:?}"));
+        assert_eq!(
+            missing["desired_generation"], 0,
+            "{role}: missing desired-state row must read as 0: {missing}"
+        );
+
+        for (vm_id, expected) in [("vm-gen-42", 42), ("vm-no-desired", 0)] {
+            let (status, detail) = post_with_token(
+                state.clone(),
+                "/v1/vms/get",
+                &token,
+                &format!(r#"{{"vm_id":"{vm_id}"}}"#),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{role} detail {vm_id}: {detail}");
+            let summary = &detail["summary"];
+            assert_eq!(
+                summary["desired_generation"], expected,
+                "{role} detail {vm_id}: {summary}"
+            );
+            for forbidden in [
+                "owner_id",
+                "requested_by",
+                "updated_by",
+                "password_hash",
+                "snapshot_path",
+            ] {
+                assert!(
+                    summary.get(forbidden).is_none(),
+                    "{role} detail {vm_id}: must not leak {forbidden}: {summary}"
+                );
+            }
+        }
+        for item in items {
+            for forbidden in [
+                "owner_id",
+                "requested_by",
+                "updated_by",
+                "password_hash",
+                "snapshot_path",
+            ] {
+                assert!(
+                    item.get(forbidden).is_none(),
+                    "{role} list: must not leak {forbidden}: {item}"
+                );
+            }
+        }
     }
 }
