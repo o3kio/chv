@@ -1,5 +1,5 @@
 import { test, expect, type Page, type Route } from '@playwright/test';
-import { loginAsAdmin } from './helpers';
+import { loginAsAdmin, waitForHydration } from './helpers';
 
 /**
  * Architecture Designer — Stage C starter topology surface.
@@ -233,5 +233,70 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
 		await expect(page.getByTestId('starter-banner')).toHaveCount(0);
 		await expect(page.getByTestId('clone-starter')).toHaveCount(0);
+	});
+
+	test('new-architecture-guidance-lists-real-starters-and-alternative-paths', async ({ page }) => {
+		const userArch: MockArch = {
+			...SIX_STARTERS[0]!,
+			id: 'arch-user-hidden',
+			name: 'my-draft',
+			display_name: 'My Draft',
+			owner_user_id: 'u-1'
+		};
+		await installMocks(page, { architectures: [...SIX_STARTERS, userArch] });
+
+		await page.goto('/architectures/new');
+
+		// State-aware sequence and both canvas/inspector + YAML paths are discoverable.
+		await expect(page.getByTestId('start-options')).toBeVisible();
+		await expect(page.getByTestId('start-workflow-sequence')).toContainText(
+			/Validate → Fleet check → Plan → Review → Apply → Observe drift/
+		);
+		await expect(page.getByTestId('start-path-canvas')).toContainText(/canvas/i);
+		await expect(page.getByTestId('start-path-canvas')).toContainText(/inspector/i);
+		await expect(page.getByTestId('start-path-yaml')).toContainText(/yaml/i);
+
+		// Real starters are listed (user-owned rows are not starter templates).
+		await expect(page.getByTestId('starter-option')).toHaveCount(6);
+		const firstLink = page.getByTestId('starter-option-link').first();
+		await expect(firstLink).toHaveText('Single Linux Dev VM');
+		await expect(firstLink).toHaveAttribute('href', '/architectures/arch-starter-1');
+		await expect(page.getByText('My Draft')).toHaveCount(0);
+
+		// Keyboard activation of the starter link opens the starter detail.
+		await firstLink.focus();
+		await page.keyboard.press('Enter');
+		await expect(page).toHaveURL(/\/architectures\/arch-starter-1$/);
+		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
+
+		// Return to /new and verify the YAML alternative opens the import dialog.
+		await page.goto('/architectures/new');
+		await waitForHydration(page);
+		const importButton = page.getByTestId('start-import-yaml');
+		await expect(importButton).toBeVisible();
+		await importButton.focus();
+		await page.keyboard.press('Enter');
+		await expect(page.getByTestId('import-yaml-dialog')).toBeVisible();
+		await expect(page.getByTestId('import-yaml-textarea')).toBeVisible();
+	});
+
+	test('new-architecture-empty-starters-guidance-keeps-create-and-import-usable', async ({
+		page
+	}) => {
+		await installMocks(page, { architectures: [] });
+
+		await page.goto('/architectures/new');
+
+		await expect(page.getByTestId('starters-empty-guidance')).toBeVisible();
+		await expect(page.getByTestId('starters-empty-guidance')).toContainText(/no starter topologies/i);
+		await expect(page.getByTestId('starters-empty-guidance')).toContainText(/canvas/i);
+		await expect(page.getByTestId('starters-empty-guidance')).toContainText(/import yaml/i);
+		await expect(page.getByTestId('start-import-yaml')).toBeVisible();
+		const nameInput = page.locator('#arch-name');
+		await expect(nameInput).toBeVisible();
+		const createButton = page.getByRole('button', { name: /create architecture/i });
+		await expect(createButton).toBeDisabled();
+		await nameInput.fill('empty-starter-check');
+		await expect(createButton).toBeEnabled();
 	});
 });

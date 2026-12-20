@@ -309,6 +309,19 @@ test.describe('Architecture Designer — Phase 4 plan generation', () => {
 		const rowCount = await page.getByTestId('plan-change-row').count();
 		expect(rowCount).toBeGreaterThanOrEqual(1);
 
+		// Review metadata: schema/version evidence, plan version, expiry, dependencies.
+		await expect(page.getByTestId('plan-schema-evidence')).toContainText('CHVArchitecture');
+		await expect(page.getByTestId('plan-schema-evidence')).toContainText('chv.kubedo.io/v1alpha1');
+		await expect(page.getByTestId('plan-schema-evidence')).toContainText('architecture v1');
+		await expect(page.getByTestId('plan-version')).toContainText('Plan v1 · architecture v1');
+		await expect(page.getByTestId('plan-expiry')).not.toBeEmpty();
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(
+			'network → instance → volume'
+		);
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(/never reordered/i);
+		await expect(page.getByTestId('plan-change-sequence')).toHaveCount(5);
+		await expect(page.getByTestId('plan-change-sequence').first()).toHaveText('#1');
+
 		// TTL badge is visible and NOT in the expired state.
 		await expect(page.getByTestId('plan-ttl-countdown')).toBeVisible();
 		await expect(page.getByTestId('plan-ttl-expired')).toBeHidden();
@@ -341,7 +354,11 @@ test.describe('Architecture Designer — Phase 4 plan generation', () => {
 		await expect(page.getByTestId('plan-ttl-expired')).toBeVisible();
 		await expect(page.getByTestId('plan-ttl-countdown')).toBeHidden();
 
-		// Apply is disabled (Phase 4 always disables it pending Phase 5).
+		// Expired plans are not applicable: explicit reason + disabled apply.
+		const applicability = page.getByTestId('plan-applicability-banner');
+		await expect(applicability).toBeVisible();
+		await expect(applicability).toHaveAttribute('data-reason', 'expired');
+		await expect(applicability).toContainText(/plan expired/i);
 		await expect(page.getByTestId('plan-apply-button')).toBeDisabled();
 	});
 
@@ -367,5 +384,124 @@ test.describe('Architecture Designer — Phase 4 plan generation', () => {
 		// Generate button still enabled so the operator can retry after fixing
 		// the underlying validation finding.
 		await expect(page.getByTestId('plan-generate-button')).toBeEnabled();
+	});
+
+	test('plan-review-detail: create/update/delete sequence, dependencies, risk, warnings and expiry', async ({
+		page
+	}) => {
+		const reviewPlan: PlanResponse = {
+			plan_id: 'plan_review',
+			architecture_id: 'arch-1',
+			architecture_version: 1,
+			architecture_version_id: 'ver_review',
+			status: 'requires_confirmation',
+			mode: 'apply',
+			summary: { create: 2, update: 1, delete: 1, replace: 0, no_op: 0, warnings: 1 },
+			changes: [
+				{
+					action: 'create',
+					resource_type: 'network',
+					resource_name: 'tenant-a',
+					resource_ref: 'network/tenant-a',
+					description: 'Create network tenant-a',
+					risk: 'low',
+					requires_confirmation: false
+				},
+				{
+					action: 'create',
+					resource_type: 'instance',
+					resource_name: 'web',
+					resource_ref: 'instance/web',
+					description: 'Create instance web',
+					risk: 'medium',
+					requires_confirmation: false
+				},
+				{
+					action: 'update',
+					resource_type: 'instance',
+					resource_name: 'web',
+					resource_ref: 'instance/web',
+					description: 'Update instance web memory',
+					risk: 'high',
+					requires_confirmation: false
+				},
+				{
+					action: 'delete',
+					resource_type: 'network',
+					resource_name: 'old',
+					resource_ref: 'network/old',
+					description: 'Delete network old',
+					risk: 'destructive',
+					requires_confirmation: true
+				}
+			],
+			warnings: ['CAPACITY_HEADROOM_LOW: host-a has 10% headroom remaining'],
+			expires_at: ISO_PLUS(15 * 60 * 1000),
+			created_at: NOW_ISO()
+		};
+		const backend = new FakeBackend(reviewPlan);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'plan-review-detail');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+
+		await expect(page.getByTestId('plan-review-meta')).toBeVisible();
+		await expect(page.getByTestId('plan-schema-evidence')).toContainText(
+			'CHVArchitecture · chv.kubedo.io/v1alpha1 · architecture v1'
+		);
+		await expect(page.getByTestId('plan-expiry')).not.toBeEmpty();
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText('network → instance');
+		await expect(page.getByTestId('plan-dependency-summary')).toContainText(/never reordered/i);
+		await expect(page.getByTestId('plan-applicability-banner')).toHaveCount(0);
+
+		const rows = page.getByTestId('plan-change-row');
+		await expect(rows).toHaveCount(4);
+		await expect(page.getByTestId('plan-change-sequence').nth(0)).toHaveText('#1');
+		await expect(page.getByTestId('plan-change-sequence').nth(1)).toHaveText('#2');
+		await expect(page.getByTestId('plan-change-sequence').nth(3)).toHaveText('#4');
+		await expect(page.getByTestId('plan-change-ref').nth(1)).toHaveText('instance/web');
+		await expect(page.getByTestId('plan-change-dependency').nth(1)).toContainText(
+			'Depends on network/tenant-a'
+		);
+		await expect(page.getByTestId('plan-change-action').nth(2)).toContainText(/update/i);
+		await expect(page.getByTestId('plan-change-action').nth(3)).toContainText(/delete/i);
+		await expect(page.getByTestId('plan-change-risk').nth(3)).toContainText(/destructive/i);
+		await expect(page.getByTestId('plan-change-confirm')).toHaveCount(1);
+		await expect(page.getByTestId('plan-change-confirm').first()).toContainText(
+			/requires confirmation/i
+		);
+		await expect(page.getByTestId('plan-warnings')).toBeVisible();
+		await expect(page.getByTestId('plan-warning')).toContainText(/CAPACITY_HEADROOM_LOW/);
+		await expect(page.getByTestId('plan-apply-button')).toBeEnabled();
+	});
+
+	test('plan-stale: client rejects a plan generated for an older architecture version', async ({
+		page
+	}) => {
+		const stalePlan: PlanResponse = {
+			...happyPlan(),
+			plan_id: 'plan_stale',
+			architecture_version: 0
+		};
+		const backend = new FakeBackend(stalePlan);
+		await loginAsAdmin(page);
+		await installArchitectureMocks(page, backend);
+
+		await createArchitectureAndOpen(page, 'plan-stale');
+		await page.getByTestId('tab-plan').click();
+		await page.getByTestId('plan-generate-button').click();
+
+		const banner = page.getByTestId('plan-applicability-banner');
+		await expect(banner).toBeVisible();
+		await expect(banner).toHaveAttribute('data-reason', 'stale');
+		await expect(banner).toContainText(/plan is stale/i);
+		await expect(banner).toContainText(/targets architecture v0/i);
+		await expect(banner).toContainText(/now v1/i);
+		await expect(page.getByTestId('plan-version')).toContainText('Plan v0 · architecture v1');
+		await expect(page.getByTestId('plan-apply-button')).toBeDisabled();
+		await expect(page.getByTestId('workflow-next-action')).toContainText(/generate new plan/i);
+		await expect(page.getByTestId('workflow-summary')).toContainText(/newer architecture version/i);
 	});
 });

@@ -3,8 +3,7 @@
 	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import RunStatusBadge from '#lib/components/architectures/runs/RunStatusBadge.svelte';
-	import OperationProgressRow from '#lib/components/architectures/runs/OperationProgressRow.svelte';
-	import type { OperationProgress } from '#lib/components/architectures/runs/types.ts';
+	import RunOperationsSection from '#lib/components/architectures/runs/RunOperationsSection.svelte';
 	import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
 	import { isTerminalRunStatus, type ApplyRunDetail } from '#lib/bff/architectures.ts';
 	import type { PageData } from './$types';
@@ -63,25 +62,6 @@
 		return `${m}m ${r}s`;
 	}
 
-	/**
-	 * Best-effort parse of `result_json`. The orchestrator writes a
-	 * `{ operations: OperationProgress[] }` payload on terminal transitions;
-	 * we tolerate missing/malformed data so a freshly-queued run still
-	 * renders something useful.
-	 */
-	const operations = $derived.by<OperationProgress[]>(() => {
-		if (!liveRun?.result_json) return [];
-		try {
-			const parsed = JSON.parse(liveRun.result_json) as {
-				operations?: OperationProgress[];
-			};
-			return Array.isArray(parsed.operations) ? parsed.operations : [];
-		} catch {
-			return [];
-		}
-	});
-
-	const showFallback = $derived(operations.length === 0 && !!liveRun?.task_id);
 </script>
 
 <svelte:head>
@@ -167,28 +147,7 @@
 			</div>
 		{/if}
 
-		<section class="ops-section" aria-label="Task progress">
-			<h2 class="ops-title">Tasks</h2>
-			{#if operations.length > 0}
-				<ul class="ops-list">
-					{#each operations as op, i (op.operation_id ?? i)}
-						<OperationProgressRow {op} />
-					{/each}
-				</ul>
-			{:else if showFallback && liveRun.task_id}
-				<p class="ops-fallback" data-testid="run-operations-fallback">
-					Tasks are tracked individually; open
-					<a class="link" href={`/tasks/${encodeURIComponent(liveRun.task_id)}`}>
-						task {liveRun.task_id}
-					</a>
-					for diagnostic detail.
-				</p>
-			{:else}
-				<p class="ops-fallback" data-testid="run-operations-empty">
-					No task progress recorded yet.
-				</p>
-			{/if}
-		</section>
+		<RunOperationsSection {liveRun} />
 	{/if}
 </div>
 
@@ -271,24 +230,6 @@
 		border: 1px solid rgba(245, 158, 11, 0.4);
 		color: rgb(120, 53, 15);
 	}
-	.ops-section { display: flex; flex-direction: column; gap: 0.5rem; }
-	.ops-title {
-		margin: 0;
-		font-size: var(--chv-text-sm);
-		font-weight: 700;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-		color: var(--chv-color-neutral-700);
-	}
-	.ops-list {
-		list-style: none;
-		margin: 0;
-		padding: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 0.4rem;
-	}
-	.ops-fallback { margin: 0; font-size: var(--chv-text-sm); color: var(--chv-color-neutral-600); }
 	.link {
 		color: var(--color-primary);
 		text-decoration: none;

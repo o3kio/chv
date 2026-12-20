@@ -1,11 +1,16 @@
 <script lang="ts">
 	import Button from '#lib/components/primitives/Button.svelte';
 	import PlanChangeRow from './PlanChangeRow.svelte';
+	import PlanReviewMeta from './PlanReviewMeta.svelte';
 	import PlanTtlBadge from './PlanTtlBadge.svelte';
 	import ApplyConfirmDialog from '#lib/components/architectures/runs/ApplyConfirmDialog.svelte';
+	import {
+		evaluatePlanApplicability,
+		reviewPlanChanges,
+		type ReviewedPlanChange
+	} from '#lib/architectures/plan-review.ts';
 	import type {
 		Architecture,
-		PlanChange,
 		PlanMode,
 		PlanResult
 	} from '#lib/bff/architectures.ts';
@@ -21,6 +26,8 @@
 		discarding?: boolean;
 		/** True while the apply/destroy POST is in flight (Phase 5). */
 		applying?: boolean;
+		/** Rejection message from a failed apply/destroy request. */
+		applyError?: string | null;
 		/** Click handler for "Generate plan" / "Generate destroy plan". */
 		onGenerate: (mode: PlanMode) => void;
 		/** Click handler for "Discard plan" — receives the plan_id. */
@@ -35,7 +42,7 @@
 			mode: PlanMode,
 			typedName: string,
 			acknowledgedWarnings: boolean
-		) => void;
+		) => void | Promise<boolean>;
 	}
 
 	let {
@@ -44,6 +51,7 @@
 		loading = false,
 		discarding = false,
 		applying = false,
+		applyError = null,
 		onGenerate,
 		onDiscard,
 		onApply
@@ -54,28 +62,24 @@
 	const blocked = $derived(planResult?.status === 'failed_validation');
 
 	const hasDestructiveChanges = $derived(
-		planResult?.changes.some((c) => c.requires_confirmation) ?? false
+		planResult?.changes.some((c) => c.requires_confirmation || c.risk === 'destructive') ??
+			false
+	);
+
+	const applicability = $derived(
+		planResult ? evaluatePlanApplicability(planResult, architecture.version_number) : null
 	);
 
 	let dialogOpen = $state(false);
 
 	/**
-	 * Group changes by `resource_type`, preserving the wire's apply-order via
-	 * Map insertion order (mirrors the server's deterministic ordering).
+	 * Reviewed changes preserve the server's deterministic apply order. We
+	 * render the wire list flat (never regroup by type) so the displayed
+	 * sequence matches the exact order the backend will execute.
 	 */
-	const grouped = $derived.by<{ resource_type: string; changes: PlanChange[] }[]>(() => {
-		if (!planResult) return [];
-		const groups = new Map<string, PlanChange[]>();
-		for (const change of planResult.changes) {
-			const list = groups.get(change.resource_type);
-			if (list) list.push(change);
-			else groups.set(change.resource_type, [change]);
-		}
-		return Array.from(groups.entries()).map(([resource_type, changes]) => ({
-			resource_type,
-			changes
-		}));
-	});
+	const reviewedChanges = $derived.by<ReviewedPlanChange[]>(() =>
+		planResult ? reviewPlanChanges(planResult.changes) : []
+	);
 
 	const generateLabel = $derived(loading ? 'Generating…' : 'Generate plan');
 	const destroyLabel = $derived(loading ? 'Generating…' : 'Generate destroy plan');
@@ -91,9 +95,9 @@
 			!!planResult &&
 			!blocked &&
 			!applying &&
+			!!applicability?.applicable &&
 			(planResult.status === 'ready_to_apply' ||
-				planResult.status === 'requires_confirmation') &&
-			new Date(planResult.expires_at).getTime() > Date.now()
+				planResult.status === 'requires_confirmation')
 	);
 
 	function handleApplyClick() {
@@ -101,9 +105,15 @@
 		dialogOpen = true;
 	}
 
-	function handleDialogConfirm(typedName: string, acknowledgedWarnings: boolean) {
+	async function handleDialogConfirm(typedName: string, acknowledgedWarnings: boolean) {
 		if (!planResult || !onApply) return;
-		onApply(planResult.plan_id, planResult.mode, typedName, acknowledgedWarnings);
+		const outcome = await onApply(
+			planResult.plan_id,
+			planResult.mode,
+			typedName,
+			acknowledgedWarnings
+		);
+		if (outcome !== false) dialogOpen = false;
 	}
 
 	function handleDialogCancel() {
@@ -168,6 +178,8 @@
 			</div>
 		{/if}
 
+		<PlanReviewMeta {planResult} architectureVersion={architecture.version_number} {applyError} />
+
 		<div class="sum" aria-label="Plan summary" data-testid="plan-summary">
 			<span class="chip cc" data-testid="plan-summary-create">Create {planResult.summary.create}</span>
 			<span class="chip cu" data-testid="plan-summary-update">Update {planResult.summary.update}</span>
@@ -182,17 +194,12 @@
 			</div>
 		{:else if planResult.changes.length > 0}
 			<div class="changes" data-testid="plan-changes">
-				{#each grouped as group (group.resource_type)}
-					<div class="cg">
-						<h3 class="gt">{group.resource_type}</h3>
-						<ul class="cl">
-							{#each group.changes as change (change.resource_ref + change.action)}
-								<PlanChangeRow {change} />
-							{/each}
-						</ul>
-					</div>
+			<ul class="cl">
+				{#each reviewedChanges as reviewed (reviewed.change.resource_ref + reviewed.change.action + reviewed.sequence)}
+					<PlanChangeRow change={reviewed.change} {reviewed} />
 				{/each}
-			</div>
+			</ul>
+		</div>
 		{/if}
 
 		<footer class="ft">
@@ -204,7 +211,7 @@
 				onclick={handleApplyClick}
 				ariaLabel={planResult.mode === 'destroy' ? 'Apply destroy plan' : 'Apply plan'}
 				data-testid="plan-apply-button"
-				title={!applyEnabled && !blocked ? 'Plan is not in a ready-to-apply state' : undefined}
+				title={!applyEnabled && !blocked ? (applicability && !applicability.applicable ? applicability.message : 'Plan is not in a ready-to-apply state') : undefined}
 			>{planResult.mode === 'destroy' ? 'Apply destroy' : 'Apply plan'}</Button>
 			<Button
 				variant="ghost"
@@ -227,6 +234,7 @@
 		warnings={planResult.warnings}
 		hasDestructiveChanges={hasDestructiveChanges}
 		submitting={applying}
+		errorMessage={applyError}
 		onConfirm={handleDialogConfirm}
 		onCancel={handleDialogCancel}
 	/>

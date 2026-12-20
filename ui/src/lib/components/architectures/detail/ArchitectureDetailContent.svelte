@@ -13,6 +13,8 @@
 	import ArchitectureDetailHeader from './ArchitectureDetailHeader.svelte';
 	import ArchitectureTabs from './ArchitectureTabs.svelte';
 	import ArchitectureOverviewPanel from './ArchitectureOverviewPanel.svelte';
+	import WorkflowGuidance from './WorkflowGuidance.svelte';
+	import FindingContextBar from './FindingContextBar.svelte';
 	import type { ArchitectureDetailController } from '#lib/architectures/detail-controller.svelte.ts';
 
 	interface Props {
@@ -73,6 +75,24 @@
 			onChange={(tab) => (controller.activeTab = tab)}
 		/>
 
+		{#if controller.workflowGuidance}
+			<WorkflowGuidance
+				guidance={controller.workflowGuidance}
+				architectureId={current.id}
+				activeTab={controller.activeTab}
+				onNext={(next) => controller.handleWorkflowNext(next)}
+				onOpenTab={(tab) => controller.handleWorkflowOpen(tab)}
+			/>
+		{/if}
+
+		<FindingContextBar
+			context={controller.linkedFinding}
+			schemaText={controller.schemaEvidenceText}
+			selectedNodeId={controller.selectedNodeId}
+			onOpenTab={(tab) => controller.handleWorkflowOpen(tab)}
+			onClear={() => controller.clearFindingContext()}
+		/>
+
 		{#if controller.activeTab === 'overview'}
 			<ArchitectureOverviewPanel
 				canvasEnabled={controller.canvasEnabled}
@@ -92,6 +112,10 @@
 					loading={controller.yamlLoading}
 					emptyReason={controller.yamlEmptyReason}
 					onGenerate={() => controller.handleGenerateYaml()}
+					onValidate={(yaml) => controller.handleYamlValidate(yaml)}
+					onSave={(yaml) => controller.handleYamlSave(yaml)}
+					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
+					schemaEvidence={controller.schemaEvidence}
 				/>
 			</div>
 		{:else if controller.activeTab === 'validation'}
@@ -100,6 +124,8 @@
 					result={controller.validationResult}
 					loading={controller.validating}
 					onRevalidate={() => controller.handleRevalidate()}
+					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
+					schemaEvidence={controller.schemaEvidence}
 				/>
 			</div>
 		{:else if controller.activeTab === 'fleet'}
@@ -108,6 +134,8 @@
 					result={controller.fleetResult}
 					loading={controller.fleetLoading}
 					onRefresh={() => controller.handleFleetRefresh()}
+					onSelectFinding={(finding) => controller.handleSelectFinding(finding)}
+					schemaEvidence={controller.schemaEvidence}
 				/>
 			</div>
 		{:else if controller.activeTab === 'plan'}
@@ -118,6 +146,7 @@
 					loading={controller.planLoading}
 					discarding={controller.planDiscarding}
 					applying={controller.planApplying}
+					applyError={controller.planApplyError}
 					onGenerate={(mode) => controller.handlePlanGenerate(mode)}
 					onDiscard={(planId) => controller.handlePlanDiscard(planId)}
 					onApply={(planId, mode, typedName, acknowledgedWarnings) =>

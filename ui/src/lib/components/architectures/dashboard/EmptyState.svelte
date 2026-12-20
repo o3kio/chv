@@ -16,10 +16,10 @@
 		<LayoutGrid size={48} />
 	</div>
 	<h2 class="empty-state-title">No architectures yet</h2>
-	<p class="empty-state-description">
-		Design your first topology by sketching hosts, networks, storage backends
-		(datastores), and instances. Architectures stay as drafts until you validate,
-		plan, and apply them.
+	<p class="empty-state-description" data-testid="empty-guidance">
+		Start from a real starter topology, import YAML, or design your first draft on the
+		canvas with the inspector. Architectures stay as drafts until you Validate, run a
+		Fleet check, generate a Plan, Review, confirm Apply, and Observe drift.
 	</p>
 	<div class="empty-state-actions">
 		<Button variant="primary" onclick={() => goto(ctaHref)}>

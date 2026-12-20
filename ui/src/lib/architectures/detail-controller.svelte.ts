@@ -1,10 +1,24 @@
 import { goto } from '$app/navigation';
 import { isStarter, buildCloneNames } from '#lib/architectures/starter.ts';
 import type { ArchitectureDetailModel } from '#lib/architectures/detail-model.ts';
+import {
+	deriveSchemaEvidence,
+	formatSchemaEvidence,
+	type SchemaEvidence
+} from '#lib/architectures/finding-diagnosis.ts';
+import {
+	deriveWorkflowGuidance,
+	findNodeForFindingPath,
+	findNodeForResourceRef,
+	type WorkflowGuidance,
+	type WorkflowNextAction
+} from '#lib/architectures/workflow.ts';
 import type { ArchitectureTab } from '#lib/components/architectures/detail/tabs.ts';
 import { BFFError } from '#lib/bff/client.ts';
 import type {
 	Architecture,
+	DriftStatus,
+	Finding,
 	FleetCheckResult,
 	PlanMode,
 	PlanResult,
@@ -15,9 +29,18 @@ import {
 	type GraphPayload
 } from '#lib/stores/architecture-canvas-store.svelte.ts';
 import { architectureRunsStore } from '#lib/stores/architecture-runs-store.svelte.ts';
+import { architectureDriftStore } from '#lib/stores/architecture-drift-store.svelte.ts';
 import { architectureStore, StaleVersionError } from '#lib/stores/architecture-store.svelte.ts';
 import { architectureDesignerCanvasEnabled } from '#lib/feature-flags.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
+
+export interface LinkedFindingContext {
+	path: string;
+	resourceRef: string | null;
+	sourceTab: ArchitectureTab;
+	code?: string | null;
+	message?: string | null;
+}
 
 function parseGraphBlob(blob: string | null): GraphPayload | null {
 	if (!blob) return null;
@@ -77,6 +100,11 @@ export class ArchitectureDetailController {
 	planLoading = $state(false);
 	planDiscarding = $state(false);
 	planApplying = $state(false);
+	planApplyError = $state<string | null>(null);
+
+	// Linked finding context survives tab switches and YAML edits while the
+	// canvas selection stays in the shared canvas store.
+	linkedFinding = $state<LinkedFindingContext | null>(null);
 
 	// YAML side panel state. We also lazy-load on first tab activation.
 	yamlContent = $state<string | null>(null);
@@ -125,6 +153,141 @@ export class ArchitectureDetailController {
 		return this.current ? isStarter(this.current) : false;
 	}
 
+	get schemaEvidence(): SchemaEvidence {
+		const yaml =
+			this.yamlContent ??
+			(this.detail.state === 'ready' ? this.detail.latestYaml : null);
+		return deriveSchemaEvidence(yaml, this.current?.version_number);
+	}
+
+	get schemaEvidenceText(): string {
+		return formatSchemaEvidence(this.schemaEvidence);
+	}
+
+	get selectedNodeId(): string | null {
+		return architectureCanvasStore.selectedNodeId;
+	}
+
+	get selectedNodeLabel(): string | null {
+		const id = architectureCanvasStore.selectedNodeId;
+		if (!id) return null;
+		const node = architectureCanvasStore.nodes.find((n) => n.id === id);
+		if (!node) return id;
+		const name = typeof node.data.name === 'string' ? node.data.name : '';
+		return name ? `${node.data.kind}/${name} (${id})` : id;
+	}
+
+	get driftStatus(): DriftStatus {
+		if (!this.current) return 'unknown';
+		const report = architectureDriftStore.report;
+		if (report && architectureDriftStore.state.lastArchitectureId === this.current.id) {
+			return report.status;
+		}
+		return this.current.status === 'drifted' ? 'drifted' : 'unknown';
+	}
+
+	get workflowGuidance(): WorkflowGuidance | null {
+		if (!this.current) return null;
+		return deriveWorkflowGuidance({
+			architecture: this.current,
+			validationResult: this.validationResult,
+			fleetResult: this.fleetResult,
+			planResult: this.planResult,
+			driftStatus: this.driftStatus,
+			canvasEnabled: this.canvasEnabled
+		});
+	}
+
+	async handleWorkflowNext(next: WorkflowNextAction) {
+		if (next.href) {
+			await goto(next.href);
+			return;
+		}
+		this.activeTab = next.tab;
+		if (next.action === 'validate') {
+			await this.handleRevalidate();
+		} else if (next.action === 'fleet') {
+			await this.handleFleetRefresh();
+		} else if (next.action === 'plan') {
+			this.planApplyError = null;
+			await this.handlePlanGenerate('apply');
+		}
+	}
+
+	handleWorkflowOpen(tab: ArchitectureTab) {
+		this.activeTab = tab;
+	}
+
+	handleSelectResource(resourceRef: string) {
+		this.handleFindingContext('', resourceRef, null, null);
+	}
+
+	handleSelectField(path: string, resourceRef: string | null) {
+		this.handleFindingContext(path, resourceRef, null, null);
+	}
+
+	handleSelectFinding(finding: Finding) {
+		this.handleFindingContext(
+			finding.path,
+			finding.resource_ref,
+			finding.code,
+			finding.message
+		);
+	}
+
+	handleFindingContext(
+		path: string,
+		resourceRef: string | null,
+		code: string | null,
+		message: string | null
+	) {
+		this.linkedFinding = {
+			path,
+			resourceRef,
+			sourceTab: this.activeTab,
+			code,
+			message
+		};
+		const node =
+			findNodeForResourceRef(architectureCanvasStore.nodes, resourceRef) ??
+			findNodeForFindingPath(architectureCanvasStore.nodes, path);
+		if (node) {
+			architectureCanvasStore.selectedNodeId = node.id;
+			if (this.canvasEnabled && this.current?.status !== 'archived') {
+				this.activeTab = 'overview';
+			}
+		}
+	}
+
+	clearFindingContext() {
+		this.linkedFinding = null;
+	}
+
+	async handleYamlValidate(yaml: string): Promise<ValidationResult> {
+		return architectureStore.validateYaml(yaml);
+	}
+
+	async handleYamlSave(yaml: string): Promise<ValidationResult> {
+		if (!this.current) {
+			throw new Error('No architecture loaded');
+		}
+		try {
+			const result = await architectureStore.importYaml(this.current.id, yaml);
+			this.yamlContent = yaml;
+			this.yamlEmptyReason = undefined;
+			this.validationResult = result;
+			return result;
+		} catch (err) {
+			if (
+				err instanceof StaleVersionError ||
+				(err instanceof BFFError && err.status === 409)
+			) {
+				this.staleVersion = true;
+			}
+			throw err;
+		}
+	}
+
 	handleUpdated(next: Architecture) {
 		this.current = next;
 	}
@@ -170,6 +333,7 @@ export class ArchitectureDetailController {
 	async handlePlanGenerate(mode: PlanMode) {
 		if (!this.current || this.planLoading) return;
 		this.planLoading = true;
+		this.planApplyError = null;
 		try {
 			this.planResult =
 				mode === 'destroy'
@@ -188,9 +352,10 @@ export class ArchitectureDetailController {
 		mode: PlanMode,
 		typedName: string,
 		acknowledgedWarnings: boolean
-	) {
-		if (!this.current || this.planApplying) return;
+	): Promise<boolean> {
+		if (!this.current || this.planApplying) return false;
 		this.planApplying = true;
+		this.planApplyError = null;
 		try {
 			const confirmation = typedName ? { typed_name: typedName } : {};
 			await architectureRunsStore.applyAndNavigate(
@@ -202,9 +367,14 @@ export class ArchitectureDetailController {
 			);
 			// applyAndNavigate already issued goto(); planResult intentionally
 			// stays so a back-navigation lands on the prior state.
-		} catch {
-			// mutateWithRefresh has already toasted the BFF error; staying on
-			// this page lets the operator fix typed-name / warnings and retry.
+			return true;
+		} catch (err) {
+			this.planApplyError =
+				err instanceof Error ? err.message : 'Apply was rejected by the server';
+			if (err instanceof BFFError && err.code === 'PLAN_EXPIRED' && this.planResult) {
+				this.planResult = { ...this.planResult, status: 'expired' };
+			}
+			return false;
 		} finally {
 			this.planApplying = false;
 		}
@@ -213,6 +383,7 @@ export class ArchitectureDetailController {
 	async handlePlanDiscard(planId: string) {
 		if (this.planDiscarding) return;
 		this.planDiscarding = true;
+		this.planApplyError = null;
 		try {
 			await architectureStore.discardPlan(planId);
 			this.planResult = null;

@@ -40,6 +40,7 @@
 	>
 		<div class="canvas-toolbar" data-testid="canvas-toolbar">
 			<div class="toolbar-status">
+				<span class="mode-hint" data-testid="canvas-mode-hint">Canvas + inspector</span>
 				{#if architectureCanvasStore.dirty || canvasDirty}
 					<span
 						class="dirty-dot"
@@ -149,6 +150,11 @@
 		gap: 0.5rem;
 		font-size: var(--chv-text-xs);
 		color: var(--chv-color-neutral-600);
+	}
+
+	.mode-hint {
+		font-weight: 600;
+		color: var(--chv-color-neutral-700);
 	}
 
 	.toolbar-actions {

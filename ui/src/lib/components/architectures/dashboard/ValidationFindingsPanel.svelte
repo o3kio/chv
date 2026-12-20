@@ -2,6 +2,7 @@
 	import Button from '#lib/components/primitives/Button.svelte';
 	import FindingItem from './FindingItem.svelte';
 	import type { Finding, ValidationResult, ValidationStatus } from '#lib/bff/architectures.ts';
+	import type { SchemaEvidence } from '#lib/architectures/finding-diagnosis.ts';
 
 	interface Props {
 		/** The result to render. `null` means "not yet run" → show CTA. */
@@ -10,11 +11,25 @@
 		loading?: boolean;
 		/** "Re-validate" / "Run validation" click handler. */
 		onRevalidate: () => void;
-		/** Forwarded to each FindingItem so a future Phase 2 canvas can light up the offending node. */
+		/** Forwarded to each FindingItem so the canvas can light up the offending node. */
 		onSelectResource?: (resourceRef: string) => void;
+		/** Exact field-path selection callback for the linked finding context. */
+		onSelectField?: (path: string, resourceRef: string | null) => void;
+		/** Rich finding selection callback preserving code/message/path. */
+		onSelectFinding?: (finding: Finding) => void;
+		/** Schema/version evidence displayed with each exact diagnostic. */
+		schemaEvidence?: SchemaEvidence;
 	}
 
-	let { result, loading = false, onRevalidate, onSelectResource }: Props = $props();
+	let {
+		result,
+		loading = false,
+		onRevalidate,
+		onSelectResource,
+		onSelectField,
+		onSelectFinding,
+		schemaEvidence
+	}: Props = $props();
 
 	const SEVERITY_ORDER: Record<Finding['severity'], number> = {
 		error: 0,
@@ -96,7 +111,13 @@
 	{:else}
 		<ul class="findings-list" aria-label="Validation findings">
 			{#each sortedFindings as finding (`${finding.code}|${finding.path}|${finding.message}`)}
-				<FindingItem {finding} {onSelectResource} />
+				<FindingItem
+					{finding}
+					{onSelectResource}
+					{onSelectField}
+					{onSelectFinding}
+					{schemaEvidence}
+				/>
 			{/each}
 		</ul>
 	{/if}

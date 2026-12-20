@@ -1,0 +1,147 @@
+import type { PlanChange, PlanResult } from '#lib/bff/architectures.ts';
+import type { SchemaEvidence } from './finding-diagnosis.ts';
+
+export interface ReviewedPlanChange {
+	change: PlanChange;
+	/** 1-based deterministic apply sequence from the server-ordered wire list. */
+	sequence: number;
+	/** Resource refs from earlier changes this change depends on. */
+	dependsOn: string[];
+	/** Human-readable dependency note (never invents hidden graph edges). */
+	dependencyNote: string;
+	requiresConfirmation: boolean;
+}
+
+const TYPE_ALIASES: Record<string, string> = {
+	instances: 'instance',
+	servers: 'server',
+	hosts: 'server',
+	networks: 'network',
+	datastores: 'datastore',
+	images: 'image',
+	templates: 'template',
+	users: 'user',
+	roles: 'role',
+	volumes: 'volume',
+	projects: 'project',
+	ssh_keys: 'ssh_key',
+	instance_users: 'instance_user',
+	backup_targets: 'backup_target',
+	backup_policies: 'backup_policy'
+};
+
+const PREREQUISITES: Record<string, string[]> = {
+	role: ['project'],
+	user: ['role', 'ssh_key', 'project'],
+	server: ['project'],
+	datastore: ['server'],
+	network: ['server'],
+	volume: ['server', 'datastore'],
+	image: ['datastore'],
+	template: ['image', 'datastore'],
+	instance: ['template', 'image', 'network', 'datastore', 'server'],
+	instance_user: ['instance', 'user'],
+	backup_policy: ['backup_target']
+};
+
+function normalizeType(resourceType: string): string {
+	const key = resourceType.trim().toLowerCase();
+	return TYPE_ALIASES[key] ?? key;
+}
+
+export function reviewPlanChanges(changes: ReadonlyArray<PlanChange>): ReviewedPlanChange[] {
+	const seen: PlanChange[] = [];
+	return changes.map((change, index) => {
+		const type = normalizeType(change.resource_type);
+		const prereqs = PREREQUISITES[type] ?? [];
+		const dependsOn = seen
+			.filter((prior) => prereqs.includes(normalizeType(prior.resource_type)))
+			.map((prior) => prior.resource_ref);
+		const dependencyNote = dependsOn.length
+			? `Depends on ${dependsOn.join(', ')} (applied earlier in sequence)`
+			: prereqs.length
+				? `Requires ${prereqs.join(', ')} (no earlier change in this plan)`
+				: 'No prerequisite dependency in this plan';
+		seen.push(change);
+		return {
+			change,
+			sequence: index + 1,
+			dependsOn,
+			dependencyNote,
+			requiresConfirmation: change.requires_confirmation || change.risk === 'destructive'
+		};
+	});
+}
+
+export function planDependencySummary(changes: ReadonlyArray<PlanChange>): string {
+	if (changes.length === 0) return 'No changes to order.';
+	const orderedTypes: string[] = [];
+	for (const change of changes) {
+		const type = change.resource_type;
+		if (!orderedTypes.includes(type)) orderedTypes.push(type);
+	}
+	return `Server apply order (${orderedTypes.join(' → ')}): creates and updates converge first, deletes last; dependencies are never reordered in the browser.`;
+}
+
+export function planSchemaEvidence(
+	planResult: PlanResult,
+	apiVersion = 'chv.kubedo.io/v1alpha1',
+	kind = 'CHVArchitecture'
+): SchemaEvidence {
+	return {
+		apiVersion,
+		kind,
+		architectureVersion: planResult.architecture_version
+	};
+}
+
+export type PlanApplicability =
+	| { applicable: true }
+	| {
+			applicable: false;
+			reason: 'blocked' | 'expired' | 'stale' | 'status' | 'destructive';
+			message: string;
+	  };
+
+export function evaluatePlanApplicability(
+	planResult: PlanResult,
+	architectureVersion: number,
+	nowMs: number = Date.now()
+): PlanApplicability {
+	if (planResult.status === 'failed_validation') {
+		return {
+			applicable: false,
+			reason: 'blocked',
+			message: 'Plan blocked by validation findings — resolve them and regenerate.'
+		};
+	}
+	if (planResult.architecture_version !== architectureVersion) {
+		return {
+			applicable: false,
+			reason: 'stale',
+			message: `Plan targets architecture v${planResult.architecture_version}, but the architecture is now v${architectureVersion}. Regenerate before applying.`
+		};
+	}
+	const expiresMs = new Date(planResult.expires_at).getTime();
+	if (
+		planResult.status === 'expired' ||
+		(Number.isFinite(expiresMs) && expiresMs <= nowMs)
+	) {
+		return {
+			applicable: false,
+			reason: 'expired',
+			message: 'Plan expired — generate a new plan before applying.'
+		};
+	}
+	if (
+		planResult.status !== 'ready_to_apply' &&
+		planResult.status !== 'requires_confirmation'
+	) {
+		return {
+			applicable: false,
+			reason: 'status',
+			message: `Plan status is ${planResult.status}; generate a new plan before applying.`
+		};
+	}
+	return { applicable: true };
+}

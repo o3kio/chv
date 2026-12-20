@@ -1,5 +1,7 @@
 <script lang="ts">
 	import type { Finding, ValidationSeverity } from '#lib/bff/architectures.ts';
+	import FindingDetail from './FindingDetail.svelte';
+	import type { SchemaEvidence } from '#lib/architectures/finding-diagnosis.ts';
 
 	interface Props {
 		finding: Finding;
@@ -7,9 +9,15 @@
 		 *  Phase 2 canvas can highlight the offending node. Phase 1 owners
 		 *  can ignore this — it is wired through but not yet consumed. */
 		onSelectResource?: (resourceRef: string) => void;
+		/** Emits the affected field path + resource ref for exact context selection. */
+		onSelectField?: (path: string, resourceRef: string | null) => void;
+		/** Rich selection callback used by the detail page to link code, path and resource. */
+		onSelectFinding?: (finding: Finding) => void;
+		/** Schema/version evidence shown next to the exact diagnostic. */
+		schemaEvidence?: SchemaEvidence;
 	}
 
-	let { finding, onSelectResource }: Props = $props();
+	let { finding, onSelectResource, onSelectField, onSelectFinding, schemaEvidence }: Props = $props();
 
 	const severityLabel: Record<ValidationSeverity, string> = {
 		error: 'Error',
@@ -18,8 +26,18 @@
 	};
 
 	function handleSelect() {
-		if (finding.resource_ref) {
+		if (onSelectFinding) {
+			onSelectFinding(finding);
+		} else if (finding.resource_ref) {
 			onSelectResource?.(finding.resource_ref);
+		}
+	}
+
+	function handleSelectField(path: string, resourceRef: string | null) {
+		if (onSelectFinding) {
+			onSelectFinding(finding);
+		} else {
+			onSelectField?.(path, resourceRef);
 		}
 	}
 </script>
@@ -56,11 +74,7 @@
 		{/if}
 	</div>
 
-	{#if finding.suggestion}
-		<p class="suggestion" data-testid="finding-suggestion">
-			<span class="suggestion-prefix">Try: </span>{finding.suggestion}
-		</p>
-	{/if}
+	<FindingDetail {finding} {schemaEvidence} onSelectField={handleSelectField} />
 </li>
 
 <style>
@@ -183,15 +197,4 @@
 		outline-offset: 2px;
 	}
 
-	.suggestion {
-		margin: 0;
-		font-size: 12px;
-		color: var(--chv-color-neutral-600);
-		line-height: 1.4;
-	}
-
-	.suggestion-prefix {
-		font-weight: 600;
-		color: var(--chv-color-neutral-700);
-	}
 </style>

@@ -1,6 +1,9 @@
 <script lang="ts">
 	import Button from '#lib/components/primitives/Button.svelte';
+	import YamlEditor from './YamlEditor.svelte';
 	import { toast } from '#lib/stores/toast.svelte.ts';
+	import type { Finding, ValidationResult } from '#lib/bff/architectures.ts';
+	import type { SchemaEvidence } from '#lib/architectures/finding-diagnosis.ts';
 
 	interface Props {
 		/** Pre-rendered YAML, or null when none has been generated yet. */
@@ -10,9 +13,26 @@
 		emptyReason?: string;
 		/** Click handler for the "Generate" / "Refresh" button. */
 		onGenerate: () => void;
+		/** Expert YAML editing/validation handlers (existing store paths). */
+		onValidate?: (yaml: string) => Promise<ValidationResult>;
+		onSave?: (yaml: string) => Promise<ValidationResult>;
+		onSelectFinding?: (finding: Finding) => void;
+		schemaEvidence?: SchemaEvidence;
 	}
 
-	let { yaml, loading = false, emptyReason, onGenerate }: Props = $props();
+	let {
+		yaml,
+		loading = false,
+		emptyReason,
+		onGenerate,
+		onValidate,
+		onSave,
+		onSelectFinding,
+		schemaEvidence
+	}: Props = $props();
+
+	let editing = $state(false);
+	const canEdit = $derived(Boolean(onValidate && onSave));
 
 	async function handleCopy() {
 		if (!yaml) return;
@@ -31,6 +51,15 @@
 	<header class="panel-header">
 		<h2 id="yaml-heading" class="panel-title">YAML</h2>
 		<div class="actions">
+			{#if canEdit && !editing}
+				<Button
+					variant="secondary"
+					size="sm"
+					onclick={() => (editing = true)}
+					ariaLabel="Edit YAML"
+					data-testid="yaml-edit-button"
+				>Edit YAML</Button>
+			{/if}
 			<Button
 				variant="secondary"
 				size="sm"
@@ -53,7 +82,16 @@
 		</div>
 	</header>
 
-	{#if yaml}
+	{#if editing && onValidate && onSave}
+		<YamlEditor
+			initialYaml={yaml ?? ''}
+			schemaEvidence={schemaEvidence ?? { apiVersion: 'chv.kubedo.io/v1alpha1', kind: 'CHVArchitecture' }}
+			{onValidate}
+			{onSave}
+			{onSelectFinding}
+			onClose={() => (editing = false)}
+		/>
+	{:else if yaml}
 		<pre class="yaml-block" data-testid="yaml-content"><code>{yaml}</code></pre>
 	{:else if loading}
 		<div class="empty" role="status" aria-live="polite">

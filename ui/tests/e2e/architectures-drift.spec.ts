@@ -288,6 +288,15 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		// Banner reads "No drift detected".
 		await expect(page.getByTestId('drift-status-banner')).toContainText(/no drift detected/i);
 
+		// Desired-vs-observed distinction is explicit and drift never auto-applies.
+		await expect(page.getByTestId('drift-guidance')).toBeVisible();
+		const scope = page.getByTestId('drift-desired-observed');
+		await expect(scope).toContainText(/Desired \(applied\)/i);
+		await expect(scope).toContainText(/Observed \(runtime\)/i);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/never auto-applies/i
+		);
+
 		// And no finding rows are rendered.
 		await expect(page.getByTestId('drift-finding-row')).toHaveCount(0);
 
@@ -333,6 +342,37 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		// Finding messages are visible verbatim.
 		await expect(page.getByText(/VLAN id changed from 100 to 200/i)).toBeVisible();
 		await expect(page.getByText(/host-a cpu_cores reduced from 16 to 8/i)).toBeVisible();
+
+		// Each difference separates applied desired state from observed runtime
+		// and gives manual, non-auto-apply reconciliation guidance.
+		await expect(page.getByTestId('drift-desired-observed')).toContainText(
+			/Desired \(applied\)/i
+		);
+		await expect(page.getByTestId('drift-desired-observed')).toContainText(
+			/Observed \(runtime\)/i
+		);
+		await expect(page.getByTestId('drift-guidance-title')).toContainText(
+			/never auto-applied/i
+		);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/applied desired configuration/i
+		);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/never applied automatically/i
+		);
+		await expect(page.getByTestId('drift-finding-desired-label')).toHaveCount(2);
+		await expect(page.getByTestId('drift-finding-observed-label')).toHaveCount(2);
+		await expect(page.getByTestId('drift-finding-desired-label').first()).toContainText(
+			/Desired \(applied\)/i
+		);
+		await expect(page.getByTestId('drift-finding-observed-label').first()).toContainText(
+			/Observed \(runtime\)/i
+		);
+		const actions = page.getByTestId('drift-finding-action');
+		await expect(actions).toHaveCount(2);
+		await expect(actions.nth(0)).toContainText(/reconcile manually/i);
+		await expect(actions.nth(1)).toContainText(/reconcile manually/i);
+		await expect(actions.nth(0)).toContainText(/review a new plan/i);
 	});
 
 	test('drift-refresh-button-fetches-fresh-report', async ({ page }) => {
@@ -356,6 +396,15 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		// UI updates with the refreshed payload.
 		await expect(page.getByTestId('drift-finding-row')).toHaveCount(1);
 		await expect(page.getByText(/instance web not present in live snapshot/i)).toBeVisible();
+		await expect(page.getByTestId('drift-finding-desired-label')).toContainText(
+			/Desired \(applied\): present/i
+		);
+		await expect(page.getByTestId('drift-finding-observed-label')).toContainText(
+			/Observed \(runtime\): missing/i
+		);
+		await expect(page.getByTestId('drift-finding-action')).toContainText(
+			/do not assume automatic recreation/i
+		);
 
 		// Body of the second call carried force_refresh=true.
 		expect(backend.lastDriftBody?.force_refresh).toBe(true);
@@ -394,5 +443,13 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		await expect(page.getByTestId('drift-finding-row')).toHaveCount(0);
 		await expect(page.getByTestId('drift-empty-state')).toHaveCount(0);
 		await expect(page.getByTestId('drift-status-banner')).toHaveCount(0);
+
+		// Guidance explains the failed check is observational and never auto-reconciles.
+		await expect(page.getByTestId('drift-guidance-title')).toContainText(
+			/drift check could not complete/i
+		);
+		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
+			/no reconciliation is attempted automatically/i
+		);
 	});
 });

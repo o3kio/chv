@@ -1,0 +1,117 @@
+<script lang="ts">
+	import type { Finding } from '#lib/bff/architectures.ts';
+	import {
+		diagnoseFinding,
+		formatSchemaEvidence,
+		type SchemaEvidence
+	} from '#lib/architectures/finding-diagnosis.ts';
+
+	interface Props {
+		finding: Finding;
+		schemaEvidence?: SchemaEvidence;
+		onSelectField?: (path: string, resourceRef: string | null) => void;
+	}
+
+	let { finding, schemaEvidence, onSelectField }: Props = $props();
+
+	const diagnosis = $derived(diagnoseFinding(finding, schemaEvidence));
+
+	function handleFieldSelect() {
+		onSelectField?.(finding.path, finding.resource_ref);
+	}
+</script>
+
+<div class="detail">
+	<p class="line" data-testid="finding-cause">
+		<span class="label">Why: </span>{diagnosis.cause}
+	</p>
+	{#if finding.suggestion}
+		<p class="line" data-testid="finding-safe-step">
+			<span class="label">Safe next step: </span><span data-testid="finding-suggestion">Try: {finding.suggestion}</span>
+		</p>
+	{:else}
+		<p class="line" data-testid="finding-safe-step">
+			<span class="label">Safe next step: </span>{diagnosis.safeStep}
+		</p>
+	{/if}
+	<div class="evidence">
+		<code data-testid="finding-diagnostic">{diagnosis.diagnostic}</code>
+		<span class="schema" data-testid="finding-schema-evidence">
+			{formatSchemaEvidence(diagnosis.schemaEvidence)}
+		</span>
+		{#if finding.path}
+			<button
+				type="button"
+				class="field-link"
+				onclick={handleFieldSelect}
+				aria-label={`Locate field ${finding.path}`}
+				data-testid="finding-field-link"
+			>
+				Locate field
+			</button>
+		{/if}
+	</div>
+</div>
+
+<style>
+	.detail {
+		display: flex;
+		flex-direction: column;
+		gap: 0.25rem;
+		padding-top: 0.25rem;
+		border-top: 1px dashed var(--chv-color-neutral-200);
+	}
+
+	.line {
+		margin: 0;
+		font-size: 12px;
+		color: var(--chv-color-neutral-600);
+		line-height: 1.4;
+	}
+
+	.label {
+		font-weight: 600;
+		color: var(--chv-color-neutral-800);
+	}
+
+	.evidence {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.4rem;
+		font-size: 11px;
+		color: var(--chv-color-neutral-500);
+	}
+
+	.evidence code {
+		font-family: var(--chv-font-mono, monospace);
+		overflow-wrap: anywhere;
+	}
+
+	.schema {
+		padding: 0.05rem 0.35rem;
+		border: 1px solid var(--chv-color-neutral-200);
+		border-radius: var(--radius-xs);
+		background: var(--chv-color-neutral-50, #f8fafc);
+	}
+
+	.field-link {
+		appearance: none;
+		border: 1px solid var(--chv-color-neutral-300);
+		border-radius: var(--radius-xs);
+		background: var(--bg-surface);
+		color: var(--color-primary);
+		font-size: 11px;
+		padding: 0.1rem 0.4rem;
+		cursor: pointer;
+	}
+
+	.field-link:hover {
+		background: var(--chv-color-neutral-100);
+	}
+
+	.field-link:focus-visible {
+		outline: 2px solid var(--color-primary);
+		outline-offset: 2px;
+	}
+</style>
