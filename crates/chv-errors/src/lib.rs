@@ -284,6 +284,15 @@ pub struct ErrorCode;
 /// such as "create is still in flight".
 pub const REFUSAL_REASON_METADATA_KEY: &str = "chv-refusal-reason";
 
+/// gRPC **response-status** metadata key carrying the structured contract
+/// code of a [`ChvError::Precondition`] refusal (for example
+/// `VOLUME_MIGRATION_SOURCE_BUSY`).
+///
+/// Like [`REFUSAL_REASON_METADATA_KEY`], this exists so a relay hop (the
+/// control plane → agent → stord path of E08) can preserve the
+/// machine-readable refusal instead of re-deriving it from the message.
+pub const REFUSAL_CODE_METADATA_KEY: &str = "chv-refusal-code";
+
 /// [`REFUSAL_REASON_METADATA_KEY`] value: the offered intent's generation
 /// is below the receiving journal's high-water mark. The same intent can
 /// never apply, so callers must not retry it.
@@ -364,10 +373,10 @@ impl ChvError {
             ChvError::ResourceExhausted { .. } => ErrorCode::RESOURCE_EXHAUSTED,
             ChvError::NetworkUnavailable { .. } => ErrorCode::NETWORK_UNAVAILABLE,
             ChvError::Unimplemented { .. } => ErrorCode::UNIMPLEMENTED,
+            ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
             ChvError::FeatureDisabled { .. } => ErrorCode::FEATURE_DISABLED,
             ChvError::TopologyMismatch { .. } => ErrorCode::TOPOLOGY_MISMATCH,
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
-            ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
             ChvError::AttachDiskBufferedIo { .. } => ErrorCode::ATTACH_DISK_BUFFERED_IO,
             ChvError::AttachDiskLiveSpecUnresolved { .. } => {
                 ErrorCode::ATTACH_DISK_LIVE_SPEC_UNRESOLVED
@@ -448,7 +457,13 @@ impl From<ChvError> for tonic::Status {
                 tonic::Status::already_exists(format!("{resource} {id}"))
             }
             ChvError::Precondition { code, reason } => {
-                tonic::Status::failed_precondition(format!("{code}: {reason}"))
+                let mut status = tonic::Status::failed_precondition(format!("{code}: {reason}"));
+                if let Ok(value) = tonic::metadata::MetadataValue::try_from(code.as_str()) {
+                    status
+                        .metadata_mut()
+                        .insert(REFUSAL_CODE_METADATA_KEY, value);
+                }
+                status
             }
             ChvError::AttachDiskBufferedIo {
                 attachment_id,
@@ -993,5 +1008,34 @@ mod tests {
         let tonic_status = tonic::Status::from(err);
         assert_eq!(tonic_status.code(), tonic::Code::Internal);
         assert_eq!(tonic_status.message(), "internal error");
+    }
+    /// E08: a coded refusal keeps its contract code as the machine-readable
+    /// code, and the transport class is `FAILED_PRECONDITION` (409) so a
+    /// caller never retries it as a transient failure.
+    #[test]
+    fn precondition_keeps_the_contract_code_and_maps_to_failed_precondition() {
+        let err = ChvError::Precondition {
+            code: "VOLUME_MIGRATION_IN_PROGRESS".to_string(),
+            reason: "another copy is live".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::FAILED_PRECONDITION);
+        let status = tonic::Status::from(err);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            status.message().contains("VOLUME_MIGRATION_IN_PROGRESS"),
+            "the contract code must survive the transport mapping: {}",
+            status.message()
+        );
+        // A relay hop (agent → control plane) must not have to parse the
+        // message to recover the code.
+        assert_eq!(
+            status
+                .metadata()
+                .get(REFUSAL_CODE_METADATA_KEY)
+                .expect("refusal code metadata")
+                .to_str()
+                .unwrap(),
+            "VOLUME_MIGRATION_IN_PROGRESS"
+        );
     }
 }

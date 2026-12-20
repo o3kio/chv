@@ -73,7 +73,7 @@ pub(crate) fn require_export_ref_for_nfs(
 /// envelope. Request-shape refusals (unknown/disabled export) are 400; a
 /// healthy-but-unavailable node keeps the existing NFS 503/403 mapping.
 pub(crate) fn export_resolve_error(error: chv_controlplane_store::ExportResolveError) -> BffError {
-    use chv_controlplane_store::ExportResolveError;
+    use chv_controlplane_store::{ExportResolveError, ExportUnavailableCode};
     match error {
         ExportResolveError::UnknownExport(export_ref) => BffError::BadRequest(format!(
             "NFS_EXPORT_UNKNOWN: export_ref '{export_ref}' is not registered"
@@ -86,7 +86,15 @@ pub(crate) fn export_resolve_error(error: chv_controlplane_store::ExportResolveE
             code: error.code().to_string(),
             message: error.to_string(),
         },
-        ExportResolveError::Unavailable(reason) => nfs_placement_error(reason),
+        ExportResolveError::Unavailable { code, message } => BffError::ClusterApi {
+            status: if code == ExportUnavailableCode::NfsUidMismatch {
+                403
+            } else {
+                503
+            },
+            code: code.as_str().to_string(),
+            message,
+        },
         ExportResolveError::Store(error) => {
             BffError::Internal(format!("failed to resolve export_ref: {error}"))
         }
@@ -868,6 +876,111 @@ pub async fn mutate_volume(
         "volume_id": response.volume_id,
         "summary": response.summary,
     })))
+}
+
+/// cluster-1.0 E08: accept an offline local→nfs volume copy.
+///
+/// The response is deliberately explicit that this is an offline operation:
+/// the volume must be detached before accept, and it stays attached to
+/// nothing until the copy verifies and commits. We never claim zero downtime.
+pub async fn migrate_volume(
+    crate::auth::BearerToken(claims): crate::auth::BearerToken,
+    State(state): State<AppState>,
+    axum::Json(payload): axum::Json<Value>,
+) -> Result<Json<Value>, BffError> {
+    crate::auth::require_operator_or_admin(&claims)?;
+    let volume_id = payload
+        .get("volume_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
+        .to_string();
+    let target_class = payload
+        .get("target_class")
+        .and_then(|v| v.as_str())
+        .unwrap_or("nfs")
+        .to_string();
+    let expected_generation = payload
+        .get("expected_generation")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| BffError::BadRequest("missing expected_generation".into()))?;
+    let export_ref = parse_export_ref(&payload)?;
+
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to acquire connection: {}", e)))?;
+    require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
+    // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
+    require_volume_not_deleting(&mut conn, &volume_id).await?;
+    drop(conn);
+
+    let response = state
+        .mutations
+        .migrate_volume(
+            volume_id,
+            target_class,
+            expected_generation,
+            export_ref,
+            claims.sub,
+        )
+        .await?;
+
+    state.cache.invalidate("volumes:").await;
+    state.cache.invalidate("overview").await;
+    Ok(Json(json!({
+        "accepted": response.accepted,
+        "task_id": response.task_id,
+        "volume_id": response.volume_id,
+        "summary": response.summary,
+        "offline": true,
+        "downtime_notice": "The volume is offline for the duration of the copy. \
+            No attach or VM start is allowed until the copy verifies and commits; \
+            this is not a zero-downtime operation.",
+    })))
+}
+
+/// cluster-1.0 E08: read the latest migration row (phase, real byte progress,
+/// digests, terminal error). Read-only and cache-free so `--wait` observes the
+/// same bytes the reaper/commit decision uses.
+pub async fn volume_migration_status(
+    crate::auth::BearerToken(claims): crate::auth::BearerToken,
+    State(state): State<AppState>,
+    axum::Json(payload): axum::Json<Value>,
+) -> Result<Json<Value>, BffError> {
+    let volume_id = payload
+        .get("volume_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
+        .to_string();
+    let operation_id = match payload.get("operation_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("operation_id must be a string".into()))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to acquire connection: {}", e)))?;
+    require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
+    drop(conn);
+
+    let status = state
+        .mutations
+        .volume_migration_status(volume_id, operation_id)
+        .await?;
+    Ok(Json(status))
 }
 
 pub async fn snapshot_volume(

@@ -788,10 +788,10 @@ after the rc.23 cut, not in rc.22/rc.23):
 `crates/chv-agent-core/src/agent_server.rs` carries the executable source of
 truth for the currently composed Row 8/9 surfaces: `Row89Effector`,
 `row_89_effectors!`, and the completeness/count test
-`row_8_9_effector_disposition_table_is_complete`. The table classifies 42
+`row_8_9_effector_disposition_table_is_complete`. The table classifies 48
 legacy `AgentServer`/Core-executor surfaces audited for Row 8/9 disposition
 (including Core-routed compatibility handlers owned by other rows and explicit
-gate/contract surfaces): 16 Core-gated legacy-only RPCs, 20 Core-routed
+gate/contract surfaces): 22 Core-gated legacy-only RPCs, 20 Core-routed
 compatibility RPCs, 2 Core executor-only network commands, and 4 explicit
 carve-out/gate/observation/control-plane-only contracts. This audit is
 behavior-neutral: it does not close rows 8/9, delete legacy handlers, or claim
@@ -814,7 +814,7 @@ is absent from `agent_server.rs` / `core_runtime_test.rs`. This pins
 inventory/test-reference coverage only; it makes no runtime or qualification
 claim about the out-of-scope RPCs.
 
-#### Fail-closed legacy-only RPCs (16)
+#### Fail-closed legacy-only RPCs (22)
 
 All fail closed in `core-managed` with gRPC `unimplemented` and the exact
 handler-specific message `<handler> is unsupported in core-managed mode`.
@@ -842,6 +842,12 @@ the gate. Evidence:
 | `update_overlay` | 9 | Fail closed; legacy body retained; CP internal fan-out fast-fails `UNSUPPORTED_BY_AGENT` |
 | `send_gratuitous_arp` | 9 | Fail closed; legacy body retained; best-effort legacy post-migration cleanup caller; CP admission rejects pre-journal on exact `core-managed` (P3-L1) and has no orchestrator dispatch arm |
 | `cancel_migration` | 9 | Fail closed; legacy cancel/reaper retained; Row 5 owns the Core migration/re-homing lane |
+| `migrate_volume` | E08 | Fail closed; offline legacy local→nfs copy retained |
+| `get_volume_migration_status` | E08 | Fail closed; read-only legacy copy status retained |
+| `cancel_volume_migration` | E08 | Fail closed; legacy copy cancel retained |
+| `commit_volume_migration` | E08 | Fail closed; legacy copy commit retained |
+| `close_volume_migration` | E08 | Fail closed; legacy copy-session close retained |
+| `destroy_volume_migration` | E08 | Fail closed; legacy temp reaper retained |
 
 #### Core-routed compatibility RPCs (20)
 

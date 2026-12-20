@@ -150,8 +150,8 @@ pub use placement::{
     POLICY_LEAST_ALLOCATED,
 };
 pub use storage_exports::{
-    ExportIdentity, ExportResolveError, ExportResolveMode, ResolvedExportMount, StorageExportInput,
-    StorageExportRecord, StorageExportRepository,
+    ExportIdentity, ExportResolveError, ExportResolveMode, ExportUnavailableCode,
+    ResolvedExportMount, StorageExportInput, StorageExportRecord, StorageExportRepository,
 };
 pub use users::UserRepository;
 pub use volume_lease::{

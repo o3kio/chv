@@ -1460,6 +1460,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   tests pin `vlan_id` 0 and 4095 to `VLAN_INVALID`. The chvctl CLI spec now
   documents the real E03 create/update flags instead of claiming VLAN support
   does not exist. Refs #517.
+- **Offline `local`→`nfs` volume migration (cluster-1.0 E08, P6-1 port).**
+  `POST /v1/volumes/migrate` and `chvctl volume migrate` copy a detached raw
+  volume to a validated NFS export with SHA-256 verification, an atomic
+  no-replace commit, a single-transaction class/format/generation swap, and a
+  reaper for stale copies and temps. The path is offline and source-retained:
+  it refuses a running VM or an attached volume, keeps the source authoritative
+  until commit, and makes no zero-downtime claim. Placement reuses the E07
+  portable `export_ref` registry (`#1099`) rather than inventing
+  dataset/fsid lineage or `storage_pool_ref`; committed-final restart recovery
+  verifies/adopts a matching digest and accepts deterministic lease
+  convergence after an accept crash. `0103_volume_migrations.sql` adds the
+  durable one-live-copy journal. Evidence is unit/contract only; the epic's
+  3-node and 5-node KVM lanes were not run.
 - **Shared-storage live migration, lab lane (cluster-1.0 E09).** A
   memory-only migration mode for `nfs` volumes an operator has marked
   migratable: `POST /v1/vms/mutate` `action: migrate` with

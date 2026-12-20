@@ -670,6 +670,14 @@ async fn destination_create_race_fails_closed_without_destroying_external_artifa
             self.inner.resize(volume_id, handle, new_size_bytes).await
         }
 
+        async fn sync_volume(&self, volume_id: &str, handle: &str) -> Result<(), ChvError> {
+            self.inner.sync_volume(volume_id, handle).await
+        }
+
+        async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError> {
+            self.inner.verify_export(locator).await
+        }
+
         async fn prepare_snapshot(
             &self,
             volume_id: &str,

@@ -527,6 +527,29 @@ pub trait StorageBackend: Send + Sync + 'static {
         data: &[u8],
     ) -> Result<(), ChvError>;
 
+    /// Flush a volume's backing store to stable storage: `File::sync_all()`
+    /// followed by `fsync` on the parent directory (E08, D-E08-4).
+    ///
+    /// [`Self::write_block`] is deliberately unchanged. It is the migration
+    /// hot path, and an fsync per 4 MiB block would be catastrophic for
+    /// throughput. The offline E08 copy instead runs its bounded chunk loop
+    /// once and calls this method **once**, after the last chunk and before
+    /// computing the destination digest, so the digest cannot be read from
+    /// page cache and a power loss cannot truncate an apparently "verified"
+    /// volume. The file-backed local/nfs backend implements it; the
+    /// device/object backends refuse loudly, exactly like their other
+    /// unqualified primitives.
+    async fn sync_volume(&self, volume_id: &str, handle: &str) -> Result<(), ChvError>;
+
+    /// Re-prove that a class `nfs` locator's mount is still the expected NFS
+    /// export (`fstype` + `fsid`). Non-`nfs` classes return `Ok(())`.
+    ///
+    /// E08: the offline copy writes, fsyncs, digests, and renames through the
+    /// mount, so it re-runs the fence at each of those points. Control-plane
+    /// preflight cannot close the window — it runs before the write and the
+    /// export can be unmounted or replaced afterwards.
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError>;
+
     async fn volume_size(&self, volume_id: &str, handle: &str) -> Result<u64, ChvError>;
 
     async fn create_receiving_volume(
@@ -845,6 +868,14 @@ impl StorageBackend for Box<dyn StorageBackend> {
         data: &[u8],
     ) -> Result<(), ChvError> {
         (**self).write_block(volume_id, handle, offset, data).await
+    }
+
+    async fn sync_volume(&self, volume_id: &str, handle: &str) -> Result<(), ChvError> {
+        (**self).sync_volume(volume_id, handle).await
+    }
+
+    async fn verify_export(&self, locator: &BackendLocator) -> Result<(), ChvError> {
+        (**self).verify_export(locator).await
     }
 
     async fn volume_size(&self, volume_id: &str, handle: &str) -> Result<u64, ChvError> {

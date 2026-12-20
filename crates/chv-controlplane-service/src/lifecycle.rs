@@ -2592,8 +2592,13 @@ impl LifecycleServiceImplementation {
                     chv_controlplane_store::ExportResolveError::UnknownExport(_)
                     | chv_controlplane_store::ExportResolveError::DisabledExport(_) => 400,
                     chv_controlplane_store::ExportResolveError::AmbiguousIdentity { .. } => 409,
-                    chv_controlplane_store::ExportResolveError::Unavailable(_) => {
-                        if code == "NFS_UID_MISMATCH" {
+                    chv_controlplane_store::ExportResolveError::Unavailable {
+                        code: unavailable,
+                        ..
+                    } => {
+                        if *unavailable
+                            == chv_controlplane_store::ExportUnavailableCode::NfsUidMismatch
+                        {
                             403
                         } else {
                             503
@@ -5445,6 +5450,24 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
         }
+
+        // E08 D-E08-6: refuse a VM start synchronously at accept time while
+        // any attached volume has a non-terminal offline migration. The
+        // dispatch arm repeats this as defense in depth, but an accepted
+        // operation the dispatcher will always refuse is a truth gap.
+        crate::volume_migration::ensure_vm_volumes_not_migrating(
+            self.operation_repo.pool(),
+            vm_id.as_str(),
+        )
+        .await
+        .map_err(|error| match error {
+            ChvError::Precondition { code, reason } => ControlPlaneServiceError::ClusterApi {
+                status: 409,
+                code,
+                message: reason,
+            },
+            other => ControlPlaneServiceError::Internal(other.to_string()),
+        })?;
 
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(

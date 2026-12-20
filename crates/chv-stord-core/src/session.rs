@@ -94,6 +94,25 @@ impl SessionTable {
         self.inner.iter().map(|r| r.clone()).collect()
     }
 
+    /// Remove every copy session for `volume_id` (E08 reaper fallback when
+    /// the in-memory copy task is gone).
+    pub fn remove_copy_sessions(&self, volume_id: &str) {
+        self.inner.retain(|_, session| {
+            !(session.volume_id == volume_id && session.export_kind == "volume-copy")
+        });
+    }
+
+    /// Any session for `volume_id`, regardless of handle/path. Used by the
+    /// E08 copy to refuse a volume that is already open (the CP is expected
+    /// to detach before invoking `CopyVolume`) and by `OpenVolume` to fail
+    /// closed while a copy session is live.
+    pub fn find_by_volume(&self, volume_id: &str) -> Option<Session> {
+        self.inner
+            .iter()
+            .find(|r| r.value().volume_id == volume_id)
+            .map(|r| r.clone())
+    }
+
     pub fn update_vm_id(
         &self,
         volume_id: &str,

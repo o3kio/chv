@@ -102,23 +102,26 @@ impl ControlPlaneMutationService {
     }
 
     fn map_export_resolve_error(error: chv_controlplane_store::ExportResolveError) -> BffError {
-        use chv_controlplane_store::ExportResolveError;
-        let code = error.code().to_string();
+        use chv_controlplane_store::{ExportResolveError, ExportUnavailableCode};
         match error {
             ExportResolveError::UnknownExport(_) | ExportResolveError::DisabledExport(_) => {
                 BffError::BadRequest(error.to_string())
             }
             ExportResolveError::AmbiguousIdentity { .. } => BffError::ClusterApi {
                 status: 409,
-                code,
+                code: error.code().to_string(),
                 message: error.to_string(),
             },
-            ExportResolveError::Unavailable(reason) => {
-                let status = if code == "NFS_UID_MISMATCH" { 403 } else { 503 };
+            ExportResolveError::Unavailable { code, message } => {
+                let status = if code == ExportUnavailableCode::NfsUidMismatch {
+                    403
+                } else {
+                    503
+                };
                 BffError::ClusterApi {
                     status,
-                    code,
-                    message: reason,
+                    code: code.as_str().to_string(),
+                    message,
                 }
             }
             ExportResolveError::Store(error) => {
@@ -1889,6 +1892,68 @@ impl MutationService for ControlPlaneMutationService {
             .await
     }
 
+    async fn migrate_volume(
+        &self,
+        volume_id: String,
+        target_class: String,
+        expected_generation: u64,
+        export_ref: Option<String>,
+        requested_by: String,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        // E08 accept: preflight (detached, local raw, fresh writable export,
+        // fully-allocated capacity) + journal + destination lease in the
+        // control-plane service. This adapter is the operator-facing 409/501
+        // carrier; the module owns the transaction and the contract codes.
+        let accepted = crate::volume_migration::accept(
+            &self.pool,
+            crate::volume_migration::NewVolumeMigration {
+                volume_id: volume_id.clone(),
+                target_class: target_class.clone(),
+                expected_generation,
+                requested_by,
+                export_ref,
+            },
+        )
+        .await
+        .map_err(map_volume_migration_error)?;
+
+        Ok(MutateVolumeResponse {
+            accepted: true,
+            task_id: accepted.operation_id,
+            volume_id,
+            summary: format!(
+                "volume migration to {target_class} accepted; the volume stays offline until the copy verifies and commits"
+            ),
+        })
+    }
+
+    async fn volume_migration_status(
+        &self,
+        volume_id: String,
+        operation_id: Option<String>,
+    ) -> Result<serde_json::Value, BffError> {
+        let row = match operation_id {
+            Some(operation_id) => {
+                crate::volume_migration::load_for_operation(&self.pool, &operation_id)
+                    .await
+                    .map_err(map_volume_migration_error)?
+                    .filter(|row| row.volume_id == volume_id)
+                    .ok_or_else(|| {
+                        BffError::NotFound(format!(
+                    "volume {volume_id} has no migration record for operation {operation_id}"
+                ))
+                    })?
+            }
+            None => crate::volume_migration::latest_for_volume(&self.pool, &volume_id)
+                .await
+                .map_err(map_volume_migration_error)?
+                .ok_or_else(|| {
+                    BffError::NotFound(format!("volume {volume_id} has no migration record"))
+                })?,
+        };
+        Ok(crate::volume_migration::status_json(&row))
+    }
+
     async fn mutate_network(
         &self,
         network_id: String,
@@ -2001,6 +2066,65 @@ impl ControlPlaneMutationService {
             network_id,
             summary: result.human_summary,
         })
+    }
+}
+
+/// E08: map the contract's migration refusals onto the HTTP carrier and
+/// preserve the greppable code. Statuses follow the E08 epic table:
+/// `Precondition`/`LeaseRefused`/`StaleGeneration` → 409, capacity → 409,
+/// `Unimplemented` → 501, missing volume → 404, malformed input → 400.
+fn map_volume_migration_error(error: chv_errors::ChvError) -> BffError {
+    use chv_errors::ChvError;
+    match error {
+        ChvError::NotFound { resource, id } => {
+            BffError::NotFound(format!("{resource} {id} not found"))
+        }
+        ChvError::InvalidArgument { field, reason } => {
+            BffError::BadRequest(format!("{field}: {reason}"))
+        }
+        ChvError::BadRequest { reason } => BffError::BadRequest(reason),
+        ChvError::Precondition { code, reason } => BffError::ClusterApi {
+            status: 409,
+            code,
+            message: reason,
+        },
+        ChvError::LeaseRefused {
+            code,
+            volume_id,
+            message,
+        } => BffError::ClusterApi {
+            status: 409,
+            code,
+            message: format!("volume {volume_id}: {message}"),
+        },
+        ChvError::StaleGeneration {
+            resource,
+            id,
+            expected,
+            got,
+        } => BffError::ClusterApi {
+            status: 409,
+            code: "STALE_GENERATION".into(),
+            message: format!(
+                "{resource} {id} generation changed: expected {expected}, caller sent {got}"
+            ),
+        },
+        ChvError::StaleGenerationRefused { reason } => BffError::ClusterApi {
+            status: 409,
+            code: "STALE_GENERATION".into(),
+            message: reason,
+        },
+        ChvError::ResourceExhausted { reason } => BffError::ClusterApi {
+            status: 409,
+            code: "NFS_CAPACITY_EXHAUSTED".into(),
+            message: reason,
+        },
+        ChvError::Unimplemented { reason } => BffError::ClusterApi {
+            status: 501,
+            code: "VOLUME_MIGRATION_UNSUPPORTED".into(),
+            message: reason,
+        },
+        other => BffError::Internal(other.to_string()),
     }
 }
 
@@ -5507,5 +5631,170 @@ mod tests {
             1,
             "every cleanup refusal must fail before lifecycle dispatch"
         );
+    }
+
+    /// E08: the migration closure maps contract refusals to the documented
+    /// HTTP statuses (epic §7) and preserves the greppable code, so the CLI
+    /// and UI can distinguish a stale generation from a capacity refusal
+    /// from an unsupported target.
+    #[test]
+    fn volume_migration_errors_map_to_the_documented_http_statuses() {
+        use chv_errors::ChvError;
+
+        fn mapped(error: ChvError) -> (u16, String) {
+            match map_volume_migration_error(error) {
+                BffError::ClusterApi {
+                    status,
+                    code,
+                    message,
+                } => {
+                    assert!(!message.is_empty(), "a refusal must carry a message");
+                    (status, code)
+                }
+                BffError::NotFound(message) => (404, message),
+                BffError::BadRequest(message) => (400, message),
+                other => panic!("unexpected mapping: {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            mapped(ChvError::Precondition {
+                code: crate::volume_migration::VOLUME_MIGRATION_IN_PROGRESS.into(),
+                reason: "already copying".into(),
+            }),
+            (409, "VOLUME_MIGRATION_IN_PROGRESS".into())
+        );
+        assert_eq!(
+            mapped(ChvError::LeaseRefused {
+                code: "NFS_LEASE_HELD".into(),
+                volume_id: "vol-1".into(),
+                message: "held".into(),
+            }),
+            (409, "NFS_LEASE_HELD".into())
+        );
+        assert_eq!(
+            mapped(ChvError::StaleGeneration {
+                resource: "volume".into(),
+                id: "vol-1".into(),
+                expected: "8".into(),
+                got: "7".into(),
+            }),
+            (409, "STALE_GENERATION".into())
+        );
+        assert_eq!(
+            mapped(ChvError::ResourceExhausted {
+                reason: "NFS_CAPACITY_EXHAUSTED: need 1 GiB".into(),
+            }),
+            (409, "NFS_CAPACITY_EXHAUSTED".into())
+        );
+        assert_eq!(
+            mapped(ChvError::Unimplemented {
+                reason: "VOLUME_MIGRATION_UNSUPPORTED: target class 'ceph' is not nfs".into(),
+            }),
+            (501, "VOLUME_MIGRATION_UNSUPPORTED".into())
+        );
+        assert_eq!(
+            mapped(ChvError::NotFound {
+                resource: "volume".into(),
+                id: "vol-1".into(),
+            })
+            .0,
+            404
+        );
+        assert_eq!(
+            mapped(ChvError::InvalidArgument {
+                field: "volume_id".into(),
+                reason: "malformed".into(),
+            })
+            .0,
+            400
+        );
+    }
+
+    /// #893 lower-priority: `--wait` polls by the accepted operation id so a
+    /// later attempt for the same volume cannot hijack the observation, and
+    /// the BFF must not leak a row belonging to a different volume.
+    #[tokio::test]
+    async fn volume_migration_status_filters_by_operation_id_and_volume() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-a', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+             VALUES ('vol-status', 'node-a', 'vol-status', 1024, 'local')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (operation_id, phase, created_at) in [
+            ("op-mig-old", "completed", "2026-01-01T00:00:00Z"),
+            ("op-mig-new", "copying", "2026-01-02T00:00:00Z"),
+        ] {
+            sqlx::query(
+                "INSERT INTO volume_migrations \
+                 (operation_id, volume_id, node_id, source_class, target_class, \
+                  expected_generation, capacity_bytes, phase, nfs_mount_path, nfs_fsid, \
+                  export_ref, export_identity, created_at) \
+                 VALUES (?, 'vol-status', 'node-a', 'local', 'nfs', 1, 1024, ?, \
+                         '/mnt/shared', '00000000000000ab', 'exp-shared', \
+                         '10.0.0.5:/export/chv', ?)",
+            )
+            .bind(operation_id)
+            .bind(phase)
+            .bind(created_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+            }),
+        );
+
+        let old = service
+            .volume_migration_status("vol-status".into(), Some("op-mig-old".into()))
+            .await
+            .expect("explicit old operation id");
+        assert_eq!(old["operation_id"], "op-mig-old");
+        assert_eq!(old["phase"], "completed");
+
+        let new = service
+            .volume_migration_status("vol-status".into(), Some("op-mig-new".into()))
+            .await
+            .expect("explicit new operation id");
+        assert_eq!(new["operation_id"], "op-mig-new");
+        assert_eq!(new["phase"], "copying");
+
+        let latest = service
+            .volume_migration_status("vol-status".into(), None)
+            .await
+            .expect("latest attempt");
+        assert_eq!(latest["operation_id"], "op-mig-new");
+
+        match service
+            .volume_migration_status("vol-status".into(), Some("op-mig-unknown".into()))
+            .await
+        {
+            Err(BffError::NotFound(message)) => assert!(message.contains("op-mig-unknown")),
+            other => panic!("missing operation must be 404, got {other:?}"),
+        }
+        match service
+            .volume_migration_status("vol-other".into(), Some("op-mig-old".into()))
+            .await
+        {
+            Err(BffError::NotFound(_)) => {}
+            other => panic!("cross-volume operation id must be 404, got {other:?}"),
+        }
     }
 }

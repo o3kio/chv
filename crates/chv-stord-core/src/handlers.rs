@@ -3,6 +3,7 @@ use crate::migration::journal::{JournalRecord, MigrationJournal};
 use crate::migration::sender::{start_migration_to_peer, MigrationTlsConfig};
 use crate::migration::task::{MigrationPhase, MigrationTask, MigrationTaskTable};
 use crate::session::{Session, SessionTable};
+use crate::volume_copy::{self, CopyRequest, VolumeCopyTable};
 use chv_common::migration_auth::MigrationTokenCodec;
 use chv_common::types::{BackendLocator, DevicePolicy};
 use chv_errors::{ChvError, ErrorCode};
@@ -33,6 +34,17 @@ pub(crate) trait ChvErrorProtoExt {
 
 impl ChvErrorProtoExt for ChvError {
     fn to_proto_result(&self) -> proto::Result {
+        // E08: a coded precondition puts the *contract* code in `error_code`,
+        // the field the agent branches on. The generic `FAILED_PRECONDITION`
+        // class stays in `status`, so an agent can still recognise the
+        // transport class without string-matching `human_summary`.
+        if let ChvError::Precondition { code, reason } = self {
+            return proto::Result {
+                status: chv_errors::ErrorCode::FAILED_PRECONDITION.to_string(),
+                error_code: code.clone(),
+                human_summary: reason.clone(),
+            };
+        }
         let (status, error_code, human_summary) = self.to_result_fields();
         proto::Result {
             status: status.to_string(),
@@ -129,6 +141,10 @@ pub struct StorageServiceImpl<B: StorageBackend> {
     migration_journal: Arc<MigrationJournal>,
     migration_dest_allowlist: Vec<String>,
     migration_tls: Option<MigrationTlsConfig>,
+    /// E08 offline local→nfs copies, keyed by `copy_id`. In-memory like the
+    /// migration task table; a stord restart loses the task and the CP reaper
+    /// reclaims the orphan temp.
+    volume_copies: Arc<VolumeCopyTable>,
     /// Bound on awaiting the destination's initial handshake inside
     /// `TriggerDiskMigration`. Production default is
     /// [`TRIGGER_HANDSHAKE_TIMEOUT`]; tests can shorten it through
@@ -163,6 +179,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             migration_journal,
             migration_dest_allowlist,
             migration_tls,
+            volume_copies: Arc::new(VolumeCopyTable::new()),
             trigger_handshake_timeout: TRIGGER_HANDSHAKE_TIMEOUT,
         }
     }
@@ -192,6 +209,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
     /// volume. Default no-op for backends without a class registry.
     pub(crate) async fn note_hydrated_volume_class(&self, volume_id: &str, class: &str) {
         self.backend.note_volume_class(volume_id, class).await;
+    }
+
+    /// The E08 copy registry. Exposed for tests and for post-commit cleanup
+    /// wiring; the RPC surface is the supported control path.
+    pub fn volume_copies(&self) -> Arc<VolumeCopyTable> {
+        self.volume_copies.clone()
     }
 
     pub fn set_store(&mut self, store: crate::store::SessionStore) {
@@ -1440,6 +1463,35 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                     ChvError::InvalidArgument {
                         field: "volume_id".to_string(),
                         reason: "volume_id must not be empty".to_string(),
+                    }
+                    .to_proto_result(),
+                ),
+                volume_id: req.volume_id,
+                attachment_handle: String::new(),
+                export_kind: String::new(),
+                export_path: String::new(),
+            }));
+        }
+
+        // D-E08-6: the copy session stays live from admission through the
+        // control plane's rename, so a racing attach/OpenVolume must fail
+        // closed in the window between "temp verified" and "locator
+        // switched". Refusing here (rather than returning the copy handle as
+        // an idempotent open) prevents a guest from being pointed at a file
+        // the CP is still committing.
+        if self
+            .sessions
+            .find_by_volume(&req.volume_id)
+            .is_some_and(|session| session.export_kind == "volume-copy")
+        {
+            return Ok(Response::new(proto::OpenVolumeResponse {
+                result: Some(
+                    ChvError::Conflict {
+                        resource: format!(
+                            "{}: volume copy in progress",
+                            volume_copy::IN_PROGRESS_CODE
+                        ),
+                        id: req.volume_id.clone(),
                     }
                     .to_proto_result(),
                 ),
@@ -3684,6 +3736,276 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         Ok(Response::new(proto::ResumeDiskMigrationResponse {
             result: Some(Self::ok_result()),
         }))
+    }
+
+    /// E08: start the offline local→nfs copy. The expensive setup (source
+    /// open, temp creation) runs before this returns so the caller sees typed
+    /// refusals synchronously; the byte loop and digesting continue in the
+    /// background and are polled through `GetVolumeCopyStatus`.
+    async fn copy_volume(
+        &self,
+        request: Request<proto::CopyVolumeRequest>,
+    ) -> Result<Response<proto::CopyVolumeResponse>, Status> {
+        self.metrics.increment_counter("stord_copy_volume_total");
+        let mut req = request.into_inner();
+        let _span = req
+            .meta
+            .as_ref()
+            .map(|m| operation_span(&m.operation_id))
+            .unwrap_or_else(|| operation_span(""));
+
+        let source = match Self::map_backend_locator(req.source.take()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(copy_volume_error(&req, &error))),
+        };
+        let dest = match Self::map_backend_locator(req.dest.take()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(copy_volume_error(&req, &error))),
+        };
+
+        if let Err(error) = self.check_allowlist(&source.backend_class) {
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+        if let Err(error) = self.check_allowlist(&dest.backend_class) {
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+        if matches!(
+            source.backend_class.as_str(),
+            "local" | "local-file" | "localdisk"
+        ) {
+            if let Err(error) = self.check_path_allowlist(&source.locator) {
+                return Ok(Response::new(copy_volume_error(&req, &error)));
+            }
+        }
+
+        // Idempotency first. A repeated copy_id reports the recorded status
+        // and must not re-adjudicate sessions, lease authority, or freshness:
+        // once the copy committed, the CP legitimately closes the copy session
+        // and attaches the volume normally, so a lost-response retry would
+        // otherwise hit the non-copy session gate below and turn a success
+        // into `VOLUME_MIGRATION_IN_PROGRESS`.
+        if let Some(existing) = self.volume_copies.get(&req.copy_id) {
+            if existing.volume_id != req.volume_id {
+                let error = ChvError::InvalidArgument {
+                    field: "copy_id".to_string(),
+                    reason: format!(
+                        "copy_id '{}' belongs to volume '{}', not '{}'",
+                        req.copy_id, existing.volume_id, req.volume_id
+                    ),
+                };
+                return Ok(Response::new(copy_volume_error(&req, &error)));
+            }
+            return Ok(Response::new(volume_copy::copy_response(&existing).await));
+        }
+
+        // The CP detaches the volume before the copy; anything still open
+        // under a non-copy session is a stale attach and must be resolved
+        // before stord starts reading the source.
+        if let Some(session) = self
+            .sessions
+            .find_by_volume(&req.volume_id)
+            .filter(|session| session.export_kind != "volume-copy")
+        {
+            let error = ChvError::Conflict {
+                resource: format!("{}: volume already open", volume_copy::IN_PROGRESS_CODE),
+                id: format!("{} (handle {})", req.volume_id, session.attachment_handle),
+            };
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+
+        if let Err(error) = acquire_copy_export_witness(
+            &*self.backend,
+            &dest,
+            req.dest_lease.as_ref(),
+            &req.volume_id,
+        )
+        .await
+        {
+            return Ok(Response::new(copy_volume_error(&req, &error)));
+        }
+
+        let copy_request = CopyRequest {
+            volume_id: req.volume_id.clone(),
+            copy_id: req.copy_id.clone(),
+            source,
+            dest,
+            dest_lease: req.dest_lease.clone(),
+            options: req.options.clone().unwrap_or_default(),
+        };
+
+        match volume_copy::start_copy(
+            self.backend.clone(),
+            self.sessions.clone(),
+            self.volume_copies.clone(),
+            &self.runtime_dir,
+            copy_request,
+        )
+        .await
+        {
+            Ok(response) => Ok(Response::new(response)),
+            Err(error) => Ok(Response::new(copy_volume_error(&req, &error))),
+        }
+    }
+
+    async fn get_volume_copy_status(
+        &self,
+        request: Request<proto::GetVolumeCopyStatusRequest>,
+    ) -> Result<Response<proto::GetVolumeCopyStatusResponse>, Status> {
+        let req = request.into_inner();
+        match volume_copy::get_status(&self.volume_copies, &req.copy_id).await {
+            Some(status) => Ok(Response::new(proto::GetVolumeCopyStatusResponse {
+                result: Some(Self::ok_result()),
+                status: Some(status),
+            })),
+            None => {
+                let error = ChvError::NotFound {
+                    resource: "volume copy".to_string(),
+                    id: req.copy_id,
+                };
+                Ok(Response::new(proto::GetVolumeCopyStatusResponse {
+                    result: Some(error.to_proto_result()),
+                    status: None,
+                }))
+            }
+        }
+    }
+
+    async fn cancel_volume_copy(
+        &self,
+        request: Request<proto::CancelVolumeCopyRequest>,
+    ) -> Result<Response<proto::Result>, Status> {
+        let req = request.into_inner();
+        match volume_copy::cancel_copy(&self.volume_copies, &req.copy_id).await {
+            Ok(()) => Ok(Response::new(Self::ok_result())),
+            Err(error) => Ok(Response::new(error.to_proto_result())),
+        }
+    }
+
+    /// D-E08-9: the control plane asks stord to rename the verified temp into
+    /// its final path. stord owns the export (ADR-004); the CP journals the
+    /// locator switch only after this returns.
+    async fn commit_volume_copy(
+        &self,
+        request: Request<proto::CommitVolumeCopyRequest>,
+    ) -> Result<Response<proto::CommitVolumeCopyResponse>, Status> {
+        let mut req = request.into_inner();
+        let copy_id = req.copy_id.clone();
+        let respond = |result: proto::Result, absolute_path: String| {
+            Ok(Response::new(proto::CommitVolumeCopyResponse {
+                result: Some(result),
+                copy_id: copy_id.clone(),
+                absolute_path,
+            }))
+        };
+        let final_locator = match Self::map_backend_locator(req.final_dest.take()) {
+            Ok(locator) => locator,
+            Err(error) => return respond(error.to_proto_result(), String::new()),
+        };
+        if let Err(error) = self.check_allowlist(&final_locator.backend_class) {
+            return respond(error.to_proto_result(), String::new());
+        }
+        match volume_copy::commit_copy(
+            &*self.backend,
+            &self.volume_copies,
+            &copy_id,
+            &final_locator,
+            &req.volume_id,
+            &req.temp_locator,
+            &req.expected_digest,
+        )
+        .await
+        {
+            Ok(path) => respond(Self::ok_result(), path.to_string_lossy().into_owned()),
+            Err(error) => respond(error.to_proto_result(), String::new()),
+        }
+    }
+
+    /// E08 reaper: reclaim a copy's temp. The control plane journals the
+    /// absolute locator the agent reported; stord validates it and unlinks.
+    async fn destroy_volume_copy(
+        &self,
+        request: Request<proto::DestroyVolumeCopyRequest>,
+    ) -> Result<Response<proto::Result>, Status> {
+        let mut req = request.into_inner();
+        let temp = match Self::map_backend_locator(req.temp.take()) {
+            Ok(locator) => locator,
+            Err(error) => return Ok(Response::new(error.to_proto_result())),
+        };
+        if let Err(error) = self.check_allowlist(&temp.backend_class) {
+            return Ok(Response::new(error.to_proto_result()));
+        }
+        match volume_copy::destroy_copy_temp(
+            &*self.backend,
+            &self.volume_copies,
+            &self.sessions,
+            &req.volume_id,
+            &req.copy_id,
+            &temp,
+        )
+        .await
+        {
+            Ok(()) => Ok(Response::new(Self::ok_result())),
+            Err(error) => Ok(Response::new(error.to_proto_result())),
+        }
+    }
+}
+
+/// Refuse an `nfs` copy destination that carries no usable CP grant, then
+/// write the export witness exactly like `OpenVolume` does (default mode).
+/// The CP row remains the arbiter; the witness only fences a stale view.
+async fn acquire_copy_export_witness<B: StorageBackend>(
+    backend: &B,
+    locator: &BackendLocator,
+    grant: Option<&proto::VolumeLeaseGrant>,
+    volume_id: &str,
+) -> Result<(), ChvError> {
+    if locator.backend_class != "nfs" {
+        return Ok(());
+    }
+    // The witness lives on the export. Prove the mount is still the expected
+    // one before writing `.chv/leases`, or a stale mount would record a lease
+    // on the wrong filesystem.
+    backend.verify_export(locator).await?;
+    let grant = match grant {
+        Some(grant) if grant.lease_epoch > 0 && !grant.lease_holder_node_id.trim().is_empty() => {
+            grant
+        }
+        _ => return Err(lease_witness::missing_grant(volume_id)),
+    };
+    if grant.lease_operation_id.trim().is_empty() {
+        return Err(ChvError::InvalidArgument {
+            field: "dest_lease.lease_operation_id".to_string(),
+            reason: "NFS_LEASE_INVALID: class nfs copy requires a non-empty lease operation id"
+                .to_string(),
+        });
+    }
+
+    let witness = LeaseWitness::resolve(locator)?;
+    witness
+        .acquire(
+            &LeaseGrant {
+                volume_id: volume_id.to_string(),
+                holder_node_id: grant.lease_holder_node_id.clone(),
+                operation_id: grant.lease_operation_id.clone(),
+                epoch: grant.lease_epoch,
+                expires_unix_ms: grant.lease_expires_unix_ms,
+            },
+            chv_common::now_unix_ms(),
+        )
+        .await?;
+    Ok(())
+}
+
+fn copy_volume_error(
+    req: &proto::CopyVolumeRequest,
+    error: &ChvError,
+) -> proto::CopyVolumeResponse {
+    proto::CopyVolumeResponse {
+        result: Some(error.to_proto_result()),
+        copy_id: req.copy_id.clone(),
+        volume_id: req.volume_id.clone(),
+        attachment_handle: String::new(),
+        status: None,
     }
 }
 
@@ -6485,6 +6807,14 @@ mod tests {
             _offset: u64,
             _data: &[u8],
         ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn sync_volume(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn verify_export(&self, _locator: &BackendLocator) -> Result<(), ChvError> {
             Ok(())
         }
 

@@ -444,6 +444,43 @@ impl MutationService for RecordingMutations {
         Ok(volume_response(&target_volume_id))
     }
 
+    async fn migrate_volume(
+        &self,
+        volume_id: String,
+        target_class: String,
+        expected_generation: u64,
+        export_ref: Option<String>,
+        _requested_by: String,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
+        self.record(format!(
+            "migrate_volume:{volume_id}:{target_class}:{expected_generation}:{}",
+            export_ref.as_deref().unwrap_or("<derived>")
+        ));
+        Ok(volume_response(&volume_id))
+    }
+
+    async fn volume_migration_status(
+        &self,
+        volume_id: String,
+        operation_id: Option<String>,
+    ) -> Result<Value, BffError> {
+        self.record(format!(
+            "volume_migration_status:{volume_id}:{}",
+            operation_id.as_deref().unwrap_or("<latest>")
+        ));
+        Ok(serde_json::json!({
+            "operation_id": operation_id,
+            "volume_id": volume_id,
+            "phase": "completed",
+            "terminal": true,
+            "progress_percent": 100.0,
+            "bytes_copied": 1024,
+            "total_bytes": 1024,
+            "error_code": null,
+            "error_message": null,
+        }))
+    }
+
     async fn reclaim_clone_target_with_audit(
         &self,
         volume_id: String,
@@ -4396,4 +4433,36 @@ async fn health_report_row() {
     )
     .await
     .expect("chvctl health report against GET /v1/nodes/{id}/health");
+}
+
+/// `chvctl volume migrate --wait` — E08/#893 lower-priority row: the command
+/// sends the offline migration request and then polls `migration-status` by
+/// the accepted operation id, not merely by volume id, so a later attempt for
+/// the same volume cannot hijack the observation.
+#[tokio::test]
+async fn volume_migrate_wait_polls_by_operation_id() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_volume("vol-migrate").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Migrate {
+            volume_id: "vol-migrate".to_string(),
+            to_class: "nfs".to_string(),
+            expected_generation: Some(7),
+            export_ref: Some("exp-shared".to_string()),
+            wait: true,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl volume migrate --wait against the BFF routes");
+
+    h.mutations
+        .assert_recorded("migrate_volume:vol-migrate:nfs:7:exp-shared");
+    h.mutations
+        .assert_recorded("volume_migration_status:vol-migrate:op-vol-migrate");
 }

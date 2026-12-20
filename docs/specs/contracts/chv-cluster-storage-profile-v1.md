@@ -168,8 +168,9 @@ degrades to `unknown`.
    transaction while retaining the historical volume rows. The registry is
    managed only at
    `/admin/storage/exports`; it is not a `/v1/exports` tenant surface and has
-   no UI/CLI in this increment. The E08 `storage_pool_ref` and
-   `nfs:<export_id>/<relative>` locator are **not implemented**.
+   no UI/CLI in this increment. The E08 offline copy/commit flow reuses this
+   `export_ref` linkage; the separate `storage_pool_ref` and
+   `nfs:<export_id>/<relative>` relative locator remain **not implemented**.
 3. A volume has at most one live **write** lease. The CP database is the only
    exclusion arbiter: the grant is a `volume_lease` row committed before it is
    returned, unique on `volume_id` among non-terminal rows. A migration
@@ -389,8 +390,9 @@ node/epoch and `NFS_LEASE_FENCED` when no live row exists.
    inventory advertises the class.
 3. `migratable`, `image_type`, `export_ref`, and `lease_epoch` are additive
    columns with safe defaults (`false`, `raw`, null, null). `export_ref` is
-   the only E07 portable-export addition; `storage_pool_ref` and the E08
-   locator/copy-commit model remain absent. For a non-`nfs` class, `image_type`
+   the only E07 portable-export addition; E08 reuses `export_ref` for the
+   offline copy/commit flow, and the separate `storage_pool_ref`/relative
+   locator model remains absent. For a non-`nfs` class, `image_type`
    is the volume's declared format: the CP emits a top-level `image_type` in
    the create/attach spec only when the row is `qcow2` (a `raw` row emits no
    key, keeping the pre-#984 bytes and the agent's autodetect). The `nfs`
