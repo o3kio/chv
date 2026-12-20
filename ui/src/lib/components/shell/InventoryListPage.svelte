@@ -52,6 +52,13 @@
 		onSortChange?: (sort: TableSortState) => void;
 		pagination?: ListPageMeta;
 		onPageChange?: (page: number) => void;
+		tableToolbar?: Snippet;
+		selectable?: boolean;
+		selectedIds?: string[];
+		rowId?: (row: T) => string;
+		onSelectionChange?: (ids: string[]) => void;
+		selectionLabel?: string;
+		selectionRowLabel?: (row: T) => string;
 		sidebar: Snippet;
 	}
 
@@ -76,6 +83,13 @@
 		onSortChange,
 		pagination,
 		onPageChange,
+		tableToolbar,
+		selectable = false,
+		selectedIds = [],
+		rowId,
+		onSelectionChange,
+		selectionLabel = 'rows on this page',
+		selectionRowLabel,
 		sidebar
 	}: Props = $props();
 
@@ -136,6 +150,9 @@
 
 	<main class="grid gap-4 items-start grid-cols-[1fr_300px] max-[1100px]:grid-cols-1!">
 		<section class="min-w-0">
+			{#if tableToolbar}
+				<div class="mb-2">{@render tableToolbar()}</div>
+			{/if}
 			{#if state === 'error'}
 				<ErrorState />
 			{:else if state === 'empty'}
@@ -145,7 +162,20 @@
 					hint={emptyHint}
 				/>
 			{:else}
-				<InventoryTable {columns} {rows} {rowHref} {cell} {sort} {onSortChange} />
+				<InventoryTable
+					{columns}
+					{rows}
+					{rowHref}
+					{cell}
+					{sort}
+					{onSortChange}
+					{selectable}
+					{selectedIds}
+					{rowId}
+					{onSelectionChange}
+					{selectionLabel}
+					{selectionRowLabel}
+				/>
 			{/if}
 			{#if state !== 'error' && pagination && onPageChange}
 				<div class="mt-2 rounded-[0.35rem] border border-(--shell-line) bg-(--shell-surface)">

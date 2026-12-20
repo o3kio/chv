@@ -39,7 +39,13 @@ export function statusTone(summary: VmSummary): ShellTone {
 // #799: control actions and the console must not be gated on the CP
 // projection. Only an actual observation (or a real `Failed` authority
 // signal) may enable shutdown/poweroff/restart/console.
-export function actionPowerState(summary: VmSummary): string {
+export interface ActionPowerStateSource {
+	observed_power_state?: string | null;
+	power_state_source?: VmSummary['power_state_source'];
+	power_state: string;
+}
+
+export function actionPowerState(summary: ActionPowerStateSource): string {
 	if (summary.observed_power_state) return summary.observed_power_state;
 	if (summary.power_state_source === 'authority') return summary.power_state;
 	return 'Unknown';

@@ -3,6 +3,7 @@
 	import StatusBadge from './StatusBadge.svelte';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 	import { useTableSorting, type TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
+	import { useTableSelection } from '#lib/components/shared/datatable/useTableSelection.ts';
 
 	interface Column {
 		key: string;
@@ -25,9 +26,58 @@
 		cell?: Snippet<[{ column: Column, row: T }]>;
 		sort?: TableSortState | null;
 		onSortChange?: (sort: TableSortState) => void;
+		selectable?: boolean;
+		selectedIds?: string[];
+		rowId?: (row: T) => string;
+		onSelectionChange?: (ids: string[]) => void;
+		selectionLabel?: string;
+		selectionRowLabel?: (row: T) => string;
 	}
 
-	let { columns, rows, rowHref, emptySnippet, cell, sort = null, onSortChange }: Props = $props();
+	let {
+		columns,
+		rows,
+		rowHref,
+		emptySnippet,
+		cell,
+		sort = null,
+		onSortChange,
+		selectable = false,
+		selectedIds = [],
+		rowId,
+		onSelectionChange,
+		selectionLabel = 'rows on this page',
+		selectionRowLabel
+	}: Props = $props();
+
+	function selectionId(row: T): string {
+		return (
+			rowId?.(row) ??
+			String((row as Record<string, unknown>).vm_id ?? (row as Record<string, unknown>).id ?? '')
+		);
+	}
+
+	function selectionName(row: T): string {
+		return selectionRowLabel?.(row) ?? String((row as Record<string, unknown>).name ?? selectionId(row));
+	}
+
+	const selection = useTableSelection<T>({
+		get data() {
+			return rows;
+		},
+		rowId: (row) => selectionId(row),
+		get selectedIds() {
+			return selectedIds;
+		},
+		onSelect: (ids) => onSelectionChange?.(ids)
+	});
+
+	let headerCheckbox = $state<HTMLInputElement | null>(null);
+	$effect(() => {
+		if (headerCheckbox) {
+			headerCheckbox.indeterminate = selectable && selection.isIndeterminate;
+		}
+	});
 
 	const sorting = useTableSorting({
 		get sort() {
@@ -58,6 +108,22 @@
 		<table class="w-full border-collapse text-left">
 			<thead>
 				<tr>
+					{#if selectable}
+						<th
+							class="w-10 bg-(--shell-surface-muted) px-3 py-[0.45rem] border-b border-(--shell-line) text-center"
+							scope="col"
+						>
+							<input
+								bind:this={headerCheckbox}
+								type="checkbox"
+								class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+								checked={selection.isAllSelected}
+								onchange={() => selection.toggleAll()}
+								aria-label={`Select all ${selectionLabel}`}
+								title={`Select all ${selectionLabel}`}
+							/>
+						</th>
+					{/if}
 					{#each columns as col}
 						{@const field = col.sortKey ?? col.key}
 						{@const isSortable = col.sortable === true && !!onSortChange}
@@ -89,7 +155,18 @@
 			</thead>
 			<tbody>
 				{#each rows as row, rowIndex}
-					<tr class="hover:bg-[rgba(143,90,42,0.02)] {rowIndex === rows.length - 1 ? "[&_td]:border-b-0" : ""}">
+					<tr class="hover:bg-[rgba(143,90,42,0.02)] {rowIndex === rows.length - 1 ? "[&_td]:border-b-0" : ""} {selectable && selection.isRowSelected(row) ? 'bg-[rgba(143,90,42,0.05)]' : ''}">
+						{#if selectable}
+							<td class="px-3 py-[0.4rem] border-b border-(--shell-line) align-middle text-center">
+								<input
+									type="checkbox"
+									class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									checked={selection.isRowSelected(row)}
+									onclick={(event) => selection.toggleRow(selectionId(row), event)}
+									aria-label={`Select ${selectionName(row)}`}
+								/>
+							</td>
+						{/if}
 						{#each columns as col, i}
 							{@const val = (row as Record<string, unknown>)[col.key]}
 							<td class="px-3 py-[0.4rem] border-b border-(--shell-line) text-(length:--chv-text-sm) text-(--shell-text-secondary) align-middle whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}">

@@ -3,7 +3,9 @@
 	import type { PageData } from './$types';
 	import InventoryListPage from '#lib/components/shell/InventoryListPage.svelte';
 	import CreateVMModal from '#lib/components/vms/CreateVMModal.svelte';
+	import InstancesBulkPanel from '#lib/components/vms/InstancesBulkPanel.svelte';
 	import VmListSidebar from '#lib/components/vms/VmListSidebar.svelte';
+	import { createVmBulkWorkbench } from '#lib/webui/vm-bulk-workbench.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
 	import { mapPowerTone } from '#lib/shell/power-tone.ts';
@@ -25,6 +27,12 @@
 	let modalOpen = $state(false);
 	const model = $derived(data.vms);
 	const items = $derived(model.items);
+
+	const bulk = createVmBulkWorkbench({
+		items: () => items,
+		page: () => model.page,
+		urlSearch: () => appPage.url.search
+	});
 
 	const pageDef = getPageDefinition('/vms');
 
@@ -184,7 +192,17 @@
 	onSortChange={handleSortChange}
 	pagination={model.page}
 	onPageChange={handlePageChange}
+	selectable
+	selectedIds={bulk.selectedIds}
+	rowId={(row) => String(row.vm_id ?? '')}
+	selectionRowLabel={(row) => `${String(row.name ?? '')} (${String(row.vm_id ?? '')})`}
+	onSelectionChange={(ids) => bulk.setSelection(ids)}
+	selectionLabel="instances on this page"
 >
+	{#snippet tableToolbar()}
+		<InstancesBulkPanel {bulk} page={model.page} />
+	{/snippet}
+
 	{#snippet headerActions()}
 		<Button variant="primary" onclick={() => (modalOpen = true)}>
 			<Plus size={14} />
