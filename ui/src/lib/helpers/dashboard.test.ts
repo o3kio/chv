@@ -12,6 +12,9 @@ import {
 	dashboardPanelStorageKey,
 	defaultPanelCollapsedState,
 	defaultPanelState,
+	failedTaskFilterHref,
+	formatRecentTasks,
+	getActiveTopologyResourceIds,
 	normalizePanelPreferences,
 	selectCriticalPinItems
 } from './dashboard.ts';
@@ -289,6 +292,118 @@ describe('capacity and allocation truthfulness', () => {
 	});
 });
 
+describe('host inventory scope disclosure', () => {
+	it('labels complete host inventory as global and partial/truncated scope truthfully', () => {
+		const nodes = Array.from({ length: 3 }, (_, index) =>
+			node({
+				id: `node-${index + 1}`,
+				name: `hv-${index + 1}`,
+				placement: {
+					evidence_age_seconds: 0,
+					cpu_threads: 10,
+					cpu_committed: 2,
+					memory_bytes: 100,
+					memory_committed: 10
+				}
+			})
+		);
+		const complete = buildCapacityOverview(nodes, 1_000_000, {
+			loaded: 3,
+			total: 3,
+			complete: true,
+			error: null
+		});
+		expect(complete.scopeComplete).toBe(true);
+		expect(complete.scopeLabel).toContain('Global fleet allocation');
+		expect(complete.scopeLabel).toContain('3 of 3 hosts reporting capacity');
+
+		const partial = buildCapacityOverview(nodes, 1_000_000, {
+			loaded: 3,
+			total: 101,
+			complete: false,
+			error: 'Host inventory page 2 failed: network down'
+		});
+		expect(partial.scopeComplete).toBe(false);
+		expect(partial.scopeLabel).toContain('Partial host inventory');
+		expect(partial.scopeLabel).toContain('3 of 3 loaded hosts reporting capacity');
+		expect(partial.scopeLabel).toContain('3 of 101 fleet hosts loaded');
+		expect(partial.scopeLabel).toContain('Host inventory page 2 failed');
+		expect(partial.scopeLabel).not.toContain('Global fleet allocation');
+		expect(partial.cards[0].detail).toContain('not live utilization');
+
+		const briefing = buildFleetBriefing(
+			{ ...overview, nodes_total: 101 },
+			nodes,
+			[],
+			1_000_000,
+			false,
+			{
+				loaded: 3,
+				total: 101,
+				complete: false,
+				error: 'Host inventory page 2 failed: network down'
+			}
+		);
+		const host = briefing.find((item) => item.label === 'Host reporting')!;
+		expect(host.note).toContain('Partial host inventory: 3 of 101 hosts loaded');
+		expect(host.note).toContain('Host inventory page 2 failed');
+		expect(host.note).not.toBe('Host observations are fresh');
+	});
+});
+
+describe('active task status handling', () => {
+	it('highlights RetryPending and AwaitingOperatorInput resources as active and excludes terminal tasks', () => {
+		const tasks = formatRecentTasks([
+			{
+				task_id: 'retry',
+				status: 'RetryPending',
+				summary: 'Retry',
+				resource_kind: 'vm',
+				resource_id: 'vm-retry',
+				operation: 'Start',
+				started_unix_ms: 1
+			},
+			{
+				task_id: 'await',
+				status: 'AwaitingOperatorInput',
+				summary: 'Await',
+				resource_kind: 'vm',
+				resource_id: 'vm-await',
+				operation: 'Resize',
+				started_unix_ms: 2
+			},
+			{
+				task_id: 'queued',
+				status: 'Queued',
+				summary: 'Queued',
+				resource_kind: 'vm',
+				resource_id: 'vm-queued',
+				operation: 'Create',
+				started_unix_ms: 3
+			},
+			{
+				task_id: 'done',
+				status: 'Succeeded',
+				summary: 'Done',
+				resource_kind: 'vm',
+				resource_id: 'vm-done',
+				operation: 'Start',
+				started_unix_ms: 4
+			},
+			{
+				task_id: 'failed',
+				status: 'Failed',
+				summary: 'Failed',
+				resource_kind: 'vm',
+				resource_id: 'vm-failed',
+				operation: 'Start',
+				started_unix_ms: 5
+			}
+		]);
+		expect(getActiveTopologyResourceIds(tasks)).toEqual(['vm-retry', 'vm-await', 'vm-queued']);
+	});
+});
+
 describe('actionable attention items', () => {
 	it('groups duplicate incident signals without hiding independent incidents', () => {
 		const items = buildAttentionItems({
@@ -476,6 +591,8 @@ describe('overview alert fallback attention items', () => {
 		expect(grouped[0].count).toBe(2);
 		expect(grouped[0].grouped).toBe(true);
 		expect(grouped[0].meta).toContain('2 duplicate signals grouped');
+		expect(grouped[0].meta).toContain('Showing 2 of 3 unresolved alerts');
+		expect(grouped[0].meta).toContain('1 not included in overview alert rows');
 		expect(grouped[0].links).toEqual([
 			expect.objectContaining({ label: 'Open incidents', href: '/alerts?tab=incidents' })
 		]);
@@ -488,5 +605,167 @@ describe('overview alert fallback attention items', () => {
 		expect(summaryItems[0].title).toBe('3 unresolved incidents reported');
 		expect(summaryItems[0].count).toBe(3);
 		expect(summaryItems[0].meta).toContain('source: overview API');
+	});
+
+	it('discloses shown and omitted overview alert rows when unresolved_alerts exceeds the row cap', () => {
+		const alerts = Array.from({ length: 5 }, (_, index) => ({
+			summary: `Incident ${index + 1}`,
+			scope: `node-${index + 1}`,
+			severity: 'warning' as const
+		}));
+		const items = buildAttentionItems({
+			overview: { ...createOverview('ready'), unresolved_alerts: 8, alerts },
+			nodes: []
+		});
+		const incidentItems = items.filter((item) => item.kind === 'incident');
+		expect(incidentItems).toHaveLength(5);
+		for (const item of incidentItems) {
+			expect(item.meta).toContain('Showing 5 of 8 unresolved alerts');
+			expect(item.meta).toContain('3 not included in overview alert rows');
+		}
+	});
+
+	it('explicitly discloses fallback error and retained stale incident data', () => {
+		const fallback = buildAttentionItems({
+			overview: {
+				...createOverview('ready'),
+				unresolved_alerts: 1,
+				alerts: [{ summary: 'Host unreachable', scope: 'node-1', severity: 'critical' }]
+			},
+			nodes: [],
+			incidentsState: 'error',
+			incidentsStale: false,
+			incidentsLoaded: false
+		});
+		const fallbackIncident = fallback.find((item) => item.kind === 'incident')!;
+		expect(fallbackIncident.meta).toContain('Incident detail request failed');
+		expect(fallbackIncident.meta).toContain('Showing 1 of 1 unresolved alerts');
+
+		const stale = buildAttentionItems({
+			overview: { ...createOverview('ready'), unresolved_alerts: 1 },
+			nodes: [],
+			incidents: [incident({ alert_id: 'alert-retained', status: 'firing' })],
+			incidentsTotal: 1,
+			incidentsState: 'error',
+			incidentsStale: true,
+			incidentsLoaded: true
+		});
+		const staleIncident = stale.find((item) => item.kind === 'incident')!;
+		expect(staleIncident.title).toBe('CPU pressure');
+		expect(staleIncident.meta).toContain('Stale: incident refresh failed');
+		expect(staleIncident.meta).toContain('showing last successful incident details');
+	});
+
+	it('shows a loading state before declaring an empty incident feed clear', () => {
+		const items = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			incidentsState: 'loading',
+			incidentsLoaded: false
+		});
+		expect(items).toHaveLength(1);
+		expect(items[0].title).toBe('Loading incident details…');
+	});
+});
+
+describe('separate failure task acquisition and links', () => {
+	function failureRow(overrides: Record<string, unknown> = {}) {
+		return {
+			task_id: 'old-failed',
+			status: 'Failed',
+			operation: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-old',
+			actor: 'admin',
+			started_unix_ms: 1,
+			finished_unix_ms: 2,
+			error_code: 'PLACEMENT_FAILED',
+			error_message: 'No schedulable host',
+			...overrides
+		};
+	}
+
+	it('exposes failures outside overview recent_tasks and deduplicates shared task ids', () => {
+		const overviewModel = {
+			...createOverview('ready'),
+			recent_tasks: Array.from({ length: 5 }, (_, index) => ({
+				task_id: `new-${index}`,
+				status: 'Succeeded',
+				summary: 'Start',
+				resource_kind: 'vm',
+				resource_id: `vm-${index}`,
+				operation: 'Start',
+				started_unix_ms: 100 + index
+			}))
+		};
+		const items = buildAttentionItems({
+			overview: overviewModel,
+			nodes: [],
+			failureTasks: [failureRow()],
+			failureTasksTotal: 1,
+			failureTasksState: 'ready',
+			failureTasksLoaded: true
+		});
+		const failedItems = items.filter((item) => item.kind === 'failed-operation');
+		expect(failedItems).toHaveLength(1);
+		expect(failedItems[0].taskId).toBe('old-failed');
+		expect(failedItems[0].meta).toContain('Source: tasks API (failed, rejected, conflict)');
+		expect(failedItems[0].links.map((link) => link.href)).toEqual(
+			expect.arrayContaining(['/tasks/old-failed', '/tasks?status=failed'])
+		);
+
+		const deduped = buildAttentionItems({
+			overview: {
+				...overviewModel,
+				recent_tasks: [
+					...overviewModel.recent_tasks,
+					{
+						task_id: 'old-failed',
+						status: 'Failed',
+						summary: 'CreateVm',
+						resource_kind: 'vm',
+						resource_id: 'vm-old',
+						operation: 'CreateVm',
+						started_unix_ms: 1,
+						error_code: null,
+						error_message: null
+					}
+				]
+			},
+			nodes: [],
+			failureTasks: [failureRow()],
+			failureTasksTotal: 1,
+			failureTasksState: 'ready',
+			failureTasksLoaded: true
+		});
+		expect(deduped.filter((item) => item.kind === 'failed-operation')).toHaveLength(1);
+	});
+
+	it('links rejected and conflict review actions to status-appropriate task filters and discloses bounded totals', () => {
+		const items = buildAttentionItems({
+			overview: createOverview('ready'),
+			nodes: [],
+			failureTasks: [
+				failureRow({ task_id: 'rejected-1', status: 'Rejected' }),
+				failureRow({ task_id: 'conflict-1', status: 'Conflict' })
+			],
+			failureTasksTotal: 137,
+			failureTasksState: 'ready',
+			failureTasksLoaded: true
+		});
+		const rejected = items.find((item) => item.taskId === 'rejected-1')!;
+		const conflict = items.find((item) => item.taskId === 'conflict-1')!;
+		expect(rejected.severity).toBe('warning');
+		expect(rejected.links.find((link) => link.label === 'Review failed tasks')?.href).toBe(
+			'/tasks?status=rejected'
+		);
+		expect(conflict.links.find((link) => link.label === 'Review failed tasks')?.href).toBe(
+			'/tasks?status=conflict'
+		);
+		expect(rejected.meta).toContain('Showing 2 of 137 failed/rejected/conflict tasks');
+		expect(failedTaskFilterHref('Failed')).toBe('/tasks?status=failed');
+		expect(failedTaskFilterHref('Rejected')).toBe('/tasks?status=rejected');
+		expect(failedTaskFilterHref('Conflict')).toBe('/tasks?status=conflict');
+		expect(failedTaskFilterHref('Cancelled')).toBe('/tasks');
 	});
 });

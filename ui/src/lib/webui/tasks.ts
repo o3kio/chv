@@ -139,11 +139,33 @@ export function normalizeTaskStatus(state: string | undefined): TaskStatusKey {
 		case 'superseded':
 			return 'superseded';
 		case 'awaitingoperatorinput':
+		case 'awaiting_operator_input':
 		case 'awaiting-operator-input':
 			return 'awaiting-operator-input';
 		default:
 			return 'unknown';
 	}
+}
+
+/**
+ * Canonical active status set shared by dashboard/task surfaces. Mirrors
+ * `OperationStatus::is_active` on the control plane: Pending, Accepted,
+ * Running, RetryPending, AwaitingOperatorInput plus the UI `queued` alias.
+ * Terminal statuses (Succeeded, Failed, Rejected, Cancelled, Superseded,
+ * Conflict) are never active.
+ */
+export const ACTIVE_TASK_STATUS_KEYS = [
+	'queued',
+	'pending',
+	'accepted',
+	'running',
+	'retry-pending',
+	'awaiting-operator-input'
+] as const;
+
+export function isActiveTaskStatus(state: string | null | undefined): boolean {
+	const key = normalizeTaskStatus(state ?? undefined);
+	return (ACTIVE_TASK_STATUS_KEYS as readonly string[]).includes(key);
 }
 
 export function getTaskStatusMeta(state: string | undefined): TaskStatusMeta {

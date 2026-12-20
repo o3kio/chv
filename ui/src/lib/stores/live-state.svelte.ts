@@ -31,6 +31,31 @@ export interface CacheFetchState {
 	inFlightCount: number;
 }
 
+/** Truthful scope of the host rows currently held in `nodes`. */
+export interface NodeInventoryScope {
+	loaded: number;
+	total: number | null;
+	complete: boolean;
+	error: string | null;
+}
+
+export const NODE_INVENTORY_PAGE_SIZE = 100;
+/** Bound host pagination so a runaway fleet cannot stall inventory forever. */
+export const MAX_NODE_INVENTORY_PAGES = 50;
+
+const EMPTY_NODE_INVENTORY_SCOPE: NodeInventoryScope = {
+	loaded: 0,
+	total: null,
+	complete: true,
+	error: null
+};
+
+function finiteCount(value: unknown): number | null {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0
+		? Math.floor(value)
+		: null;
+}
+
 export class StaleSessionError extends Error {
 	readonly code = 'STALE_SESSION';
 
@@ -169,6 +194,8 @@ class LiveState {
 	inventoryLastAttemptAt = $state<number | null>(null);
 	/** True while an inventory request (initial or refresh) is in flight. */
 	inventoryUpdating = $state(false);
+	/** Scope of the loaded host rows (all pages vs partial/truncated). */
+	nodeInventoryScope = $state<NodeInventoryScope>({ ...EMPTY_NODE_INVENTORY_SCOPE });
 	/** True after a 401; polling stops and the shell offers re-login. */
 	authExpired = $state(false);
 	private inventoryInFlightCount = 0;
@@ -285,8 +312,8 @@ class LiveState {
 			this.inventoryLoading = true;
 		}
 		try {
-			const [nodesRes, vmsRes] = await Promise.all([
-				listNodes({ page: 1, page_size: 100, filters: {} }),
+			const [nodesFirstRes, vmsRes] = await Promise.all([
+				listNodes({ page: 1, page_size: NODE_INVENTORY_PAGE_SIZE, filters: {} }),
 				listVms({ page: 1, page_size: 100, filters: {} }),
 			]);
 			// A session reset (logout, 401, password change, account switch)
@@ -296,10 +323,91 @@ class LiveState {
 			// Do not apply an unauthorized update that settled after another
 			// request already established a 401/session expiry or after re-login.
 			if (this.authExpired || authEpoch !== this.authEpochValue) return;
+
+			const firstItems = Array.isArray(nodesFirstRes?.items) ? nodesFirstRes.items : [];
+			const pageSize =
+				finiteCount(nodesFirstRes?.page?.page_size) || NODE_INVENTORY_PAGE_SIZE;
+			const firstTotal = finiteCount(nodesFirstRes?.page?.total_items);
+			let totalNodes = firstTotal ?? firstItems.length;
+			const nodesItems = [...firstItems];
+			let pageError: string | null = null;
+			let truncated = false;
+			let page = 1;
+
+			// Fetch remaining host pages sequentially (bounded) so a >100-host
+			// fleet is not silently represented by page 1 as if it were global.
+			while (nodesItems.length < totalNodes && page < MAX_NODE_INVENTORY_PAGES) {
+				if (
+					generation !== this.inventoryGeneration ||
+					this.authExpired ||
+					authEpoch !== this.authEpochValue
+				) {
+					return;
+				}
+				page += 1;
+				try {
+					const res = await listNodes({
+						page,
+						page_size: NODE_INVENTORY_PAGE_SIZE,
+						filters: {}
+					});
+					if (generation !== this.inventoryGeneration) return;
+					if (this.authExpired || authEpoch !== this.authEpochValue) return;
+					const items = Array.isArray(res?.items) ? res.items : [];
+					const reportedTotal = finiteCount(res?.page?.total_items);
+					if (reportedTotal !== null) totalNodes = reportedTotal;
+					if (items.length === 0) {
+						pageError = `Host inventory page ${page} returned no rows`;
+						break;
+					}
+					nodesItems.push(...items);
+				} catch (err) {
+					if (generation !== this.inventoryGeneration) return;
+					if (this.authExpired || authEpoch !== this.authEpochValue) {
+						if (isAuthExpiryError(err)) throw err;
+						return;
+					}
+					if (isAuthExpiryError(err)) {
+						this.markAuthExpired();
+						throw err;
+					}
+					const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+					pageError = `Host inventory page ${page} failed${detail}`;
+					break;
+				}
+			}
+
+			if (!pageError && nodesItems.length < totalNodes) {
+				truncated = true;
+			}
+			if (generation !== this.inventoryGeneration) return;
+			if (this.authExpired || authEpoch !== this.authEpochValue) return;
+
 			const receivedAt = Date.now();
-			this.nodes = (nodesRes.items || []).map((item) => this.mapNode(item, receivedAt));
+			this.nodes = nodesItems.map((item) => this.mapNode(item, receivedAt));
 			this.vms = (vmsRes.items || []).map((item) => this.mapVm(item));
 			this.inventoryLoaded = true;
+			const complete = !pageError && !truncated && nodesItems.length >= totalNodes;
+			this.nodeInventoryScope = {
+				loaded: nodesItems.length,
+				total: totalNodes,
+				complete,
+				error:
+					pageError ??
+					(truncated
+						? `Loaded ${nodesItems.length} of ${totalNodes} hosts (bounded host pagination)`
+						: null)
+			};
+			if (!complete) {
+				// Keep the successfully acquired host rows but pass the failure
+				// through the normal error/stale path instead of claiming a
+				// complete global inventory.
+				const message =
+					pageError ??
+					`Host inventory incomplete: loaded ${nodesItems.length} of ${totalNodes} hosts`;
+				this.inventoryError = message;
+				throw new Error(message);
+			}
 			this.inventoryError = null;
 			this.inventoryLastSuccessAt = receivedAt;
 			// A successful acquisition makes any failed keys that never retained
@@ -364,6 +472,7 @@ class LiveState {
 		this.inventoryLastAttemptAt = null;
 		this.inventoryUpdating = false;
 		this.inventoryInFlightCount = 0;
+		this.nodeInventoryScope = { ...EMPTY_NODE_INVENTORY_SCOPE };
 		if (restartPolling) {
 			this.startInventoryPolling(pollIntervalMs);
 		}

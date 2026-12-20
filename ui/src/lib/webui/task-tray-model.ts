@@ -8,7 +8,7 @@
 import type { TaskListItem } from '#lib/bff/types.ts';
 import { normalizeRecordedStatus } from '#lib/webui/operation-outcome.ts';
 import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
-import { normalizeTaskStatus } from '#lib/webui/tasks.ts';
+import { isActiveTaskStatus, normalizeTaskStatus } from '#lib/webui/tasks.ts';
 
 export interface TaskTrayItem {
 	task_id: string;
@@ -62,14 +62,7 @@ export const MAX_TRAY_TASKS = 200;
 export const TASK_TRAY_FAILURE_STATUSES = ['Failed', 'Rejected', 'Conflict', 'Stale'] as const;
 
 function isActiveStatus(status: string | null | undefined): boolean {
-	const normalized = normalizeTaskStatus(status ?? undefined);
-	return (
-		normalized === 'queued' ||
-		normalized === 'pending' ||
-		normalized === 'accepted' ||
-		normalized === 'running' ||
-		normalized === 'awaiting-operator-input'
-	);
+	return isActiveTaskStatus(status);
 }
 
 function isFailedStatus(status: string | null | undefined): boolean {

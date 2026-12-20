@@ -6,14 +6,10 @@
 	}
 
 	let { capacity }: Props = $props();
-
-	const scopeLabel = $derived(
-		`Global fleet allocation · ${capacity.reportingHosts} of ${capacity.totalHosts} host${capacity.totalHosts === 1 ? '' : 's'} reporting capacity`
-	);
 </script>
 
 <div class="capacity-panel" data-testid="capacity-panel">
-	<p class="capacity-scope">{scopeLabel}</p>
+	<p class="capacity-scope">{capacity.scopeLabel}</p>
 	<div class="capacity-grid">
 		{#each capacity.cards as card (card.id)}
 			<article

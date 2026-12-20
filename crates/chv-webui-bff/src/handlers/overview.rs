@@ -126,8 +126,11 @@ pub async fn get_overview(
     // deployment until observed power state is reported).
     let vms_running = vms_observed_running;
 
+    // Align with OperationStatus::is_active (and the task-list
+    // `window=active` filter): RetryPending and AwaitingOperatorInput are
+    // active operations, not terminal history.
     let active_tasks = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM operations WHERE status IN ('Pending', 'Accepted', 'Running')",
+        "SELECT COUNT(*) FROM operations WHERE status IN ('Pending', 'Accepted', 'Running', 'RetryPending', 'AwaitingOperatorInput')",
     )
     .fetch_one(&state.pool)
     .await

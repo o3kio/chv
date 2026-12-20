@@ -11,7 +11,7 @@
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import TaskListSidebar from '#lib/components/tasks/TaskListSidebar.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
-	import { getTaskStatusMeta, normalizeTaskStatus, taskDetailHref } from '#lib/webui/tasks.ts';
+	import { getTaskStatusMeta, isActiveTaskStatus, normalizeTaskStatus, taskDetailHref } from '#lib/webui/tasks.ts';
 	import {
 		clearFiltersHref,
 		filterChangeHref,
@@ -153,16 +153,8 @@
 	const failedCount = $derived(
 		items.filter(t => normalizeTaskStatus(t.status) === 'failed').length
 	);
-	const ACTIVE_STATUSES = [
-		'queued',
-		'pending',
-		'accepted',
-		'running',
-		'retry-pending',
-		'awaiting-operator-input'
-	];
 	const activeCount = $derived(
-		items.filter(t => ACTIVE_STATUSES.includes(normalizeTaskStatus(t.status))).length
+		items.filter(t => isActiveTaskStatus(t.status)).length
 	);
 	const awaitingCount = $derived(
 		items.filter(t => normalizeTaskStatus(t.status) === 'awaiting-operator-input').length

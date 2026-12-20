@@ -130,6 +130,27 @@ function makeIncident(overrides: Record<string, unknown> = {}) {
 	};
 }
 
+function makeTask(
+	taskId: string,
+	status: string,
+	overrides: Record<string, unknown> = {}
+) {
+	return {
+		task_id: taskId,
+		status,
+		operation: 'StartVm',
+		summary: 'Start instance',
+		resource_kind: 'vm',
+		resource_id: 'vm-1',
+		actor: 'admin',
+		started_unix_ms: Date.now() - 60_000,
+		finished_unix_ms: Date.now() - 30_000,
+		error_code: status === 'Succeeded' ? null : 'PLACEMENT_FAILED',
+		error_message: status === 'Succeeded' ? null : 'No schedulable host',
+		...overrides
+	};
+}
+
 const healthyNode = makeNode('node-1', 'hv-01', {
 	schedulable: true,
 	derived_health: 'healthy',
@@ -206,13 +227,27 @@ async function installStreamControl(page: Page, mode: 'open' | 'error') {
 
 interface FixtureOptions {
 	overview: Record<string, unknown>;
-	nodes: unknown;
+	nodes?: unknown;
+	nodesHandler?: (
+		body: { page?: number; page_size?: number },
+		call: number
+	) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+	nodeRequests?: number[];
 	vms: unknown;
 	incidents?: Record<string, unknown>[];
 	incidentsTotal?: number;
 	health?: Record<string, unknown>;
 	state?: { offline: boolean };
 	incidentRequests?: { count: number };
+	incidentHandler?: (
+		call: number
+	) => Promise<{ status?: number; body: unknown }> | { status?: number; body: unknown };
+	taskRequests?: Array<Record<string, unknown>>;
+	taskResponses?: Record<
+		string,
+		{ status?: number; items?: unknown[]; total_items?: number; body?: unknown }
+	>;
+	tasksDefault?: { status?: number; items?: unknown[]; total_items?: number; body?: unknown };
 }
 
 function monitoringHealth(overrides: Record<string, unknown> = {}) {
@@ -247,7 +282,19 @@ async function installFixtures(page: Page, options: FixtureOptions) {
 			await json(route, 503, { message: 'nodes offline' });
 			return;
 		}
-		await json(route, 200, options.nodes);
+		let body: { page?: number; page_size?: number } = {};
+		try {
+			body = route.request().postDataJSON() ?? {};
+		} catch {
+			body = {};
+		}
+		if (options.nodeRequests) options.nodeRequests.push(body.page ?? 1);
+		if (options.nodesHandler) {
+			const result = await options.nodesHandler(body, options.nodeRequests?.length ?? 1);
+			await json(route, result.status ?? 200, result.body);
+			return;
+		}
+		await json(route, 200, options.nodes ?? EMPTY_LIST);
 	});
 	await page.route('**/v1/vms', async (route) => {
 		if (state.offline) {
@@ -261,6 +308,12 @@ async function installFixtures(page: Page, options: FixtureOptions) {
 	});
 	await page.route('**/v1/monitoring/alerts', async (route) => {
 		if (options.incidentRequests) options.incidentRequests.count += 1;
+		const call = options.incidentRequests?.count ?? 1;
+		if (options.incidentHandler) {
+			const result = await options.incidentHandler(call);
+			await json(route, result.status ?? 200, result.body);
+			return;
+		}
 		const incidents = options.incidents ?? [];
 		await json(route, 200, {
 			incidents,
@@ -268,6 +321,38 @@ async function installFixtures(page: Page, options: FixtureOptions) {
 		});
 	});
 	await page.route(/\/v1\/tasks(\?.*)?$/, async (route) => {
+		let body: Record<string, any> = {};
+		try {
+			body = route.request().postDataJSON() ?? {};
+		} catch {
+			body = {};
+		}
+		options.taskRequests?.push(body);
+		const filters = (body.filters ?? {}) as Record<string, unknown>;
+		const statusKey = typeof filters.status === 'string' ? filters.status : undefined;
+		const config =
+			(statusKey ? options.taskResponses?.[statusKey] : undefined) ?? options.tasksDefault;
+		if (config) {
+			if (config.body !== undefined) {
+				await json(route, config.status ?? 200, config.body);
+				return;
+			}
+			if (config.status && config.status !== 200) {
+				await json(route, config.status, { message: 'tasks unavailable' });
+				return;
+			}
+			const items = config.items ?? [];
+			await json(route, 200, {
+				items,
+				page: {
+					page: typeof body.page === 'number' ? body.page : 1,
+					page_size: typeof body.page_size === 'number' ? body.page_size : 50,
+					total_items: config.total_items ?? items.length
+				},
+				filters: { applied: statusKey ? { status: statusKey } : {} }
+			});
+			return;
+		}
 		await json(route, 200, {
 			items: [],
 			page: { page: 1, page_size: 50, total_items: 0 },
@@ -432,7 +517,8 @@ test.describe('UX13 actionable fleet triage', () => {
 		await expect(page.getByRole('application', { name: 'Interactive topology' })).toHaveCount(0);
 		await expect(page.getByText('Host CPU usage')).toHaveCount(0);
 		await expect(page.getByText('Host memory usage')).toHaveCount(0);
-		expect(incidentRequests.count).toBe(0);
+		// Incidents are still checked even when the overview reports no alerts.
+		await expect.poll(() => incidentRequests.count).toBe(1);
 		await expectResponsiveAndAccessible(page, 'empty overview');
 	});
 
@@ -700,6 +786,419 @@ test.describe('UX13 actionable fleet triage', () => {
 
 		await expectResponsiveAndAccessible(page, 'incident-heavy overview');
 		await expect(attentionSection).toBeVisible();
+	});
+
+	test('host inventory pagination includes a page-2 hotspot and keeps global scope truthful', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const page1Nodes = Array.from({ length: 100 }, (_, index) =>
+			makeNode(`node-${index + 1}`, `hv-${String(index + 1).padStart(3, '0')}`, {
+				schedulable: true,
+				derived_health: 'healthy',
+				evidence_age_seconds: 0,
+				inventory_age_seconds: 0,
+				cpu_threads: 16,
+				cpu_committed: 4,
+				cpu_free: 12,
+				memory_bytes: 64 * GiB,
+				memory_committed: 32 * GiB,
+				memory_free: 32 * GiB
+			})
+		);
+		const page2Hotspot = makeNode('node-101', 'hv-101', {
+			schedulable: true,
+			derived_health: 'degraded',
+			evidence_age_seconds: 0,
+			inventory_age_seconds: 0,
+			cpu_threads: 10,
+			cpu_committed: 9,
+			cpu_free: 1,
+			memory_bytes: 20 * GiB,
+			memory_committed: 17 * GiB,
+			memory_free: 3 * GiB
+		});
+		const nodeRequests: number[] = [];
+		await installFixtures(page, {
+			overview: makeOverview({ nodes_total: 101 }),
+			nodes: healthyNodes,
+			nodeRequests,
+			nodesHandler: (body) =>
+				body.page === 1
+					? {
+							body: {
+								items: page1Nodes,
+								page: { page: 1, page_size: 100, total_items: 101 },
+								filters: { applied: {} }
+							}
+						}
+					: {
+							body: {
+								items: [page2Hotspot],
+								page: { page: 2, page_size: 100, total_items: 101 },
+								filters: { applied: {} }
+							}
+						},
+			vms: EMPTY_LIST
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => nodeRequests).toEqual([1, 2]);
+		await expect(page.getByTestId('capacity-panel')).toContainText(
+			'Global fleet allocation · 101 of 101 hosts reporting capacity'
+		);
+		await expect(page.getByTestId('capacity-card-cpu-allocation')).toContainText(
+			'409 / 1,610 threads'
+		);
+		await expect(page.getByTestId('capacity-card-memory-allocation')).toContainText(
+			'3.1 TiB / 6.3 TiB'
+		);
+		await expect(page.getByTestId('attention-list')).toContainText(
+			'hv-101 cpu allocation at 90.0%'
+		);
+		const summarySection = page
+			.getByRole('heading', { name: 'Summary', exact: true })
+			.locator('xpath=ancestor::section[1]');
+		await expect(summarySection).toContainText('101 hosts');
+		await expect(summarySection).toContainText('Host observations are fresh');
+	});
+
+	test('zero-alert overview still fetches and displays a pending monitoring incident', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const incidentRequests = { count: 0 };
+		await installFixtures(page, {
+			overview: makeOverview({ unresolved_alerts: 0, alerts: [] }),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidentRequests,
+			incidents: [
+				makeIncident({
+					alert_id: 'alert-pending-1',
+					status: 'pending',
+					dedup_key: 'node-cpu-pending:node-1',
+					target_id: 'node-1',
+					node_id: 'node-1',
+					message: 'Pending CPU pressure awaiting confirmation'
+				})
+			]
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => incidentRequests.count).toBe(1);
+		await expect(page.getByTestId('attention-list')).toContainText(
+			'Pending CPU pressure awaiting confirmation'
+		);
+		await expect(page.getByTestId('attention-list')).toContainText('Status pending');
+		await expect(page.getByTestId('attention-list')).not.toContainText('No alerts reported.');
+	});
+
+	test('overview alert fallback discloses omitted rows when incident details fail', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const incidentRequests = { count: 0 };
+		const alerts = Array.from({ length: 5 }, (_, index) => ({
+			summary: `Fallback incident ${index + 1}`,
+			scope: `node-${index + 1}`,
+			severity: 'warning' as const
+		}));
+		await installFixtures(page, {
+			overview: makeOverview({ unresolved_alerts: 8, alerts }),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidentRequests,
+			incidentHandler: () => ({
+				status: 503,
+				body: { message: 'monitoring incident query unavailable' }
+			})
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect.poll(() => incidentRequests.count).toBe(1);
+		const incidentItems = page.locator(
+			'[data-testid="attention-item"][data-kind="incident"]'
+		);
+		await expect(incidentItems).toHaveCount(5);
+		for (const item of await incidentItems.all()) {
+			await expect(item).toContainText('Showing 5 of 8 unresolved alerts');
+			await expect(item).toContainText('3 not included in overview alert rows');
+		}
+		await expect(page.getByTestId('incident-status')).toContainText(
+			'Incident details could not be loaded; overview alert summary is shown instead.'
+		);
+		await expect(page.getByTestId('incident-status')).toHaveAttribute('role', 'status');
+	});
+
+	test('overview fallback grouping discloses an omitted third unresolved alert', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		await installFixtures(page, {
+			overview: makeOverview({
+				unresolved_alerts: 3,
+				alerts: [
+					{ summary: 'Host unreachable', scope: 'node-1', severity: 'critical' },
+					{ summary: 'Host unreachable', scope: 'node-1', severity: 'critical' }
+				]
+			}),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidentHandler: () => ({
+				status: 503,
+				body: { message: 'monitoring incident query unavailable' }
+			})
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		const incidentItems = page.locator(
+			'[data-testid="attention-item"][data-kind="incident"]'
+		);
+		await expect(incidentItems).toHaveCount(1);
+		await expect(incidentItems.first()).toContainText('2 duplicate signals grouped');
+		await expect(incidentItems.first()).toContainText('Showing 2 of 3 unresolved alerts');
+		await expect(incidentItems.first()).toContainText(
+			'1 not included in overview alert rows'
+		);
+	});
+
+	test('incident refresh failure after success retains rows and marks stale status', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const incidentRequests = { count: 0 };
+		await installFixtures(page, {
+			overview: makeOverview({ unresolved_alerts: 1 }),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			incidentRequests,
+			incidentHandler: (call) =>
+				call === 1
+					? {
+							body: {
+								incidents: [
+									makeIncident({
+										alert_id: 'alert-retained',
+										message: 'Retained CPU pressure incident'
+									})
+								],
+								total: 1
+							}
+						}
+					: {
+							status: 503,
+							body: { message: 'monitoring incident query unavailable' }
+						}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+		await expect(page.getByTestId('attention-list')).toContainText(
+			'Retained CPU pressure incident'
+		);
+		await expect(page.getByTestId('incident-status')).toHaveCount(0);
+
+		await page.getByTestId('refresh-data').click();
+		await expect.poll(() => incidentRequests.count).toBeGreaterThanOrEqual(2);
+		await expect(page.getByTestId('attention-list')).toContainText(
+			'Retained CPU pressure incident'
+		);
+		await expect(page.getByTestId('attention-list')).toContainText(
+			'Stale: incident refresh failed; showing last successful incident details'
+		);
+		await expect(page.getByTestId('incident-status')).toContainText(
+			'Incident refresh failed; showing last successfully loaded incident details (stale).'
+		);
+		await expect(page.getByTestId('incident-status')).toHaveAttribute('role', 'status');
+	});
+
+	test('separate task queries surface older failures with status-appropriate review links', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		const taskRequests: Array<Record<string, unknown>> = [];
+		const recentSucceeded = Array.from({ length: 5 }, (_, index) =>
+			makeTask(`new-${index}`, 'Succeeded', {
+				summary: 'Completed recent task',
+				operation: 'StartVm',
+				resource_id: 'vm-1',
+				started_unix_ms: Date.now() - 1000 + index
+			})
+		);
+		await installFixtures(page, {
+			overview: makeOverview({ recent_tasks: recentSucceeded }),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			taskRequests,
+			taskResponses: {
+				failed: {
+					items: [
+						makeTask('task-old-failed', 'Failed', {
+							operation: 'CreateVm',
+							summary: 'Old failed create',
+							resource_id: 'vm-old'
+						})
+					],
+					total_items: 137
+				},
+				rejected: {
+					items: [
+						makeTask('task-rejected', 'Rejected', {
+							operation: 'ResizeVm',
+							summary: 'Rejected resize',
+							resource_id: 'vm-old'
+						})
+					],
+					total_items: 5
+				},
+				conflict: {
+					items: [
+						makeTask('task-conflict', 'Conflict', {
+							operation: 'MigrateVm',
+							summary: 'Conflicting migration',
+							resource_id: 'vm-old'
+						})
+					],
+					total_items: 4
+				}
+			}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect
+			.poll(() =>
+				taskRequests
+					.map((request) => (request.filters as Record<string, unknown> | undefined)?.status)
+					.filter((status) => typeof status === 'string')
+			)
+			.toEqual(expect.arrayContaining(['failed', 'rejected', 'conflict']));
+		const failed = page
+			.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+			.filter({ hasText: 'Task task-old-failed' });
+		const rejected = page
+			.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+			.filter({ hasText: 'Task task-rejected' });
+		const conflict = page
+			.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+			.filter({ hasText: 'Task task-conflict' });
+		await expect(failed).toContainText('Showing 3 of 146 failed/rejected/conflict tasks');
+		await expect(failed.getByRole('link', { name: 'View task detail' })).toHaveAttribute(
+			'href',
+			'/tasks/task-old-failed'
+		);
+		await expect(failed.getByRole('link', { name: 'Review failed tasks' })).toHaveAttribute(
+			'href',
+			'/tasks?status=failed'
+		);
+		await expect(rejected.getByRole('link', { name: 'Review failed tasks' })).toHaveAttribute(
+			'href',
+			'/tasks?status=rejected'
+		);
+		await expect(conflict.getByRole('link', { name: 'Review failed tasks' })).toHaveAttribute(
+			'href',
+			'/tasks?status=conflict'
+		);
+		await expect(
+			page.locator('[data-testid="attention-item"][data-kind="failed-operation"]')
+		).toHaveCount(3);
+	});
+
+	test('dashboard treats RetryPending and AwaitingOperatorInput as active in changes and topology', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		await installFixtures(page, {
+			overview: makeOverview({
+				active_tasks: 2,
+				recent_tasks: [
+					makeTask('task-retry', 'RetryPending', {
+						operation: 'StartVm',
+						summary: 'Retry start',
+						resource_id: 'vm-retry',
+						started_unix_ms: Date.now() - 20_000
+					}),
+					makeTask('task-await', 'AwaitingOperatorInput', {
+						operation: 'ResizeVm',
+						summary: 'Awaiting operator input',
+						resource_id: 'vm-await',
+						started_unix_ms: Date.now() - 15_000
+					}),
+					makeTask('task-done', 'Succeeded', {
+						operation: 'StartVm',
+						summary: 'Completed start',
+						resource_id: 'vm-done',
+						started_unix_ms: Date.now() - 10_000
+					})
+				]
+			}),
+			nodes: healthyNodes,
+			vms: {
+				items: [
+					makeVm('vm-retry', 'retry-vm', 'node-1'),
+					makeVm('vm-await', 'await-vm', 'node-1'),
+					makeVm('vm-done', 'done-vm', 'node-1')
+				],
+				page: { page: 1, page_size: 100, total_items: 3 },
+				filters: { applied: {} }
+			}
+		});
+		await page.goto('/');
+		await waitForHydration(page);
+
+		await expect(page.getByTestId('active-changes-meta')).toContainText(
+			'Global fleet count: 2 active tasks'
+		);
+		await page.getByRole('button', { name: 'Expand topology' }).click();
+		await expect(page.locator('.vm-group--highlighted')).toHaveCount(2);
+	});
+
+	test('tasks page active count includes RetryPending and AwaitingOperatorInput', async ({
+		page
+	}) => {
+		await page.setViewportSize({ width: 1440, height: 900 });
+		await installStreamControl(page, 'open');
+		await loginAsAdmin(page);
+		await installFixtures(page, {
+			overview: makeOverview(),
+			nodes: healthyNodes,
+			vms: healthyVms,
+			tasksDefault: {
+				items: [
+					makeTask('task-retry', 'RetryPending'),
+					makeTask('task-await', 'AwaitingOperatorInput'),
+					makeTask('task-done', 'Succeeded')
+				],
+				total_items: 3
+			}
+		});
+		await page.goto('/tasks');
+		await waitForHydration(page);
+
+		await expect(
+			page.locator('.compact-metric-card').filter({ hasText: 'Active (page)' })
+		).toContainText('2');
+		await expect(
+			page.locator('.compact-metric-card').filter({ hasText: 'Awaiting input (page)' })
+		).toContainText('1');
 	});
 
 	test('customization persists while critical indicators stay visible', async ({ page }) => {

@@ -1,10 +1,10 @@
 import type { NodeWithResources, VM } from '#lib/api/types.ts';
 import type { Incident } from '#lib/bff/alerting.ts';
-import type { OverviewResponse } from '#lib/bff/types.ts';
+import type { OverviewResponse, TaskListItem } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
 import { targetHref } from '#lib/alerts/rules.ts';
 import { formatBytes } from '#lib/monitoring/format.ts';
-import { getTaskStatusMeta, normalizeTaskStatus, taskDetailHref } from '#lib/webui/tasks.ts';
+import { getTaskStatusMeta, isActiveTaskStatus, normalizeTaskStatus, taskDetailHref } from '#lib/webui/tasks.ts';
 import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
 import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
 import {
@@ -245,9 +245,7 @@ export function formatRecentTasks(tasks: OverviewTask[]): RecentTaskViewModel[] 
 
 export function getActiveTopologyResourceIds(tasks: RecentTaskViewModel[]): string[] {
 	return tasks
-		.filter((task) =>
-			['queued', 'running', 'pending', 'accepted', 'in_progress'].includes(task.status.toLowerCase())
-		)
+		.filter((task) => isActiveTaskStatus(task.status))
 		.map((task) => task.resource_id)
 		.filter(Boolean);
 }
@@ -258,12 +256,21 @@ export interface FleetBriefingItem {
 	note: string;
 }
 
+/** Truthful scope of the host rows supplied to briefing/capacity helpers. */
+export interface HostInventoryScope {
+	loaded: number;
+	total: number | null;
+	complete: boolean;
+	error?: string | null;
+}
+
 export function buildFleetBriefing(
 	overview: OverviewModel,
 	nodes: NodeWithResources[],
 	vms: VM[],
 	nowMs: number = Date.now(),
-	acquisitionStale = false
+	acquisitionStale = false,
+	hostScope?: HostInventoryScope
 ): FleetBriefingItem[] {
 	const observations = nodes.map((node) => ({
 		observation: describeNodeObservation(
@@ -306,11 +313,17 @@ export function buildFleetBriefing(
 	} else {
 		hostNote = 'Host observations are fresh';
 	}
+	if (hostScope && !hostScope.complete) {
+		const loaded = hostScope.loaded ?? nodes.length;
+		const total = hostScope.total ?? loaded;
+		const detail = hostScope.error ? ` (${hostScope.error})` : '';
+		hostNote = `${hostNote} · Partial host inventory: ${loaded} of ${total} hosts loaded${detail}`;
+	}
 
 	return [
 		{
 			label: 'Host reporting',
-			value: `${overview.nodes_total || nodes.length} hosts`,
+			value: `${overview.nodes_total || hostScope?.total || nodes.length} hosts`,
 			note: hostNote
 		},
 		{
@@ -506,6 +519,8 @@ export interface CapacityOverview {
 	totalHosts: number;
 	missingHosts: number;
 	utilizationStatus: 'not_reported';
+	scopeLabel: string;
+	scopeComplete: boolean;
 }
 
 function finiteNumber(value: unknown): number | null {
@@ -541,7 +556,8 @@ function formatCount(value: number): string {
  */
 export function buildCapacityOverview(
 	nodes: NodeWithResources[],
-	nowMs: number = Date.now()
+	nowMs: number = Date.now(),
+	hostScope?: HostInventoryScope
 ): CapacityOverview {
 	let cpuCommitted = 0;
 	let cpuTotal = 0;
@@ -690,13 +706,22 @@ export function buildCapacityOverview(
 	];
 
 	const missingHostIds = new Set([...cpuMissingNodeIds, ...memoryMissingNodeIds]);
+	const loadedHosts = nodes.length;
+	const scopeComplete = hostScope?.complete ?? true;
+	const fleetTotal = hostScope?.total ?? loadedHosts;
+	const hostWord = loadedHosts === 1 ? 'host' : 'hosts';
+	const scopeLabel = scopeComplete
+		? `Global fleet allocation · ${reportingHosts} of ${loadedHosts} ${hostWord} reporting capacity`
+		: `Partial host inventory · ${reportingHosts} of ${loadedHosts} loaded ${hostWord} reporting capacity · ${loadedHosts} of ${fleetTotal} fleet hosts loaded${hostScope?.error ? ` (${hostScope.error})` : ''}`;
 	return {
 		cards,
 		hotspots,
 		reportingHosts,
-		totalHosts: nodes.length,
+		totalHosts: loadedHosts,
 		missingHosts: missingHostIds.size,
-		utilizationStatus: 'not_reported'
+		utilizationStatus: 'not_reported',
+		scopeLabel,
+		scopeComplete
 	};
 }
 
@@ -728,11 +753,21 @@ export interface AttentionItem {
 	taskId?: string | null;
 }
 
+export type TriageFetchState = 'idle' | 'loading' | 'ready' | 'error';
+
 export interface BuildAttentionInput {
 	overview: OverviewModel;
 	nodes: NodeWithResources[];
 	incidents?: Incident[];
 	incidentsTotal?: number;
+	incidentsState?: TriageFetchState;
+	incidentsStale?: boolean;
+	incidentsLoaded?: boolean;
+	failureTasks?: TaskListItem[];
+	failureTasksTotal?: number;
+	failureTasksState?: TriageFetchState;
+	failureTasksStale?: boolean;
+	failureTasksLoaded?: boolean;
 	nowMs?: number;
 	acquisitionStale?: boolean;
 	liveDegraded?: boolean;
@@ -781,10 +816,37 @@ function alertSeverity(severity: string): AttentionSeverity {
 	return 'warning';
 }
 
+export function failedTaskFilterHref(status: string | null | undefined): string {
+	const key = normalizeTaskStatus(status ?? undefined);
+	if (key === 'failed') return '/tasks?status=failed';
+	if (key === 'rejected') return '/tasks?status=rejected';
+	if (key === 'conflict') return '/tasks?status=conflict';
+	return '/tasks';
+}
+
 function addAlertItems(
 	items: AttentionItem[],
-	overview: OverviewModel
+	overview: OverviewModel,
+	input: BuildAttentionInput
 ): void {
+	const shownRows = overview.alerts.length;
+	const unresolved = Math.max(0, overview.unresolved_alerts || 0);
+	const totalSignals = Math.max(unresolved, shownRows);
+	const omitted = Math.max(0, totalSignals - shownRows);
+	const visibilityNote =
+		totalSignals > 0
+			? `Showing ${shownRows} of ${totalSignals} unresolved alerts${
+					omitted > 0 ? ` · ${omitted} not included in overview alert rows` : ''
+				}`
+			: null;
+	const stateNote =
+		input.incidentsState === 'loading'
+			? 'Incident details loading; overview alert summary shown'
+			: input.incidentsState === 'error'
+				? input.incidentsStale
+					? 'Stale: incident refresh failed; showing overview alert summary'
+					: 'Incident detail request failed; showing overview alert summary'
+				: null;
 	const grouped = new Map<string, OverviewAlert[]>();
 	for (const alert of overview.alerts) {
 		const key = `${alert.severity}:${alert.scope}:${alert.summary}`;
@@ -794,16 +856,17 @@ function addAlertItems(
 	}
 	for (const [key, alerts] of grouped) {
 		const first = alerts[0];
+		const baseMeta =
+			alerts.length > 1
+				? `${alerts.length} duplicate signals grouped · scope ${first.scope}`
+				: `Scope: ${first.scope} · source: overview alerts`;
 		items.push({
 			id: `alert:${key}`,
 			kind: 'incident',
 			severity: alertSeverity(first.severity),
 			title: first.summary,
 			detail: `Unresolved alert reported on ${first.scope}. Open incident context for details.`,
-			meta:
-				alerts.length > 1
-					? `${alerts.length} duplicate signals grouped · scope ${first.scope}`
-					: `Scope: ${first.scope} · source: overview alerts`,
+			meta: [baseMeta, visibilityNote, stateNote].filter(Boolean).join(' · '),
 			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
 			count: alerts.length,
 			grouped: alerts.length > 1,
@@ -817,9 +880,46 @@ function addAlertItems(
 			severity: 'warning',
 			title: `${overview.unresolved_alerts} unresolved incident${overview.unresolved_alerts === 1 ? '' : 's'} reported`,
 			detail: 'Incident detail rows were not supplied on this response; open Alerts for incident context.',
-			meta: `Count: ${overview.unresolved_alerts} · source: overview API`,
+			meta: [
+				`Count: ${overview.unresolved_alerts}`,
+				'source: overview API',
+				visibilityNote,
+				stateNote
+			]
+				.filter(Boolean)
+				.join(' · '),
 			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
 			count: overview.unresolved_alerts,
+			grouped: false,
+			incidentId: null
+		});
+	} else if (grouped.size === 0 && input.incidentsState === 'error') {
+		items.push({
+			id: 'alert:incident-error',
+			kind: 'incident',
+			severity: 'warning',
+			title: 'Incident details unavailable',
+			detail: 'Monitoring incident details could not be loaded and no overview alert summary was supplied.',
+			meta: 'Source: monitoring incidents API · incident detail request failed',
+			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			count: 1,
+			grouped: false,
+			incidentId: null
+		});
+	} else if (
+		grouped.size === 0 &&
+		input.incidentsState === 'loading' &&
+		!input.incidentsLoaded
+	) {
+		items.push({
+			id: 'alert:incidents-loading',
+			kind: 'incident',
+			severity: 'info',
+			title: 'Loading incident details…',
+			detail: 'Checking monitoring incidents before declaring the fleet clear.',
+			meta: 'Source: monitoring incidents API',
+			links: [{ label: 'Open incidents', href: '/alerts?tab=incidents' }],
+			count: 1,
 			grouped: false,
 			incidentId: null
 		});
@@ -829,7 +929,8 @@ function addAlertItems(
 function addIncidentItems(
 	items: AttentionItem[],
 	incidents: Incident[],
-	incidentsTotal: number
+	incidentsTotal: number,
+	input: BuildAttentionInput
 ): void {
 	const active = incidents.filter((incident) => incident.status !== 'resolved');
 	if (active.length === 0) return;
@@ -877,7 +978,12 @@ function addIncidentItems(
 			`Target ${target}`,
 			`Status ${first.status}`,
 			first.rule_id ? `Rule ${first.rule_id}` : null,
-			incidentsTotal > active.length ? `Showing ${active.length} of ${incidentsTotal} unresolved` : null
+			`Source: monitoring incidents API`,
+			incidentsTotal > active.length ? `Showing ${active.length} of ${incidentsTotal} unresolved` : null,
+			input.incidentsStale
+				? 'Stale: incident refresh failed; showing last successful incident details'
+				: null,
+			input.incidentsState === 'loading' ? 'Refreshing incident details' : null
 		].filter(Boolean);
 		items.push({
 			id: `incident:${key}`,
@@ -900,15 +1006,58 @@ function addIncidentItems(
 
 function addFailedOperationItems(
 	items: AttentionItem[],
-	overview: OverviewModel
+	overview: OverviewModel,
+	input: BuildAttentionInput
 ): void {
 	const seen = new Set<string>();
+	const candidates: Array<{ task: OverviewTask; source: string }> = [];
+	const failureRows = input.failureTasks ?? [];
+	const failureRowsCount = failureRows.length;
+	const failureTotal = Math.max(0, input.failureTasksTotal ?? failureRowsCount);
+	const limitNote =
+		failureTotal > failureRowsCount
+			? `Showing ${failureRowsCount} of ${failureTotal} failed/rejected/conflict tasks (bounded)`
+			: null;
+	const failureLookupNote =
+		input.failureTasksState === 'error'
+			? input.failureTasksStale
+				? 'Stale: failure-task refresh failed; showing last successful failure tasks'
+				: 'Failure-task lookup unavailable; showing overview recent tasks'
+			: input.failureTasksState === 'loading'
+				? 'Loading failed/rejected/conflict tasks'
+				: null;
+
+	for (const row of failureRows) {
+		const status = normalizeTaskStatus(row.status);
+		if (status !== 'failed' && status !== 'rejected' && status !== 'conflict') continue;
+		if (row.task_id && seen.has(row.task_id)) continue;
+		if (row.task_id) seen.add(row.task_id);
+		const operation = row.operation || row.resource_name || row.resource_id || 'Operation';
+		candidates.push({
+			task: {
+				task_id: row.task_id,
+				status: row.status,
+				summary: operation,
+				resource_kind: row.resource_kind,
+				resource_id: row.resource_id ?? '',
+				operation,
+				started_unix_ms: row.started_unix_ms ?? 0,
+				error_code: row.error_code ?? null,
+				error_message: row.error_message ?? null
+			},
+			source: 'tasks API (failed, rejected, conflict)'
+		});
+	}
 	for (const task of overview.recent_tasks) {
 		const status = normalizeTaskStatus(task.status);
-		const failed = status === 'failed' || status === 'rejected' || status === 'conflict';
-		if (!failed) continue;
+		if (status !== 'failed' && status !== 'rejected' && status !== 'conflict') continue;
 		if (task.task_id && seen.has(task.task_id)) continue;
 		if (task.task_id) seen.add(task.task_id);
+		candidates.push({ task, source: 'overview recent tasks' });
+	}
+
+	for (const { task, source } of candidates) {
+		const status = normalizeTaskStatus(task.status);
 		const meta = getTaskStatusMeta(task.status);
 		const cause = getTaskFailureCause(task);
 		const code = sanitizeDiagnosticText(cause?.code ?? null);
@@ -925,7 +1074,7 @@ function addFailedOperationItems(
 		if (task.task_id) {
 			links.push({ label: 'View task detail', href: taskDetailHref(task.task_id) });
 		}
-		links.push({ label: 'Review failed tasks', href: '/tasks?status=failed' });
+		links.push({ label: 'Review failed tasks', href: failedTaskFilterHref(task.status) });
 		const detailParts = [
 			task.resource_id ? `${task.resource_kind}/${task.resource_id}` : null,
 			message,
@@ -936,7 +1085,9 @@ function addFailedOperationItems(
 			code ? `Cause ${code}` : null,
 			task.task_id ? `Task ${task.task_id}` : null,
 			`Status ${meta.label}`,
-			'Source: overview recent tasks'
+			`Source: ${source}`,
+			limitNote,
+			failureLookupNote
 		].filter(Boolean);
 		items.push({
 			id: `task:${task.task_id || `${operation}:${task.resource_kind}:${task.resource_id}`}`,
@@ -1054,14 +1205,19 @@ function addCapacityItems(
  */
 export function buildAttentionItems(input: BuildAttentionInput): AttentionItem[] {
 	const items: AttentionItem[] = [];
-	addFailedOperationItems(items, input.overview);
+	addFailedOperationItems(items, input.overview, input);
 	const activeIncidents = (input.incidents ?? []).filter(
 		(incident) => incident.status !== 'resolved'
 	);
 	if (activeIncidents.length > 0) {
-		addIncidentItems(items, activeIncidents, input.incidentsTotal ?? activeIncidents.length);
+		addIncidentItems(
+			items,
+			activeIncidents,
+			input.incidentsTotal ?? activeIncidents.length,
+			input
+		);
 	} else {
-		addAlertItems(items, input.overview);
+		addAlertItems(items, input.overview, input);
 	}
 	addFreshnessItems(items, input);
 	addCapacityItems(

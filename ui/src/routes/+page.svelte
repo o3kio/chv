@@ -19,9 +19,9 @@
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { taskStream } from '#lib/stores/task-stream.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
-	import { listIncidents, type Incident } from '#lib/bff/alerting.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
+	import { dashboardTriage } from '#lib/stores/dashboard-triage.svelte.ts';
 	import { isAuthExpiryError } from '#lib/webui/freshness.ts';
 	import {
 		buildAttentionItems,
@@ -41,13 +41,9 @@
 	let panelCollapsed = $state<Record<PanelId, boolean>>({ ...defaultPanelCollapsedState });
 	let panelPrefsLoaded = $state(false);
 	let nowMs = $state(Date.now());
-	let incidents = $state<Incident[]>([]);
-	let incidentsTotal = $state(0);
-	let incidentsError = $state(false);
-	let incidentFetchKey = '';
-	let incidentFetchSeq = 0;
 
 	const overview = $derived(dashboard.overview);
+	const incidents = $derived(dashboardTriage.incidents);
 	const recentTasks = $derived(formatRecentTasks(overview.recent_tasks));
 	const activeTopologyResourceIds = $derived(getActiveTopologyResourceIds(recentTasks));
 	const authExpired = $derived(
@@ -66,15 +62,23 @@
 				(liveState.inventoryLoaded || liveState.lastSuccessfulFetchAt !== null))
 	);
 	const fleetBriefing = $derived(
-		buildFleetBriefing(overview, inventory.nodes, inventory.vms, nowMs, acquisitionStale)
+		buildFleetBriefing(
+			overview,
+			inventory.nodes,
+			inventory.vms,
+			nowMs,
+			acquisitionStale,
+			liveState.nodeInventoryScope
+		)
 	);
-	const capacity = $derived(buildCapacityOverview(inventory.nodes, nowMs));
+	const capacity = $derived(
+		buildCapacityOverview(inventory.nodes, nowMs, liveState.nodeInventoryScope)
+	);
 	const attentionItems = $derived(
 		buildAttentionItems({
 			overview,
 			nodes: inventory.nodes,
-			incidents,
-			incidentsTotal,
+			...dashboardTriage.attentionInput,
 			nowMs,
 			acquisitionStale,
 			liveDegraded,
@@ -84,6 +88,25 @@
 			capacity
 		})
 	);
+	const incidentStatusText = $derived.by(() => {
+		if (!browser || authExpired) return '';
+		if (overview.state !== 'ready' && overview.state !== 'empty') return '';
+		if (dashboardTriage.incidentsState === 'loading' && !dashboardTriage.incidentsLoaded) {
+			return 'Loading incident details.';
+		}
+		if (dashboardTriage.incidentsState === 'error') {
+			if (dashboardTriage.incidentsStale && dashboardTriage.incidents.length > 0) {
+				return 'Incident refresh failed; showing last successfully loaded incident details (stale).';
+			}
+			if (dashboardTriage.incidentsStale && dashboardTriage.incidentsLoaded) {
+				return overview.unresolved_alerts > 0 || overview.alerts.length > 0
+					? 'Incident refresh failed; showing overview alert summary fallback (stale).'
+					: 'Incident refresh failed; no current incident details are available (stale).';
+			}
+			return 'Incident details could not be loaded; overview alert summary is shown instead.';
+		}
+		return '';
+	});
 	const pinnedItems = $derived(
 		selectCriticalPinItems(attentionItems, panelVisible.attention, panelCollapsed.attention)
 	);
@@ -98,57 +121,11 @@
 	);
 	const overviewPage = getPageDefinition('/');
 
-	async function loadIncidents() {
-		if (authExpired) return;
-		const authEpoch = liveState.authEpoch;
-		const seq = ++incidentFetchSeq;
-		try {
-			const response = await listIncidents(
-				{ include_resolved: false, limit: 100 },
-				getStoredToken() ?? undefined
-			);
-			if (
-				seq !== incidentFetchSeq ||
-				authEpoch !== liveState.authEpoch ||
-				liveState.authExpired ||
-				taskStream.authExpired ||
-				dashboard.authExpired
-			) {
-				return;
-			}
-			const active = (Array.isArray(response?.incidents) ? response.incidents : []).filter(
-				(incident) => incident.status !== 'resolved'
-			);
-			incidents = active;
-			incidentsTotal =
-				typeof response?.total === 'number' ? response.total : active.length;
-			incidentsError = false;
-		} catch (err) {
-			if (seq !== incidentFetchSeq) return;
-			if (isAuthExpiryError(err)) {
-				liveState.markAuthExpired();
-				return;
-			}
-			// Incident detail is best-effort: keep the overview alert summary
-			// fallback rather than blocking the default triage view.
-			incidentsError = true;
-		}
-	}
-
 	$effect(() => {
 		if (!browser) return;
 		if (overview.state !== 'ready' && overview.state !== 'empty') return;
-		if (overview.unresolved_alerts <= 0 && overview.alerts.length === 0) {
-			incidents = [];
-			incidentsTotal = 0;
-			incidentsError = false;
-			incidentFetchKey = '';
-			return;
-		}
-		const key = `${dashboard.lastSuccessAt ?? 'route'}:${overview.unresolved_alerts}:${overview.alerts.length}`;
-		if (key === incidentFetchKey) return;
-		incidentFetchKey = key;
-		void loadIncidents();
+		const key = `${dashboard.lastSuccessAt ?? 'route'}:${liveState.authEpoch}`;
+		dashboardTriage.sync(key, authExpired);
 	});
 
 	onMount(() => {
@@ -175,7 +152,7 @@
 
 		return () => {
 			clearInterval(clock);
-			incidentFetchSeq += 1;
+			dashboardTriage.dispose();
 			dashboard.stopPolling();
 			dashboard.setRouteActive(false);
 		};
@@ -218,7 +195,7 @@
 		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
 		<LoadingState title="Loading overview..." />
-	{:else if overview.state === 'empty' && inventory.nodes.length === 0}
+	{:else if overview.state === 'empty' && inventory.nodes.length === 0 && incidents.length === 0 && dashboardTriage.failureTasks.length === 0}
 		<EmptyInfrastructureState
 			title="No resources yet"
 			description="No clouds or hosts have been reported yet."
@@ -291,10 +268,9 @@
 			{/if}
 		</div>
 
-		{#if incidentsError && overview.unresolved_alerts > 0}
-			<p class="sr-only" role="status">
-				Incident details could not be loaded; overview alert summary is shown instead.
-			</p>
-		{/if}
+	{/if}
+
+	{#if incidentStatusText}
+		<p class="sr-only" role="status" data-testid="incident-status">{incidentStatusText}</p>
 	{/if}
 </div>

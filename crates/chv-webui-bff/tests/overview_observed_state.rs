@@ -336,3 +336,43 @@ async fn overview_counts_network_and_node_health_case_insensitively() {
     assert_eq!(body["nodes_total"], 2);
     assert_eq!(body["nodes_degraded"], 1);
 }
+
+#[tokio::test]
+async fn overview_counts_retry_pending_and_awaiting_operator_input_as_active_tasks() {
+    let state = build_state().await;
+    let token = seed_jwt_as(&state, "viewer").await;
+
+    for (operation_id, status) in [
+        ("op-pending", "Pending"),
+        ("op-accepted", "Accepted"),
+        ("op-running", "Running"),
+        ("op-retry", "RetryPending"),
+        ("op-await", "AwaitingOperatorInput"),
+        ("op-succeeded", "Succeeded"),
+        ("op-failed", "Failed"),
+        ("op-rejected", "Rejected"),
+        ("op-cancelled", "Cancelled"),
+        ("op-stale", "Stale"),
+        ("op-conflict", "Conflict"),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+             VALUES (?, ?, 'vm', 'vm-1', 'StartVm', ?)",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(status)
+        .execute(&state.pool)
+        .await
+        .expect("seed operation");
+    }
+
+    let (status, body) = post_overview(&state, &token).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(
+        body["active_tasks"].as_i64(),
+        Some(5),
+        "Pending/Accepted/Running/RetryPending/AwaitingOperatorInput are the active set: {body}"
+    );
+}
