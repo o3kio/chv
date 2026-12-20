@@ -368,6 +368,56 @@ pub struct AddNetParams {
     pub id: Option<String>,
 }
 
+/// Failure phase for [`HypervisorAdapter::snapshot_vm_lifecycle`].
+///
+/// The caller needs the phase to distinguish a pre-effect inspection refusal
+/// from a post-pause/ post-snapshot outcome that may have left the guest
+/// paused or the artifact partial.
+#[derive(Debug)]
+pub enum SnapshotVmFailure {
+    /// `vm.info` failed before any mutation.
+    Inspect(ChvError),
+    /// Pause failed; neither snapshot nor resume was attempted.
+    Pause(ChvError),
+    /// The snapshot request failed; a running guest was resumed successfully.
+    Snapshot(ChvError),
+    /// The snapshot request failed and the guest could not be proven resumed.
+    SnapshotAndResume {
+        snapshot: ChvError,
+        resume: ChvError,
+    },
+    /// The snapshot succeeded or was indeterminate, but the guest could not be
+    /// proven resumed.
+    Resume(ChvError),
+    /// The caller's resume gate refused the post-snapshot resume. The guest is
+    /// left paused for inspection. `snapshot_error` preserves the snapshot
+    /// request outcome (when it failed) so a post-send
+    /// `OutcomeUnknown`/`Timeout` snapshot is not reported as a definite
+    /// conflict when the artifact may be partial or committed.
+    ResumeRefused {
+        reason: String,
+        snapshot_error: Option<ChvError>,
+    },
+}
+
+/// Durable resume fence consulted by the snapshot lifecycle between the
+/// snapshot request and resuming a paused guest.
+#[async_trait]
+pub trait SnapshotResumeGate: Send + Sync {
+    /// `Some(reason)` refuses the internal resume; the guest stays paused.
+    ///
+    /// The lifecycle calls this after the snapshot and again immediately
+    /// before sending the resume request (under the adapter's per-VM lifecycle
+    /// lock when it has one), so a fence persisted between those points is
+    /// still honoured. Implementations must be read-only with respect to the
+    /// guest and must not acquire a lock that is held while waiting on the
+    /// adapter lifecycle lock.
+    async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String>;
+
+    /// The internal resume succeeded for this operation.
+    async fn resume_admitted(&self, vm_id: &str, operation_id: &str);
+}
+
 #[async_trait]
 pub trait HypervisorAdapter: Send + Sync + 'static {
     // --- VM Lifecycle ---
@@ -472,6 +522,68 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         destination: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
+
+    /// Coordinate a crash-consistent VM snapshot under one adapter-owned
+    /// per-VM lifecycle lock: inspect the guest, pause it when running, issue
+    /// the snapshot, consult `resume_gate`, and resume a paused guest whether
+    /// the snapshot succeeded or failed.
+    ///
+    /// Adapters that own a per-VM lifecycle lock MUST override this method so
+    /// the lock spans `vm.info` -> pause -> snapshot -> gate -> resume. The
+    /// default preserves the per-call contract for adapters without one.
+    async fn snapshot_vm_lifecycle(
+        &self,
+        vm_id: &str,
+        destination: &str,
+        operation_id: &str,
+        resume_gate: &dyn SnapshotResumeGate,
+    ) -> Result<(), SnapshotVmFailure> {
+        let info = self
+            .vm_info(vm_id)
+            .await
+            .map_err(SnapshotVmFailure::Inspect)?;
+        let was_running = info.state.eq_ignore_ascii_case("running");
+        if was_running {
+            self.pause_vm(vm_id, Some(operation_id))
+                .await
+                .map_err(SnapshotVmFailure::Pause)?;
+        }
+        let snapshot_result = self
+            .snapshot_vm(vm_id, destination, Some(operation_id))
+            .await;
+        if was_running {
+            if let Some(reason) = resume_gate.resume_refusal(vm_id, operation_id).await {
+                return Err(SnapshotVmFailure::ResumeRefused {
+                    reason,
+                    snapshot_error: snapshot_result.err(),
+                });
+            }
+            // Re-check immediately before issuing the resume request. A fence
+            // persisted after the first check (including while an adapter
+            // reads the live state before resuming) must still keep the guest
+            // paused.
+            if let Some(reason) = resume_gate.resume_refusal(vm_id, operation_id).await {
+                return Err(SnapshotVmFailure::ResumeRefused {
+                    reason,
+                    snapshot_error: snapshot_result.err(),
+                });
+            }
+            if let Err(resume_error) = self.resume_vm(vm_id, Some(operation_id)).await {
+                return Err(match snapshot_result {
+                    Ok(()) => SnapshotVmFailure::Resume(resume_error),
+                    Err(snapshot_error) => SnapshotVmFailure::SnapshotAndResume {
+                        snapshot: snapshot_error,
+                        resume: resume_error,
+                    },
+                });
+            }
+            resume_gate.resume_admitted(vm_id, operation_id).await;
+        }
+        match snapshot_result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(SnapshotVmFailure::Snapshot(error)),
+        }
+    }
 
     async fn restore_snapshot(
         &self,

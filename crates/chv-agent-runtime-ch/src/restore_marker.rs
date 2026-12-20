@@ -78,6 +78,28 @@ impl std::fmt::Display for MarkerReadError {
 
 impl std::error::Error for MarkerReadError {}
 
+/// Failure class for [`resolve_new_snapshot_destination`].
+///
+/// `Invalid` is a deterministic refusal (bad identifier/path shape, symlink
+/// component, or an already-existing destination leaf); `Io` is an
+/// environmental failure while preparing the confined snapshot root.
+#[derive(Debug)]
+pub enum SnapshotDestinationError {
+    Invalid(String),
+    Io(String),
+}
+
+impl std::fmt::Display for SnapshotDestinationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => write!(f, "invalid snapshot destination: {reason}"),
+            Self::Io(reason) => write!(f, "snapshot destination unavailable: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotDestinationError {}
+
 pub fn marker_path(vm_dir: &Path) -> PathBuf {
     vm_dir.join(RESTORE_MARKER_FILE)
 }
@@ -895,6 +917,176 @@ fn absolute_clean_path(path: &Path, label: &str) -> Result<PathBuf, String> {
         }
     }
     Ok(out)
+}
+
+fn snapshot_destination_dir_error(error: io::Error, label: &str) -> SnapshotDestinationError {
+    match error.raw_os_error() {
+        Some(libc::ELOOP) => {
+            SnapshotDestinationError::Invalid(format!("{label} must not be a symlink"))
+        }
+        Some(libc::ENOTDIR) => SnapshotDestinationError::Invalid(format!(
+            "{label} must be a real directory (not a symlink or non-directory)"
+        )),
+        _ => SnapshotDestinationError::Io(format!("{label} is unavailable: {error}")),
+    }
+}
+
+/// Ensure `parent/name` is a real directory without following symlinks.
+/// Creates it with `mkdirat` only when missing, then opens it with
+/// `O_DIRECTORY|O_NOFOLLOW` (so an existing symlink or non-directory fails
+/// closed even across the create/open race).
+fn ensure_child_dir_no_follow(
+    parent: RawFd,
+    name: &str,
+    label: &str,
+) -> Result<File, SnapshotDestinationError> {
+    let cname = cstring_name(name)
+        .map_err(|error| SnapshotDestinationError::Invalid(format!("{label}: {error}")))?;
+    // SAFETY: `parent` is a live directory fd and `cname` is a valid
+    // NUL-terminated string for the duration of the call.
+    let rc = unsafe { libc::mkdirat(parent, cname.as_ptr(), 0o755) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EEXIST) {
+            return Err(SnapshotDestinationError::Io(format!(
+                "{label} cannot create directory: {error}"
+            )));
+        }
+    }
+    openat_dir_child_raw(parent, name).map_err(|error| snapshot_destination_dir_error(error, label))
+}
+
+/// Ensure an absolute directory chain exists, creating missing components
+/// under no-follow directory fds. Any symlink/non-directory component is
+/// refused rather than traversed.
+fn ensure_absolute_dir_chain_no_follow(
+    path: &Path,
+    label: &str,
+) -> Result<File, SnapshotDestinationError> {
+    if !path.is_absolute() {
+        return Err(SnapshotDestinationError::Invalid(format!(
+            "{label} must be absolute"
+        )));
+    }
+    let mut current = open_root_or_cwd(true)
+        .map_err(|error| SnapshotDestinationError::Io(format!("{label} root: {error}")))?;
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => {
+                let name = part.to_str().ok_or_else(|| {
+                    SnapshotDestinationError::Invalid(format!("{label} is not valid UTF-8"))
+                })?;
+                if name.is_empty() || name == "." || name == ".." {
+                    return Err(SnapshotDestinationError::Invalid(format!(
+                        "{label} contains an invalid component"
+                    )));
+                }
+                current = ensure_child_dir_no_follow(
+                    current.as_raw_fd(),
+                    name,
+                    &format!("{label} component {name:?}"),
+                )?;
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(SnapshotDestinationError::Invalid(format!(
+                    "{label} contains a traversal or prefix component"
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Validate and prepare a new VM snapshot destination confined to
+/// `{runtime_dir}/vms/{vm_id}/snapshots`.
+///
+/// The requested value has the same shape the Core runtime has always
+/// accepted: a single safe relative name, or an absolute path directly under
+/// this VM's snapshot root. Structural validation happens BEFORE any
+/// directory is created, all directory traversal is no-follow, and an
+/// existing destination leaf (file, directory, or symlink) is refused at
+/// check time.
+///
+/// Residual same-host TOCTOU: this returns a pathname that Cloud Hypervisor
+/// later opens by name. The check refuses a pre-planted leaf at admission
+/// time, but it is not an atomic no-replace reservation; a writer capable of
+/// mutating the snapshot root between this check and the hypervisor's create
+/// can still race it.
+pub fn resolve_new_snapshot_destination(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<PathBuf, SnapshotDestinationError> {
+    if !is_safe_vm_id(vm_id) {
+        return Err(SnapshotDestinationError::Invalid(
+            "unsafe vm_id for vm snapshot".to_string(),
+        ));
+    }
+    let requested_path =
+        validate_clean_snapshot_request(requested).map_err(SnapshotDestinationError::Invalid)?;
+    let canonical_runtime = absolute_clean_path(runtime_dir, "runtime dir")
+        .map_err(SnapshotDestinationError::Invalid)?;
+    let canonical_root = canonical_runtime.join("vms").join(vm_id).join("snapshots");
+    let leaf_name = if requested_path.is_absolute() {
+        let parent = requested_path.parent().ok_or_else(|| {
+            SnapshotDestinationError::Invalid(
+                "absolute snapshot destination must name a directory".to_string(),
+            )
+        })?;
+        if parent != canonical_root {
+            return Err(SnapshotDestinationError::Invalid(
+                "absolute snapshot destination must be directly under the snapshot root"
+                    .to_string(),
+            ));
+        }
+        requested_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                SnapshotDestinationError::Invalid(
+                    "snapshot destination must end in a snapshot directory name".to_string(),
+                )
+            })?
+            .to_string()
+    } else {
+        requested_path
+            .to_str()
+            .ok_or_else(|| {
+                SnapshotDestinationError::Invalid(
+                    "relative snapshot destination must be valid UTF-8".to_string(),
+                )
+            })?
+            .to_string()
+    };
+    if !is_safe_vm_id(&leaf_name) {
+        return Err(SnapshotDestinationError::Invalid(
+            "snapshot destination leaf name is unsafe".to_string(),
+        ));
+    }
+
+    // Only structurally valid requests may create missing runtime/snapshot
+    // directories. Every step is no-follow, so a symlinked ancestor cannot
+    // redirect the snapshot outside the VM's snapshot root.
+    let runtime_fd = ensure_absolute_dir_chain_no_follow(&canonical_runtime, "runtime dir")?;
+    let vms_fd = ensure_child_dir_no_follow(runtime_fd.as_raw_fd(), "vms", "vms root")?;
+    let vm_dir_fd = ensure_child_dir_no_follow(vms_fd.as_raw_fd(), vm_id, "vm runtime dir")?;
+    let snapshots_fd =
+        ensure_child_dir_no_follow(vm_dir_fd.as_raw_fd(), "snapshots", "snapshot root")?;
+    match fstatat_nofollow(snapshots_fd.as_raw_fd(), &leaf_name) {
+        Ok(Some(_)) => {
+            return Err(SnapshotDestinationError::Invalid(format!(
+                "snapshot destination {leaf_name:?} already exists"
+            )));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            return Err(SnapshotDestinationError::Io(format!(
+                "cannot inspect snapshot destination {leaf_name:?}: {error}"
+            )));
+        }
+    }
+    Ok(canonical_root.join(leaf_name))
 }
 
 struct PinnedSnapshot {
@@ -4405,6 +4597,136 @@ mod tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn resolve_new_snapshot_destination_accepts_relative_and_absolute_and_creates_root() {
+        let dir = temp_vm_dir();
+        let runtime = dir.path().join("runtime");
+        // Relative bare name creates missing runtime/vms/vm/snapshots but not
+        // the destination leaf itself.
+        let relative = resolve_new_snapshot_destination(&runtime, "vm-1", "snap-1").unwrap();
+        assert_eq!(
+            relative,
+            runtime
+                .join("vms")
+                .join("vm-1")
+                .join("snapshots")
+                .join("snap-1")
+        );
+        assert!(relative.parent().unwrap().is_dir());
+        assert!(
+            !relative.exists(),
+            "the destination leaf is created by the hypervisor, not us"
+        );
+
+        // The absolute shape directly under the same root resolves to the
+        // same path and is still accepted while the leaf does not exist.
+        let absolute_text = relative.to_string_lossy().into_owned();
+        let absolute = resolve_new_snapshot_destination(&runtime, "vm-1", &absolute_text).unwrap();
+        assert_eq!(absolute, relative);
+    }
+
+    #[test]
+    fn resolve_new_snapshot_destination_refuses_invalid_without_creating_directories() {
+        let dir = temp_vm_dir();
+        let runtime = dir.path().join("runtime");
+        for (vm_id, requested) in [
+            ("../vm", "snap-1"),
+            ("vm-1", "../escape"),
+            ("vm-1", "/tmp/escape"),
+            ("vm-1", "a/b"),
+            ("vm-1", ".."),
+            ("vm-1", ""),
+            ("vm-1", "bad name"),
+            ("vm-1", "/var/lib/chv/snapshots/escape"),
+            ("vm-1", "vm-1/snap-1"),
+        ] {
+            let error = resolve_new_snapshot_destination(&runtime, vm_id, requested)
+                .expect_err("invalid request must be refused");
+            assert!(
+                matches!(error, SnapshotDestinationError::Invalid(_)),
+                "{vm_id:?}/{requested:?} must be Invalid, got {error:?}"
+            );
+        }
+        assert!(
+            !runtime.exists(),
+            "invalid requests must not create the runtime or snapshot root"
+        );
+    }
+
+    #[test]
+    fn resolve_new_snapshot_destination_refuses_existing_leaf_and_symlink_components() {
+        let ctx = snapshot_ctx("vm-1");
+        let existing = ctx.vm_dir.join("snapshots").join("snap-existing");
+        fs::create_dir(&existing).unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-existing"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+        let file_leaf = ctx.vm_dir.join("snapshots").join("snap-file");
+        fs::write(&file_leaf, b"occupied").unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-file"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+        let symlink_leaf = ctx.vm_dir.join("snapshots").join("snap-link");
+        symlink(
+            ctx.vm_dir.join("snapshots").join("snap-existing"),
+            &symlink_leaf,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-link"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+        assert!(
+            symlink_leaf.symlink_metadata().is_ok(),
+            "refusing the symlink leaf must not remove or replace it"
+        );
+
+        // Symlinked runtime_dir itself.
+        let ctx = snapshot_ctx("vm-1");
+        let base = ctx.runtime.parent().unwrap().to_path_buf();
+        let runtime_link = base.join("runtime-link");
+        symlink(&ctx.runtime, &runtime_link).unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&runtime_link, "vm-1", "snap-new"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+
+        // Symlinked vms ancestor.
+        let ctx = snapshot_ctx("vm-1");
+        let runtime = &ctx.runtime;
+        let real_vms = runtime.join("real-vms");
+        fs::rename(runtime.join("vms"), &real_vms).unwrap();
+        symlink(&real_vms, runtime.join("vms")).unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(runtime, "vm-1", "snap-new"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+
+        // Symlinked vm_id ancestor.
+        let ctx = snapshot_ctx("vm-1");
+        symlink(
+            ctx.runtime.join("vms").join("vm-1"),
+            ctx.runtime.join("vms").join("vm-2"),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-2", "snap-new"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
+
+        // Symlinked snapshots ancestor.
+        let ctx = snapshot_ctx("vm-1");
+        let real_snapshots = ctx.runtime.join("real-snapshots");
+        fs::rename(ctx.vm_dir.join("snapshots"), &real_snapshots).unwrap();
+        symlink(&real_snapshots, ctx.vm_dir.join("snapshots")).unwrap();
+        assert!(matches!(
+            resolve_new_snapshot_destination(&ctx.runtime, "vm-1", "snap-new"),
+            Err(SnapshotDestinationError::Invalid(_))
+        ));
     }
 
     #[test]

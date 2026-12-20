@@ -11997,6 +11997,161 @@ async fn canonical_snapshot_name_accepts_and_clears_its_marker_at_terminal() {
     );
 }
 
+/// E04 P5-C3: VM snapshot destination validation happens at control-plane
+/// admission, before any operation row is journaled. Structurally invalid
+/// shapes are refused; safe relative names and absolute paths with safe
+/// leaves still accept and preserve their raw destination as the dispatch
+/// correlation payload (the agent runtime owns root confinement).
+#[tokio::test]
+async fn snapshot_vm_rejects_structurally_invalid_destination_before_journaling() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-vm-snap", Some("legacy")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cp-snap", "node-vm-snap").await;
+
+    for (index, destination) in [
+        "",
+        "../escape",
+        "a/b",
+        ".",
+        "..",
+        "bad\\name",
+        "/var//snap",
+        "/var/./snap",
+        "/var/snap/",
+        "bad name",
+        "/tmp/bad name",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let operation_id = format!("op-cp-snap-invalid-{index}");
+        let result = service
+            .snapshot_vm(
+                proto::SnapshotVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: operation_id.clone(),
+                        ..snapshot_family_meta("node-vm-snap")
+                    }),
+                    node_id: "node-vm-snap".into(),
+                    vm_id: "vm-cp-snap".into(),
+                    destination: destination.into(),
+                },
+                None,
+            )
+            .await;
+        match result {
+            Err(ControlPlaneServiceError::InvalidArgument(message)) => {
+                assert!(
+                    message.contains("snapshot_path"),
+                    "{destination:?} must name snapshot_path, got: {message}"
+                );
+            }
+            other => {
+                panic!("expected INVALID_ARGUMENT for destination {destination:?}, got {other:?}")
+            }
+        }
+        assert_eq!(
+            operation_count(&pool).await,
+            0,
+            "invalid destination {destination:?} must not journal an operation"
+        );
+    }
+
+    for (operation_id, destination) in [
+        ("op-cp-snap-relative", "snap-lab"),
+        (
+            "op-cp-snap-absolute",
+            "/var/lib/chv/vms/vm-cp-snap/snapshots/snap-abs",
+        ),
+    ] {
+        let ack = service
+            .snapshot_vm(
+                proto::SnapshotVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: operation_id.into(),
+                        ..snapshot_family_meta("node-vm-snap")
+                    }),
+                    node_id: "node-vm-snap".into(),
+                    vm_id: "vm-cp-snap".into(),
+                    destination: destination.into(),
+                },
+                None,
+            )
+            .await
+            .expect("a structurally valid VM snapshot destination must accept");
+        assert_eq!(ack.result.expect("ack result").status, "OK");
+        let correlation: Option<String> = sqlx::query_scalar(
+            "SELECT correlation_id FROM operations \
+             WHERE operation_type = 'SnapshotVm' AND correlation_id = ?",
+        )
+        .bind(destination)
+        .fetch_one(&pool)
+        .await
+        .expect("accepted snapshot must preserve the raw destination payload");
+        assert_eq!(correlation.as_deref(), Some(destination));
+    }
+    assert_eq!(operation_count(&pool).await, 2);
+}
+
+/// E04 P5-C3: SnapshotVm admission preserves both authority modes. CP journals
+/// the operation for a legacy node (legacy direct effector) and for a
+/// core-managed node (agent journals a Core SnapshotVm); it does not add an
+/// accept-time refusal that would strand running-VM snapshots on core nodes.
+#[tokio::test]
+async fn snapshot_vm_accepts_legacy_and_core_managed_nodes() {
+    let (service, pool) = snapshot_family_test_service().await;
+    for (node, mode, vm, operation_id, destination) in [
+        (
+            "node-vm-legacy",
+            "legacy",
+            "vm-vm-legacy",
+            "op-vm-snap-legacy",
+            "snap-legacy",
+        ),
+        (
+            "node-vm-core",
+            "core-managed",
+            "vm-vm-core",
+            "op-vm-snap-core",
+            "/var/lib/chv/vms/vm-vm-core/snapshots/snap-core",
+        ),
+    ] {
+        seed_node_with_authority_mode(&pool, node, Some(mode)).await;
+        seed_restore_snapshot_vm(&pool, vm, node).await;
+        let ack = service
+            .snapshot_vm(
+                proto::SnapshotVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: operation_id.into(),
+                        ..snapshot_family_meta(node)
+                    }),
+                    node_id: node.into(),
+                    vm_id: vm.into(),
+                    destination: destination.into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{mode} SnapshotVm must accept: {error}"));
+        let accepted = ack.result.expect("ack result");
+        assert_eq!(accepted.status, "OK");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(&accepted.operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Accepted");
+        let correlation: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&accepted.operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(correlation.as_deref(), Some(destination));
+    }
+}
+
 /// A caller-supplied `meta.operation_id` is a type-agnostic `request:<id>`
 /// key, so replaying it with a different snapshot name must be refused before
 /// any marker write. Otherwise the same-owner arm would rewrite the marker to

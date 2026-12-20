@@ -34,8 +34,13 @@
 //! not an infinite-retry failure). M2.2a deliberately adds no durable handle
 //! persistence; the fallback narrows that debt to the cache-empty case.
 
-use crate::adapter::{CloudHypervisorAdapter, VmConfig, VmDiskConfig, VmNicConfig};
-use crate::restore_marker::{self, MarkerReadError, RestoreMarker, RestorePhase};
+use crate::adapter::{
+    CloudHypervisorAdapter, SnapshotResumeGate, SnapshotVmFailure, VmConfig, VmDiskConfig,
+    VmNicConfig,
+};
+use crate::restore_marker::{
+    self, MarkerReadError, RestoreMarker, RestorePhase, SnapshotDestinationError,
+};
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{CanonicalRequest, MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{OperationKind, RequestedPowerState, StorageAttachmentRef};
@@ -47,7 +52,7 @@ use chv_hypervisor_api::resources::{
 };
 use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{debug, error, info, warn};
 
@@ -82,6 +87,46 @@ pub trait LeaseFenceOracle: Send + Sync {
     /// The adapter resume for `operation_id` succeeded. An implementation
     /// clears only the matching resume authorization and retains the fence.
     async fn resume_admitted(&self, vm_id: &str, operation_id: &str);
+}
+
+/// Snapshot-specific bridge from [`LeaseFenceOracle`] to the adapter's
+/// coordinated snapshot lifecycle. The adapter calls `resume_refusal` after
+/// the snapshot request and again immediately before sending the internal
+/// resume (under the adapter's per-VM lifecycle lock when it has one), so a
+/// fence written during the pause window or between the first admission and
+/// the resume request still blocks the stale writer. The oracle only reads the
+/// durable fence cache; lease enforcement records the fence after its pause
+/// ladder without holding that cache lock while acquiring a VM lifecycle lock
+/// (and the adapter holds its lifecycle lock only while reading the fence), so
+/// there is no lock-order cycle.
+struct SnapshotFenceGate<'a> {
+    lease_fence: Option<&'a dyn LeaseFenceOracle>,
+}
+
+#[async_trait::async_trait]
+impl SnapshotResumeGate for SnapshotFenceGate<'_> {
+    async fn resume_refusal(&self, vm_id: &str, operation_id: &str) -> Option<String> {
+        let oracle = self.lease_fence?;
+        match oracle.resume_refusal(vm_id, operation_id).await {
+            Some(reason) => {
+                warn!(
+                    marker = "NFS_LEASE_FENCED_VM:",
+                    vm_id,
+                    operation_id,
+                    reason = %reason,
+                    "refusing to resume a paused VM after snapshot: lease-fenced without matching resume authorization"
+                );
+                Some(reason)
+            }
+            None => None,
+        }
+    }
+
+    async fn resume_admitted(&self, vm_id: &str, operation_id: &str) {
+        if let Some(oracle) = self.lease_fence {
+            oracle.resume_admitted(vm_id, operation_id).await;
+        }
+    }
 }
 
 /// E04 M2 safety gate: is the source volume attached to a VM that is
@@ -196,64 +241,6 @@ pub(crate) fn is_safe_resource_id(value: &str) -> bool {
         && !value.contains('\0')
         && value != "."
         && value != ".."
-}
-
-/// Resolve a Core `SnapshotVm` artifact id to a path confined to this VM's
-/// snapshot root.
-///
-/// The legacy RPC calls the value a "destination", and the BFF sends an
-/// absolute path built from the agent runtime dir. Core execution still must
-/// never let a pre-journaled value escape the node's own snapshot area, so:
-///
-/// - a bare name must be one safe component and lands directly in the root;
-/// - an absolute path is accepted only when its parent canonicalizes to the
-///   root (which admits the BFF's `{runtime_dir}/vms/{vm}/snapshots/{id}`);
-/// - `..`, path prefixes, empty names, and parents outside the root are
-///   refused before the hypervisor sees the value.
-async fn resolve_snapshot_destination(
-    runtime_dir: &Path,
-    vm_id: &str,
-    requested: &str,
-) -> Result<PathBuf, RuntimeFailure> {
-    let root = vm_runtime_dir(runtime_dir, vm_id).join("snapshots");
-    tokio::fs::create_dir_all(&root)
-        .await
-        .map_err(|_| RuntimeFailure::Internal)?;
-    let root = tokio::fs::canonicalize(&root)
-        .await
-        .map_err(|_| RuntimeFailure::Internal)?;
-
-    let requested_path = Path::new(requested);
-    if requested_path
-        .components()
-        .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
-    {
-        return Err(RuntimeFailure::InvalidRequest);
-    }
-    let Some(file_name) = requested_path.file_name().and_then(|name| name.to_str()) else {
-        return Err(RuntimeFailure::InvalidRequest);
-    };
-    if !is_safe_resource_id(file_name) {
-        return Err(RuntimeFailure::InvalidRequest);
-    }
-
-    if requested_path.is_absolute() {
-        let parent = requested_path
-            .parent()
-            .ok_or(RuntimeFailure::InvalidRequest)?;
-        let parent = tokio::fs::canonicalize(parent)
-            .await
-            .map_err(|_| RuntimeFailure::InvalidRequest)?;
-        if parent != root {
-            return Err(RuntimeFailure::InvalidRequest);
-        }
-    } else if requested_path.components().count() != 1 {
-        // A relative value must be one bare artifact name, never a
-        // multi-component path.
-        return Err(RuntimeFailure::InvalidRequest);
-    }
-
-    Ok(root.join(file_name))
 }
 
 /// The validated `nfs` export identity carried by a Core storage
@@ -599,6 +586,30 @@ impl CloudHypervisorCoreRuntime {
                 RuntimeFailure::Ambiguous
             }
             other => Self::map_err(other),
+        }
+    }
+
+    /// Snapshot lifecycle errors after the pause window has started: an
+    /// indeterminate transport outcome (lost reply / timeout) may have left
+    /// the guest paused or the artifact half-written, so it is `Ambiguous`
+    /// rather than a definite terminal failure. Deterministic refusals keep
+    /// their stable typed mapping.
+    fn snapshot_error_is_ambiguous(error: &ChvError) -> bool {
+        matches!(
+            error,
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. }
+        )
+    }
+
+    fn map_snapshot_lifecycle_err(error: ChvError) -> RuntimeFailure {
+        if Self::snapshot_error_is_ambiguous(&error) {
+            warn!(
+                error = ?error,
+                "vm snapshot lifecycle outcome is ambiguous; leaving it for inspection"
+            );
+            RuntimeFailure::Ambiguous
+        } else {
+            Self::map_err(error)
         }
     }
 
@@ -3116,6 +3127,9 @@ impl CloudHypervisorCoreRuntime {
         operation: &OperationJournalEntry,
         op_id: &str,
     ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        if operation.operation.kind != OperationKind::SnapshotVm {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
         let MutationCommand::SnapshotVm {
             vm_id,
             snapshot_name,
@@ -3123,54 +3137,122 @@ impl CloudHypervisorCoreRuntime {
         else {
             return Err(RuntimeFailure::InvalidRequest);
         };
+        let journal_vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if journal_vm_id != &vm_id {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
         if !is_safe_resource_id(vm_id.as_str()) {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        // Prove the guest exists with a read-only preflight before a valid
+        // destination creates runtime/snapshot directories, so an unknown
+        // guest refusal leaves the runtime tree untouched. The authoritative
+        // state read still happens inside the adapter's single-flight
+        // lifecycle lock below.
+        self.adapter
+            .vm_info(vm_id.as_str())
+            .await
+            .map_err(Self::map_err)?;
         // M9: the legacy RPC calls this a "destination" and historically
         // accepted a path straight into `file://{destination}`. Confine it to
-        // this VM's snapshot root before any hypervisor effect: a bare name
-        // resolves under the root, and an absolute path is admitted only when
-        // its canonical parent is the root (the BFF's path shape).
-        let destination =
-            resolve_snapshot_destination(&self.runtime_dir, vm_id.as_str(), &snapshot_name).await?;
+        // this VM's snapshot root before any hypervisor effect: structural
+        // validation runs before directory creation, traversal is no-follow,
+        // and an existing destination leaf (including a symlink) is refused
+        // at check time. Residual same-host TOCTOU: the hypervisor later
+        // reopens the returned pathname, so a writer able to race the
+        // snapshot root between this check and Cloud Hypervisor's create is
+        // not atomically excluded.
+        let destination = restore_marker::resolve_new_snapshot_destination(
+            &self.runtime_dir,
+            vm_id.as_str(),
+            &snapshot_name,
+        )
+        .map_err(|error| {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                error = %error,
+                "vm snapshot destination refused"
+            );
+            match error {
+                SnapshotDestinationError::Invalid(_) => RuntimeFailure::InvalidRequest,
+                SnapshotDestinationError::Io(_) => RuntimeFailure::Internal,
+            }
+        })?;
         let destination = destination
             .to_str()
             .ok_or(RuntimeFailure::InvalidRequest)?
             .to_string();
-        let state = self
-            .adapter
-            .vm_info(vm_id.as_str())
-            .await
-            .map_err(Self::map_err)?;
-        let was_running = state.state.eq_ignore_ascii_case("running");
-        if was_running {
-            self.adapter
-                .pause_vm(vm_id.as_str(), Some(op_id))
-                .await
-                .map_err(Self::map_err)?;
-        }
-        let snapshot_result = self
-            .adapter
-            .snapshot_vm(vm_id.as_str(), &destination, Some(op_id))
-            .await;
-        let resume_result = if was_running {
-            Some(self.adapter.resume_vm(vm_id.as_str(), Some(op_id)).await)
-        } else {
-            None
+        let gate = SnapshotFenceGate {
+            lease_fence: self.lease_fence.as_deref(),
         };
-        if let Some(Err(error)) = &resume_result {
-            warn!(
-                vm_id = vm_id.as_str(),
-                operation_id = op_id,
-                error = ?error,
-                "vm snapshot resume failed; the guest may remain paused"
-            );
+        match self
+            .adapter
+            .snapshot_vm_lifecycle(vm_id.as_str(), &destination, op_id, &gate)
+            .await
+        {
+            Ok(()) => Ok(None),
+            Err(SnapshotVmFailure::Inspect(error)) => Err(Self::map_err(error)),
+            Err(SnapshotVmFailure::Pause(error)) => Err(Self::map_snapshot_lifecycle_err(error)),
+            Err(SnapshotVmFailure::Snapshot(error)) => Err(Self::map_snapshot_lifecycle_err(error)),
+            Err(SnapshotVmFailure::Resume(error)) => {
+                // The guest was paused and the snapshot may have succeeded,
+                // but it could not be proven running again. Never
+                // terminalize as definite failure and never blind-retry:
+                // surface ambiguity for inspection.
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    error = ?error,
+                    "vm snapshot resume failed; the guest may remain paused"
+                );
+                Err(RuntimeFailure::Ambiguous)
+            }
+            Err(SnapshotVmFailure::SnapshotAndResume { snapshot, resume }) => {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    operation_id = op_id,
+                    error = ?snapshot,
+                    resume_error = ?resume,
+                    "vm snapshot and resume both failed; the guest may remain paused"
+                );
+                Err(RuntimeFailure::Ambiguous)
+            }
+            Err(SnapshotVmFailure::ResumeRefused {
+                reason,
+                snapshot_error,
+            }) => {
+                // A fence refusal skips the internal resume and leaves the
+                // guest paused. If the snapshot request itself was
+                // indeterminate (post-send OutcomeUnknown/Timeout), preserve
+                // that ambiguity: the artifact may be partial or committed, so
+                // a definite Conflict/Failed would be wrong.
+                if snapshot_error
+                    .as_ref()
+                    .is_some_and(Self::snapshot_error_is_ambiguous)
+                {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        reason = %reason,
+                        snapshot_error = ?snapshot_error,
+                        "vm snapshot outcome ambiguous and internal resume refused by lease fence; leaving guest paused for inspection"
+                    );
+                    Err(RuntimeFailure::Ambiguous)
+                } else {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        operation_id = op_id,
+                        reason = %reason,
+                        "vm snapshot internal resume refused by lease fence; leaving guest paused"
+                    );
+                    Err(RuntimeFailure::Conflict)
+                }
+            }
         }
-        snapshot_result.map_err(Self::map_err)?;
-        if let Some(Err(error)) = resume_result {
-            return Err(Self::map_err(error));
-        }
-        Ok(None)
     }
 
     /// Corroborate `adapter.vm_info` with the runtime-dir `/proc` liveness

@@ -28,6 +28,7 @@ cellhv-core-operations = { version = "0.1.0", path = "../cellhv-core-operations"
 cellhv-core-store = { version = "0.1.0", path = "../cellhv-core-store" }
 tempfile = { workspace = true }
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

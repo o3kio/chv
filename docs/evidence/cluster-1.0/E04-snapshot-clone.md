@@ -553,3 +553,141 @@ which is itself part of the #947 gap. The `vm delete` cleanup was completed with
 `POST /v1/vms/mutate` (fresh generation) because `POST /v1/vms/delete` kept
 replaying the stale operation; that workaround and the evidence are recorded in
 #970. No product state was changed outside this lab.
+
+## 9. Running-VM `SnapshotVm` hardening (unit/integration tests only, 2026-12-20)
+
+Status: **unit/integration only; no new lab lane was run for this slice.**
+The sections above remain the lab evidence for stopped-volume
+`SnapshotVolume`/`CloneVolume` and the recorded gaps for running-VM snapshots,
+restart mid-copy, cross-node, and 5-node lanes. This slice adds code fences and
+focused tests; it does not change the qualification status and does not turn
+any "not run" row above into lab evidence. Issue #866 remains open.
+
+### 9.1 What was hardened and tested
+
+- **Runtime pause → snapshot → resume ordering.**
+  `crates/chv-agent-runtime-ch/src/core_runtime.rs` validates the journal kind
+  and matching VM subject before side effects, preflights guest existence with
+  a read-only `vm_info` before destination directories are created, then runs
+  the snapshot through one adapter-owned per-VM lifecycle lock spanning the
+  authoritative `vm.info`, pause, snapshot, `LeaseFenceOracle` resume check,
+  and resume (default trait path for other adapters; process adapter holds
+  `vm_op_lock` across the whole sequence, so a concurrent lifecycle caller
+  cannot interleave between pause/snapshot or snapshot/resume). The protocol
+  only pauses a running guest, snapshots the paused state, and resumes on both
+  snapshot success and snapshot failure. Process adapter `vm.pause`,
+  `vm.snapshot`, and `vm.resume` use the post-send-unknown transport:
+  pre-connect failures stay deterministic `Io`, while write/read/timeout/
+  malformed-response failures after delivery are `OutcomeUnknown` with the
+  operation label. Deterministic pause refusal maps to its typed
+  `RuntimeFailure` and skips snapshot/resume; a pause
+  transport/timeout/`OutcomeUnknown` is `Ambiguous` and skips snapshot/resume;
+  a resume failure after a snapshot attempt returns `Ambiguous` (the guest may
+  remain paused); a snapshot transport/timeout/`OutcomeUnknown` after the
+  pause window is `Ambiguous` after the resume attempt; a deterministic
+  snapshot failure still resumes and keeps its typed refusal. The lease-fence
+  oracle is consulted after the snapshot and re-checked immediately before
+  sending the internal `vm.resume` under the per-VM lifecycle lock (the
+  default trait path also re-checks twice), so a fence persisted after the
+  first admission — including during the live-state read before resume — skips
+  `vm.resume` and leaves the guest paused rather than letting a stale writer
+  resume it. A completed/deterministic snapshot plus a fence refusal returns
+  `Conflict`; when the snapshot request itself failed with post-send
+  `OutcomeUnknown`/`Timeout`, the refusal preserves that snapshot failure and
+  returns `Ambiguous` (the artifact may be partial or committed) while still
+  skipping resume and leaving the guest paused. The final gate check and
+  socket send are not an atomic transaction with the durable fence writer; the
+  re-check closes the identified first-check-to-resume window. The oracle only
+  reads the fence cache under the lifecycle lock, while enforcement records the
+  fence after its pause ladder without holding the cache lock during a VM
+  lifecycle-lock acquisition, so no lock-order cycle is introduced. Stopped
+  guests skip the pause window; unknown guests fail closed without creating
+  runtime/snapshot directories.
+- **Artifact/path confinement and no-second-writer fences.**
+  `restore_marker::resolve_new_snapshot_destination` validates the request
+  shape and VM id before creating any directory, confines the destination to
+  `{runtime_dir}/vms/{vm_id}/snapshots`, traverses/creates directories with
+  no-follow `openat`/`mkdirat`, refuses symlink or non-directory components and
+  an existing destination leaf (file, directory, or symlink) at check time,
+  and maps structural refusals to `InvalidRequest` / environmental failures to
+  `Internal`. The CP admission path, Core operations journal boundary, agent
+  Core adapter, and legacy adapter similarly reject malformed destinations
+  before journaling (`"lab-snap"` and valid absolute paths still accepted).
+  Residual same-host TOCTOU is explicitly **not** closed atomically: the check
+  refuses a pre-planted leaf/symlink, but Cloud Hypervisor later opens the
+  returned pathname by name, so a same-host writer able to race the snapshot
+  root between this check and the hypervisor's create is not excluded by an
+  atomic no-replace reservation.
+- **Restart / in-doubt recovery.**
+  A claimed `SnapshotVm` interrupted by agent restart is classified
+  `InspectRequired` with a recovery assessment, stays `Running`, is never
+  scheduled back to the runtime, and leaves the restart set only after explicit
+  operator `resolve_inspect_required`. An ambiguous `SnapshotVm` likewise stays
+  `Running` and quarantines same-VM successors until resolved. No durable
+  paused marker or automatic paused-guest resume effector is implemented: an
+  interrupted or ambiguous running snapshot can leave the guest paused, and
+  the guest remains paused until explicit operator inspection and an explicit
+  `ResumeVm` operation (covered by the operator-flow test).
+- **Authority-mode admission.**
+  CP `SnapshotVm` admission was pinned for both `legacy` and `core-managed`
+  nodes (core-managed agents journal the Core command; CP does not add an
+  accept-time refusal that would strand it). Existing legacy direct-path
+  coverage remains.
+
+### 9.2 Tests added / run
+
+- `chv-agent-runtime-ch`:
+  `restore_marker::tests::resolve_new_snapshot_destination_accepts_relative_and_absolute_and_creates_root`,
+  `resolve_new_snapshot_destination_refuses_invalid_without_creating_directories`,
+  `resolve_new_snapshot_destination_refuses_existing_leaf_and_symlink_components`;
+  `core_runtime_test` snapshot cases (traversal refusal, absolute destination
+  acceptance, pause/snapshot/resume ordering, stopped guest, unknown guest
+  leaving the runtime tree untouched, journal kind/subject mismatch, existing
+  leaf, symlinked snapshot root, typed pause refusal, pause ambiguity, resume
+  failure after snapshot, ambiguous snapshot failure still resuming,
+  snapshot+resume failure, lease fence written between pause and resume
+  refusing internal resume and leaving the guest paused, ambiguous
+  `OutcomeUnknown`/`Timeout` snapshot plus fence refusal staying `Ambiguous`
+  without resume and leaving the guest paused, a fence written between the
+  first resume admission and the pre-resume re-check refusing with `Conflict`
+  and leaving the guest paused, explicit operator `ResumeVm` resuming a
+  crash-paused guest, and the existing failed-snapshot-resumes case); process
+  adapter
+  `snapshot_vm_lifecycle_waits_for_lifecycle_lock_before_vm_info`,
+  `snapshot_vm_lifecycle_excludes_concurrent_caller_through_resume`,
+  `snapshot_vm_lifecycle_resume_gate_refusal_leaves_guest_paused`,
+  `snapshot_vm_lifecycle_rechecks_resume_gate_before_vm_resume`,
+  `lifecycle_requests_lost_reply_are_outcome_unknown`,
+  `lifecycle_requests_hung_reply_are_outcome_unknown`,
+  `lifecycle_requests_pre_connect_failure_stays_io`,
+  `process_snapshot_transport_loss_with_fence_refusal_is_ambiguous_without_resume`,
+  and
+  `process_snapshot_transport_loss_maps_to_ambiguous_with_safe_resume_or_skip`.
+- `cellhv-core-operations`:
+  `snapshot_vm_rejects_invalid_destination_before_journaling`,
+  `snapshot_vm_restart_requires_inspection_then_operator_resolution` (plus
+  existing stale/missing-VM test).
+- `cellhv-core-executor`:
+  `restart_mid_snapshot_vm_is_inspect_required_and_never_retried`,
+  `ambiguous_snapshot_vm_is_inspect_required_and_quarantines_vm`,
+  `snapshot_vm_serializes_same_vm_operations`.
+- `chv-agent-core`:
+  `legacy_core_adapter::tests::vm_snapshot_refuses_invalid_destination_pre_journal`,
+  `agent_server::tests::core_managed_snapshot_vm_refuses_invalid_destination_before_journaling`,
+  plus the existing core-routed and legacy `snapshot_vm` tests.
+- `chv-controlplane-service`:
+  `snapshot_vm_rejects_structurally_invalid_destination_before_journaling`,
+  `snapshot_vm_accepts_legacy_and_core_managed_nodes`.
+
+Validation for this slice used the affected package tests and clippy/fmt/diff
+checks; no nested lab VM, guest boot, guest I/O, or cluster run was executed.
+
+### 9.3 Explicitly not proven / not run in this slice
+
+| Statement | Status |
+|---|---|
+| Running-VM `SnapshotVm` on the nested-KVM lab lane with guest boot, guest I/O, and artifact integrity across the pause window | **not run** |
+| Agent SIGKILL/restart mid-artifact-copy of a VM snapshot, with live artifact/partial inspection | **not run** (unit/integration cover restart classification as `InspectRequired`; no live copy lane) |
+| Durable paused marker + automatic paused-guest resume effector after crash (`ResumePausedVmSnapshotThenInspect`) | **not implemented / deferred** (restart collapses that arm to `InspectRequired`; no durable paused marker or auto-resume effector; an interrupted/ambiguous running snapshot can leave the guest paused until operator inspection and explicit `ResumeVm`; no auto-resume claim) |
+| Cross-node attach/denial for VM snapshot artifacts, 3-node concurrent lane, and 5-node/no-second-writer lane | **not run** |
+| E11 export/backup and E04/E11 qualification | **not run / unclaimed**; #866 remains open |
