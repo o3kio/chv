@@ -8,6 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Core-managed volume snapshot/clone copy authority — row 10 slice.**
+  Post-cut work on `main` after rc.23 (not in `v0.4.0-rc.22` or
+  `v0.4.0-rc.23`): core-managed `SnapshotVolume`/`CloneVolume` now resolve
+  authority fail-closed from the durable volume-owning node at accept
+  (missing/NULL/`core-native`/unknown refused before journaling), carry a
+  durable `volume-copy-authority=core-managed;` idempotency-key marker while
+  preserving raw dispatch payloads, and dispatch/replay/observe through Core
+  instead of the legacy copy replay lane. The control plane validates copy
+  authority before send: marked Core rows use direct Core snapshot/clone RPCs
+  with no legacy replay metadata and join the Core ack/observation family,
+  reusing the #959 capacity-scaled deadline policy but never entering the
+  legacy lane or emitting legacy lane metrics. Core-marked, malformed, and
+  authority-mismatched rows are refused pre-send from the legacy lane and
+  send seams; mixed-version/stale capability rows cannot route Core copies
+  into legacy replay, and the agent advertises `legacy_copy_replay_v1` only
+  for exact `legacy` authority while routing Core copy handlers before the
+  legacy replay fence. Explicit `legacy` compatibility is preserved
+  (unmarked keys, supervised lane, replay fence/marker, and deterministic
+  `[orchestrator.legacy_copy]` parsing/defaults; lane budgets remain
+  legacy-only). Proto field/schema compatibility and migration hashes are
+  unchanged. Row 10, #1050, and the ADR-050 verdict remain OPEN/NO-GO; no
+  legacy-removal claim is made.
 - **Node-control operation truth (P5-L1, #1050 adjacent finding).** Post-cut
   work on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`):
   `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`,

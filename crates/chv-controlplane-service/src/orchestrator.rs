@@ -12,7 +12,7 @@ use chv_controlplane_store::{
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
     VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_LEGACY,
-    BOOT_DID_NOT_EXECUTE_ERROR_CODE, VOLUME_CREATE_AUTHORITY_PREFIX,
+    BOOT_DID_NOT_EXECUTE_ERROR_CODE, VOLUME_COPY_AUTHORITY_PREFIX, VOLUME_CREATE_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -220,6 +220,9 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// by the Core journal. Legacy and pre-marker create rows keep the historical
 /// direct-stord lifecycle/RPC semantics (bounded retry, no Core observation).
 fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
+    if is_copy_authority_operation(&row.operation_type) {
+        return is_core_managed_copy_row(row);
+    }
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
     }
@@ -237,9 +240,7 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
     }
     matches!(
         row.operation_type.as_str(),
-        "SnapshotVolume"
-            | "CloneVolume"
-            | "DeleteVolume"
+        "DeleteVolume"
             | "DeleteVolumeSnapshot"
             | "SnapshotVm"
             | "StopVm"
@@ -261,12 +262,39 @@ fn is_core_managed_create_volume(row: &AcceptedOperationRow) -> bool {
             == Some(AUTHORITY_MODE_CORE_MANAGED)
 }
 
+/// Row 10: a SnapshotVolume/CloneVolume row accepted under Core-managed
+/// authority carries the durable `volume-copy-authority=core-managed;` prefix
+/// on its idempotency key. Unmarked historical rows keep their implicit
+/// legacy semantics.
+fn is_core_managed_copy_row(row: &AcceptedOperationRow) -> bool {
+    matches!(
+        row.operation_type.as_str(),
+        "SnapshotVolume" | "CloneVolume"
+    ) && chv_controlplane_store::volume_copy_authority_from_key(&row.idempotency_key)
+        == Some(AUTHORITY_MODE_CORE_MANAGED)
+}
+
+fn is_copy_authority_operation(operation_type: &str) -> bool {
+    matches!(operation_type, "SnapshotVolume" | "CloneVolume")
+}
+
+fn has_unrecognized_copy_authority_marker(row: &AcceptedOperationRow) -> bool {
+    is_copy_authority_operation(&row.operation_type)
+        && row
+            .idempotency_key
+            .starts_with(VOLUME_COPY_AUTHORITY_PREFIX)
+        && !is_core_managed_copy_row(row)
+}
+
 /// Operation rows whose ambiguous dispatch errors must be reconciled against
 /// the agent's durable Core execution journal instead of consuming the
 /// lifecycle family's bounded retry budget. `StopVm`, `PauseVm`, and `ResumeVm`
 /// are deliberately absent: their ambiguous sends retain bounded
 /// retry/node-removal semantics.
 fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
+    if is_copy_authority_operation(&row.operation_type) {
+        return is_core_managed_copy_row(row);
+    }
     if row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_none() {
         return false;
     }
@@ -284,7 +312,7 @@ fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     }
     matches!(
         row.operation_type.as_str(),
-        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "DeleteVolumeSnapshot" | "SnapshotVm"
+        "DeleteVolume" | "DeleteVolumeSnapshot" | "SnapshotVm"
     )
 }
 
@@ -1103,20 +1131,23 @@ impl LegacyCopyTaskContext {
             }
         }
 
-        // Row 3: a restore may sit in the supervised legacy-copy lane after
-        // acceptance (or queueing). Re-check the node authority immediately
-        // before connecting/sending: a Core-managed restore row must never use
-        // the legacy replay lane, and a legacy row must not be sent as a
-        // direct-stord restore after its node flipped to core-managed (or lost
+        // Row 10: every copy row may sit in the supervised legacy-copy lane
+        // after acceptance (or queueing). Re-check the authority class
+        // immediately before connecting/sending: a Core-managed row must never
+        // use the legacy replay lane, and a legacy/unmarked row must not be
+        // sent as direct-stord after its node flipped to core-managed (or lost
         // its explicit authority).
-        if row.operation_type == "RestoreVolume" {
-            if is_core_managed_restore_row(row) {
+        if Orchestrator::is_legacy_copy_operation(&row.operation_type) {
+            if is_core_managed_copy_row(row)
+                || has_unrecognized_copy_authority_marker(row)
+                || is_core_managed_restore_row(row)
+            {
                 return (
                     Err(ChvError::InvalidArgument {
                         field: "operation_type".to_string(),
                         reason: format!(
-                            "Core-managed RestoreVolume operation {} must not use the legacy copy replay lane",
-                            row.operation_id
+                            "Core-managed {} operation {} must not use the legacy copy replay lane",
+                            row.operation_type, row.operation_id
                         ),
                     }),
                     false,
@@ -1157,7 +1188,8 @@ impl LegacyCopyTaskContext {
                     Err(ChvError::InvalidArgument {
                         field: "authority_mode".to_string(),
                         reason: format!(
-                            "legacy RestoreVolume operation {} requires node {} authority 'legacy', found {}",
+                            "legacy {} operation {} requires node {} authority 'legacy', found {}",
+                            row.operation_type,
                             row.operation_id,
                             authority_node_id.as_str(),
                             authority.as_deref().unwrap_or("<missing>")
@@ -1233,6 +1265,15 @@ impl LegacyCopyTaskContext {
         generation: &str,
         deadline: Duration,
     ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+        if is_core_managed_copy_row(row) || has_unrecognized_copy_authority_marker(row) {
+            return Err(ChvError::InvalidArgument {
+                field: "operation_type".to_string(),
+                reason: format!(
+                    "Core-managed {} operation {} must not use the legacy copy replay lane",
+                    row.operation_type, row.operation_id
+                ),
+            });
+        }
         match row.operation_type.as_str() {
             "SnapshotVolume" => {
                 let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
@@ -1301,6 +1342,12 @@ enum SnapshotDeleteDispatchAuthority {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoreVolumeDispatchAuthority {
+    Legacy,
+    CoreManaged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeCopyDispatchAuthority {
     Legacy,
     CoreManaged,
 }
@@ -1982,10 +2029,24 @@ impl Orchestrator {
         // arm rather than polling a Core execution that never existed.
         let core_snapshot_delete_observation =
             row.operation_type == "DeleteVolumeSnapshot" && row.expected_generation.is_some();
-        let existing_core_observation_family = matches!(
-            row.operation_type.as_str(),
-            "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
-        );
+        // Row 10: legacy/unmarked SnapshotVolume/CloneVolume rows keep their
+        // historical bounded-retry dispatch-error contract; only marked
+        // Core-managed copy rows join the Core observation family. The
+        // authority-marker/authority-mode refusals resolved before send are
+        // provably pre-send and stay in the bounded retry arm below.
+        let copy_pre_send_refusal = is_core_managed_copy_row(row)
+            && (matches!(
+                e,
+                ChvError::InvalidArgument { .. }
+                    | ChvError::Conflict { .. }
+                    | ChvError::Precondition { .. }
+            ) || matches!(
+                e,
+                ChvError::BackendUnavailable { backend, .. }
+                    if backend == "controlplane-store"
+            ));
+        let existing_core_observation_family = row.operation_type == "SnapshotVm"
+            || (is_core_managed_copy_row(row) && !copy_pre_send_refusal);
         let delete_volume_observation =
             row.operation_type == "DeleteVolume" && !delete_volume_pre_send_refusal;
         let snapshot_delete_observation =
@@ -2167,6 +2228,25 @@ impl Orchestrator {
         )
     }
 
+    /// Row 10: only explicit legacy-authority copy rows may enter the
+    /// supervised legacy-copy lane. Core-managed Snapshot/Clone rows carry the
+    /// durable key marker and Core-managed restores carry positive E.
+    fn is_legacy_copy_row(row: &AcceptedOperationRow) -> bool {
+        if !Self::is_legacy_copy_operation(&row.operation_type) {
+            return false;
+        }
+        match row.operation_type.as_str() {
+            "RestoreVolume" => !is_core_managed_restore_row(row),
+            "SnapshotVolume" | "CloneVolume" => {
+                !is_core_managed_copy_row(row)
+                    && !row
+                        .idempotency_key
+                        .starts_with(VOLUME_COPY_AUTHORITY_PREFIX)
+            }
+            _ => false,
+        }
+    }
+
     /// #959 PR 3: one bounded capability lookup for the whole claim batch.
     ///
     /// Returns the operation ids that may be offloaded: a legacy-authority
@@ -2176,11 +2256,7 @@ impl Orchestrator {
     async fn legacy_copy_operation_ids(&self, rows: &[AcceptedOperationRow]) -> HashSet<String> {
         let node_ids: Vec<String> = rows
             .iter()
-            .filter(|row| {
-                Self::is_legacy_copy_operation(&row.operation_type)
-                    && !is_core_managed_restore_row(row)
-                    && row.node_id.is_some()
-            })
+            .filter(|row| Self::is_legacy_copy_row(row) && row.node_id.is_some())
             .filter_map(|row| row.node_id.clone())
             .collect::<HashSet<_>>()
             .into_iter()
@@ -2217,8 +2293,7 @@ impl Orchestrator {
         };
         rows.iter()
             .filter(|row| {
-                Self::is_legacy_copy_operation(&row.operation_type)
-                    && !is_core_managed_restore_row(row)
+                Self::is_legacy_copy_row(row)
                     && row
                         .node_id
                         .as_ref()
@@ -4149,6 +4224,74 @@ impl Orchestrator {
         }
     }
 
+    /// Row 10: resolve SnapshotVolume/CloneVolume dispatch authority without
+    /// collapsing missing or unknown modes into either path. The durable
+    /// operation-row marker must agree with the node's current authority:
+    /// marked Core rows never downgrade to `legacy`, unmarked/legacy rows
+    /// never upgrade to `core-managed`, and malformed markers fail closed.
+    async fn volume_copy_dispatch_authority(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+    ) -> Result<VolumeCopyDispatchAuthority, ChvError> {
+        if has_unrecognized_copy_authority_marker(row) {
+            return Err(ChvError::InvalidArgument {
+                field: "authority_marker".to_string(),
+                reason: format!(
+                    "{} operation {} carries an unrecognized copy authority marker",
+                    row.operation_type, row.operation_id
+                ),
+            });
+        }
+        let node_id = NodeId::new(node_id).map_err(|e| ChvError::InvalidArgument {
+            field: "node_id".to_string(),
+            reason: format!("invalid node_id {node_id:?}: {e}"),
+        })?;
+        let mode = NodeRepository::new(self.pool.clone())
+            .get_authority_mode(&node_id)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "controlplane-store".to_string(),
+                reason: format!(
+                    "failed to read authority mode for node {}: {e}",
+                    node_id.as_str()
+                ),
+            })?;
+        let authority = match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => VolumeCopyDispatchAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => VolumeCopyDispatchAuthority::CoreManaged,
+            other => {
+                return Err(ChvError::InvalidArgument {
+                    field: "authority_mode".to_string(),
+                    reason: format!(
+                        "volume copy on node {node_id} requires an explicit 'legacy' or \
+                         'core-managed' authority, found {}",
+                        other.unwrap_or("<missing>")
+                    ),
+                });
+            }
+        };
+        match (authority, is_core_managed_copy_row(row)) {
+            (VolumeCopyDispatchAuthority::Legacy, true) => Err(ChvError::InvalidArgument {
+                field: "authority_mode".to_string(),
+                reason: format!(
+                    "{} operation {} was accepted as Core-managed but node {node_id} is now \
+                     'legacy'; refusing to downgrade its dispatch authority",
+                    row.operation_type, row.operation_id
+                ),
+            }),
+            (VolumeCopyDispatchAuthority::CoreManaged, false) => Err(ChvError::InvalidArgument {
+                field: "authority_mode".to_string(),
+                reason: format!(
+                    "legacy/unmarked {} operation {} requires node {node_id} authority \
+                     'legacy', found 'core-managed'",
+                    row.operation_type, row.operation_id
+                ),
+            }),
+            _ => Ok(authority),
+        }
+    }
+
     /// Row 4: resolve VM snapshot restore dispatch authority without
     /// collapsing missing or unknown modes into the legacy path. Exact
     /// `legacy` keeps the historical direct-CH RPC on the effective VM
@@ -4984,14 +5127,17 @@ impl Orchestrator {
                         .await
                 }
             }
-            // #959 PR 1: the legacy copy family's send phase is a single named
-            // seam so the supervised copy lane (PR 3) can give these RPCs a
-            // copy-scaled deadline. Payload preparation, dispatch-attempt
-            // accounting and outcome application stay inline in
-            // `dispatch_operation`; this call is the same three RPCs in the
-            // same order with the same administrative 30 s bound as before.
+            // Row 10: SnapshotVolume/CloneVolume dispatch is authority-qualified.
+            // Explicit legacy rows keep the historical direct-stord copy RPCs;
+            // marked Core-managed rows use the direct Core RPCs with the
+            // copy-scaled deadline and never enter the legacy replay lane.
             "SnapshotVolume" | "CloneVolume" => {
-                Self::send_legacy_copy_rpc(&mut client, row, node_id, &generation).await
+                // Resolve the durable authority before any RPC. A mismatch is
+                // a typed pre-send refusal that bypasses ack classification
+                // and never polls a Core execution that was never written.
+                let authority = self.volume_copy_dispatch_authority(row, node_id).await?;
+                self.send_volume_copy_rpc(&mut client, row, node_id, &generation, authority)
+                    .await
             }
             "RestoreVolume" => {
                 // Preserve the historical raw correlation payload on the
@@ -7423,12 +7569,81 @@ impl Orchestrator {
     /// (missing-dispatch-payload failures, the DeleteVolume lease refusal, the
     /// whole migration state machine), so lifting them out would change control
     /// flow rather than preserve it.
+    async fn send_volume_copy_rpc(
+        &self,
+        client: &mut crate::node_client::NodeClient,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+        generation: &str,
+        authority: VolumeCopyDispatchAuthority,
+    ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+        debug_assert!(!has_unrecognized_copy_authority_marker(row));
+        match authority {
+            VolumeCopyDispatchAuthority::Legacy => {
+                debug_assert!(!is_core_managed_copy_row(row));
+                Self::send_legacy_copy_rpc(client, row, node_id, generation).await
+            }
+            VolumeCopyDispatchAuthority::CoreManaged => {
+                debug_assert!(is_core_managed_copy_row(row));
+                // #959 policy reuse: the capacity-scaled deadline helper is
+                // shared, but the copy lane's queue/concurrency/admission
+                // budgets and legacy replay metrics never govern a Core row.
+                let deadline = self.legacy_copy_deadline(row);
+                match row.operation_type.as_str() {
+                    "SnapshotVolume" => {
+                        let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                        client
+                            .snapshot_volume_with_deadline(
+                                node_id,
+                                &row.resource_id,
+                                generation,
+                                snapshot_name,
+                                &row.operation_id,
+                                None,
+                                deadline,
+                            )
+                            .await
+                    }
+                    "CloneVolume" => {
+                        let source = row.correlation_id.as_deref().unwrap_or("");
+                        let source_volume_id = source.strip_prefix("source=").unwrap_or(source);
+                        client
+                            .clone_volume_with_deadline(
+                                node_id,
+                                source_volume_id,
+                                &row.resource_id,
+                                generation,
+                                &row.operation_id,
+                                None,
+                                deadline,
+                            )
+                            .await
+                    }
+                    other => Err(ChvError::Internal {
+                        reason: format!(
+                            "send_volume_copy_rpc called for non-copy operation_type: {other}"
+                        ),
+                    }),
+                }
+            }
+        }
+    }
+
     async fn send_legacy_copy_rpc(
         client: &mut crate::node_client::NodeClient,
         row: &AcceptedOperationRow,
         node_id: &str,
         generation: &str,
     ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+        if is_core_managed_copy_row(row) || has_unrecognized_copy_authority_marker(row) {
+            return Err(ChvError::InvalidArgument {
+                field: "operation_type".to_string(),
+                reason: format!(
+                    "Core-managed {} operation {} must not use the legacy copy replay lane",
+                    row.operation_type, row.operation_id
+                ),
+            });
+        }
         match row.operation_type.as_str() {
             "SnapshotVolume" => {
                 let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
@@ -13131,6 +13346,7 @@ mod tests {
 
         let pool = create_test_pool().await;
         seed_node(&pool, "node-att").await;
+        seed_copy_node(&pool, "node-att", "legacy", false).await;
 
         // A class-carrying source volume, cloned through the real #501
         // transaction so the target row is exactly what production
@@ -19410,6 +19626,10 @@ mod tests {
     #[derive(Clone)]
     struct MockLifecycleAgent {
         snapshot_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::SnapshotVolumeRequest>>>,
+        /// Row 10: per-call observation of the #959 legacy-copy replay marker,
+        /// so tests can prove Core-managed copy dispatch never opts into the
+        /// legacy replay fence while explicit legacy dispatch still does.
+        snapshot_replay_markers: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
         snapshot_status: tonic::Status,
         /// #959 PR 3: hold every `snapshot_volume` response for this long, so
         /// the supervision tests can model a copy that outlives the tick and
@@ -19456,6 +19676,9 @@ mod tests {
         /// tests can pin the durable E/G and provenance split.
         delete_snapshot_calls:
             std::sync::Arc<std::sync::Mutex<Vec<proto::DeleteVolumeSnapshotRequest>>>,
+        /// Row 10: every CloneVolume request and its #959 replay marker.
+        clone_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::CloneVolumeRequest>>>,
+        clone_replay_markers: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
         /// Restore volume: every request the CP sent, so tests can pin the
         /// legacy wire shape vs the Core E/G/provenance fence.
         restore_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::RestoreVolumeRequest>>>,
@@ -19519,6 +19742,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 snapshot_calls: Default::default(),
+                snapshot_replay_markers: Default::default(),
                 snapshot_status: tonic::Status::ok(""),
                 snapshot_delay: None,
                 ack_overrides: Default::default(),
@@ -19535,6 +19759,8 @@ mod tests {
                 delete_calls: Default::default(),
                 delete_status: tonic::Status::ok(""),
                 delete_snapshot_calls: Default::default(),
+                clone_calls: Default::default(),
+                clone_replay_markers: Default::default(),
                 restore_calls: Default::default(),
                 restore_snapshot_calls: Default::default(),
                 network_policy_calls: Default::default(),
@@ -19554,6 +19780,7 @@ mod tests {
     fn mock_lifecycle_agent() -> MockLifecycleAgent {
         MockLifecycleAgent {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_replay_markers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::ok(""),
             snapshot_delay: None,
             ack_overrides: std::sync::Arc::default(),
@@ -19575,6 +19802,8 @@ mod tests {
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::ok(""),
             delete_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            clone_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            clone_replay_markers: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             restore_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             create_status: tonic::Status::ok(""),
@@ -19735,6 +19964,10 @@ mod tests {
             &self,
             request: tonic::Request<proto::SnapshotVolumeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            let replay_marker = request
+                .metadata()
+                .get(chv_common::LEGACY_COPY_REPLAY_METADATA_KEY)
+                .is_some();
             let inner = request.into_inner();
             let op_id = inner
                 .meta
@@ -19742,6 +19975,10 @@ mod tests {
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
             self.snapshot_calls.lock().unwrap().push(inner);
+            self.snapshot_replay_markers
+                .lock()
+                .unwrap()
+                .push(replay_marker);
             if self.snapshot_status.code() != tonic::Code::Ok {
                 return Err(self.snapshot_status.clone());
             }
@@ -20239,12 +20476,21 @@ mod tests {
             &self,
             request: tonic::Request<proto::CloneVolumeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+            let replay_marker = request
+                .metadata()
+                .get(chv_common::LEGACY_COPY_REPLAY_METADATA_KEY)
+                .is_some();
             let inner = request.into_inner();
             let op_id = inner
                 .meta
                 .as_ref()
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
+            self.clone_calls.lock().unwrap().push(inner);
+            self.clone_replay_markers
+                .lock()
+                .unwrap()
+                .push(replay_marker);
             let Some(ack) = self.ack_override("clone_volume") else {
                 return Err(tonic::Status::unimplemented(""));
             };
@@ -20547,6 +20793,7 @@ mod tests {
     /// `volumes.node_id`), and an Accepted `SnapshotVolume` operation.
     async fn seed_snapshot_op(pool: &StorePool, node_id: &str, volume_id: &str, op_id: &str) {
         seed_node(pool, node_id).await;
+        seed_copy_node(pool, node_id, "core-managed", false).await;
         seed_volume(pool, volume_id, node_id).await;
         seed_accepted_op(
             pool,
@@ -20557,6 +20804,14 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
+        sqlx::query("UPDATE operations SET idempotency_key = ? WHERE operation_id = ?")
+            .bind(format!(
+                "{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-{op_id}"
+            ))
+            .bind(op_id)
+            .execute(pool)
+            .await
+            .expect("mark canonical core-managed SnapshotVolume operation");
     }
 
     /// #947 review: seed the dispatch payload (`correlation_id`) that names
@@ -24343,6 +24598,7 @@ mod tests {
                 }
                 "CloneVolume" => {
                     seed_node(&pool, case.node).await;
+                    seed_copy_node(&pool, case.node, "core-managed", false).await;
                     seed_volume(&pool, case.resource, case.node).await;
                     seed_accepted_op(
                         &pool,
@@ -24353,6 +24609,15 @@ mod tests {
                         "2026-01-01T00:00:00Z",
                     )
                     .await;
+                    sqlx::query("UPDATE operations SET idempotency_key = ? WHERE operation_id = ?")
+                        .bind(format!(
+                            "{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-{}",
+                            case.op
+                        ))
+                        .bind(case.op)
+                        .execute(&pool)
+                        .await
+                        .expect("mark canonical core-managed CloneVolume operation");
                 }
                 _ => seed_snapshot_op(&pool, case.node, case.resource, case.op).await,
             }
@@ -24561,6 +24826,7 @@ mod tests {
                     }
                     "CloneVolume" => {
                         seed_node(&pool, case.node).await;
+                        seed_copy_node(&pool, case.node, "core-managed", false).await;
                         seed_volume(&pool, case.resource, case.node).await;
                         seed_accepted_op(
                             &pool,
@@ -24571,6 +24837,17 @@ mod tests {
                             "2026-01-01T00:00:00Z",
                         )
                         .await;
+                        sqlx::query(
+                            "UPDATE operations SET idempotency_key = ? WHERE operation_id = ?",
+                        )
+                        .bind(format!(
+                            "{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-{}",
+                            case.op
+                        ))
+                        .bind(case.op)
+                        .execute(&pool)
+                        .await
+                        .expect("mark canonical core-managed CloneVolume operation");
                     }
                     _ => seed_snapshot_op(&pool, case.node, case.resource, case.op).await,
                 }
@@ -25343,6 +25620,7 @@ mod tests {
         operation_id: &str,
     ) {
         seed_node(pool, node).await;
+        seed_copy_node(pool, node, "core-managed", false).await;
         seed_volume(pool, source, node).await;
         seed_volume(pool, target, node).await;
         sqlx::query(
@@ -25365,12 +25643,17 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
-        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
-            .bind(format!("source={source}"))
-            .bind(operation_id)
-            .execute(pool)
-            .await
-            .expect("seed clone dispatch payload");
+        sqlx::query(
+            "UPDATE operations SET correlation_id = ?, idempotency_key = ? WHERE operation_id = ?",
+        )
+        .bind(format!("source={source}"))
+        .bind(format!(
+            "{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-{operation_id}"
+        ))
+        .bind(operation_id)
+        .execute(pool)
+        .await
+        .expect("seed clone dispatch payload");
     }
 
     async fn clone_target_row_counts(pool: &StorePool, target: &str) -> (i64, i64) {
@@ -27593,6 +27876,10 @@ mod tests {
         )
         .await;
         mark_node_legacy_copy_capable(&pool, "node-959-clone").await;
+        sqlx::query("UPDATE operations SET idempotency_key = 'idem-op-959-clone' WHERE operation_id = 'op-959-clone'")
+            .execute(&pool)
+            .await
+            .expect("seed explicit legacy copy fixture");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -32918,5 +33205,615 @@ mod tests {
                 error_message
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // #1050 row 10: Core-managed copy dispatch, lane/metrics fencing
+    // ------------------------------------------------------------------
+
+    /// Row 10: a marked Core-managed `SnapshotVolume` row dispatches directly
+    /// through the non-replay Core RPC with the copy-scaled deadline. The
+    /// legacy copy lane is bypassed even when shut down, no legacy-copy
+    /// admission/attempt/observation metrics are emitted for it, and the
+    /// terminal Succeeded ack clears the snapshot marker.
+    #[tokio::test]
+    async fn core_managed_snapshot_dispatches_without_legacy_lane_or_metrics() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-row10-snap", "vol-row10-snap", "op-row10-snap").await;
+        seed_snapshot_intent(&pool, "vol-row10-snap", "snap-row10", "op-row10-snap").await;
+        seed_snapshot_operation_name(&pool, "op-row10-snap", "snap-row10").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-row10-snap", agent.clone());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(1, 1, 1));
+        orchestrator.shutdown_legacy_copy_lane();
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        {
+            let _guard = metrics::set_default_local_recorder(&recorder);
+            orchestrator.tick().await.expect("core snapshot tick");
+        }
+        let metrics_text = handle.render();
+        for forbidden in [
+            "orchestrator_legacy_copy_admissions_total",
+            "orchestrator_legacy_copy_attempts_total",
+            "orchestrator_legacy_copy_duration_seconds",
+            "orchestrator_legacy_copy_observations_total",
+            "orchestrator_legacy_copy_ambiguous_outcomes_total",
+        ] {
+            assert!(
+                !metrics_text.contains(forbidden),
+                "a Core-managed copy must not emit legacy lane metric {forbidden}: {metrics_text}"
+            );
+        }
+
+        let calls = agent.snapshot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one direct Core snapshot RPC: {calls:?}");
+        assert_eq!(calls[0].node_id, "node-row10-snap");
+        assert_eq!(calls[0].volume_id, "vol-row10-snap");
+        assert_eq!(calls[0].snapshot_name, "snap-row10");
+        assert_eq!(
+            *agent.snapshot_replay_markers.lock().unwrap(),
+            vec![false],
+            "Core copy dispatch must never opt into the legacy replay fence"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-row10-snap").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_snapshot_intent(&pool, "vol-row10-snap", None).await;
+
+        let registry = orchestrator
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(registry.running.is_empty());
+        assert!(registry.queued.is_empty());
+    }
+
+    /// Row 10: a marked Core-managed `CloneVolume` row dispatches the Core
+    /// clone RPC directly (no legacy replay marker, no lane slot) and reaches
+    /// its truthful terminal state.
+    #[tokio::test]
+    async fn core_managed_clone_dispatches_directly_without_legacy_lane() {
+        let pool = create_test_pool().await;
+        seed_clone_refusal_op(
+            &pool,
+            "node-row10-clone",
+            "vol-row10-src",
+            "vol-row10-dst",
+            "op-row10-clone",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack("clone_volume", chv_common::ACK_STATUS_OK, "", "clone done");
+        spawn_mock_lifecycle_agent(&pattern, "node-row10-clone", agent.clone());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(1, 1, 1));
+        orchestrator.tick().await.expect("core clone tick");
+
+        let calls = agent.clone_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one direct Core clone RPC: {calls:?}");
+        assert_eq!(calls[0].source_volume_id, "vol-row10-src");
+        assert_eq!(calls[0].target_volume_id, "vol-row10-dst");
+        assert_eq!(
+            *agent.clone_replay_markers.lock().unwrap(),
+            vec![false],
+            "Core clone dispatch must not carry the legacy replay marker"
+        );
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-row10-clone").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        let registry = orchestrator
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(registry.running.is_empty());
+        assert!(registry.queued.is_empty());
+    }
+
+    /// Row 10: the legacy lane's capacity-scaled deadline policy still bounds
+    /// a Core-managed copy send, and an expired send stays a truthful
+    /// non-terminal Core observation (never a terminal Failed write).
+    #[tokio::test]
+    async fn core_managed_copy_timeout_observes_without_terminal_write() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(
+            &pool,
+            "node-row10-timeout",
+            "vol-row10-timeout",
+            "op-row10-timeout",
+        )
+        .await;
+        seed_snapshot_intent(
+            &pool,
+            "vol-row10-timeout",
+            "snap-row10-timeout",
+            "op-row10-timeout",
+        )
+        .await;
+        seed_snapshot_operation_name(&pool, "op-row10-timeout", "snap-row10-timeout").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_delay: Some(Duration::from_secs(30)),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-row10-timeout", agent);
+        let orchestrator = supervised_orchestrator(
+            &pool,
+            &pattern,
+            LegacyCopyConfig {
+                timeout_base_seconds: 1,
+                timeout_seconds_per_gib: 0,
+                timeout_max_seconds: 1,
+                ..copy_config(4, 1, 8)
+            },
+        );
+        let started = Instant::now();
+        orchestrator.tick().await.expect("timed-out Core copy tick");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the Core copy send must honor the configured copy deadline"
+        );
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-row10-timeout").await;
+        assert_eq!(status, "RetryPending");
+        assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        assert_eq!(
+            retry_count, 0,
+            "a post-send timeout is observed, not retried"
+        );
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert_snapshot_intent(&pool, "vol-row10-timeout", Some("create")).await;
+    }
+
+    /// Row 10 / mixed-version: Core-marked rows never enter the legacy lane,
+    /// even if a (stale/old) inventory row still advertises
+    /// `legacy_copy_replay_v1 = true` or the node later flips to `legacy`.
+    /// Malformed markers fail closed; only unmarked legacy rows on an explicit
+    /// legacy node with the capability remain eligible.
+    #[tokio::test]
+    async fn legacy_copy_lane_excludes_core_marked_rows_under_mixed_version_capability() {
+        let pool = create_test_pool().await;
+        seed_copy_node(&pool, "node-mv-legacy", "legacy", true).await;
+        seed_copy_node(&pool, "node-mv-core", "core-managed", true).await;
+        seed_copy_node(&pool, "node-mv-no-cap", "legacy", false).await;
+
+        let mut core_snap = copy_claim_row("op-mv-core-snap", "SnapshotVolume", "node-mv-core");
+        core_snap.idempotency_key =
+            format!("{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-op-mv-core-snap");
+        let mut core_clone = copy_claim_row("op-mv-core-clone", "CloneVolume", "node-mv-core");
+        core_clone.idempotency_key =
+            format!("{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-op-mv-core-clone");
+        let unmarked_on_core =
+            copy_claim_row("op-mv-unmarked-core", "SnapshotVolume", "node-mv-core");
+        let mut marked_on_legacy =
+            copy_claim_row("op-mv-marked-legacy", "SnapshotVolume", "node-mv-legacy");
+        marked_on_legacy.idempotency_key =
+            format!("{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-op-mv-marked-legacy");
+        let mut malformed_on_legacy =
+            copy_claim_row("op-mv-malformed-legacy", "SnapshotVolume", "node-mv-legacy");
+        malformed_on_legacy.idempotency_key =
+            format!("{VOLUME_COPY_AUTHORITY_PREFIX}weird;idem-op-mv-malformed-legacy");
+        let legacy_snap = copy_claim_row("op-mv-legacy-snap", "SnapshotVolume", "node-mv-legacy");
+        let legacy_clone = copy_claim_row("op-mv-legacy-clone", "CloneVolume", "node-mv-legacy");
+        let no_cap = copy_claim_row("op-mv-no-cap", "SnapshotVolume", "node-mv-no-cap");
+        let mut core_restore =
+            copy_claim_row("op-mv-core-restore", "RestoreVolume", "node-mv-legacy");
+        core_restore.expected_generation = Some(1);
+
+        let rows = vec![
+            core_snap,
+            core_clone,
+            unmarked_on_core,
+            marked_on_legacy,
+            malformed_on_legacy,
+            legacy_snap,
+            legacy_clone,
+            no_cap,
+            core_restore,
+        ];
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+        let eligible = orchestrator.legacy_copy_operation_ids(&rows).await;
+        let mut eligible_sorted: Vec<String> = eligible.into_iter().collect();
+        eligible_sorted.sort();
+        assert_eq!(
+            eligible_sorted,
+            vec![
+                "op-mv-legacy-clone".to_string(),
+                "op-mv-legacy-snap".to_string()
+            ],
+            "only explicit legacy rows on legacy+capable nodes may enter the lane"
+        );
+    }
+
+    /// Row 10: copy dispatch authority mismatches and malformed markers are
+    /// typed pre-send refusals. They never reach the agent, never poll a Core
+    /// execution that was never journaled, and exhaust truthfully to Failed.
+    #[tokio::test]
+    async fn copy_dispatch_authority_mismatch_is_bounded_pre_send_refusal() {
+        struct Case {
+            label: &'static str,
+            node_authority: &'static str,
+            capability: bool,
+            operation_type: &'static str,
+            marker: Option<&'static str>,
+            needle: &'static str,
+        }
+        let cases = [
+            Case {
+                label: "core row downgraded to legacy",
+                node_authority: "legacy",
+                capability: true,
+                operation_type: "SnapshotVolume",
+                marker: Some("core-managed"),
+                needle: "downgrade",
+            },
+            Case {
+                label: "unmarked legacy row under core-managed node",
+                node_authority: "core-managed",
+                capability: true,
+                operation_type: "SnapshotVolume",
+                marker: None,
+                needle: "requires node",
+            },
+            Case {
+                label: "malformed marker",
+                node_authority: "core-managed",
+                capability: true,
+                operation_type: "CloneVolume",
+                marker: Some("bogus"),
+                needle: "unrecognized copy authority marker",
+            },
+            Case {
+                label: "core-native authority",
+                node_authority: "core-native",
+                capability: true,
+                operation_type: "SnapshotVolume",
+                marker: Some("core-managed"),
+                needle: "explicit 'legacy' or 'core-managed'",
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = "node-row10-refusal";
+            seed_copy_node(&pool, node, case.node_authority, case.capability).await;
+            seed_volume(&pool, "vol-row10-refusal", node).await;
+            seed_accepted_op(
+                &pool,
+                "op-row10-refusal",
+                "Volume",
+                "vol-row10-refusal",
+                case.operation_type,
+                "2026-01-01T00:00:00Z",
+            )
+            .await;
+            let key = match case.marker {
+                Some(authority) => {
+                    format!("{VOLUME_COPY_AUTHORITY_PREFIX}{authority};idem-op-row10-refusal")
+                }
+                None => "idem-op-row10-refusal".to_string(),
+            };
+            sqlx::query(
+                "UPDATE operations SET correlation_id = ?, idempotency_key = ? WHERE operation_id = ?",
+            )
+            .bind(if case.operation_type == "CloneVolume" {
+                "source=vol-row10-refusal"
+            } else {
+                "snap-row10-refusal"
+            })
+            .bind(key)
+            .bind("op-row10-refusal")
+            .execute(&pool)
+            .await
+            .expect("seed row10 refusal fixture");
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+            let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+
+            orchestrator.tick().await.expect("initial refusal tick");
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-row10-refusal").await;
+            assert_eq!(status, "RetryPending", "{}: pre-send refusal", case.label);
+            assert_eq!(
+                error_code.as_deref(),
+                Some("AGENT_REJECTED"),
+                "{}: typed pre-send refusal",
+                case.label
+            );
+            assert_eq!(retry_count, 1, "{}", case.label);
+            assert!(next_retry_at.is_some(), "{}", case.label);
+            assert_eq!(completed_at, None, "{}", case.label);
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {:?}",
+                case.label,
+                case.needle,
+                error_message
+            );
+            assert!(
+                agent.snapshot_calls.lock().unwrap().is_empty()
+                    && agent.clone_calls.lock().unwrap().is_empty(),
+                "{}: no copy RPC may be sent",
+                case.label
+            );
+            assert!(
+                agent.snapshot_replay_markers.lock().unwrap().is_empty()
+                    && agent.clone_replay_markers.lock().unwrap().is_empty(),
+                "{}: no replay marker may be sent",
+                case.label
+            );
+
+            for attempt in 2..=4 {
+                backdate_next_retry_at(&pool, "op-row10-refusal").await;
+                orchestrator.tick().await.expect("retry refusal tick");
+                let (status, error_code, _, retry_count, _, completed_at) =
+                    op_row(&pool, "op-row10-refusal").await;
+                if attempt <= 3 {
+                    assert_eq!(status, "RetryPending", "{}: attempt {attempt}", case.label);
+                    assert_eq!(error_code.as_deref(), Some("AGENT_REJECTED"));
+                    assert_eq!(retry_count, attempt, "{}", case.label);
+                } else {
+                    assert_eq!(
+                        status, "Failed",
+                        "{}: bounded retries exhaust truthfully",
+                        case.label
+                    );
+                    assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+                    assert_eq!(retry_count, 3, "{}", case.label);
+                    assert!(completed_at.is_some(), "{}", case.label);
+                }
+            }
+            assert!(
+                agent.snapshot_calls.lock().unwrap().is_empty()
+                    && agent.clone_calls.lock().unwrap().is_empty(),
+                "{}: no retry may send a copy RPC",
+                case.label
+            );
+        }
+    }
+
+    /// Row 10: the legacy lane's send seam refuses marked/malformed copy rows
+    /// even if eligibility is bypassed, and the supervised task context
+    /// refuses both marked Core rows and legacy rows whose node flipped.
+    #[tokio::test]
+    async fn legacy_copy_seams_refuse_core_marked_snapshot_and_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("agent-row10-copy-guard.sock");
+        let socket_str = socket.to_str().unwrap().to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&socket_str, "node-row10-copy-guard", agent.clone());
+        let mut client = crate::node_client::NodeClient::connect(&socket)
+            .await
+            .expect("connect mock agent");
+
+        for (operation_type, key) in [
+            (
+                "SnapshotVolume",
+                format!("{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-guard"),
+            ),
+            (
+                "CloneVolume",
+                format!("{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-guard"),
+            ),
+            (
+                "SnapshotVolume",
+                format!("{VOLUME_COPY_AUTHORITY_PREFIX}malformed;idem-guard"),
+            ),
+        ] {
+            let mut row = copy_claim_row("op-row10-guard", operation_type, "node-row10-copy-guard");
+            row.idempotency_key = key;
+            row.correlation_id = Some(if operation_type == "CloneVolume" {
+                "source=vol-row10-guard".to_string()
+            } else {
+                "snap-row10-guard".to_string()
+            });
+            let error = LegacyCopyTaskContext::send_copy_rpc(
+                &mut client,
+                &row,
+                "node-row10-copy-guard",
+                "1",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect_err("legacy copy seam must refuse Core/malformed rows");
+            assert!(
+                error.to_string().contains("legacy copy replay lane"),
+                "{operation_type}: unexpected refusal: {error}"
+            );
+        }
+        assert!(agent.snapshot_calls.lock().unwrap().is_empty());
+        assert!(agent.clone_calls.lock().unwrap().is_empty());
+
+        let pool = create_test_pool().await;
+        seed_copy_node(&pool, "node-row10-flipped", "core-managed", true).await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+        let context = orchestrator.legacy_copy_task_context();
+        for operation_type in ["SnapshotVolume", "CloneVolume"] {
+            let mut row = copy_claim_row("op-row10-flipped", operation_type, "node-row10-flipped");
+            row.idempotency_key =
+                format!("{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-flipped");
+            let (result, send_started) = context.dispatch(&row, "node-row10-flipped").await;
+            let error = result.expect_err("Core-marked copy must not enter the legacy lane");
+            assert!(!send_started, "refusal must be pre-send");
+            assert!(
+                error.to_string().contains("legacy copy replay lane"),
+                "{operation_type}: unexpected refusal: {error}"
+            );
+
+            let legacy_row =
+                copy_claim_row("op-row10-legacy-flip", operation_type, "node-row10-flipped");
+            let (result, send_started) = context.dispatch(&legacy_row, "node-row10-flipped").await;
+            let error = result.expect_err("flipped legacy copy must be refused pre-send");
+            assert!(!send_started, "authority flip refusal must be pre-send");
+            assert!(
+                error
+                    .to_string()
+                    .contains("requires node node-row10-flipped authority 'legacy'"),
+                "{operation_type}: unexpected refusal: {error}"
+            );
+        }
+    }
+
+    /// Row 10: a Core-managed copy row that was orphaned in `Running` (for
+    /// example after a control-plane crash) recovers through the ordinary
+    /// 600 s reaper to `Accepted` without touching its durable snapshot
+    /// marker or retry budget. Fresh Core rows are not reaped.
+    #[tokio::test]
+    async fn core_managed_copy_orphan_is_reaped_after_grace_without_marker_loss() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(
+            &pool,
+            "node-row10-reap",
+            "vol-row10-reap",
+            "op-row10-reap-old",
+        )
+        .await;
+        seed_snapshot_intent(
+            &pool,
+            "vol-row10-reap",
+            "snap-row10-reap",
+            "op-row10-reap-old",
+        )
+        .await;
+        seed_snapshot_operation_name(&pool, "op-row10-reap-old", "snap-row10-reap").await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', retry_count = 0, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-700 seconds') \
+             WHERE operation_id = 'op-row10-reap-old'",
+        )
+        .execute(&pool)
+        .await
+        .expect("age orphaned Core copy row");
+
+        seed_snapshot_op(
+            &pool,
+            "node-row10-reap-fresh",
+            "vol-row10-reap-fresh",
+            "op-row10-reap-fresh",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running', retry_count = 0, \
+                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+             WHERE operation_id = 'op-row10-reap-fresh'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed fresh Running Core copy row");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+        assert_eq!(
+            orchestrator.reap_stuck_operations().await.expect("reap"),
+            1,
+            "only the stale Core copy row is old enough to reap"
+        );
+
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, "op-row10-reap-old").await;
+        assert_eq!(status, "Accepted");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(completed_at, None);
+        assert_snapshot_intent(&pool, "vol-row10-reap", Some("create")).await;
+        let (owner, name): (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT snapshot_operation_id, snapshot_name \
+             FROM volume_desired_state WHERE volume_id = 'vol-row10-reap'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read preserved snapshot marker");
+        assert_eq!(owner.as_deref(), Some("op-row10-reap-old"));
+        assert_eq!(name.as_deref(), Some("snap-row10-reap"));
+
+        let (fresh_status, _, _, _, _, _) = op_row(&pool, "op-row10-reap-fresh").await;
+        assert_eq!(fresh_status, "Running", "fresh Core copy stays in flight");
+    }
+
+    /// Row 10 compatibility: an explicit legacy copy on a legacy+capable node
+    /// still enters the supervised lane and still opts into the #959 legacy
+    /// replay marker. The Core-managed path above is the fenced one.
+    #[tokio::test]
+    async fn explicit_legacy_copy_still_uses_lane_and_replay_marker() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-row10-legacy-lane",
+            "vol-row10-legacy-lane",
+            "op-row10-legacy-lane",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_snapshot_operation_name(&pool, "op-row10-legacy-lane", "snap-row10-legacy").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-row10-legacy-lane", agent.clone());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator.tick().await.expect("start legacy lane copy");
+        wait_for_supervised_outcome(&orchestrator).await;
+        orchestrator.tick().await.expect("apply legacy lane ack");
+
+        assert_eq!(
+            *agent.snapshot_replay_markers.lock().unwrap(),
+            vec![true],
+            "explicit legacy lane dispatch preserves the #959 replay marker"
+        );
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, "op-row10-legacy-lane").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
     }
 }

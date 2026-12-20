@@ -3062,8 +3062,11 @@ impl std::fmt::Display for Ipv4Cidr {
 /// Only the legacy-copy lane is configurable today. The orchestrator's
 /// supervised copy lane reads `[orchestrator.legacy_copy]` at startup (#959):
 /// it bounds the number of in-flight and queued legacy `SnapshotVolume` /
-/// `RestoreVolume` / `CloneVolume` dispatches and supplies their
-/// capacity-scaled deadline. Administrative RPCs keep the fixed 30 s bound.
+/// `RestoreVolume` / `CloneVolume` dispatches on explicit `legacy`-authority
+/// nodes and supplies their capacity-scaled deadline. Since #1050 row 10,
+/// core-managed copies dispatch directly to Core without entering that lane,
+/// but reuse the same capacity-scaled deadline policy. Administrative RPCs
+/// keep the fixed 30 s bound.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct OrchestratorConfig {
     #[serde(default)]
@@ -3073,6 +3076,12 @@ pub struct OrchestratorConfig {
 /// `[orchestrator.legacy_copy]`: budget and deadline policy for the legacy
 /// (synchronous, agent-side) volume copy verbs — `SnapshotVolume`,
 /// `RestoreVolume` and `CloneVolume` on `legacy`-authority nodes (#959).
+///
+/// `max_concurrent`, `max_concurrent_per_node`, `max_queued`, and
+/// `queue_timeout_seconds` govern the legacy supervised lane only. Under
+/// #1050 row 10, core-managed copy rows never enter that lane; they reuse
+/// the capacity-scaled deadline formula below for their direct Core RPC.
+/// Existing sections continue to parse with the same defaults and validation.
 ///
 /// The control plane historically wrapped every dispatch in a fixed 30 s
 /// timeout; a legitimate copy can take minutes. The copy deadline is scaled by
@@ -3332,7 +3341,8 @@ pub struct ControlPlaneConfig {
     pub backup: FeatureGate,
     /// Dispatch scheduling (`[orchestrator]`). The supervised legacy-copy
     /// lane (#959) reads `legacy_copy` for its queue/concurrency budget and
-    /// its capacity-scaled copy deadline.
+    /// its capacity-scaled copy deadline; core-managed copies (#1050 row 10)
+    /// bypass the lane but reuse the deadline policy.
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
 }
@@ -3632,7 +3642,9 @@ mod tests {
     /// The section is absent-safe (defaults), parses an explicit table
     /// verbatim, and the loader validates it. The supervised legacy-copy
     /// lane (#959) reads `[orchestrator.legacy_copy]` for its queue and
-    /// concurrency budget and for the capacity-scaled copy deadline.
+    /// concurrency budget and for the capacity-scaled copy deadline; after
+    /// #1050 row 10 the deadline policy is also reused by direct Core copy
+    /// dispatch while lane budget fields remain legacy-only.
     #[test]
     fn legacy_copy_config_parses_defaults_and_round_trips() {
         let absent: ControlPlaneConfig =

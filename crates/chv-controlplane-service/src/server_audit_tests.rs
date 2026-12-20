@@ -4297,7 +4297,7 @@ async fn server_audit_volume_snapshot_oversized_payload_rolls_back_the_intent() 
     // Only `SnapshotVolume` is exercised: all three snapshot-family RPCs
     // enqueue through the same `enqueue_on_tx::validate` bound, so one arm
     // covers the behaviour.
-    seed_node(&db, "node-a", None).await;
+    seed_legacy_authority_node(&db, "node-a").await;
     seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
     let service = lifecycle_impl(&db);
 
