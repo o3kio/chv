@@ -4231,6 +4231,38 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts relaxed auth/pass values with trailing secrets after safe diagnostic siblings', () => {
+		for (const input of [
+			'auth = oauth, mode=oauth hunter2',
+			'auth = oauth, mode=oauth, hunter2',
+			'auth = oauth, mode=oauth SECRETVALUE',
+			'auth = oauth status=ok hunter2',
+			'pass = 100% (ok) status=ok hunter2',
+			'auth = oauth, mode=oauth\nhunter2'
+		]) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(input.startsWith('auth') ? 'auth = [redacted]' : 'pass = [redacted]');
+			expect(cleaned).not.toMatch(/hunter2|SECRETVALUE/);
+		}
+		for (const preserved of [
+			'auth = oauth, mode=oauth',
+			'auth = oauth status=ok',
+			'auth: failed status=ok',
+			'pass = 100% (ok) status=ok'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+		const jsonInput = '{"message":"auth = oauth, mode=oauth hunter2","status":"ok"}';
+		const cleanedJson = sanitizeDiagnosticText(jsonInput);
+		expect(cleanedJson).not.toBeNull();
+		expect(cleanedJson).not.toContain('hunter2');
+		expect(() => JSON.parse(cleanedJson ?? '')).not.toThrow();
+		expect(JSON.parse(cleanedJson ?? '')).toEqual({
+			message: 'auth = [redacted]',
+			status: 'ok'
+		});
+	});
+
 	it('fails closed on path-qualified wrappers while preserving slash prose', () => {
 		for (const input of [
 			'/usr/bin/time env',
@@ -4299,6 +4331,42 @@ describe('task-get response normalization', () => {
 			'command -v env',
 			'command -v set',
 			'command -V printenv'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts wrapped env invocations through audited split-argument options and conservative fallback', () => {
+		for (const input of [
+			'strace --inject open:error=EACCES env',
+			'strace --fault open:error=EACCES env',
+			'systemd-run --expand-environment no env',
+			'systemd-run --expand-environment=no env',
+			'strace --verbose all env',
+			'strace --abbrev all env',
+			'strace --raw all env',
+			'systemd-run --path-property X=Y env',
+			'systemd-run --socket-property X=Y env',
+			'nsenter --wdns /tmp env',
+			'nsenter -W /tmp env',
+			'ltrace -d 2 env',
+			'doas --user root env',
+			'strace --future-split-option value env',
+			'timeout --foreground 5 env',
+			'taskset --unknown 1 env',
+			'chroot --skip-chdir / env',
+			'chroot --unknown / env',
+			'flock --unknown /tmp/lock env',
+			'chrt --unknown 1 env'
+		]) {
+			expect(sanitizeDiagnosticText(input)).toBe('[redacted environment dump]');
+		}
+		for (const preserved of [
+			'strace --quiet /bin/true',
+			'strace --decode-fds /bin/true',
+			'strace --quiet echo diagnostic value',
+			'timeout 5 echo diagnostic value',
+			'nice echo diagnostic value'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
@@ -4476,6 +4544,79 @@ describe('task-get response normalization', () => {
 			'auth = [oauth, ldap]',
 			'{"auth":{"mode":"oauth"}}',
 			'{"auth":["oauth","ldap"]}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('recursively sanitizes every decoded JSON string value including raw environment dumps', () => {
+		for (const decoded of [
+			'function foo { echo SEKRET; }',
+			'env',
+			'printenv',
+			'export -p',
+			'declare -p',
+			'set',
+			'if true; then echo SEKRET; fi',
+			'/usr/bin/env',
+			'command env'
+		]) {
+			const cleaned = sanitizeDiagnosticText(JSON.stringify({ message: decoded, status: 'ok' }));
+			expect(cleaned).not.toBeNull();
+			expect(cleaned).not.toContain('SEKRET');
+			expect(cleaned).not.toContain('/usr/bin/env');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			expect(JSON.parse(cleaned ?? '')).toEqual({
+				message: '[redacted environment dump]',
+				status: 'ok'
+			});
+		}
+
+		const deep = JSON.stringify({
+			message: JSON.stringify({
+				payload: JSON.stringify({ password: 'deepsecret0' })
+			})
+		});
+		const cleanedDeep = sanitizeDiagnosticText(deep);
+		expect(cleanedDeep).not.toBeNull();
+		expect(cleanedDeep).not.toContain('deepsecret0');
+		expect(() => JSON.parse(cleanedDeep ?? '')).not.toThrow();
+		const deepOuter = JSON.parse(cleanedDeep ?? '') as { message: string };
+		expect(deepOuter.message).not.toContain('deepsecret0');
+		expect(() => JSON.parse(deepOuter.message)).not.toThrow();
+
+		const nested = JSON.stringify({
+			message: JSON.stringify({
+				token: 'double-token',
+				env: '/usr/bin',
+				auth: { password: 'double-password' }
+			})
+		});
+		const cleanedNested = sanitizeDiagnosticText(nested);
+		expect(cleanedNested).not.toBeNull();
+		expect(cleanedNested).not.toMatch(/double-token|double-password|\/usr\/bin/);
+		expect(() => JSON.parse(cleanedNested ?? '')).not.toThrow();
+		const nestedOuter = JSON.parse(cleanedNested ?? '') as { message: string };
+		expect(() => JSON.parse(nestedOuter.message)).not.toThrow();
+		expect(JSON.parse(nestedOuter.message)).toEqual({
+			token: '[redacted]',
+			env: '[redacted environment]',
+			auth: { password: '[redacted]' }
+		});
+
+		const chained = JSON.stringify({
+			message: JSON.stringify({ token: JSON.stringify({ env: '/usr/bin' }) })
+		});
+		const cleanedChained = sanitizeDiagnosticText(chained);
+		expect(cleanedChained).not.toContain('/usr/bin');
+		expect(() => JSON.parse(cleanedChained ?? '')).not.toThrow();
+		const chainedOuter = JSON.parse(cleanedChained ?? '') as { message: string };
+		expect(JSON.parse(chainedOuter.message)).toEqual({ token: '[redacted]' });
+
+		for (const preserved of [
+			JSON.stringify({ message: '  hello  ', status: 'ok' }),
+			JSON.stringify({ message: 'line1\nline2', status: 'ok' }),
+			JSON.stringify({ message: '{"mode":"oauth"}', status: 'ok' })
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}

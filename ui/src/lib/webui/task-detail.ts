@@ -2148,9 +2148,9 @@ const wrapperShortOptionsWithArg: Record<string, Set<string>> = {
 		'X',
 		'O'
 	]),
-	ltrace: new Set(['e', 'o', 'p', 's', 'u', 'a', 'A', 'b', 'D', 'x', 'w', 'F', 'l', 'n']),
+	ltrace: new Set(['e', 'o', 'p', 's', 'u', 'a', 'A', 'd', 'D', 'x', 'w', 'F', 'l', 'n']),
 	unshare: new Set(['S', 'G', 'R', 'w']),
-	nsenter: new Set(['t', 'S', 'G']),
+	nsenter: new Set(['t', 'S', 'G', 'W']),
 	'systemd-run': new Set(['u', 'p', 'E', 'M', 'H']),
 	xargs: new Set(['I', 'L', 'n', 'P', 's', 'd', 'E', 'a'])
 };
@@ -2175,7 +2175,7 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 	timeout: new Set(['kill-after', 'signal']),
 	nice: new Set(['adjustment']),
 	nohup: new Set(),
-	doas: new Set(),
+	doas: new Set(['action', 'config', 'user']),
 	busybox: new Set(),
 	time: new Set(['format', 'output']),
 	ionice: new Set(['class', 'classdata', 'pid', 'pgid', 'uid']),
@@ -2197,6 +2197,11 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 	]),
 	strace: new Set([
 		'trace',
+		'abbrev',
+		'verbose',
+		'raw',
+		'fault',
+		'inject',
 		'output',
 		'attach',
 		'pid',
@@ -2213,6 +2218,7 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'desc',
 		'signal',
 		'status',
+		'kvm',
 		'const-print-style',
 		'interruptible',
 		'detach-on',
@@ -2225,7 +2231,23 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'summary-columns',
 		'syscall-limit'
 	]),
-	ltrace: new Set(['eval', 'output', 'pid', 'string', 'user', 'align', 'config', 'debug']),
+	ltrace: new Set([
+		'eval',
+		'output',
+		'pid',
+		'string',
+		'max-string',
+		'user',
+		'align',
+		'config',
+		'debug',
+		'debug-file',
+		'indent',
+		'library',
+		'max-depth',
+		'where',
+		'environment'
+	]),
 	unshare: new Set([
 		'wd',
 		'root',
@@ -2240,7 +2262,7 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'monotonic',
 		'boottime'
 	]),
-	nsenter: new Set(['target', 'wd', 'root', 'setuid', 'setgid']),
+	nsenter: new Set(['target', 'wdns', 'wd', 'root', 'setuid', 'setgid']),
 	'systemd-run': new Set([
 		'unit',
 		'property',
@@ -2263,7 +2285,12 @@ const wrapperLongOptionsWithArg: Record<string, Set<string>> = {
 		'service-type',
 		'kill-mode',
 		'restart',
-		'runtime-directory'
+		'runtime-directory',
+		'expand-environment',
+		'path-property',
+		'socket-property',
+		'triggered-by',
+		'environment'
 	]),
 	xargs: new Set([
 		'max-args',
@@ -2333,6 +2360,44 @@ function isLeadingShellAssignmentWord(word: DecodedShellWord): boolean {
 	return /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=./s.test(word.raw);
 }
 
+// Wrappers whose option list is followed by a positional operand (duration,
+// mask, root, lock path, priority, login user) before the wrapped command.
+// Unknown long options must not consume that positional token there or the
+// resolver can skip past the actual command and fail open.
+const positionalOperandWrappers = new Set([
+	'timeout',
+	'taskset',
+	'chroot',
+	'flock',
+	'chrt',
+	'su'
+]);
+
+function wordStartsEnvOrWrapperCommand(word: DecodedShellWord): boolean {
+	if (word.unclosedQuote) return true;
+	const value = word.decoded;
+	if (value.startsWith('-')) return true;
+	const resolved = resolvedCommandName(value);
+	return resolved === 'env' || resolved === 'printenv' || simpleCommandWrappers.has(resolved);
+}
+
+function shouldConsumeUnknownLongOptionArg(
+	words: DecodedShellWord[],
+	nextIndex: number,
+	wrapper: string
+): boolean {
+	if (positionalOperandWrappers.has(wrapper)) return false;
+	if (nextIndex >= words.length) return false;
+	const next = words[nextIndex];
+	if (next.unclosedQuote) return false;
+	const value = next.decoded;
+	if (value.length === 0 || value.startsWith('-') || value === '{}') return false;
+	// If the next token is itself an env/printenv/wrapper command, treat the
+	// unknown option as flag-shaped and leave the command for resolution.
+	if (wordStartsEnvOrWrapperCommand(next)) return false;
+	return true;
+}
+
 function skipWrapperOptionTokens(
 	words: DecodedShellWord[],
 	startIndex: number,
@@ -2355,6 +2420,16 @@ function skipWrapperOptionTokens(
 			if (equalsIndex === -1 && longOptional.has(name)) {
 				if (index < words.length && words[index].decoded === '{}') index += 1;
 			} else if (equalsIndex === -1 && longWithArg.has(name) && index < words.length) {
+				index += 1;
+			} else if (
+				equalsIndex === -1 &&
+				!longWithArg.has(name) &&
+				!longOptional.has(name) &&
+				shouldConsumeUnknownLongOptionArg(words, index, wrapper)
+			) {
+				// Conservative fallback for an unrecognized split-argument long
+				// option (`--some-future-option VALUE env`) on wrappers without a
+				// positional operand before the command.
 				index += 1;
 			}
 			continue;
@@ -3707,10 +3782,118 @@ function isRelaxedValueBoundaryAt(text: string, index: number): boolean {
 	const ch = text[index];
 	if (ch === ')' || ch === ']' || ch === '}' || ch === '#') return true;
 	if (looksLikeCliFlagAt(text, index)) return true;
-	if (looksLikeSiblingAssignmentAt(text, index)) return true;
-	if (isSensitiveSiblingAssignmentAt(text, index)) return true;
-	if (isQuotedAssignmentSiblingAt(text, index)) return true;
 	return false;
+}
+
+interface RelaxedSiblingAssignmentScan {
+	end: number;
+	safe: boolean;
+}
+
+function isRecognizedSafeRelaxedSiblingKey(key: string): boolean {
+	if (isSensitiveDiagnosticKey(key)) return false;
+	return isDiagnosticFieldKey(key) || isSafeRelaxedContainerKey(key);
+}
+
+function scanRelaxedSiblingAssignmentAt(
+	text: string,
+	index: number
+): RelaxedSiblingAssignmentScan | null {
+	const keyToken = readKeyTokenAt(text, index);
+	if (!keyToken) return null;
+	const separator = readAssignmentSeparatorAfter(text, keyToken.end);
+	if (!separator) return null;
+	let valueStart = separator.separatorIndex + 1;
+	while (
+		valueStart < text.length &&
+		(text[valueStart] === ' ' || text[valueStart] === '\t')
+	) {
+		valueStart += 1;
+	}
+	const keySafe = isRecognizedSafeRelaxedSiblingKey(keyToken.key);
+	if (
+		valueStart >= text.length ||
+		text[valueStart] === '\n' ||
+		text[valueStart] === '\r' ||
+		text[valueStart] === '#' ||
+		text[valueStart] === ',' ||
+		text[valueStart] === ';' ||
+		text[valueStart] === ')' ||
+		text[valueStart] === ']' ||
+		text[valueStart] === '}'
+	) {
+		return { end: valueStart, safe: keySafe };
+	}
+	let end = valueStart;
+	let valueSafe = false;
+	const ch = text[valueStart];
+	if (ch === '"' || ch === "'") {
+		const quoted = readQuotedStringAt(text, valueStart);
+		if (!quoted) {
+			end = valueStart;
+			while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1;
+		} else {
+			end = quoted.end;
+			valueSafe = isSafeRelaxedCredentialContent(quoted.content);
+		}
+	} else if (ch === '`') {
+		const close = findEmbeddedQuoteEnd(text, valueStart, '`');
+		if (close === -1) {
+			end = valueStart;
+			while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1;
+		} else {
+			end = close + 1;
+		}
+	} else if (ch === '(') {
+		const close = findParenthesizedAnnotationClose(text, valueStart);
+		if (close === -1) {
+			end = valueStart;
+			while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1;
+		} else {
+			end = close + 1;
+			valueSafe = isSafeParenthesizedRelaxedAnnotation(text.slice(valueStart + 1, close));
+		}
+	} else if (ch === '{' || ch === '[') {
+		const close = findMatchingStructuredClose(text, valueStart);
+		if (close === -1) {
+			end = valueStart;
+			while (end < text.length && text[end] !== '\n' && text[end] !== '\r') end += 1;
+		} else {
+			end = close + 1;
+		}
+	} else if (ch === '\\') {
+		end = Math.min(valueStart + 1, text.length);
+	} else {
+		let tokenEnd = valueStart;
+		while (tokenEnd < text.length) {
+			const c = text[tokenEnd];
+			if (
+				c === ' ' ||
+				c === '\t' ||
+				c === '\n' ||
+				c === '\r' ||
+				c === ',' ||
+				c === ';' ||
+				c === '&' ||
+				c === ')' ||
+				c === ']' ||
+				c === '}' ||
+				c === '(' ||
+				c === '{' ||
+				c === '[' ||
+				c === '"' ||
+				c === "'" ||
+				c === '`'
+			) {
+				break;
+			}
+			tokenEnd += 1;
+		}
+		if (tokenEnd === valueStart) tokenEnd = Math.min(valueStart + 1, text.length);
+		valueSafe = isSafeRelaxedCredentialContent(text.slice(valueStart, tokenEnd));
+		end = tokenEnd;
+	}
+	return { end, safe: keySafe && valueSafe };
 }
 
 function scanRelaxedCredentialValue(
@@ -3748,6 +3931,7 @@ function scanRelaxedCredentialValue(
 	let unsafe = false;
 	let malformedContainer = false;
 	let lastEnd = pos;
+	let lastUnsafeEnd = pos;
 	let itemCount = 0;
 	let firstKind: 'container' | 'quoted' | 'scalar' | null = null;
 	let firstStart = pos;
@@ -3763,6 +3947,16 @@ function scanRelaxedCredentialValue(
 		if (i >= text.length) break;
 		if (text[i] === '#') break;
 		if (isRelaxedValueBoundaryAt(text, i)) break;
+		const sibling = scanRelaxedSiblingAssignmentAt(text, i);
+		if (sibling) {
+			if (!sibling.safe) {
+				unsafe = true;
+				lastUnsafeEnd = sibling.end;
+			}
+			lastEnd = sibling.end;
+			i = sibling.end;
+			continue;
+		}
 		const ch = text[i];
 		if (ch === ',' || ch === ';' || ch === '&') {
 			let next = i + 1;
@@ -3785,11 +3979,17 @@ function scanRelaxedCredentialValue(
 				}
 				itemCount += 1;
 				lastEnd = end;
+				lastUnsafeEnd = end;
 				i = end;
 				break;
 			}
 			if (!isSafeParenthesizedRelaxedAnnotation(text.slice(i + 1, annotationClose))) {
 				unsafe = true;
+				lastUnsafeEnd = annotationClose + 1;
+			} else if (unsafe) {
+				// A parenthesized annotation following an unsafe value is still
+				// part of the relaxed credential RHS (`pass = hunter2 (ok)`).
+				lastUnsafeEnd = annotationClose + 1;
 			}
 			if (itemCount === 0) {
 				firstKind = 'scalar';
@@ -3825,6 +4025,7 @@ function scanRelaxedCredentialValue(
 				const lineBreak = text.slice(i).search(/[\r\n]/);
 				end = lineBreak === -1 ? text.length : i + lineBreak;
 				unsafe = true;
+				lastUnsafeEnd = end;
 				if (itemCount === 0) {
 					firstKind = 'quoted';
 					firstStart = i;
@@ -3835,7 +4036,10 @@ function scanRelaxedCredentialValue(
 				lastEnd = end;
 				break;
 			}
-			if (!isSafeRelaxedCredentialContent(content)) unsafe = true;
+			if (!isSafeRelaxedCredentialContent(content)) {
+				unsafe = true;
+				lastUnsafeEnd = end;
+			}
 			if (itemCount === 0) {
 				firstKind = 'quoted';
 				firstStart = i;
@@ -3859,11 +4063,15 @@ function scanRelaxedCredentialValue(
 				}
 				itemCount += 1;
 				lastEnd = text.length;
+				lastUnsafeEnd = text.length;
 				break;
 			}
 			const relaxedContainer = redactRelaxedContainer(text, i, close, 0, false);
 			if (relaxedContainer.malformed) malformedContainer = true;
-			if (relaxedContainer.changed) unsafe = true;
+			if (relaxedContainer.changed || relaxedContainer.malformed) {
+				unsafe = true;
+				lastUnsafeEnd = close + 1;
+			}
 			if (itemCount === 0) {
 				firstKind = 'container';
 				firstStart = i;
@@ -3901,7 +4109,10 @@ function scanRelaxedCredentialValue(
 		}
 		if (end === i) end = i + 1;
 		const token = text.slice(i, end);
-		if (!isSafeRelaxedCredentialContent(token)) unsafe = true;
+		if (!isSafeRelaxedCredentialContent(token)) {
+			unsafe = true;
+			lastUnsafeEnd = end;
+		}
 		if (itemCount === 0) {
 			firstKind = 'scalar';
 			firstStart = i;
@@ -3913,7 +4124,7 @@ function scanRelaxedCredentialValue(
 	}
 	return {
 		credentialLike: unsafe,
-		end: lastEnd,
+		end: unsafe ? lastUnsafeEnd : lastEnd,
 		malformedContainer,
 		onlyContainer: itemCount === 1 && firstKind === 'container',
 		containerStart: firstStart,
@@ -5751,35 +5962,20 @@ const envBlockJsonKeys = new Set([
 	'env'
 ]);
 
-function jsonDecodedStringNeedsSanitization(decoded: string): boolean {
-	if (!decoded) return false;
-	if (/-----BEGIN [A-Z0-9 ]*(?:PRIVATE|SECRET) KEY/i.test(decoded)) return true;
-	if (/\bAGE-SECRET-KEY-1[0-9A-Z]+\b/.test(decoded)) return true;
-	if (/\b(?:Bearer|Basic)\b/i.test(decoded)) return true;
-	if (/\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#]*:[^\s/?#]*@/i.test(decoded)) return true;
-	if (
-		/(?:^|[^A-Za-z0-9_.-])["']?(?:environment_variables|environment|env_vars|env)["']?(?![A-Za-z0-9_.-])\s*[:=]/i.test(
-			decoded
-		)
-	) {
-		return true;
-	}
-	for (let index = 0; index < decoded.length; index += 1) {
-		const cli = matchCliFlagAt(decoded, index);
-		if (cli && (isSensitiveDiagnosticKey(cli.name) || isRelaxedCredentialKey(cli.name))) {
-			return true;
-		}
-		const assignment = matchKeyAssignmentAt(decoded, index);
-		if (
-			assignment &&
-			(isSensitiveDiagnosticKey(assignment.key) ||
-				isRelaxedCredentialKey(assignment.key) ||
-				isEnvKeyName(assignment.key))
-		) {
-			return true;
-		}
-	}
-	return false;
+// Bound recursive decoding of JSON-encoded strings (double/triple-encoded
+// payloads, etc.) so nested secrets are followed through several layers
+// without allowing unbounded recursion.
+const MAX_SANITIZATION_DEPTH = 16;
+
+function sanitizeDecodedJsonString(decoded: string, depth: number): string | null {
+	const sanitized = sanitizeDiagnosticTextAtDepth(decoded, depth);
+	if (sanitized === null || sanitized === decoded) return null;
+	// The text sanitizer trims outer whitespace (and normalizes CRLF/NUL) for
+	// display. If only that presentation normalization differed, keep the
+	// original JSON string token untouched so benign values remain byte-for-byte.
+	const benignNormalization = decoded.replace(/\u0000/g, '').replace(/\r\n/g, '\n').trim();
+	if (sanitized === benignNormalization) return null;
+	return sanitized;
 }
 
 function skipJsonWhitespace(text: string, pos: number): number {
@@ -5975,11 +6171,14 @@ function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonR
 	const first = text[pos];
 	if (first === '"') {
 		const token = readJsonStringToken(text, pos);
-		if (!jsonDecodedStringNeedsSanitization(token.value) || depth >= 4) {
-			return { end, output: raw, changed: false };
+		if (depth >= MAX_SANITIZATION_DEPTH) {
+			// Beyond the recursion budget, fail closed rather than returning a
+			// deeply nested payload that could still carry secrets.
+			const replacement = JSON.stringify('[redacted]');
+			return { end, output: replacement, changed: replacement !== raw };
 		}
-		const sanitized = sanitizeDiagnosticTextAtDepth(token.value, depth + 1);
-		if (sanitized === null || sanitized === token.value) {
+		const sanitized = sanitizeDecodedJsonString(token.value, depth + 1);
+		if (sanitized === null) {
 			return { end, output: raw, changed: false };
 		}
 		const replacement = JSON.stringify(sanitized);
@@ -6005,7 +6204,9 @@ function rewriteJsonNormalValue(text: string, pos: number, depth: number): JsonR
 			let member: JsonRewriteResult;
 			if (
 				envBlockJsonKeys.has(lowerKey) &&
-				(valueRaw.startsWith('{') || valueRaw.startsWith('['))
+				(valueRaw.startsWith('{') ||
+					valueRaw.startsWith('[') ||
+					valueRaw.startsWith('"'))
 			) {
 				const replacement = JSON.stringify('[redacted environment]');
 				member = { end: valueEnd, output: replacement, changed: replacement !== valueRaw };
@@ -6097,7 +6298,7 @@ function sanitizeDiagnosticTextAtDepth(value: unknown, depth: number): string | 
 	// way so redactions keep valid JSON (quoted replacement values, escaped
 	// string contents, nested env/auth blocks). Inline JSON within prose is
 	// handled by the text pipeline below.
-	if (depth < 4 && isValidJsonDocumentText(text)) {
+	if (depth <= MAX_SANITIZATION_DEPTH && isValidJsonDocumentText(text)) {
 		const jsonText = redactJsonDocumentText(text, depth);
 		const trimmedJson = jsonText.trim();
 		return trimmedJson.length > 0 ? trimmedJson : null;
