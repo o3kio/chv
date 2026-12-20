@@ -4295,6 +4295,45 @@ const safeIdentifierLexemes = new Set([
 	'extended'
 ]);
 
+const passAuthCredentialSuffixWords = new Set([
+	'word',
+	'words',
+	'hash',
+	'hashes',
+	'code',
+	'codes',
+	'salt',
+	'salts',
+	'digest',
+	'digests',
+	'value',
+	'values',
+	'string',
+	'strings',
+	'phrase',
+	'phrases',
+	'key',
+	'keys',
+	'secret',
+	'secrets',
+	'token',
+	'tokens',
+	'credential',
+	'credentials',
+	'password',
+	'passwords',
+	'passwd',
+	'passphrase',
+	'passphrases',
+	'authorization',
+	'cookie',
+	'cookies',
+	'session',
+	'sessions',
+	'header',
+	'headers'
+]);
+
 // `password` can otherwise decompose into the shorter `pass` + `word`
 // lexemes, which lets a leading safe-context metric hide the credential stem.
 // Keep these compound credential lexemes preferred during segmentation.
@@ -4390,7 +4429,11 @@ const safeNormalizedIdentifierExemptions = new Set([
 const credentialIdentifierStems = Array.from(
 	new Set([
 		...sensitiveIdentifierWords,
-		...sensitiveKeyPairs.map(([first, second]) => `${first}${second}`)
+		...sensitiveKeyPairs.map(([first, second]) => `${first}${second}`),
+		...Array.from(passAuthCredentialSuffixWords).flatMap((suffix) => [
+			`pass${suffix}`,
+			`auth${suffix}`
+		])
 	])
 );
 
@@ -4439,7 +4482,17 @@ function identifierWordsAreSensitive(words: string[]): boolean {
 			return true;
 		}
 		const safeContext = word === 'pass' ? passSafeContextWords : authSafeContextWords;
-		if (safeContext.has(previous) || safeContext.has(next)) continue;
+		let hasSafeContextNeighbor = false;
+		let hasUnsafeNeighbor = false;
+		if (previous) {
+			if (safeContext.has(previous)) hasSafeContextNeighbor = true;
+			else hasUnsafeNeighbor = true;
+		}
+		if (next) {
+			if (safeContext.has(next)) hasSafeContextNeighbor = true;
+			else hasUnsafeNeighbor = true;
+		}
+		if (hasSafeContextNeighbor && !hasUnsafeNeighbor) continue;
 		return true;
 	}
 	for (let i = 0; i < words.length; i += 1) {
@@ -4485,7 +4538,16 @@ function normalizedIdentifierSensitivity(name: string): boolean | null {
 	}
 	if (safeNormalizedIdentifierExemptions.has(collapsed)) return false;
 	const segmented = segmentCollapsedIdentifier(collapsed);
-	if (segmented !== null) return identifierWordsAreSensitive(segmented);
+	if (segmented !== null) {
+		if (identifierWordsAreSensitive(segmented)) return true;
+		if (
+			segmented.some((word) => word === 'pass' || word === 'auth') &&
+			normalizedIdentifierContainsCredentialStem(collapsed)
+		) {
+			return true;
+		}
+		return false;
+	}
 	const withoutDigits = collapsed.replace(/[0-9]/g, '');
 	if (withoutDigits && withoutDigits !== collapsed) {
 		if (safeNormalizedIdentifierExemptions.has(withoutDigits)) return false;
@@ -4495,7 +4557,14 @@ function normalizedIdentifierSensitivity(name: string): boolean | null {
 		}
 		const digitlessSegmented = segmentCollapsedIdentifier(withoutDigits);
 		if (digitlessSegmented !== null) {
-			return identifierWordsAreSensitive(digitlessSegmented);
+			if (identifierWordsAreSensitive(digitlessSegmented)) return true;
+			if (
+				digitlessSegmented.some((word) => word === 'pass' || word === 'auth') &&
+				normalizedIdentifierContainsCredentialStem(withoutDigits)
+			) {
+				return true;
+			}
+			return false;
 		}
 	}
 	if (

@@ -4969,6 +4969,48 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts pass/auth compounds with credential suffixes despite safe-context prefixes', () => {
+		for (const [input, expected] of [
+			['max_pass_hash=hunter2', 'max_pass_hash=[redacted]'],
+			['max_pass_code=hunter2', 'max_pass_code=[redacted]'],
+			['max_auth_code=hunter2', 'max_auth_code=[redacted]'],
+			['modepasshash=hunter2', 'modepasshash=[redacted]'],
+			['maxpasshash: hunter2', 'maxpasshash: [redacted]'],
+			['{"maxPassHash":"hunter2"}', '{"maxPassHash":"[redacted]"}'],
+			['{"max_auth_hash":"hunter2"}', '{"max_auth_hash":"[redacted]"}']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('hunter2');
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"maxpasshash\\":\\"hunter2\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"maxpasshash\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('hunter2');
+		expect(() => JSON.parse(sanitizeDiagnosticText('{"maxPassHash":"hunter2"}') ?? '')).not.toThrow();
+
+		for (const preserved of [
+			'max_pass=5',
+			'{"max_pass":5}',
+			'max_api_keys=3',
+			'{"mAX_API_KEYS":4}',
+			'{"auth_status":"ok"}',
+			'{"pass_rate":95}',
+			'{"token_count":7}',
+			'{"max_tokens":4096}',
+			'{"prompt_tokens":12}',
+			'{"passWoRDlessMoDe":"ok"}',
+			'{"SecretAryGENEraL":"ok"}',
+			'{"tokenIzer_cOnfIG":"ok"}',
+			'{"TOKENIzE":"ok"}',
+			'{"mAX_TOKENS":"ok"}',
+			'{"pROMPT_TOKENS":"ok"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('sanitizes JSON array and index fragments while preserving benign bracket prose', () => {
 		for (const [input, expected, forbidden] of [
 			[
