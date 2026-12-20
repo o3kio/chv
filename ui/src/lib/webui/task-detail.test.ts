@@ -4842,6 +4842,143 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts mixed-case credential stems with digit or unknown suffixes while preserving safe exemptions', () => {
+		for (const [input, key] of [
+			['{"pASSWORD2":"deepsecret0"}', 'pASSWORD2'],
+			['{"\\u0070ASSWORD2":"deepsecret0"}', '\\u0070ASSWORD2'],
+			['{"pASSWORD2Hash":"deepsecret0"}', 'pASSWORD2Hash'],
+			['{"pASSWORDReset":"deepsecret0"}', 'pASSWORDReset'],
+			['{"pAsswordHash2":"deepsecret0"}', 'pAsswordHash2'],
+			['{"APIKEYHEADER":"deepsecret0"}', 'APIKEYHEADER']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			const parsed = JSON.parse(cleaned ?? '') as Record<string, string>;
+			expect(parsed).toEqual({ [JSON.parse(`"${key}"`)]: '[redacted]' });
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"pASSWORD2\\":\\"deepsecret0\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"pASSWORD2\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('deepsecret0');
+
+		for (const preserved of [
+			'{"tOKENizer":"failed"}',
+			'{"tokenizer":"failed"}',
+			'{"pASSWORDless":true}',
+			'{"passwordless":true}',
+			'{"mAXAPIKEYS":4}',
+			'{"maxApiKeys":4}',
+			'{"max_api_keys":3}',
+			'{"maxapikeys":4}',
+			'{"sECRETary":"ok"}',
+			'{"secretary":"ok"}',
+			'{"auth_status":"ok"}',
+			'{"auth_mode":"oauth"}',
+			'{"auth_rate":2}',
+			'{"auth_avg":4}',
+			'{"auth_percent":50}',
+			'{"auth_score":1}',
+			'{"auth_ok":true}',
+			'{"auth_expired":false}',
+			'{"pass_rate":95}',
+			'{"pass_count":1}',
+			'{"max_pass":10}',
+			'{"pass_ok":true}',
+			'{"pass_used":1}',
+			'{"pass_remaining":5}',
+			'{"pass_ttl":30}',
+			'{"token_count":7}',
+			'{"max_keys":4}',
+			'{"public_keys":3}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('sanitizes JSON array and index fragments while preserving benign bracket prose', () => {
+		for (const [input, expected, forbidden] of [
+			[
+				'foo["{\\"password\\":\\"deepsecret0\\"}"]',
+				'foo["{\\"password\\":\\"[redacted]\\"}"]',
+				'deepsecret0'
+			],
+			[
+				'foo["printenv"]',
+				'foo["[redacted environment dump]"]',
+				'printenv'
+			],
+			[
+				'foo["export -p"]',
+				'foo["[redacted environment dump]"]',
+				'export -p'
+			],
+			[
+				'foo["function foo { echo SEKRET; }"]',
+				'foo["[redacted environment dump]"]',
+				'SEKRET'
+			],
+			[
+				'foo["{\\"env\\":\\"{\\\"PATH\\\":\\\"/usr/bin\\\"}\\"}"]',
+				'foo["{\\"env\\":\\"[redacted environment]\\"}"]',
+				'/usr/bin'
+			]
+		] as Array<[string, string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain(forbidden);
+		}
+		for (const preserved of [
+			'foo["auth = oauth"]',
+			'foo["pass = 100% (ok)"]',
+			'prefix foo["auth = oauth"] suffix',
+			'foo["Basic authentication failed"]',
+			'arr[0]',
+			'foo["key"]'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
+	it('redacts recognized raw environment maps recursively inside JSON structures', () => {
+		for (const [input, expected] of [
+			[
+				'arr[{"PATH":"/usr/bin","HOME":"/root"}]',
+				'arr["[redacted environment]"]'
+			],
+			[
+				'prefix [{"PATH":"/usr/bin","HOME":"/root"}] suffix',
+				'prefix ["[redacted environment]"] suffix'
+			],
+			[
+				'prefix {"config":{"PATH":"/usr/bin","HOME":"/root"}} suffix',
+				'prefix {"config":"[redacted environment]"} suffix'
+			],
+			[
+				'prefix {"outer":[{"PATH":"/usr/bin"}]} suffix',
+				'prefix {"outer":["[redacted environment]"]} suffix'
+			],
+			[
+				'{"outer":[{"PATH":"/usr/bin"}]}',
+				'{"outer":["[redacted environment]"]}'
+			],
+			[
+				'failure context {"PATH": "/usr/bin", "HOME": "/root"}',
+				'failure context [redacted environment]'
+			]
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).toBe(expected);
+			expect(cleaned).not.toContain('/usr/bin');
+			expect(cleaned).not.toContain('/root');
+		}
+		expect(
+			sanitizeDiagnosticText('{"config":{"env":{"PATH":"/usr/bin"}},"mode":"oauth"}')
+		).toBe('{"config":{"env":"[redacted environment]"},"mode":"oauth"}');
+		expect(() => JSON.parse(sanitizeDiagnosticText('{"outer":[{"PATH":"/usr/bin"}]}') ?? '')).not.toThrow();
+	});
+
 	it('protects valid inline JSON fragments from prose redactors and preserves exact boundaries', () => {
 		for (const [input, expected] of [
 			[
