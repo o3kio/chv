@@ -645,6 +645,62 @@ The `EnterMaintenance` reason is recorded in
 `node_desired_state.state_reason` and the operations journal, not in the
 audit row's `metadata`.
 
+These five controls are synchronous control-plane-only mutations with no
+agent action to dispatch (P5-L1). Their operation row is journaled
+`Pending` and is not claimed by the orchestrator or reaper; after the
+coupled intent commit (and the required membership projection
+write for pause/resume/maintenance) succeeds, the handler terminalizes it
+`Succeeded` synchronously with `dispatch_attempts = 0`. No `Accepted` row
+is created for async dispatch. A retry of a caller-supplied
+`meta.operation_id` reuses the recorded row, and a legacy `Accepted` or
+retryable `Failed` row from the old accept-for-dispatch model (including
+`Failed/DISPATCH_FAILED`) is terminalized `Succeeded` only after the
+control's state is applied; `Failed/NODE_REMOVED` remains terminal. A
+fresh-id BFF/WebUI retry (empty `meta.operation_id` plus the
+auto-generation handoff) atomically reuses the newest retryable row for
+the same node/control instead of minting a duplicate, and a caller-supplied
+`meta.operation_id` with the auto handoff resolves its exact
+`request:<id>` key instead; a legacy row with no recorded generation
+reserves and records one in that same reuse transaction while the key
+stays resolvable, and reuse reads the node's durable
+`node_desired_state.desired_generation` in the transaction and allocates a
+strictly newer generation for a retried retryable row whose recorded
+generation is missing or not newer (and refreshes an older recorded
+generation on a fixed-key replay while keeping strict terminal status and
+failure fields immutable; node desired-state patches also refuse lower
+generations and tombstoned nodes). Reuse revalidates node liveness in
+that transaction and reactivates a legacy retryable `Failed` row to active
+`Pending` so a concurrent removal terminalizes it `Failed/NODE_REMOVED`
+instead of skipping it as already `Failed`. After the state writes and
+audit commit succeed, any remaining stale retryable sibling rows for that
+node/control are reconciled to `Succeeded`; fresh-id auto retries never
+reuse or rewrite strict terminal rows (`Succeeded`, `Rejected`, `Cancelled`,
+`Stale`, `Conflict`, `Failed/NODE_REMOVED`) (an explicit fixed-key replay may
+backfill or refresh only its recorded generation while status and failure
+fields stay immutable). An
+already-applied retry (`DrainNode` on Draining, `EnterMaintenance` on
+Maintenance) applies/verifies the required membership write when
+applicable and returns the newest recorded operation id — including a
+strict terminal history row — over a synthetic id (synthetic only when no
+row exists). The five handlers serialize on a process-wide lock across
+service clones so an in-process retry cannot complete another handler's
+in-flight `Pending` row before its required writes are known committed;
+this lock is not cross-process, so a second control-plane process writing
+the same database remains outside the guarantee (single-writer
+control-plane deployment assumption). A `DrainNode` request or
+already-draining retry with `allow_workload_stop=true` whose `StopVm` journal
+write fails reconciles every retryable row for that node/control under a
+single store transaction fenced on durable node liveness. When the node is
+live, each transitioned row gets a guarded `Failed/DRAIN_BLOCKED` update
+with one `OperationFailed` event (strict terminal rows left unchanged, zero
+claimable rows) and the call returns 409. When removal is observed — before
+the scan, with an empty scan, or between the scan and a row update —
+`Failed/NODE_REMOVED` wins: retryable rows including legacy `Failed` rows
+are terminalized `Failed/NODE_REMOVED` rather than `DRAIN_BLOCKED`, no
+`DRAIN_BLOCKED` event is emitted, and the call returns 404 `NODE_NOT_FOUND`;
+that removal-failed outcome and the live-node failure each leave the audit
+shape as one direct failed row (no state changed).
+
 Journal-anchoring these five (putting the outbox row in the operation
 INSERT) was **rejected** for this slice: that row commits before the
 intent, so a crash in between would leave a `success` audit row for a
@@ -665,20 +721,31 @@ INSERT. Everything else in these five handlers is outside it, by design:
   separate commits**. A crash between them and the intent commit leaves
   **no state change and no audit row** — the pre-existing window,
   unchanged by this PR, not a covered case.
-- A crash after the intent + outbox commit but before the operation's
-  `Accepted` status update leaves the **applied state plus a `success`
+- A crash after the intent + outbox commit but before the synchronous
+  `Succeeded` completion leaves the **applied state plus a `success`
   audit row** (the commit-time prediction) and a possibly **stale
   operation status** (`Pending`, which neither the dispatcher nor the
-  reaper claims today). The audit evidence is correct; the journal is
-  incomplete.
+  reaper claims as an async node-control operation). The audit evidence
+  is correct; a retry of the control completes the journal truthfully
+  (including legacy `Accepted`/`Failed/DISPATCH_FAILED` rows and fresh
+  BFF/WebUI auto-shape retries that reconcile stale retryable siblings
+  for all five controls). No `Accepted` row is left for the orchestrator
+  to dispatch.
 - An **intent failure** keeps the existing `Failed` operation journal and
   `OperationFailed` event and produces **exactly one direct failed audit
   row**; the intent transaction (including the enqueue) rolled back, so
   no outbox row exists.
-- A **non-crash failure of the later `Accepted` status update** returns an
-  error and patches the already-committed row to `failed`/500; the state
-  change and its evidence stay (evidence is not retracted); the operation
-  row itself is left `Pending`, the same stale state as the crash case.
+- A **non-crash failure of the required follow-up state write** (for
+  example the membership projection after the intent commit, or the
+  re-applied membership projection on an already-Maintenance
+  `EnterMaintenance` retry) returns an error and fails the active or
+  requested recorded operation truthfully
+  (`Failed/INTENT_PERSISTENCE_FAILED`, or preserves a terminal
+  `Failed/NODE_REMOVED`). When the intent committed it patches the
+  already-committed outbox row to `failed` with the error's non-2xx
+  status; the applied intent state and its evidence stay (evidence is not
+  retracted). The already-Maintenance branch changes no intent and so
+  writes one direct failed row when it has no adopted outbox row.
 - Adoption is **per-RPC**. At the time of PR 3c, the other lifecycle
   RPCs (for example `PowerButtonVm` and `MigrateVm`) remained post-hoc
   with their original crash window; later slices adopt `MigrateVm`,
@@ -1189,10 +1256,14 @@ The contract adoption relies on:
     row and `OperationStarted` event are earlier commits, so a crash
     between journal and intent leaves no state change and no audit row
     (the pre-existing window); a crash after the intent commit leaves the
-    applied state and its `success` row with a possibly stale operation
-    status. Coupling the journal instead was rejected: it would record a
-    `success` audit row for a scheduling change a later crash prevented
-    (false evidence), not merely missing evidence.
+    applied state and its `success` row with a possibly stale `Pending`
+    operation that a retry completes synchronously (fresh auto-shape
+    retries reconcile stale retryable siblings for all five controls).
+    They never leave an `Accepted` row for agent dispatch (P5-L1).
+    Coupling the journal
+    instead was rejected: it would record a `success` audit row for a
+    scheduling change a later crash prevented (false evidence), not merely
+    missing evidence.
   - the three volume snapshot-family RPCs (`SnapshotVolume`,
     `RestoreVolume`, `DeleteVolumeSnapshot`) couple the **intent** write
     only. Their operation row and `OperationStarted` event are earlier

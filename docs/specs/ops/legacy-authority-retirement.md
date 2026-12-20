@@ -685,17 +685,101 @@ after the rc.23 cut, not in rc.22/rc.23):
   acceptance still journals an `Accepted` row with no orchestrator dispatch
   arm, which is preserved intentionally pending explicit legacy removal rather
   than silently narrowed.
-- Adjacent audit finding (not changed in P3-L1): the CP node
+- Adjacent node-control operation truth finding (fixed in P5-L1): the CP node
   scheduling/maintenance controls (`PauseNodeScheduling`,
   `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance`)
-  synchronously apply node-state changes and journal/accept operation rows
-  (`resource_kind = node`), but `CLAIM_ACCEPTED_OPERATIONS_SQL` resolves a
-  dispatch node only from VM/volume/network rows. Those rows are claimed with
-  `node_id = NULL`; `dispatch_operation` refuses with "no target node" and the
-  generic retry path eventually marks them `Failed/DISPATCH_FAILED` even
-  though the CP mutation succeeded. No code was changed for this finding; it
-  remains an open follow-up. `RemoveNode` performs its own removal/tombstone
-  terminalization and is not part of this dispatch gap.
+  synchronously apply node-state changes and previously journaled/accept
+  operation rows (`resource_kind = node`), but `CLAIM_ACCEPTED_OPERATIONS_SQL`
+  resolves a dispatch node only from VM/volume/network rows. Those rows were
+  claimed with `node_id = NULL`, `dispatch_operation` refused with "no target
+  node", and the generic retry path eventually marked them
+  `Failed/DISPATCH_FAILED` even though the CP mutation succeeded. They now
+  journal `Pending`, stay non-claimable through the intent and required
+  membership write, and terminalize `Succeeded` synchronously in the control
+  plane with `dispatch_attempts = 0`; no `Accepted` row, orchestrator claim,
+  or agent dispatch is created or fabricated. Replay with the same
+  `meta.operation_id` reuses the recorded row. Fresh-id retries from the
+  BFF/WebUI (empty `meta.operation_id` + auto-generation) atomically reuse
+  the newest retryable `Pending`/legacy `Accepted`/`Failed` row for the same
+  node/control; an explicit `meta.operation_id` with the auto-generation
+  handoff resolves its exact `request:<id>` key, and a legacy NULL-generation
+  row reserves and records a generation in the same `BEGIN IMMEDIATE` reuse
+  transaction while keeping that key resolvable. Reuse reads the node's
+  durable desired generation in that transaction and allocates/records a
+  strictly newer generation for a reused retryable row whose recorded
+  generation is missing or not newer (and refreshes an older recorded
+  generation on a fixed-key replay while keeping strict terminal status and
+  failure fields immutable); node desired-state patches refuse lower
+  generations and tombstoned nodes. Reuse also revalidates node liveness in
+  the transaction and reactivates a legacy retryable `Failed` row to active
+  `Pending` so a concurrent removal terminalizes it `Failed/NODE_REMOVED`.
+  After the required writes and audit commit succeed, remaining stale
+  retryable siblings are reconciled to `Succeeded` for all five controls; a
+  process-wide lock serializes the five handlers across service clones so a
+  retry cannot complete another in-process handler's in-flight `Pending` row
+  before its writes are known committed (the lock is not cross-process;
+  single-writer control-plane deployment is assumed).
+  Legacy `Accepted` or retryable `Failed` rows (including
+  `Failed/DISPATCH_FAILED`) complete to
+  `Succeeded` on retry only after the control's state is applied, while
+  `Failed/NODE_REMOVED` stays terminal. `EnterMaintenance` on an
+  already-Maintenance node re-applies/verifies the membership projection
+  before terminalizing; a `DrainNode` request or already-draining retry
+  whose `allow_workload_stop=true` `StopVm` journal fails reconciles every
+  retryable row for that node/control under one `BEGIN IMMEDIATE`
+  node-liveness fence. When the node stays live each transitioned row gets a
+  guarded `Failed/DRAIN_BLOCKED` update and one `OperationFailed` event
+  (strict terminal rows unchanged; no claimable row) and the call returns
+  409. When removal is observed — before the scan, for an empty scan, or
+  between the scan and a row update — `Failed/NODE_REMOVED` takes precedence:
+  retryable rows including legacy `Failed` rows are terminalized
+  `Failed/NODE_REMOVED` rather than `DRAIN_BLOCKED`, no `DRAIN_BLOCKED` event
+  is emitted, and the removed-node refusal (404 `NODE_NOT_FOUND`) is returned.
+  `RemoveNode` also terminalizes legacy retryable `Failed` node-control rows
+  `Failed/NODE_REMOVED` in its tombstone transaction. Already-applied acks
+  return the newest recorded operation id (including strict terminal
+  history) over a synthetic id. Intent or required membership-write failure
+  fails the active or requested row truthfully; `RemoveNode` remains on its
+  own removal/tombstone terminalization. Evidence:
+  `complete_node_control_succeeded_is_truthful_and_retry_safe`,
+  `fail_node_control_retryable_is_guarded_and_retry_safe`,
+  `fail_node_control_operations_fenced_prefers_node_removed_over_drain_blocked`,
+  `tombstone_node_terminalizes_legacy_node_control_failed_row_node_removed`,
+  `create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_terminal`,
+  `create_or_reuse_auto_node_control_reactivates_failed_row_and_refuses_removed_node`,
+  `node_desired_state_patches_refuse_lowering_generation_and_removed_nodes`,
+  `test_auto_generation_fixed_key_backfills_legacy_null_generation`,
+  `latest_completable_node_control_operation_skips_strict_terminal_states`,
+  `test_node_controls_terminalize_succeeded_without_agent_dispatch`,
+  `test_node_controls_terminalize_succeeded_in_core_managed_mode`,
+  `test_node_control_idempotent_replay_returns_the_recorded_operation`,
+  `test_legacy_node_control_failed_dispatch_retry_terminalizes_succeeded`,
+  `test_node_control_retry_of_legacy_accepted_row_completes_succeeded`,
+  `test_node_control_auto_fresh_id_retry_reuses_and_reconciles_stale_rows`,
+  `test_node_control_membership_failure_does_not_mark_succeeded`,
+  `fixed_key_replay_of_stale_succeeded_row_refreshes_generation_without_rewriting_status`,
+  `test_node_control_node_removed_race_preserves_node_removed_outcome`,
+  `test_node_control_auto_retry_legacy_failed_row_races_node_removal`,
+  `test_node_control_explicit_id_auto_retry_backfills_legacy_null_generation_row`,
+  `test_enter_maintenance_already_maintenance_applies_membership_before_completion`,
+  `test_enter_maintenance_already_maintenance_membership_failure_fails_recorded_rows_truthfully`,
+  `test_drain_stop_journal_failure_terminalizes_drain_blocked_and_retry_succeeds`,
+  `test_drain_already_draining_stop_journal_failure_fails_recorded_operation`,
+  `test_drain_stop_journal_failure_removal_before_scan_active_rows_returns_node_not_found`,
+  `test_drain_stop_journal_failure_removal_before_scan_legacy_failed_row_returns_node_not_found`,
+  `test_drain_stop_journal_failure_removal_between_scan_and_row_update_returns_node_not_found`,
+  `test_drain_legacy_failed_dispatch_already_draining_retry_returns_recorded_operation`,
+  `test_already_applied_retry_prefers_newest_recorded_id_including_strict_terminal`,
+  `test_node_control_auto_retry_waits_for_in_flight_handler_before_completing_pending`,
+  `server_audit_node_transitions_adopt_outbox_per_rpc`,
+  `server_audit_legacy_failed_dispatch_node_control_retry_completes_and_adopts_outbox`,
+  `server_audit_enter_maintenance_membership_failure_patches_adopted_outbox_row`,
+  `server_audit_drain_already_draining_stop_journal_failure_fails_recorded_row_and_audits_directly`,
+  `mutate_node_controls_all_terminalize_succeeded_with_committed_audit`,
+  `mutate_node_controls_fresh_auto_retry_reconciles_stale_rows_for_all_five`, and
+  `node_control_succeeded_tasks_project_without_active_task_count`. This
+  truth slice does not close #1050 and makes no PauseNodeScheduling or
+  multi-host evacuation capability claim.
 - Rows 8 and 9 remain **Open**, and #1050 remains **NO-GO**; no legacy
   handler/code removal or qualification claim is made.
 
@@ -823,10 +907,13 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
   `unsupported operation_type` error).
   Separately, the CP node scheduling/maintenance controls
   (`PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`,
-  `EnterMaintenance`, `ExitMaintenance`) journal accepted `node` operations
-  that the claim SQL cannot resolve to a node, so they fail via retries with
-  `DISPATCH_FAILED` despite the synchronous CP mutation succeeding; this
-  adjacent finding remains open and was not changed here.
+  `EnterMaintenance`, `ExitMaintenance`) previously journaled accepted `node`
+  operations that the claim SQL could not resolve to a node, so they failed
+  via retries with `DISPATCH_FAILED` despite the synchronous CP mutation
+  succeeding; P5-L1 fixed that operation truth gap (truthful synchronous
+  `Succeeded` terminalization, legacy replay/retry completion, no agent
+  dispatch; see the P3-L1 row 8/9 update above). This does not advance rows
+  8/9 or close #1050.
 - **Migration-track callers remain.** `migrate_vm` is reachable through
   BFF/UI/`chvctl`/CP migration state machines, and `cancel_migration` through
   the admin cancel route/`chvctl`/migration reaper. Core-managed refusal is

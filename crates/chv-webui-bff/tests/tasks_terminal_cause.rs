@@ -579,6 +579,79 @@ async fn node_detail_recent_tasks_surface_the_terminal_cause() {
 }
 
 #[tokio::test]
+async fn node_control_succeeded_tasks_project_without_active_task_count() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('n-ctl', 'h-ctl', 'Node Ctl')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node");
+
+    for (index, operation_type) in [
+        "PauseNodeScheduling",
+        "ResumeNodeScheduling",
+        "DrainNode",
+        "EnterMaintenance",
+        "ExitMaintenance",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, requested_at, created_at, updated_at, completed_at) \
+             VALUES (?, ?, 'node', 'n-ctl', ?, 'Succeeded', 'u-ops', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(format!("op-node-ctl-{index}"))
+        .bind(format!("node-ctl-{index}"))
+        .bind(operation_type)
+        .execute(&state.pool)
+        .await
+        .expect("seed node control operation");
+    }
+
+    let (status, body) = post_json(
+        state.clone(),
+        "/v1/nodes/get",
+        Some(&token),
+        r#"{"node_id":"n-ctl"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let tasks = body["recentTasks"].as_array().expect("recentTasks array");
+    assert_eq!(tasks.len(), 5, "all five terminal node controls surface");
+    for task in tasks {
+        assert_eq!(
+            task["status"].as_str(),
+            Some("Succeeded"),
+            "node control operation status is truthful"
+        );
+        assert_no_cause(task, task["task_id"].as_str().expect("task id"));
+    }
+
+    let (status, body) = post_json(state, "/v1/nodes", Some(&token), "{}").await;
+    assert_eq!(status, StatusCode::OK);
+    let node = body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .find(|item| item["node_id"].as_str() == Some("n-ctl"))
+        .expect("n-ctl present");
+    assert_eq!(
+        node["active_tasks"].as_i64(),
+        Some(0),
+        "terminalized CP-only node controls must not count as active tasks"
+    );
+}
+
+#[tokio::test]
 async fn vm_detail_recent_tasks_surface_the_terminal_cause() {
     let state = build_state().await;
     let token = seed_jwt(&state).await;

@@ -268,7 +268,18 @@ every dimension MUST carry the age of its observation.
 2. `node_desired_state.desired_generation` and
    `node_observed_state.observed_generation` remain the fencing pair; a lower
    ack is ignored. `agent_endpoint_generation` is a third, separate counter
-   that fences the **endpoint**, not the desired state.
+   that fences the **endpoint**, not the desired state. Node-control
+   desired-state writes are monotonic (a lower generation is refused) and
+   refused for tombstoned nodes; auto-generation node-control reuse reads the
+   durable node generation in the same write transaction, reserves and records
+   a strictly newer generation when a reused retryable row's recorded
+   generation is missing or not newer, and revalidates node liveness before
+   reusing a legacy retryable `Failed` row. Node-control failure
+   reconciliation is likewise fenced in one store transaction on the node's
+   durable liveness: a tombstoned node's retryable rows (including legacy
+   `Failed` rows) are terminalized `Failed/NODE_REMOVED` rather than
+   `DRAIN_BLOCKED`, and the RPC reports `NODE_NOT_FOUND` (404) even when no
+   retryable row is listed.
 3. A removed node's row is a tombstone: `removed_at` set, endpoint cleared,
    identity retained for audit. A late inventory report is refused as
    `NODE_NOT_FOUND`, never resurrected.

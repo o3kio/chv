@@ -120,14 +120,68 @@ outbox row exists and the failed request appears only in `audit_log`.
 (`set_scheduling_paused`, `set_drain_intent`, or
 `set_state_preserving_policy`). A pending row here means: the node's
 scheduling/drain/maintenance state change **committed**, and its evidence
-is queued. Their `operations` row and `OperationStarted` event commit
-**earlier** and are not coupled: a crash between them and the intent
-leaves no state change and **no row** (pre-existing window), and a crash
-after the intent commit but before the operation status update leaves the
-applied state and a `success` row with a possibly stale operation status.
+is queued. These are synchronous control-plane-only controls: the
+operation stays `Pending` through the intent and required membership
+write, then terminalizes `Succeeded` synchronously with no agent dispatch
+and no `Accepted` row (P5-L1). Their `operations` row and
+`OperationStarted` event commit **earlier** and are not coupled: a crash
+between them and the intent leaves no state change and **no row**
+(pre-existing window), and a crash after the intent commit but before
+synchronous completion leaves the applied state and a
+`success` row with a possibly stale `Pending` operation that a retry
+completes truthfully (including legacy `Accepted` or
+`Failed/DISPATCH_FAILED` rows). Fresh-id retries from the BFF/WebUI
+(empty `meta.operation_id` with the auto-generation handoff) atomically
+reuse the newest retryable `Pending`/legacy `Accepted`/`Failed` row for
+the same node and control instead of minting a duplicate; an explicit
+`meta.operation_id` with the auto-generation handoff resolves its exact
+`request:<id>` key instead. A legacy row with no generation gets one
+reserved and recorded in the same reuse transaction while the key stays
+resolvable, and reuse checks the node's durable desired generation in the
+transaction and allocates a strictly newer generation for a reused
+retryable row whose recorded generation is missing or not newer (and
+refreshes an older recorded generation on a fixed-key replay while keeping
+strict terminal status and failure fields immutable) so
+`node_desired_state.desired_generation` never regresses. Reuse also
+revalidates node liveness in the transaction and reactivates a legacy
+retryable `Failed` row to active `Pending` so a concurrent removal
+terminalizes it `Failed/NODE_REMOVED`. After the state writes and audit
+commit succeed every remaining stale retryable sibling row for that
+node/control is reconciled `Succeeded`; fresh-id auto retries never reuse
+or rewrite strict terminal rows (`Succeeded`, `Rejected`, `Cancelled`,
+`Stale`, `Conflict`, `Failed/NODE_REMOVED`), while an explicit fixed-key
+replay may only backfill or refresh the recorded generation (status and
+failure fields stay immutable). The five handlers serialize on a
+process-wide lock across service clones so an in-process retry cannot
+complete another handler's in-flight `Pending` row before its required
+writes are known committed (this lock is not cross-process; single-writer
+control-plane deployment is assumed). An already-applied retry (`DrainNode`
+on an already-Draining node or `EnterMaintenance` on an already-Maintenance
+node) re-applies/verifies its required membership write when applicable,
+reconciles stale retryable rows, and returns the newest recorded operation
+id (including a strict terminal history row) instead of a synthetic id; a
+synthetic id is returned only when no row exists.
+
 An intent failure (e.g. pause/resume on a node with no
 `node_desired_state` row) rolls the enqueue back and writes exactly one
-direct failed row; no pending row appears.
+direct failed row; no pending row appears. A required follow-up
+membership write failure fails an active/requested operation truthfully
+(`Failed/INTENT_PERSISTENCE_FAILED`) and patches the committed outbox row
+to `failed` with the error's non-2xx status; the applied intent state and
+its evidence remain. A `DrainNode` request or already-draining retry whose
+`allow_workload_stop=true` path fails to journal a `StopVm` reconciles every
+retryable row for that node/control under one store transaction fenced on
+durable node liveness. On a live node each transitioned row gets a guarded
+`Failed/DRAIN_BLOCKED` update with its own `OperationFailed` event (strict
+terminal rows unchanged, no claimable row left behind) and the call returns
+409. If removal is observed before the scan, for an empty scan, or between
+the scan and a row update, `Failed/NODE_REMOVED` wins: retryable rows
+including legacy `Failed` rows become `Failed/NODE_REMOVED`, no
+`DRAIN_BLOCKED` event is emitted, no claimable row is left behind, and the
+call returns 404 `NODE_NOT_FOUND`. Either failure branch changes no node
+state, so it enqueues no outbox row and the adapter records the one direct
+failed audit row (live-node `DRAIN_BLOCKED` gRPC FailedPrecondition maps to
+412; removed-node `NODE_NOT_FOUND` maps to 404).
 
 **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot` commit the row with the **intent write**
@@ -616,11 +670,14 @@ leaves a direct `denied` row — a missing row is never a denial. Both the
 WebUI/chvctl path (`POST /v1/nodes/mutate`) and the gRPC path are
 outbox-coupled on #1056 builds. Check `operations` for a still-`Pending`
 `PauseNodeScheduling`-style row with its `OperationStarted` event and no
-matching `node_desired_state` change (the journal-only crash window),
-and `chv_grpc_audit_write_failures_total` / the `AUDIT LOG WRITE FAILED`
-error log for a failed direct insert. If the state change *is* present
-but the row missing, check `audit_outbox` for a pending row before
-concluding evidence was lost.
+matching `node_desired_state` change (the journal-only crash window), and
+remember that a crash after the intent leaves a `Pending` row that a
+retry completes synchronously to `Succeeded` (legacy `Accepted` or
+`Failed/DISPATCH_FAILED` rows also complete on retry; no agent dispatch
+is involved). Also check `chv_grpc_audit_write_failures_total` / the
+`AUDIT LOG WRITE FAILED` error log for a failed direct insert. If the
+state change *is* present but the row missing, check `audit_outbox` for
+a pending row before concluding evidence was lost.
 
 For the volume snapshot family specifically: a **denied** request
 always leaves a direct `denied` row — a missing row is never a denial.
@@ -715,13 +772,14 @@ are never pruned, regardless of age.
   `OperationStarted` event are earlier, independent commits: a crash
   between journal and intent leaves **no state change and no audit row**
   (the pre-existing window, unchanged); a crash after the intent commit
-  but before the `Accepted` status update leaves the applied state and
-  its `success` row with a possibly stale operation status (`Pending` is
-  neither dispatched nor reaped today). An intent failure keeps the
-  existing `Failed` journal and writes exactly one direct failed row;
-  the intent transaction and its enqueue roll back. Journal-anchoring
-  these RPCs was rejected because it would produce a false `success` row
-  for a state change a later crash prevented. The same residual applies
+  but before the synchronous `Succeeded` completion leaves the applied
+  state and its `success` row with a possibly stale `Pending` operation
+  that a retry completes truthfully (P5-L1; no `Accepted` row is created
+  for agent dispatch). An intent failure keeps the existing `Failed`
+  journal and writes exactly one direct failed row; the intent
+  transaction and its enqueue roll back. Journal-anchoring these RPCs
+  was rejected because it would produce a false `success` row for a state
+  change a later crash prevented. The same residual applies
   to the #1056 intent-anchored `CreateVm`, `ResizeVm`, `PowerButtonVm`,
   and network start/stop/restart RPCs; the #1056 acceptance-anchored
   disk/device/network/overlay/ARP RPCs have their journal INSERT and
