@@ -128,7 +128,7 @@
 		>
 			{#snippet actions()}
 				<NodeLifecycleActions
-					maintenance={detail.summary.maintenance}
+					maintenance={detail.summary.maintenance === true}
 					{pendingAction}
 					{role}
 					{roleResolved}

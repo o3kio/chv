@@ -1,0 +1,61 @@
+import { cleanup, render, screen, within } from '@testing-library/svelte';
+import { afterEach, describe, expect, it } from 'vitest';
+import VolumeTechnicalDetails from './VolumeTechnicalDetails.svelte';
+import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
+
+function makeDetail(readOnly: boolean | undefined): VolumeDetailModel {
+	return {
+		state: 'ready',
+		currentTab: 'summary',
+		summary: {
+			volume_id: 'vol-1',
+			name: 'root-volume',
+			node_id: 'node-1',
+			size: '20 GiB',
+			status: 'Attached',
+			desired_generation: 2,
+			health: 'healthy',
+			attached_vm_id: 'vm-1',
+			attached_vm_name: 'web-server',
+			device_name: 'vda',
+			read_only: readOnly,
+			volume_kind: 'localdisk',
+			storage_class: 'local',
+			last_task: 'volume-attached'
+		},
+		sections: [{ id: 'summary', label: 'Summary' }],
+		recent_tasks: [],
+		configuration: []
+	};
+}
+
+function readOnlyProperty(): HTMLElement {
+	const label = screen.getByText('Read only', { selector: 'span' });
+	return label.parentElement!;
+}
+
+describe('VolumeTechnicalDetails', () => {
+	afterEach(() => cleanup());
+
+	it('shows Not available with an explanation when read_only is missing', () => {
+		render(VolumeTechnicalDetails, { props: { detail: makeDetail(undefined) } });
+		const property = readOnlyProperty();
+		expect(within(property).getByText('Not available')).toBeTruthy();
+		expect(
+			within(property).getByText('Read-only flag was not supplied by the control plane.')
+		).toBeTruthy();
+	});
+
+	it('renders explicit false as No and explicit true as Yes', async () => {
+		const { rerender } = render(VolumeTechnicalDetails, {
+			props: { detail: makeDetail(false) }
+		});
+		expect(within(readOnlyProperty()).getByText('No')).toBeTruthy();
+		expect(
+			screen.queryByText('Read-only flag was not supplied by the control plane.')
+		).toBeNull();
+
+		await rerender({ detail: makeDetail(true) });
+		expect(within(readOnlyProperty()).getByText('Yes')).toBeTruthy();
+	});
+});

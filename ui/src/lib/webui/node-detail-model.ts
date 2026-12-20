@@ -14,7 +14,7 @@ export type NodeDetailModel = {
 		memory: string;
 		storage: string;
 		network: string;
-		maintenance: boolean;
+		maintenance?: boolean;
 		scheduling?: boolean;
 		uptime?: string;
 		last_checkin?: string;

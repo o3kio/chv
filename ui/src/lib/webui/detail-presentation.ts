@@ -77,12 +77,44 @@ export function healthPresentation(
 	return { value: health!.trim(), tone: 'unknown', rowTone: 'neutral' };
 }
 
-const ACTIVE_TASK_STATUSES = new Set([
+/** Optional booleans stay explicit; only a real boolean renders On/Off or Yes/No. */
+export function maintenancePresentation(
+	maintenance: boolean | null | undefined
+): { value: string; subtext: string } {
+	if (maintenance === true) {
+		return { value: 'On', subtext: 'Host maintenance state reported by the control plane.' };
+	}
+	if (maintenance === false) {
+		return { value: 'Off', subtext: 'Host maintenance state reported by the control plane.' };
+	}
+	return notAvailable('The host detail endpoint did not report a maintenance state.');
+}
+
+export function readOnlyPresentation(
+	readOnly: boolean | null | undefined
+): { value: string; subtext?: string } {
+	if (readOnly === true) return { value: 'Yes' };
+	if (readOnly === false) return { value: 'No' };
+	return notAvailable('Read-only flag was not supplied by the control plane.');
+}
+
+function normalizeStatusToken(status: string | null | undefined): string {
+	return (status ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '');
+}
+
+/**
+ * Active operation statuses mirror `OperationStatus::is_active` in
+ * crates/chv-controlplane-types/src/domain.rs (Pending, Accepted, Running,
+ * RetryPending, AwaitingOperatorInput), plus existing UI task aliases
+ * (queued, in_progress, starting/stopping/cancelling).
+ */
+const ACTIVE_TASK_STATUS_TOKENS = new Set([
 	'pending',
-	'queued',
 	'accepted',
 	'running',
-	'in_progress',
+	'retrypending',
+	'awaitingoperatorinput',
+	'queued',
 	'inprogress',
 	'starting',
 	'stopping',
@@ -90,7 +122,7 @@ const ACTIVE_TASK_STATUSES = new Set([
 ]);
 
 export function isActiveTaskStatus(status: string | null | undefined): boolean {
-	return ACTIVE_TASK_STATUSES.has((status ?? '').trim().toLowerCase());
+	return ACTIVE_TASK_STATUS_TOKENS.has(normalizeStatusToken(status));
 }
 
 export function activeOperationFromTasks(
@@ -164,15 +196,31 @@ export function formatInterfaceAddresses(nic: {
 export function taskStatusTone(
 	status: string | null | undefined
 ): 'healthy' | 'warning' | 'failed' | 'unknown' {
-	const s = (status ?? '').trim().toLowerCase();
+	const s = normalizeStatusToken(status);
 	if (['running', 'healthy', 'ready', 'active', 'online', 'succeeded', 'completed'].includes(s)) {
 		return 'healthy';
 	}
 	if (
-		['warning', 'maintenance', 'starting', 'stopping', 'paused', 'rebooting', 'pending', 'queued', 'accepted', 'in_progress'].includes(s)
+		[
+			'warning',
+			'maintenance',
+			'starting',
+			'stopping',
+			'paused',
+			'rebooting',
+			'pending',
+			'queued',
+			'accepted',
+			'inprogress',
+			'retrypending',
+			'awaitingoperatorinput',
+			'cancelling'
+		].includes(s)
 	) {
 		return 'warning';
 	}
-	if (['failed', 'error', 'critical', 'crashed', 'deleting', 'rejected'].includes(s)) return 'failed';
+	if (['failed', 'error', 'critical', 'crashed', 'deleting', 'rejected', 'conflict'].includes(s)) {
+		return 'failed';
+	}
 	return 'unknown';
 }

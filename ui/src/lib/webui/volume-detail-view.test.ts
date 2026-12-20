@@ -154,4 +154,23 @@ describe('volume-detail-view', () => {
 			{ label: 'Volume ID', value: 'Not available', subtext: 'Not supplied by the control plane.' }
 		]);
 	});
+
+	it('keeps a missing read_only flag honest while preserving explicit false', () => {
+		const missing = buildVolumeDetailView(
+			{ ...summary, read_only: undefined },
+			[],
+			[]
+		);
+		expect(missing.attachmentProps.find((prop) => prop.label === 'Read only')).toEqual({
+			label: 'Read only',
+			value: 'Not available',
+			subtext: 'Read-only flag was not supplied by the control plane.'
+		});
+
+		const writable = buildVolumeDetailView({ ...summary, read_only: false }, [], []);
+		expect(writable.attachmentProps.find((prop) => prop.label === 'Read only')).toEqual({
+			label: 'Read only',
+			value: 'No'
+		});
+	});
 });

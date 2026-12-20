@@ -8,6 +8,9 @@
 		label: string;
 		value: string;
 		subtext?: string;
+		href?: string;
+		copyLabel?: string;
+		copyValue?: string;
 	}
 
 	interface Props {
@@ -76,17 +79,15 @@
 		{/if}
 	</div>
 
-	{#if open}
-		<div id="vm-support-rail-content" class="support-content">
-			<SectionCard title="Placement" icon={ChevronRight}>
-				<PropertyGrid columns={1} properties={placementProps} />
-			</SectionCard>
+	<div id="vm-support-rail-content" class="support-content" hidden={!open}>
+		<SectionCard title="Placement" icon={ChevronRight}>
+			<PropertyGrid columns={1} properties={placementProps} />
+		</SectionCard>
 
-			<SectionCard title="Instance details" icon={Info}>
-				<PropertyGrid properties={detailProps} columns={1} />
-			</SectionCard>
-		</div>
-	{/if}
+		<SectionCard title="Instance details" icon={Info}>
+			<PropertyGrid properties={detailProps} columns={1} />
+		</SectionCard>
+	</div>
 </aside>
 
 <style>
@@ -109,6 +110,10 @@
 		flex-direction: column;
 		gap: 1rem;
 		min-width: 0;
+	}
+
+	.support-content[hidden] {
+		display: none;
 	}
 
 	.support-rail-control {

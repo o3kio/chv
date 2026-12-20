@@ -151,9 +151,7 @@
 		}
 	}
 
-	const configProps = $derived(
-		detail.configuration.map((c) => ({ label: c.label, value: c.value }))
-	);
+	const configProps = $derived(detail.configuration.map((c) => ({ ...c })));
 </script>
 
 <div class="inventory-page">

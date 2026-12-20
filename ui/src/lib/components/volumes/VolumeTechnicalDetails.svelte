@@ -8,6 +8,7 @@
 	import {
 		notAvailable,
 		notObserved,
+		readOnlyPresentation,
 		recordedFailures,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
@@ -20,6 +21,7 @@
 
 	const summary = $derived(detail.summary);
 	const failures = $derived(recordedFailures<RelatedTask>(detail.recent_tasks));
+	const readOnly = $derived(readOnlyPresentation(summary.read_only));
 
 	const technicalProps = $derived([
 		{
@@ -49,7 +51,7 @@
 							: 'No device assignment exists while the volume is unattached.'
 					})
 		},
-		{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' },
+		{ label: 'Read only', ...readOnly },
 		{
 			label: 'Desired generation',
 			value: Number.isFinite(summary.desired_generation)

@@ -117,7 +117,9 @@ export function inferAccessMode(
 	return 'bridge';
 }
 
-export function accessFormFromNetwork(network: NetworkDetailModel): AccessForm {
+export function accessFormFromNetwork(
+	network: Omit<NetworkDetailModel, 'alerts'> & { alerts?: unknown }
+): AccessForm {
 	const accessMode = inferAccessMode(network);
 	return {
 		accessMode,

@@ -4,9 +4,13 @@ import {
 	formatBytes,
 	formatInterfaceAddresses,
 	healthPresentation,
+	isActiveTaskStatus,
+	maintenancePresentation,
+	readOnlyPresentation,
 	recordedFailures,
 	resolveDetailTab,
-	sourceExplanation
+	sourceExplanation,
+	taskStatusTone
 } from './detail-presentation.ts';
 import { reportedPowerLabel, statusTone } from './vm-detail-power.ts';
 
@@ -45,6 +49,73 @@ describe('detail presentation helpers', () => {
 				{ status: 'Running', summary: 'Migrate VM' }
 			]).value
 		).toBe('Migrate VM (Running)');
+	});
+
+	it('includes every OperationStatus active status and UI aliases in active operations', () => {
+		for (const status of [
+			'Pending',
+			'Accepted',
+			'Running',
+			'RetryPending',
+			'AwaitingOperatorInput',
+			'retry_pending',
+			'retry-pending',
+			'awaiting_operator_input',
+			'awaiting-operator-input',
+			'in_progress',
+			'queued'
+		]) {
+			expect(isActiveTaskStatus(status), status).toBe(true);
+		}
+		for (const status of [
+			'Succeeded',
+			'Failed',
+			'Rejected',
+			'Cancelled',
+			'Stale',
+			'Conflict',
+			''
+		]) {
+			expect(isActiveTaskStatus(status), status).toBe(false);
+		}
+		expect(
+			activeOperationFromTasks([{ status: 'RetryPending', summary: 'Migrate VM' }]).value
+		).toBe('Migrate VM (RetryPending)');
+		expect(
+			activeOperationFromTasks([{ status: 'AwaitingOperatorInput', summary: 'Resize VM' }]).value
+		).toBe('Resize VM (AwaitingOperatorInput)');
+	});
+
+	it('tones retry-pending and awaiting-operator-input as active warnings', () => {
+		expect(taskStatusTone('RetryPending')).toBe('warning');
+		expect(taskStatusTone('retry-pending')).toBe('warning');
+		expect(taskStatusTone('retry_pending')).toBe('warning');
+		expect(taskStatusTone('AwaitingOperatorInput')).toBe('warning');
+		expect(taskStatusTone('awaiting-operator-input')).toBe('warning');
+		expect(taskStatusTone('awaiting_operator_input')).toBe('warning');
+		expect(taskStatusTone('Succeeded')).toBe('healthy');
+		expect(taskStatusTone('Failed')).toBe('failed');
+	});
+
+	it('preserves missing optional booleans instead of coercing them to false', () => {
+		expect(maintenancePresentation(undefined)).toEqual({
+			value: 'Not available',
+			subtext: 'The host detail endpoint did not report a maintenance state.'
+		});
+		expect(maintenancePresentation(false)).toEqual({
+			value: 'Off',
+			subtext: 'Host maintenance state reported by the control plane.'
+		});
+		expect(maintenancePresentation(true)).toEqual({
+			value: 'On',
+			subtext: 'Host maintenance state reported by the control plane.'
+		});
+		expect(readOnlyPresentation(undefined)).toEqual({
+			value: 'Not available',
+			subtext: 'Read-only flag was not supplied by the control plane.'
+		});
+		expect(readOnlyPresentation(false)).toEqual({ value: 'No' });
+		expect(readOnlyPresentation(true)).toEqual({ value: 'Yes' });
 	});
 
 	it('returns only recorded failure tasks', () => {

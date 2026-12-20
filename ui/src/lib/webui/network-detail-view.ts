@@ -1,4 +1,5 @@
 import type { ShellTone } from '#lib/shell/app-shell.ts';
+import { notAvailable } from './detail-presentation.ts';
 
 export const VALID_NETWORK_TABS = [
 	'summary',
@@ -23,12 +24,41 @@ export function buildNetworkSections(
 	];
 }
 
+/**
+ * Exposure is a policy posture, never a health signal. Private/unknown map to
+ * unknown (matching the baseline normalizeTone vocabulary); only NAT/public
+ * carry warning/degraded emphasis.
+ */
 export function networkExposureTone(exposure: string | null | undefined): ShellTone {
 	const normalized = exposure?.trim().toLowerCase() ?? '';
-	if (normalized === 'private') return 'healthy';
 	if (normalized === 'nat') return 'warning';
 	if (normalized === 'public') return 'degraded';
 	return 'unknown';
+}
+
+export function networkExposureRowTone(
+	exposure: string | null | undefined
+): 'warning' | 'degraded' | 'neutral' {
+	const tone = networkExposureTone(exposure);
+	if (tone === 'warning') return 'warning';
+	if (tone === 'degraded') return 'degraded';
+	return 'neutral';
+}
+
+export function networkAlertsPresentation(
+	alerts: number | readonly unknown[] | null | undefined
+): { value: string; subtext: string } {
+	if (Array.isArray(alerts)) {
+		return alerts.length === 0
+			? { value: '0', subtext: 'No alerts reported.' }
+			: { value: String(alerts.length), subtext: 'Reported by the network detail endpoint.' };
+	}
+	if (typeof alerts === 'number' && Number.isFinite(alerts) && alerts >= 0) {
+		return alerts > 0
+			? { value: String(alerts), subtext: 'Reported by the network detail endpoint.' }
+			: { value: '0', subtext: 'No alerts reported.' };
+	}
+	return notAvailable('The network detail endpoint did not report an alert count.');
 }
 
 export function networkStatusTone(status: string | null | undefined): ShellTone {

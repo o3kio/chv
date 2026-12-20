@@ -9,6 +9,7 @@
 		formatBytes,
 		healthPresentation,
 		activeOperationFromTasks,
+		maintenancePresentation,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
 	import {
@@ -45,6 +46,7 @@
 			: { subtext: hostId.subtext })
 	});
 	const placement = $derived(summary.placement);
+	const maintenance = $derived(maintenancePresentation(summary.maintenance));
 
 	const postureProps = $derived.by(() => {
 		const properties: Array<Record<string, unknown>> = [
@@ -88,8 +90,7 @@
 			},
 			{
 				label: 'Maintenance',
-				value: summary.maintenance ? 'On' : 'Off',
-				subtext: 'Host maintenance state reported by the control plane.'
+				...maintenance
 			},
 			{
 				label: 'Active operation',

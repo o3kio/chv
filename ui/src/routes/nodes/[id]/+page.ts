@@ -46,7 +46,7 @@ function mapDetail(
 				memory: '',
 				storage: '',
 				network: '',
-				maintenance: false,
+				maintenance: undefined,
 				scheduling: undefined,
 				metadata_received_at_ms: null
 			},
@@ -74,7 +74,7 @@ function mapDetail(
 			memory: summary.memory,
 			storage: summary.storage,
 			network: summary.network,
-			maintenance: summary.maintenance ?? false,
+			maintenance: typeof summary.maintenance === 'boolean' ? summary.maintenance : undefined,
 			scheduling: summary.scheduling,
 			uptime: summary.uptime,
 			last_checkin: summary.last_checkin,

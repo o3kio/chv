@@ -2,6 +2,7 @@
 	import ExpertDisclosure from '#lib/components/shell/ExpertDisclosure.svelte';
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import type { NetworkDetailModel } from '#lib/webui/network-detail-model.ts';
+	import { networkAlertsPresentation } from '#lib/webui/network-detail-view.ts';
 	import {
 		notObserved,
 		valueOrNotAvailable,
@@ -14,6 +15,7 @@
 
 	let { detail }: Props = $props();
 
+	const alerts = $derived(networkAlertsPresentation(detail.alerts));
 	const technicalProps = $derived([
 		{
 			label: 'Stable network ID',
@@ -48,8 +50,7 @@
 		},
 		{
 			label: 'Alert count',
-			value: String(detail.alerts ?? 0),
-			subtext: detail.alerts > 0 ? 'Reported by the network detail endpoint.' : 'No alerts reported.'
+			...alerts
 		}
 	]);
 </script>

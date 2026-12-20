@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/svelte';
+import { cleanup, render, screen, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import VmSummaryAttachments from './VmSummaryAttachments.svelte';
 import VmDetailSummaryTab from './VmDetailSummaryTab.svelte';
@@ -120,5 +120,35 @@ describe('VmDetailSummaryTab', () => {
 		expect(screen.getByText(/does not include an observation timestamp/)).toBeTruthy();
 		expect(screen.getByTestId('expert-disclosure').tagName).toBe('DETAILS');
 		expect(screen.getByTestId('recorded-failures').textContent).toContain('PLACEMENT_FAILED');
+	});
+
+	it('shows RetryPending and AwaitingOperatorInput tasks as active operations', () => {
+		render(VmDetailSummaryTab, {
+			props: {
+				vmId: 'vm-1',
+				name: 'web-server',
+				nodeId: 'node-1',
+				desiredPowerState: 'running',
+				powerState: 'running',
+				observedPowerState: 'running',
+				powerStateSource: 'observed',
+				health: 'healthy',
+				cpu: '2',
+				memory: '4 GiB',
+				volumes: [],
+				nics: [],
+				recentTasks: [
+					{
+						task_id: 'task-retry',
+						status: 'RetryPending',
+						summary: 'Migrate VM',
+						operation: 'MigrateVm',
+						started_unix_ms: 1
+					}
+				]
+			}
+		});
+		const summaryCard = screen.getByText('Instance summary').closest('section')!;
+		expect(within(summaryCard).getByText('Migrate VM (RetryPending)')).toBeTruthy();
 	});
 });

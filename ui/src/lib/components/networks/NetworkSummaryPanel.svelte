@@ -10,7 +10,7 @@
 		notObserved,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
-	import { networkExposureTone } from '#lib/webui/network-detail-view.ts';
+	import { networkExposureRowTone } from '#lib/webui/network-detail-view.ts';
 	import { Activity, Box } from 'lucide-svelte';
 
 	interface Props {
@@ -61,12 +61,8 @@
 		},
 		{
 			label: 'Exposure',
-			value: detail.exposure || 'Not available',
-			tone:
-				networkExposureTone(detail.exposure) === 'healthy' ||
-				networkExposureTone(detail.exposure) === 'unknown'
-					? ('neutral' as const)
-					: ('warning' as const)
+			...valueOrNotAvailable(detail.exposure, 'Exposure was not supplied by the control plane.'),
+			tone: networkExposureRowTone(detail.exposure)
 		},
 		{
 			label: 'Desired state',

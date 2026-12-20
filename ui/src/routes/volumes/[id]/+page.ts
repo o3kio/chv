@@ -2,7 +2,7 @@ import type { PageLoad } from './$types';
 import { getStoredToken } from '#lib/api/client.ts';
 import { getVolume } from '#lib/bff/volumes.ts';
 import type { VolumeSummary, RelatedTask } from '#lib/bff/types.ts';
-import { resolveDetailTab } from '#lib/webui/detail-presentation.ts';
+import { readOnlyPresentation, resolveDetailTab } from '#lib/webui/detail-presentation.ts';
 import { VALID_VOLUME_TABS } from '#lib/webui/volume-detail-view.ts';
 import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 
@@ -19,7 +19,10 @@ function buildSections(summary: VolumeSummary | null): { id: string; label: stri
 	];
 }
 
-function buildConfiguration(summary: VolumeSummary): Array<{ label: string; value: string }> {
+function buildConfiguration(
+	summary: VolumeSummary
+): Array<{ label: string; value: string; subtext?: string }> {
+	const readOnly = readOnlyPresentation(summary.read_only);
 	return [
 		{ label: 'Volume ID', value: summary.volume_id },
 		{ label: 'Name', value: summary.name },
@@ -30,7 +33,7 @@ function buildConfiguration(summary: VolumeSummary): Array<{ label: string; valu
 		{ label: 'Volume kind', value: summary.volume_kind },
 		{ label: 'Storage class', value: summary.storage_class },
 		{ label: 'Device', value: summary.device_name },
-		{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' },
+		{ label: 'Read only', ...readOnly },
 		{ label: 'Attached instance', value: summary.attached_vm_name || summary.attached_vm_id || '' }
 	];
 }
@@ -51,7 +54,6 @@ function buildDetailModel(summary: VolumeSummary | null, currentTab: string): Vo
 				attached_vm_id: '',
 				attached_vm_name: '',
 				device_name: '',
-				read_only: false,
 				volume_kind: '',
 				storage_class: ''
 			},

@@ -4,6 +4,7 @@
 	import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 	import {
 		healthPresentation,
+		readOnlyPresentation,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
 	import { AlertTriangle } from 'lucide-svelte';
@@ -40,7 +41,7 @@
 				? {}
 				: { subtext: 'No device assignment was reported for this volume.' })
 		},
-		{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' }
+		{ label: 'Read only', ...readOnlyPresentation(summary.read_only) }
 	]);
 </script>
 

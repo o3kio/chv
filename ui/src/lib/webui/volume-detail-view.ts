@@ -1,6 +1,6 @@
 import type { RelatedTask } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
-import { healthPresentation } from './detail-presentation.ts';
+import { healthPresentation, readOnlyPresentation } from './detail-presentation.ts';
 
 type VolumeSummaryView = {
 	status: string;
@@ -14,7 +14,7 @@ type VolumeSummaryView = {
 	storage_class?: string;
 };
 
-type VolumeConfiguration = { label: string; value: string };
+type VolumeConfiguration = { label: string; value: string; subtext?: string };
 
 export const VALID_VOLUME_TABS = [
 	'summary',
@@ -61,6 +61,7 @@ export function buildVolumeDetailView(
 	);
 	const attached = Boolean(text(summary.attached_vm_id) || text(summary.attached_vm_name));
 	const attachedName = text(summary.attached_vm_name) || text(summary.attached_vm_id) || 'Not available';
+	const readOnly = readOnlyPresentation(summary.read_only);
 
 	return {
 		postureProps: [
@@ -129,7 +130,7 @@ export function buildVolumeDetailView(
 								: 'No device assignment is reported while the volume is unattached.'
 						})
 			},
-			{ label: 'Read only', value: summary.read_only ? 'Yes' : 'No' },
+			{ label: 'Read only', ...readOnly },
 			{
 				label: 'Storage class',
 				value: text(summary.storage_class) ?? 'Not available',
@@ -147,7 +148,9 @@ export function buildVolumeDetailView(
 				copyLabel?: string;
 				href?: string;
 			} = { label: item.label, value };
-			if (!text(item.value)) {
+			if (item.subtext?.trim()) {
+				prop.subtext = item.subtext;
+			} else if (!text(item.value)) {
 				prop.subtext = 'Not supplied by the control plane.';
 			}
 			if (item.label === 'Volume ID' && text(item.value)) prop.copyLabel = 'Volume ID';

@@ -176,7 +176,6 @@ const NETWORK_MISSING = {
 		attached_vms: [],
 		created_at: '',
 		last_task: '',
-		alerts: 0,
 		state: 'ready'
 	}
 };
@@ -214,7 +213,6 @@ const VOLUME_MISSING = {
 		attached_vm_id: '',
 		attached_vm_name: '',
 		device_name: '',
-		read_only: false,
 		volume_kind: '',
 		storage_class: '',
 		last_task: '',
@@ -374,6 +372,13 @@ test.describe('UX12 consistent resource details and relationships', () => {
 			'?tab=metrics'
 		);
 
+		const collapsedRailToggle = page.getByRole('button', { name: 'Expand details' });
+		await expect(collapsedRailToggle).toHaveAttribute('aria-controls', 'vm-support-rail-content');
+		await expect(collapsedRailToggle).toHaveAttribute('aria-expanded', 'false');
+		const supportRegion = page.locator('#vm-support-rail-content');
+		await expect(supportRegion).toHaveCount(1);
+		await expect(supportRegion).toBeHidden();
+
 		const summary = cardForHeading(page, 'Instance summary');
 		await expect(summary.getByRole('link', { name: 'node-1' })).toHaveAttribute(
 			'href',
@@ -451,6 +456,11 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await volumeExpert.locator('summary').click();
 		await expect(volumeExpert).toContainText('localdisk');
 		await expect(volumeExpert).toContainText('local');
+		const volumeReadOnly = volumeExpert
+			.locator('span', { hasText: /^Read only$/ })
+			.first()
+			.locator('xpath=..');
+		await expect(volumeReadOnly).toContainText('No');
 		await page.getByRole('link', { name: 'View instance' }).click();
 		await expect(page).toHaveURL(/\/vms\/vm-1$/);
 
@@ -459,6 +469,10 @@ test.describe('UX12 consistent resource details and relationships', () => {
 			.click();
 		await expect(page).toHaveURL(/\/networks\/net-1$/);
 		await expect(page.getByRole('heading', { level: 1, name: 'default-net' })).toBeVisible();
+		const networkHeader = page
+			.getByRole('heading', { level: 1, name: 'default-net' })
+			.locator('xpath=ancestor::header[1]');
+		await expect(networkHeader.locator('[data-tone]')).toHaveAttribute('data-tone', 'unknown');
 		const networkSummary = cardForHeading(page, 'Network summary');
 		await networkSummary.getByRole('button', { name: 'Copy Network ID net-1' }).click();
 		expect(
@@ -558,8 +572,25 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(page.getByText('Not observed').first()).toBeVisible();
 		await expect(page.getByText('Not available').first()).toBeVisible();
 
+		const vmRail = page.locator('aside.support-area');
+		await vmRail.getByRole('button', { name: 'Expand details' }).click();
+		await expect(vmRail.getByRole('button', { name: 'Minimize details' })).toHaveAttribute(
+			'aria-expanded',
+			'true'
+		);
+		await expect(page.locator('#vm-support-rail-content')).toBeVisible();
+		await expect(vmRail).toContainText('Configured vCPU allocation was not supplied.');
+		await expect(vmRail).toContainText('Configured memory allocation was not supplied.');
+
 		await gotoReady(page, '/networks/net-missing');
 		await expect(page.getByRole('heading', { level: 1, name: 'incomplete-net' })).toBeVisible();
+		const missingNetworkHeader = page
+			.getByRole('heading', { level: 1, name: 'incomplete-net' })
+			.locator('xpath=ancestor::header[1]');
+		const missingNetworkBadge = missingNetworkHeader.locator('[data-tone]');
+		await expect(missingNetworkBadge).toHaveAttribute('data-tone', 'unknown');
+		await expect(missingNetworkBadge).toContainText('private');
+		await expect(missingNetworkHeader.locator('[data-tone="healthy"]')).toHaveCount(0);
 		const networkSummary = cardForHeading(page, 'Network summary');
 		await expect(
 			networkSummary.getByText(/No network health signal was supplied; health is not inferred/)
@@ -574,6 +605,12 @@ test.describe('UX12 consistent resource details and relationships', () => {
 			networkSummary.getByText(/does not include an observation timestamp/)
 		).toBeVisible();
 		await expect(networkSummary.locator('[data-tone="healthy"]')).toHaveCount(0);
+		await expect(networkSummary.locator('.text-success')).toHaveCount(0);
+		const networkExpert = page.getByTestId('expert-disclosure').first();
+		await networkExpert.locator('summary').click();
+		await expect(networkExpert).toContainText(
+			'The network detail endpoint did not report an alert count.'
+		);
 
 		await gotoReady(page, '/volumes/vol-missing');
 		await expect(page.getByRole('heading', { level: 1, name: 'Not available' })).toBeVisible();
@@ -588,6 +625,9 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		const volumeExpert = page.getByTestId('expert-disclosure').first();
 		await volumeExpert.locator('summary').click();
 		await expect(volumeExpert).toContainText('Storage class was not supplied by the control plane.');
+		await expect(volumeExpert).toContainText(
+			'Read-only flag was not supplied by the control plane.'
+		);
 	});
 
 	for (const viewport of [
