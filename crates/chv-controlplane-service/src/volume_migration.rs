@@ -1192,21 +1192,14 @@ pub async fn advance(
         return start(pool, node_client_pool, agent_transport, operation_id).await;
     }
 
-    if row.phase == PHASE_COMMITTING {
-        let node_repo = NodeRepository::new(pool.clone());
-        let resolved = resolve_node_endpoint(&node_repo, agent_transport, &row.node_id).await?;
-        let mut client = node_client_pool
-            .get_or_connect(&row.node_id, &resolved)
-            .await?;
-        return finish_commit(pool, &mut client, &row).await;
-    }
-
     // Deterministically converge destination lease authority before resolving
     // or connecting the node client. A journaled row whose accept crashed
     // before lease acquisition has `lease_epoch = NULL`; acquire creates the
     // epoch now even if the agent is unreachable. A live holder on another
     // node stays refused (no second copy), and fenced/suspect rows fail
-    // closed.
+    // closed. This also runs for `committing`: a commit retry must renew and
+    // re-validate the lease (including fenced/suspect/foreign authority)
+    // rather than dispatching rename under an expired or stolen epoch.
     let mut row = row;
     if let Err(error) = converge_migration_lease(pool, &row).await {
         if matches!(
@@ -1217,14 +1210,23 @@ pub async fn advance(
         ) {
             let code = error_code(&error, VOLUME_MIGRATION_NOT_READY);
             let mut client = connect_row(pool, node_client_pool, agent_transport, &row).await;
+            let (cleanup_temp, outcome) = if row.phase == PHASE_COMMITTING {
+                // A committing row may already have renamed the temp to the
+                // final. Do not destroy artifacts or claim a clean rollback
+                // after a commit attempt; fail closed and leave cleanup to
+                // the operator/reaper.
+                (false, TerminalOutcome::Failed)
+            } else {
+                (true, TerminalOutcome::RolledBack)
+            };
             return terminal_failure(
                 pool,
                 client.as_mut(),
                 &row,
                 &code,
                 &error.to_string(),
-                true,
-                TerminalOutcome::RolledBack,
+                cleanup_temp,
+                outcome,
             )
             .await;
         }
@@ -1236,6 +1238,15 @@ pub async fn advance(
         if let Some(reloaded) = load(pool, &row.operation_id).await? {
             row = reloaded;
         }
+    }
+
+    if row.phase == PHASE_COMMITTING {
+        let node_repo = NodeRepository::new(pool.clone());
+        let resolved = resolve_node_endpoint(&node_repo, agent_transport, &row.node_id).await?;
+        let mut client = node_client_pool
+            .get_or_connect(&row.node_id, &resolved)
+            .await?;
+        return finish_commit(pool, &mut client, &row).await;
     }
 
     let node_repo = NodeRepository::new(pool.clone());
@@ -1618,10 +1629,7 @@ FROM volumes WHERE volume_id = ?1",
                     && image_type == "raw"
                     && migratable != 0
                     && export_ref.as_deref() == Some(row.export_ref.as_str())
-                    && recorded_final
-                        .as_deref()
-                        .map(|f| f == final_locator)
-                        .unwrap_or(true) => {}
+                    && recorded_final.as_deref() == Some(final_locator) => {}
             other => {
                 tx.rollback().await.ok();
                 return Err(precondition(
@@ -2936,6 +2944,38 @@ VALUES ('op-1', 'vol-1', 'node-a', 'local', 'nfs', 7, 1048576, 'committing', \
         );
     }
 
+    #[tokio::test]
+    async fn commit_swap_replay_requires_a_recorded_final_locator() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_facts(&pool, "node-a", 1 << 40).await;
+        seed_export(&pool, "exp-shared").await;
+        seed_volume(&pool, "vol-1", "node-a", "local", "raw", None, 1 << 20).await;
+        let accepted = accept(&pool, new_migration("vol-1")).await.expect("accept");
+        let row = load(&pool, &accepted.operation_id)
+            .await
+            .expect("load")
+            .expect("row");
+        // Simulate a partial/pre-fix row where the volume already looks
+        // committed but the journal never recorded the final locator. A
+        // replay must not accept the swap on the volume state alone.
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs', image_type = 'raw', migratable = 1, \
+export_ref = 'exp-shared' WHERE volume_id = 'vol-1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let error = swap_volume_locator(&pool, &row, "/mnt/chv-shared/vol-1.img")
+            .await
+            .expect_err("a replay without a journaled final locator must fail closed");
+        assert!(matches!(
+            error,
+            ChvError::Precondition { ref code, .. } if code == VOLUME_MIGRATION_ROLLBACK_INCOMPLETE
+        ));
+    }
+
     #[test]
     fn terminal_phase_distinguishes_clean_rollback_from_incomplete_or_failed() {
         // §5.7 step 7: a clean pre-commit rollback is `rolled_back`, while a
@@ -3499,6 +3539,126 @@ WHERE operation_id = ?",
     }
 
     #[tokio::test]
+    async fn commit_retry_converges_the_lease_and_refuses_a_fenced_epoch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_facts(&pool, "node-a", 1 << 40).await;
+        seed_export(&pool, "exp-shared").await;
+        seed_volume(
+            &pool,
+            "vol-commit-lease",
+            "node-a",
+            "local",
+            "raw",
+            None,
+            1 << 20,
+        )
+        .await;
+        let accepted = accept(&pool, new_migration("vol-commit-lease"))
+            .await
+            .expect("accept");
+        let volume = ResourceId::new("vol-commit-lease").unwrap();
+        let repo = VolumeLeaseRepository::new(pool.clone());
+
+        // Simulate a committing retry whose lease row was lost before the
+        // commit tick. Convergence must recreate and persist the epoch before
+        // any commit dispatch.
+        sqlx::query("DELETE FROM volume_lease WHERE volume_id = 'vol-commit-lease'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE volume_migrations SET phase = 'committing', lease_epoch = NULL, \
+source_digest = 'sha256:aa', dest_digest = 'sha256:aa', \
+temp_locator = '/mnt/chv-shared/vol-commit-lease.migr-deadbeef.img' \
+WHERE operation_id = ?",
+        )
+        .bind(&accepted.operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // No agent endpoint is configured, so dispatch fails afterwards, but
+        // lease convergence must happen first and keep the row retryable.
+        let _ = advance(
+            &pool,
+            &NodeClientPool::new(),
+            &AgentTransportConfig::default(),
+            &accepted.operation_id,
+        )
+        .await;
+        let lease = repo
+            .get(&volume)
+            .await
+            .unwrap()
+            .expect("advance must converge the lease on a committing row");
+        assert_eq!(lease.owner_node_id.as_str(), "node-a");
+        assert_eq!(lease.operation_id, accepted.operation_id);
+        let row = load(&pool, &accepted.operation_id).await.unwrap().unwrap();
+        assert_eq!(row.phase, PHASE_COMMITTING);
+        assert_eq!(row.lease_epoch, Some(lease.epoch as i64));
+
+        // A fenced lease must stop the commit retry and fail closed without
+        // clearing the operator fence or destroying artifacts.
+        sqlx::query(
+            "UPDATE volume_lease SET state = 'fenced' WHERE volume_id = 'vol-commit-lease' \
+AND released_unix_ms IS NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        advance(
+            &pool,
+            &NodeClientPool::new(),
+            &AgentTransportConfig::default(),
+            &accepted.operation_id,
+        )
+        .await
+        .expect("fenced committing lease is terminal");
+        let row = load(&pool, &accepted.operation_id).await.unwrap().unwrap();
+        assert_eq!(row.phase, PHASE_FAILED);
+        assert_eq!(row.error_code.as_deref(), Some("NFS_LEASE_FENCED"));
+        let fenced = VolumeLeaseRepository::new(pool.clone())
+            .get(&volume)
+            .await
+            .unwrap()
+            .expect("fence remains for operator reconciliation");
+        assert_eq!(fenced.state, chv_controlplane_store::LeaseState::Fenced);
+    }
+
+    #[tokio::test]
+    async fn finish_commit_destination_exists_refusal_is_terminal() {
+        let pool = create_test_pool().await;
+        let temp = "/mnt/chv-shared/vol-exists.migr-deadbeef.img";
+        let final_path = "/mnt/chv-shared/vol-exists.img";
+        let row = prepare_committing_row(&pool, "vol-exists", "local", temp).await;
+        let (mut client, calls, _dir) =
+            spawn_migration_mock(final_path, Some("VOLUME_MIGRATION_DESTINATION_EXISTS")).await;
+
+        finish_commit(&pool, &mut client, &row)
+            .await
+            .expect("a coded destination collision is terminal, not retried forever");
+        let stored = load(&pool, &row.operation_id).await.unwrap().unwrap();
+        assert_eq!(stored.phase, PHASE_FAILED);
+        assert_eq!(
+            stored.error_code.as_deref(),
+            Some("VOLUME_MIGRATION_DESTINATION_EXISTS")
+        );
+        assert_eq!(
+            operation_status(&pool, &row.operation_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Failed")
+        );
+        assert_eq!(calls.commits.lock().unwrap().len(), 1);
+        assert_eq!(
+            calls.closes.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a refused commit must not report its fence closed"
+        );
+    }
+
+    #[tokio::test]
     async fn status_and_terminal_failure_redact_absolute_host_export_paths() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
@@ -3709,6 +3869,105 @@ WHERE operation_id = ?",
         assert_eq!(
             before, after,
             "the refused StartVm must not journal an accepted operation"
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_time_attach_volume_guard_refuses_before_journaling_an_operation() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            DesiredStateRepository, EventRepository, OperationRepository,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-attach-guard").await;
+        // The seeded inventory only advertises nfs; add local so the class
+        // check passes and the migration guard is the refusal under test.
+        sqlx::query(
+            "UPDATE node_inventory SET storage_classes = '[\"nfs\",\"local\"]' WHERE node_id = 'node-attach-guard'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_facts(&pool, "node-attach-guard", 1 << 40).await;
+        seed_export(&pool, "exp-shared").await;
+        seed_volume(
+            &pool,
+            "vol-attach-guard",
+            "node-attach-guard",
+            "local",
+            "raw",
+            None,
+            1 << 20,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name) VALUES ('vm-attach-guard', 'vm-attach-guard')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        accept(&pool, new_migration("vol-attach-guard"))
+            .await
+            .expect("accept");
+
+        let before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume' AND resource_id = 'vol-attach-guard'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let request = proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: "op-attach-guard".into(),
+                requested_by: "tester".into(),
+                target_node_id: "node-attach-guard".into(),
+                desired_state_version: "1".into(),
+                request_unix_ms: 1000,
+            }),
+            node_id: "node-attach-guard".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-attach-guard".into(),
+                vm_id: "vm-attach-guard".into(),
+                volume_spec_json: vec![],
+            }),
+        };
+        let error = service
+            .attach_volume(request, None)
+            .await
+            .expect_err("AttachVolume must be refused synchronously while its volume migrates");
+        match error {
+            crate::error::ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, VOLUME_MIGRATION_IN_PROGRESS);
+            }
+            other => panic!("expected a 409 cluster-api refusal, got {other:?}"),
+        }
+        let after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume' AND resource_id = 'vol-attach-guard'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            before, after,
+            "the refused AttachVolume must not journal an accepted operation"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-attach-guard'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "the refused AttachVolume must not optimistically record an attachment"
         );
     }
 

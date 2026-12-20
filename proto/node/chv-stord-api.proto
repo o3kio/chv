@@ -544,7 +544,8 @@ message CommitVolumeCopyRequest {
   // the control plane never touches the export's datapath (ADR-004). A replay
   // returns the recorded absolute path. A different final locator for an
   // already-committed copy is INVALID_ARGUMENT; an existing unrelated file at
-  // the final path is ALREADY_EXISTS and is never overwritten.
+  // the final path is VOLUME_MIGRATION_DESTINATION_EXISTS and is never
+  // overwritten.
   BackendLocator final_dest = 2;
   // #893 blocker 2: restart recovery identity. After a stord restart the
   // in-memory copy task is gone, but the control plane's journal still holds

@@ -791,11 +791,11 @@ truth for the currently composed Row 8/9 surfaces: `Row89Effector`,
 `row_8_9_effector_disposition_table_is_complete`. The table classifies 48
 legacy `AgentServer`/Core-executor surfaces audited for Row 8/9 disposition
 (including Core-routed compatibility handlers owned by other rows and explicit
-gate/contract surfaces): 22 Core-gated legacy-only RPCs, 20 Core-routed
-compatibility RPCs, 2 Core executor-only network commands, and 4 explicit
-carve-out/gate/observation/control-plane-only contracts. This audit is
-behavior-neutral: it does not close rows 8/9, delete legacy handlers, or claim
-qualification.
+gate/contract surfaces): 16 Core-gated legacy-only RPCs, 20 Core-routed
+compatibility RPCs, 2 Core executor-only network commands, and 10 explicit
+carve-out/gate/observation/control-plane-only/shared-carrier contracts. This
+audit is behavior-neutral: it does not close rows 8/9, delete legacy handlers,
+or claim qualification.
 
 Scope boundary: `AgentServer` also implements 10 agent-served proto RPCs
 outside the Row 8/9 effector table — read-only observation
@@ -814,7 +814,7 @@ is absent from `agent_server.rs` / `core_runtime_test.rs`. This pins
 inventory/test-reference coverage only; it makes no runtime or qualification
 claim about the out-of-scope RPCs.
 
-#### Fail-closed legacy-only RPCs (22)
+#### Fail-closed legacy-only RPCs (16)
 
 All fail closed in `core-managed` with gRPC `unimplemented` and the exact
 handler-specific message `<handler> is unsupported in core-managed mode`.
@@ -842,12 +842,6 @@ the gate. Evidence:
 | `update_overlay` | 9 | Fail closed; legacy body retained; CP internal fan-out fast-fails `UNSUPPORTED_BY_AGENT` |
 | `send_gratuitous_arp` | 9 | Fail closed; legacy body retained; best-effort legacy post-migration cleanup caller; CP admission rejects pre-journal on exact `core-managed` (P3-L1) and has no orchestrator dispatch arm |
 | `cancel_migration` | 9 | Fail closed; legacy cancel/reaper retained; Row 5 owns the Core migration/re-homing lane |
-| `migrate_volume` | E08 | Fail closed; offline legacy local→nfs copy retained |
-| `get_volume_migration_status` | E08 | Fail closed; read-only legacy copy status retained |
-| `cancel_volume_migration` | E08 | Fail closed; legacy copy cancel retained |
-| `commit_volume_migration` | E08 | Fail closed; legacy copy commit retained |
-| `close_volume_migration` | E08 | Fail closed; legacy copy-session close retained |
-| `destroy_volume_migration` | E08 | Fail closed; legacy temp reaper retained |
 
 #### Core-routed compatibility RPCs (20)
 
@@ -883,13 +877,19 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `snapshot_vm` | E04 | Core VM snapshot path |
 | `restore_snapshot` | 4 | Narrow stopped-VM artifact qualification; unqualified cases refused before side effects |
 
-#### Core executor-only and explicit contract surfaces (6)
+#### Core executor-only and explicit contract surfaces (12: 2 executor-only + 10 explicit)
 
 | Surface | Owner row | Class | Contract / evidence |
 |---|---|---|---|
 | `AttachNetwork` | 8 | Core executor unsupported | No gRPC RPC; executor returns `RuntimeFailure::Unsupported` with no adapter/controller side effect and no cache projection side effect. Evidence: `row_8_network_attachment_commands_return_unsupported` (seeded-VM unchanged plus empty adapter/controller call logs) and `projection_noop_arms_leave_cache_untouched` |
 | `DetachNetwork` | 8 | Core executor unsupported | Same as `AttachNetwork` |
 | `apply_network_policy` | 8 | Shared carve-out | Accepted shared core-managed firewall-policy carrier; retain, do not fold into fail-closed removal. Evidence: `apply_network_policy_accepted_in_core_managed_mode` and `row_8_9_shared_and_gate_surfaces_keep_explicit_contracts` |
+| `migrate_volume` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the offline local→nfs storage carrier; the CP owns the `MigrateVolume` operation, `volume_migrations` journal, and destination `volume_lease`; the agent relays stord copy/commit/close/reap under that lease and derives node-local locators from the CP-supplied export identity (D-E08-1/D-E08-10). Legacy body retained; no Core-native byte-copy operation kind is claimed. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` and `core_managed_migrate_volume_passes_the_gate_into_stord_relay` |
+| `get_volume_migration_status` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the read-only copy status/progress carrier for the CP-journaled migration; legacy body retained. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` |
+| `cancel_volume_migration` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the CP-orchestrated copy-cancel carrier; legacy body retained. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` |
+| `commit_volume_migration` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the CP-orchestrated verified-rename carrier (the CP compares node-attested digests first); legacy body retained. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` |
+| `close_volume_migration` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the CP-orchestrated copy-session close carrier; legacy body retained. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` |
+| `destroy_volume_migration` | E08 | Shared carve-out (CP-journaled storage carrier) | Accepted in `core-managed` as the CP-reaper temp-destroy carrier; legacy body retained. Evidence: `core_managed_e08_volume_migration_carrier_is_reachable` |
 | `resolve_inspect_required_operation` | gate | Core-only inverse gate | Core-managed only; legacy fails closed `unimplemented`. Evidence: `legacy_mode_resolve_inspect_required_fails_closed` and `row_8_9_shared_and_gate_surfaces_keep_explicit_contracts` |
 | `get_operation_status` | gate | Observation surface | Legacy returns typed `ObservationUnsupported`; core reads journal read-only; never gRPC `unimplemented`. Evidence: `core_operation_status_legacy_mode_reports_observation_unsupported` and `row_8_9_shared_and_gate_surfaces_keep_explicit_contracts` |
 | `remove_node` | gate | Control-plane-only action | Agent refuses gRPC `unimplemented` in both authority modes. Evidence: `remove_node_is_control_plane_only_in_both_authority_modes` |
@@ -901,6 +901,13 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
   and reaches the core-managed agent's fail-closed `unimplemented`, which CP
   terminalises as `UNSUPPORTED_BY_AGENT`. No UI or `chvctl` caller was found.
   `apply_network_policy` remains an accepted shared carve-out.
+- **E08 storage carrier is shared, not fail-closed.** `storage.nfs.enabled`
+  is fenced on the legacy authority path, so the CP-journaled offline migration
+  can only run on `core-managed` nodes. The six E08 agent RPCs therefore stay
+  reachable in `core-managed` as shared storage-carrier contracts (the CP owns
+  the operation/journal/lease; the agent relays stord and keeps legacy bodies
+  retained). This does not close rows 8/9, remove a legacy handler, or claim a
+  Core-native offline byte-copy operation; #1050 remains **NO-GO**.
 - **CP admission-without-dispatch gap (P3-L1).** `add_disk`, `remove_device`,
   `add_net`, `resize_disk`, and `send_gratuitous_arp` now fail closed in CP
   admission before journaling on exact `core-managed` request nodes or durable

@@ -5933,6 +5933,21 @@ impl LifecycleService for LifecycleServiceImplementation {
             )));
         }
 
+        // E08 D-E08-6: refuse an attach synchronously at accept time while
+        // the volume has a non-terminal offline migration. The dispatch arm
+        // repeats this as defense in depth, but an accepted operation the
+        // dispatcher will always refuse is a truth gap.
+        crate::volume_migration::ensure_no_active(self.operation_repo.pool(), volume_id.as_str())
+            .await
+            .map_err(|error| match error {
+                ChvError::Precondition { code, reason } => ControlPlaneServiceError::ClusterApi {
+                    status: 409,
+                    code,
+                    message: reason,
+                },
+                other => ControlPlaneServiceError::Internal(other.to_string()),
+            })?;
+
         // Capture the attachment this volume had before the optimistic write
         // so a terminal failure can restore it rather than clearing an
         // existing attachment A when attach-to-B fails (review major 4).

@@ -34,8 +34,8 @@ not a zero-downtime path and is not production-qualified by these tests.
 | Layer | Change |
 |---|---|
 | stord (`chv-stord-core`) | `CopyVolume`, status, cancel, commit (`renameat2(RENAME_NOREPLACE)` with `link(2)` fallback), close, and reaper `DestroyVolumeCopy` over the temp-only `{mount}/{volume_id}.migr-{op8}.img` path. `CommitVolumeCopy` now accepts `volume_id`, `temp_locator`, and `expected_digest`; when its in-memory task was lost to a restart, it verifies the export and digest and either adopts a matching committed final read-only, renames a matching verified temp, or refuses a mismatch/missing artifact while preserving files. |
-| agent (`chv-agent-core`) | Carrier for start/status/cancel/commit/close and a `DestroyVolumeMigration` relay to `StordClient::destroy_volume_copy`. The agent derives the temp/final locators from its own export configuration and refuses a wire locator (D-E08-10). Commit forwards the journaled temp locator and expected digest; coded stord refusals are mapped to typed `Precondition` where contract-coded, other stord failures remain retryable `BackendUnavailable`. All six E08 RPCs are classified fail-closed in the Row 8/9 disposition table and refuse with `unimplemented` in `core-managed` mode before request-body effects; no Core-era volume-migration path is claimed. |
-| CP service | New `volume_migration` module: read-only preflight (§5.7 step 1), one `BEGIN IMMEDIATE` operation + journal row (step 2), destination `held` write lease (step 3), start/progress (step 4), digest compare (step 5), commit + single-transaction class/format/generation/`export_ref` swap (step 6), rollback/terminalisation (step 7), attach/start guards (step 8), and a dedicated `VolumeCopyReaper` (step 9). Accept re-resolves and journals the `#1099` portable `export_ref`/canonical identity; accept-time `StartVm` guard refuses before journaling; `start`/`advance` converge a missing accept-crash lease deterministically and refuse foreign/fenced authority; owner-facing status/errors redact host paths to basenames. |
+| agent (`chv-agent-core`) | Carrier for start/status/cancel/commit/close and a `DestroyVolumeMigration` relay to `StordClient::destroy_volume_copy`. On start the agent derives the source volume and temp locators from its own export configuration; export identity is CP-supplied (D-E08-10). Commit derives the final locator from that same export identity and forwards the journaled temp locator/expected digest; destroy relays the journaled temp locator for reaping. Coded stord refusals (including `VOLUME_MIGRATION_DESTINATION_EXISTS`) are mapped to typed `Precondition` where contract-coded; other stord failures remain retryable `BackendUnavailable`. All six E08 RPCs are classified as shared carve-out CP-journaled storage carriers in the Row 8/9 disposition table and remain reachable in `core-managed` mode (the CP owns the operation row, journal, and lease; legacy bodies retained; no Core-native byte-copy operation is claimed). |
+| CP service | New `volume_migration` module: read-only preflight (§5.7 step 1), one `BEGIN IMMEDIATE` operation + journal row (step 2), destination `held` write lease (step 3), start/progress (step 4), digest compare (step 5), commit + single-transaction class/format/generation/`export_ref` swap (step 6), rollback/terminalisation (step 7), attach/start guards (step 8), and a dedicated `VolumeCopyReaper` (step 9). Accept re-resolves and journals the `#1099` portable `export_ref`/canonical identity; accept-time `AttachVolume` and `StartVm` guards refuse before journaling; `start`/`advance` converge a missing accept-crash lease deterministically and refuse foreign/fenced authority; owner-facing status/errors redact host paths to basenames. |
 | CP storage | `cmd/chv-controlplane/migrations/0103_volume_migrations.sql`: durable `volume_migrations` journal with `export_ref`/`export_identity`, digests/locators, lease epoch, and temp-destroyed marker plus a partial unique index admitting only one non-terminal row per volume. Pinned in `tests/fixtures/immutable-migrations.sha256` (`32d01228d023154cee2372af6148670aaf66147da0dd07bd801da09d0fcfe612`). The resolver exposes typed `ExportResolveError`/`ExportUnavailableCode`. |
 | Proto / wire | `CommitVolumeCopyRequest` carries `volume_id`/`temp_locator`/`expected_digest`; `CommitVolumeMigrationRequest` carries `temp_locator`/`expected_digest`; `DestroyVolumeMigration` added to `control-plane-node.proto`. Generated crates rebuilt via `cargo build`; no generated file hand-edited. `chv-errors` attaches the contract refusal code as gRPC response metadata (`chv-refusal-code`) and the CP recovers it so a relayed `VOLUME_MIGRATION_*` refusal terminalises instead of being flattened to `Internal` and retried. |
 | BFF | `POST /v1/volumes/migrate` and `POST /v1/volumes/migration-status`; `MutationService::{migrate_volume,volume_migration_status}` with a default `NOT_IMPLEMENTED` so unrelated test adapters keep compiling. The accept response is explicit that the operation is offline. Status accepts optional `operation_id` and filters the row by both operation and volume id. Export resolver errors map through typed variants (400 unknown/disabled, 409 ambiguous/mismatch, 403 UID mismatch, 503 stale/unmounted, 409/501 contract refusals). |
@@ -95,6 +95,24 @@ not a zero-downtime path and is not production-qualified by these tests.
    stale-row terminalisation stay `failed`; a rollback whose temp cleanup
    cannot be confirmed becomes `failed`/`VOLUME_MIGRATION_ROLLBACK_INCOMPLETE`.
    The operation is `Failed` in both cases because the intent did not succeed.
+8. **Commit-time lease convergence.** `advance` converges and validates the
+   destination lease on `committing` retries as well as copy ticks, renewing
+   the same epoch before any commit dispatch. A foreign, fenced, or suspect
+   lease terminalises the committing row as `failed` without destroying
+   artifacts or clearing the operator fence.
+9. **Typed destination collision and copy-scoped cleanup.** A commit or
+   recovery rename that finds an existing final returns the contract code
+   `VOLUME_MIGRATION_DESTINATION_EXISTS` (terminal, never retried as
+   `BackendUnavailable`) instead of a bare `ALREADY_EXISTS`. Temp basenames are
+   canonical lowercase 8-hex everywhere, and the reaper's missing-task session
+   fallback removes only the session owned by that `copy_id`.
+10. **Session-fence serialization and accept-time attach guard.** `CopyVolume`
+   takes the per-volume session mutation guard across its session check through
+   copy-session insertion (the same gate `OpenVolume` and `DestroyVolume`
+   hold), and both `CopyVolume` and `OpenVolume` scan every session for the
+   volume rather than one arbitrary entry. The CP `AttachVolume` accept path
+   also refuses with 409 `VOLUME_MIGRATION_IN_PROGRESS` before journaling while
+   an active migration owns the volume, matching the `StartVm` guard.
 
 ## Commands run
 
@@ -134,27 +152,32 @@ environment. The targeted commands above were run with
 | `cargo build --workspace` | passed |
 | `cargo test --workspace --doc` | passed |
 | `cargo clippy --workspace --all-targets -- -D warnings` | passed |
-| `cargo nextest run --workspace --no-fail-fast` | passed after the E08 Row 8/9 disposition-table update (`6014 tests run: 6014 passed, 33 skipped`) |
+| `cargo nextest run --workspace --no-fail-fast` | passed after the E08 review fixes (`6023 tests run: 6023 passed, 33 skipped`) |
 | `make docs-check` | passed |
 | `buf lint`, `buf breaking` | **not run**: `buf: command not found` (exit 127) |
 | targeted CP/stord/store/agent/chvctl tests listed in Commands run | passed |
 
 The first full `nextest` run caught one integration issue from merging onto
 current `main`: the six new E08 agent RPCs were not classified in the Row 8/9
-effector disposition table. They were added as fail-closed legacy-only RPCs
-with explicit `core-managed` `unimplemented` gates, their completeness/count
-tests pass, and the full workspace run was rerun green.
+effector disposition table. Review then corrected their composition: NFS is
+fenced on legacy, so the CP-journaled migration can only run on `core-managed`
+nodes, and the six RPCs are now classified as shared carve-out storage
+carriers reachable in `core-managed` (not fail-closed legacy-only effectors).
+The completeness/count tests pin the updated 16 fail-closed / 20 Core-routed /
+2 executor / 10 explicit-surface split; the composition tests prove the E08
+carrier reaches request validation and the stord relay rather than the old
+`unimplemented` gate.
 
-## High-risk change disclosure (no PR opened)
+## High-risk change disclosure
 
-This branch was not pushed and no PR was opened. Per `CONTRIBUTING.md`, this
-slice touches high-risk areas: offline storage migration/data path, a new
-migration (`0103_volume_migrations.sql`), and single-writer lease/authority
-convergence. Verification evidence is the hermetic unit/contract tests linked
-by name above plus the migration immutability/uniqueness checks and full
-workspace gates recorded in this file. The real multi-node KVM/NFS and
-process-kill qualification lanes remain **unrun** and are listed under
-"Not run"; no production-readiness or zero-downtime claim is made.
+This slice is submitted as a pull request. Per `CONTRIBUTING.md`, this slice
+touches high-risk areas: offline storage migration/data path, a new migration
+(`0103_volume_migrations.sql`), and single-writer lease/authority convergence.
+Verification evidence is the hermetic unit/contract tests linked by name above
+plus the migration immutability/uniqueness checks and full workspace gates
+recorded in this file. The real multi-node KVM/NFS and process-kill
+qualification lanes remain **unrun** and are listed under "Not run"; no
+production-readiness or zero-downtime claim is made.
 
 ## Proved by unit/contract tests
 
@@ -168,6 +191,7 @@ process-kill qualification lanes remain **unrun** and are listed under
 | `...::accept_refuses_capacity_shortfall_on_the_fully_allocated_size` | §5.7.1: capacity + headroom must fit the fresh export; a sparse-friendly logical size is not enough. |
 | `...::second_accept_while_active_is_in_progress` | The partial unique index refuses a second non-terminal journal row for the same volume. |
 | `...::attach_and_start_guards_see_the_active_row` | Step 8: attach is refused while a copy is live; a VM with a mid-copy volume is refused a start. |
+| `...::accept_time_attach_volume_guard_refuses_before_journaling_an_operation` | Accept-time AttachVolume refuses with 409 `VOLUME_MIGRATION_IN_PROGRESS` and journals no operation while the volume is migrating. |
 | `...::accept_time_start_vm_guard_refuses_before_journaling_an_operation` | The `LifecycleServiceImplementation::start_vm` accept path refuses with 409/`VOLUME_MIGRATION_IN_PROGRESS` before writing a `StartVm` operation row. |
 | `...::status_json_reports_real_progress_and_terminal_state` | The BFF/CLI status shape reports real bytes, percent, terminal flag, export ref, and sanitized basenames. |
 
@@ -189,8 +213,8 @@ process-kill qualification lanes remain **unrun** and are listed under
 | `chv-stord-core::volume_copy::tests::commit_recovery_adopts_a_matching_committed_final_without_a_live_task` | After stord restart loses the copy task, a final whose digest matches the journaled expected digest is adopted without rewriting or truncating it. |
 | `...::commit_recovery_refuses_a_mismatching_final_and_preserves_both_files` | A mismatching final fails as `VOLUME_MIGRATION_CHECKSUM_MISMATCH` and neither the final nor the matching temp is deleted/overwritten. |
 | `...::commit_recovery_renames_a_verified_temp_without_a_live_task` | A verified temp can be atomically renamed after restart when no final exists, followed by directory durability sync. |
-| `...::commit_recovery_refuses_missing_artifacts_and_bad_temp_names` | Missing both artifacts is `NOT_READY`; non-migration temp basenames are invalid arguments. |
-| `...::commit_renames_the_verified_temp_and_replays_idempotently`, `...::commit_before_verification_is_refused`, `...::commit_never_overwrites_an_unrelated_final_file`, `...::rename_noreplace_never_replaces_an_existing_final` | Existing atomic no-replace commit, verification gate, unrelated-final refusal, and replay behavior. |
+| `...::commit_recovery_refuses_missing_artifacts_and_bad_temp_names` | Missing both artifacts is `NOT_READY`; non-migration and uppercase-hex temp basenames are invalid arguments. |
+| `...::commit_renames_the_verified_temp_and_replays_idempotently`, `...::commit_before_verification_is_refused`, `...::commit_never_overwrites_an_unrelated_final_file`, `...::rename_noreplace_never_replaces_an_existing_final` | Existing atomic no-replace commit, verification gate, unrelated-final refusal with terminal `VOLUME_MIGRATION_DESTINATION_EXISTS`, and replay behavior. |
 | `...::digest_mismatch_marks_failed_and_quarantines_the_temp` | A mismatch is terminal and never renamed. |
 | `chv-controlplane-service::volume_migration::tests::finish_commit_replays_after_cp_restart_between_rename_and_swap` | CP replay after restart between stord rename and CP swap carries the journaled temp/digest, swaps class/format/generation/`export_ref` once, closes the session fence, and completes the operation. |
 | `...::finish_commit_swap_failure_preserves_committed_final_and_closes_fence` | A post-rename swap refusal journals the preserved final locator, closes the copy fence best-effort, never destroys the final as a temp, and stays `failed`/`ROLLBACK_INCOMPLETE`. |
@@ -203,6 +227,9 @@ process-kill qualification lanes remain **unrun** and are listed under
 | `...::accept_crash_before_lease_converges_deterministically_in_start_and_advance` | Deleting the lease and nulling `lease_epoch` after journal commit leaves a pending/copying row; both `start` and `advance` re-acquire the same operation's write lease, persist the epoch, and keep exactly one live lease row on repeated convergence. |
 | `...::advance_refuses_a_foreign_live_lease_and_leaves_it_untouched` | A different node/operation holding the live lease terminalises our migration as `NFS_LEASE_HELD` and leaves the foreign holder/epoch untouched. |
 | `...::advance_refuses_a_fenced_lease_without_clearing_the_fence` | A fenced lease terminalises as `NFS_LEASE_FENCED` and preserves the fence for operator reconciliation. |
+| `...::commit_retry_converges_the_lease_and_refuses_a_fenced_epoch` | A `committing` row with a lost lease recreates/persists its epoch before dispatch; a fenced epoch terminalises as `failed`/`NFS_LEASE_FENCED`, leaves the fence intact, and destroys nothing. |
+| `...::finish_commit_destination_exists_refusal_is_terminal` | A relayed `VOLUME_MIGRATION_DESTINATION_EXISTS` commit refusal terminalises `failed` instead of leaving the row `committing` until the reaper. |
+| `...::commit_swap_replay_requires_a_recorded_final_locator` | A replay cannot accept an already-`nfs` volume swap unless the migration row recorded that final locator. |
 | `...::sweep_fail_closes_a_stalled_row_releases_the_lease_and_fails_the_operation` | The reaper terminalises a stalled row as `failed`/`VOLUME_MIGRATION_NOT_READY` and releases its own pre-commit lease so retry is not blocked. |
 
 ### Reaper / status / BFF / CLI
@@ -222,7 +249,10 @@ process-kill qualification lanes remain **unrun** and are listed under
 | `...::happy_path_copies_raw_and_reports_equal_digests` | Copy + verification happy path. |
 | `...::equal_size_different_bytes_yield_different_cp_visible_digests` | Equal size is not evidence; the CP-visible digests differ. |
 | `...::cancel_before_completion_reports_rolled_back_and_keeps_the_temp` | Rollback leaves the temp for the reaper. |
-| `...::destroy_copy_temp_reclaims_only_a_valid_temp` | Reaper deletes only `{volume_id}.migr-{8hex}.img`; a live copy is refused. |
+| `...::destroy_copy_temp_reclaims_only_a_valid_temp` | Reaper deletes only canonical lowercase `{volume_id}.migr-{8hex}.img`; a live copy, unrelated file, and uppercase-hex name are refused. |
+| `...::remove_copy_sessions_is_scoped_to_the_exact_copy_id` | A stale missing-task destroy removes only its own copy session; a newer copy's session fence survives. |
+| `...::copy_refuses_when_any_non_copy_session_is_open` | A non-copy session for the volume refuses a new copy with `VOLUME_MIGRATION_IN_PROGRESS` even when a stale copy session is also present, and creates no temp. |
+| `...::open_refuses_when_any_copy_session_is_live` | OpenVolume scans every session for the volume and refuses while any live copy session is present. |
 | `...::destination_outside_the_export_is_refused`, `...::existing_temp_is_refused_with_already_exists` | Path/export fences. |
 | `...::same_copy_id_replays_the_existing_status`, `...::a_second_copy_id_for_a_live_volume_is_refused_as_busy` | Restart-safe replay and one-writer fencing. |
 | `...::qcow2_source_is_refused_as_unsupported`, `...::unknown_digest_algorithm_is_refused_not_misread` | Source/digest validation. |
@@ -235,6 +265,8 @@ process-kill qualification lanes remain **unrun** and are listed under
 | `...::the_temp_tag_is_deterministic_for_one_operation` | Replayed dispatch converges on the same temp. |
 | `...::refuses_an_unpermitted_target_or_source_class` | Only local raw → nfs is accepted. |
 | `...::refuses_a_copy_without_the_export_identity_or_a_lease` | Missing identity/lease fails before stord. |
+| `chv-agent-core::agent_server::tests::core_managed_e08_volume_migration_carrier_is_reachable` | All six E08 RPCs pass the `core-managed` carrier gate into request validation (`InvalidArgument`, never `Unimplemented`). |
+| `...::core_managed_migrate_volume_passes_the_gate_into_stord_relay` | A valid E08 copy request on a `core-managed` node reaches the stord relay (`Unavailable` on the absent test socket), proving the shared carrier composition is not dead. |
 | `...::phase_names_are_stable_for_the_journal` | Status phase strings are stable for CP state transitions. |
 
 ### Error transport

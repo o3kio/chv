@@ -1478,12 +1478,12 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // closed in the window between "temp verified" and "locator
         // switched". Refusing here (rather than returning the copy handle as
         // an idempotent open) prevents a guest from being pointed at a file
-        // the CP is still committing.
-        if self
-            .sessions
-            .find_by_volume(&req.volume_id)
-            .is_some_and(|session| session.export_kind == "volume-copy")
-        {
+        // the CP is still committing. Check every session for the volume,
+        // not just the first arbitrary entry, because a stale ordinary
+        // session and a live copy session can coexist only transiently.
+        if self.sessions.list().iter().any(|session| {
+            session.volume_id == req.volume_id && session.export_kind == "volume-copy"
+        }) {
             return Ok(Response::new(proto::OpenVolumeResponse {
                 result: Some(
                     ChvError::Conflict {
@@ -1673,6 +1673,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             volume_id: req.volume_id.clone(),
             vm_id: None,
             attachment_handle: export.attachment_handle.clone(),
+            copy_id: None,
             export_kind: export.export_kind.clone(),
             export_path: export.export_path.clone(),
             runtime_status: "open".to_string(),
@@ -3754,6 +3755,12 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
+        // D-E08-6: hold the same per-volume mutation gate as OpenVolume/
+        // DestroyVolume across the session check, witness acquisition, source
+        // open, and copy-session insertion so a racing OpenVolume cannot slip
+        // an ordinary session in between the check and the fence insert.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
+
         let source = match Self::map_backend_locator(req.source.take()) {
             Ok(locator) => locator,
             Err(error) => return Ok(Response::new(copy_volume_error(&req, &error))),
@@ -3800,12 +3807,11 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 
         // The CP detaches the volume before the copy; anything still open
         // under a non-copy session is a stale attach and must be resolved
-        // before stord starts reading the source.
-        if let Some(session) = self
-            .sessions
-            .find_by_volume(&req.volume_id)
-            .filter(|session| session.export_kind != "volume-copy")
-        {
+        // before stord starts reading the source. Inspect every session for
+        // the volume so an arbitrary iteration order cannot hide one.
+        if let Some(session) = self.sessions.list().into_iter().find(|session| {
+            session.volume_id == req.volume_id && session.export_kind != "volume-copy"
+        }) {
             let error = ChvError::Conflict {
                 resource: format!("{}: volume already open", volume_copy::IN_PROGRESS_CODE),
                 id: format!("{} (handle {})", req.volume_id, session.attachment_handle),
@@ -5024,6 +5030,7 @@ mod tests {
             volume_id: "vol-core".to_string(),
             vm_id: Some("vm-after-delete".to_string()),
             attachment_handle: "local-vol-core-vol-core.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -5432,6 +5439,7 @@ mod tests {
             volume_id: "vol-core-attached".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-core-attached-vol-core-attached.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -5502,6 +5510,7 @@ mod tests {
             vm_id: Some("vm-1".to_string()),
             attachment_handle: "local-vol-core-pending-attached-vol-core-pending-attached.img"
                 .to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -5700,6 +5709,7 @@ mod tests {
             volume_id: "vol-core".to_string(),
             vm_id: Some("vm-after-restore".to_string()),
             attachment_handle: "local-vol-core-vol-core.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -5794,6 +5804,7 @@ mod tests {
             volume_id: "vol-core".to_string(),
             vm_id: Some("vm-1".to_string()),
             attachment_handle: "local-vol-core-vol-core.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -6280,6 +6291,7 @@ mod tests {
             volume_id: "vol-session-race".to_string(),
             vm_id: Some("vm-race".to_string()),
             attachment_handle: "local-vol-session-race-vol-session-race.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -6552,6 +6564,7 @@ mod tests {
             volume_id: "vol-open".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-open-vol-open.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: img.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
@@ -7324,6 +7337,7 @@ mod tests {
             volume_id: "vol-open".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-open-vol-open.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: dir
                 .path()
@@ -7562,6 +7576,7 @@ mod tests {
             volume_id: "vol-pending".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-pending-vol-pending.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: carrier.to_string_lossy().into_owned(),
             runtime_status: "open".to_string(),

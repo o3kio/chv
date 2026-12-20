@@ -60,6 +60,7 @@ pub const UNSUPPORTED_CODE: &str = "VOLUME_MIGRATION_UNSUPPORTED";
 pub const IN_PROGRESS_CODE: &str = "VOLUME_MIGRATION_IN_PROGRESS";
 pub const CHECKSUM_MISMATCH_CODE: &str = "VOLUME_MIGRATION_CHECKSUM_MISMATCH";
 pub const NOT_READY_CODE: &str = "VOLUME_MIGRATION_NOT_READY";
+pub const DESTINATION_EXISTS_CODE: &str = "VOLUME_MIGRATION_DESTINATION_EXISTS";
 pub const CAPACITY_EXHAUSTED_CODE: &str = "NFS_CAPACITY_EXHAUSTED";
 
 /// Default copy chunk when `CopyOptions.chunk_bytes` is 0.
@@ -556,6 +557,7 @@ pub(crate) async fn start_copy<B: StorageBackend>(
         volume_id: volume_id.clone(),
         vm_id: None,
         attachment_handle: source.attachment_handle.clone(),
+        copy_id: Some(copy_id.clone()),
         export_kind: "volume-copy".to_string(),
         export_path: source.export_path.clone(),
         runtime_status: "copying".to_string(),
@@ -1074,10 +1076,13 @@ pub(crate) async fn commit_copy<B: StorageBackend>(
     match outcome {
         RenameOutcome::Renamed => {}
         RenameOutcome::AlreadyExists => {
-            return Err(ChvError::AlreadyExists {
-                resource: "volume copy destination".to_string(),
-                id: final_path.display().to_string(),
-            })
+            return Err(coded_error(
+                DESTINATION_EXISTS_CODE,
+                format!(
+                    "{DESTINATION_EXISTS_CODE}: final destination '{}' already exists; refusing to overwrite it",
+                    final_path.display()
+                ),
+            ))
         }
     }
     // Record our own output before the fsync, so a retry after an fsync error
@@ -1107,7 +1112,10 @@ fn is_migration_temp_name(volume_id: &str, name: &str) -> bool {
     let Some(hex) = rest.strip_suffix(".img") else {
         return false;
     };
-    hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    hex.len() == 8
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 fn expected_digest_well_formed(value: &str) -> bool {
@@ -1300,10 +1308,13 @@ async fn recover_missing_task_commit<B: StorageBackend>(
     match outcome {
         RenameOutcome::Renamed => {}
         RenameOutcome::AlreadyExists => {
-            return Err(ChvError::AlreadyExists {
-                resource: "volume copy destination".to_string(),
-                id: final_path.display().to_string(),
-            })
+            return Err(coded_error(
+                DESTINATION_EXISTS_CODE,
+                format!(
+                    "{DESTINATION_EXISTS_CODE}: recovery destination '{}' already exists; refusing to overwrite it",
+                    final_path.display()
+                ),
+            ))
         }
     }
     let final_handle = handle_for_path(volume_id, &final_path);
@@ -1435,13 +1446,13 @@ pub(crate) async fn destroy_copy_temp<B: StorageBackend>(
     }
 
     // Drop the copy session (exact handle when the task is still present,
-    // else any volume-copy session) and the registry entry.
+    // else only this copy's session) and the registry entry.
     if let Some(task) = copies.get(copy_id) {
         let handle = task.source_handle().await;
         sessions.remove(volume_id, &handle);
         copies.remove_task(&task);
     } else {
-        sessions.remove_copy_sessions(volume_id);
+        sessions.remove_copy_sessions(volume_id, copy_id);
     }
 
     // Make the unlink durable: a reaper that reports success after a power
@@ -1684,6 +1695,109 @@ mod tests {
         compute_volume_digest(backend, volume_id, &handle_for(volume_id, path), size)
             .await
             .expect("digest over an existing file")
+    }
+
+    #[tokio::test]
+    async fn copy_refuses_when_any_non_copy_session_is_open() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mnt/chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let source = root.path().join("source.img");
+        std::fs::write(&source, pattern(1024, 1)).unwrap();
+        let temp = mount.join("vol-1.migr-abcd1234.img");
+
+        let svc = service(root.path());
+        svc.sessions().upsert(Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-1-stale-copy".to_string(),
+            copy_id: Some("copy-stale".to_string()),
+            export_kind: "volume-copy".to_string(),
+            export_path: source.to_string_lossy().to_string(),
+            runtime_status: "copying".to_string(),
+            backend_class: "local".to_string(),
+        });
+        svc.sessions().upsert(Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-1-open".to_string(),
+            copy_id: None,
+            export_kind: "raw".to_string(),
+            export_path: source.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+
+        let response = call_copy(
+            &svc,
+            copy_request("vol-1", "copy-1", &source, &mount, &temp, 1024),
+        )
+        .await;
+        let result = response.result.expect("result must be present");
+        assert_eq!(result.error_code, "CONFLICT");
+        assert!(
+            result.human_summary.contains(IN_PROGRESS_CODE),
+            "the refusal must carry the migration contract code: {}",
+            result.human_summary
+        );
+        assert!(!temp.exists(), "a refused copy must not create its temp");
+    }
+
+    #[tokio::test]
+    async fn open_refuses_when_any_copy_session_is_live() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("vol-1.img");
+        std::fs::write(&source, pattern(1024, 1)).unwrap();
+        let svc = service(root.path());
+        svc.sessions().upsert(Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-1-open".to_string(),
+            copy_id: None,
+            export_kind: "raw".to_string(),
+            export_path: source.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+        svc.sessions().upsert(Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-1-copy".to_string(),
+            copy_id: Some("copy-1".to_string()),
+            export_kind: "volume-copy".to_string(),
+            export_path: source.to_string_lossy().to_string(),
+            runtime_status: "copying".to_string(),
+            backend_class: "local".to_string(),
+        });
+
+        let response = StorageService::open_volume(
+            &svc,
+            Request::new(proto::OpenVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-open".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: "vol-1".to_string(),
+                backend: Some(proto::BackendLocator {
+                    backend_class: "local".to_string(),
+                    locator: source.to_string_lossy().to_string(),
+                    options: Default::default(),
+                }),
+                policy: None,
+                lease: None,
+                standby: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let result = response.result.expect("result must be present");
+        assert_eq!(result.error_code, "CONFLICT");
+        assert!(
+            result.human_summary.contains(IN_PROGRESS_CODE),
+            "the refusal must carry the migration contract code: {}",
+            result.human_summary
+        );
     }
 
     #[tokio::test]
@@ -1930,6 +2044,7 @@ mod tests {
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: source_handle.clone(),
+            copy_id: Some("copy-1".to_string()),
             export_kind: "volume-copy".to_string(),
             export_path: source.to_string_lossy().into_owned(),
             runtime_status: "copying".to_string(),
@@ -2156,9 +2271,12 @@ mod tests {
         .await
         .unwrap()
         .into_inner();
-        assert_eq!(
-            response.result.expect("result").error_code,
-            "ALREADY_EXISTS"
+        let result = response.result.expect("result");
+        assert_eq!(result.error_code, DESTINATION_EXISTS_CODE);
+        assert!(
+            result.human_summary.contains(DESTINATION_EXISTS_CODE),
+            "the refusal must carry the contract code: {}",
+            result.human_summary
         );
         assert_eq!(
             std::fs::read(&final_path).unwrap(),
@@ -2332,6 +2450,7 @@ mod tests {
             volume_id: "vol-1".to_string(),
             vm_id: Some("vm-1".to_string()),
             attachment_handle: handle_for("vol-1", &attached),
+            copy_id: None,
             export_kind: "disk".to_string(),
             export_path: attached.to_string_lossy().into_owned(),
             runtime_status: "open".to_string(),
@@ -2374,6 +2493,7 @@ mod tests {
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "handle-1".to_string(),
+            copy_id: Some("copy-1".to_string()),
             export_kind: "volume-copy".to_string(),
             export_path: temp.to_string_lossy().into_owned(),
             runtime_status: "copying".to_string(),
@@ -2398,6 +2518,22 @@ mod tests {
             .expect_err("an unrelated file must never be unlinked");
         assert!(matches!(error, ChvError::InvalidArgument { .. }));
         assert!(unrelated.exists());
+
+        let uppercase_temp = mount.join("vol-1.migr-ABCD1234.img");
+        std::fs::write(&uppercase_temp, b"keep").unwrap();
+        let uppercase_locator = common_nfs_locator(&mount, &uppercase_temp);
+        let error = destroy_copy_temp(
+            &backend,
+            &copies,
+            &sessions,
+            "vol-1",
+            "copy-1",
+            &uppercase_locator,
+        )
+        .await
+        .expect_err("destroy accepts only canonical lowercase 8-hex temp names");
+        assert!(matches!(error, ChvError::InvalidArgument { .. }));
+        assert!(uppercase_temp.exists());
 
         // Cancelled: the reaper reclaims the temp and the session.
         task.request_cancel();
@@ -2580,6 +2716,20 @@ mod tests {
         )
         .await
         .expect_err("a non-migration temp basename must be refused");
+        assert!(matches!(error, ChvError::InvalidArgument { .. }));
+
+        let uppercase_temp = mount.join("vol-1.migr-ABCD1234.img");
+        let error = commit_copy(
+            &backend,
+            &copies,
+            "copy-task-lost",
+            &common_nfs_locator(&mount, &final_path),
+            "vol-1",
+            uppercase_temp.to_string_lossy().as_ref(),
+            &expected,
+        )
+        .await
+        .expect_err("recovery accepts only canonical lowercase 8-hex temp names");
         assert!(matches!(error, ChvError::InvalidArgument { .. }));
     }
 

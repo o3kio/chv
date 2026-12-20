@@ -988,6 +988,7 @@ async fn hydrated_nfs_session_class_names_nfs_capacity_on_restore() {
             volume_id: "vol-1".to_string(),
             vm_id: None,
             attachment_handle: "local-vol-1-vol-1.img".to_string(),
+            copy_id: None,
             export_kind: "raw".to_string(),
             export_path: volume_path.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),

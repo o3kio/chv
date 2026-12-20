@@ -8443,13 +8443,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_volume")
             .await?;
-        // The copy writes through legacy stord; on a core-managed node the
-        // single writer is Core, exactly like the sibling volume RPCs.
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "migrate_volume is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -8498,11 +8491,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             "get_volume_migration_status",
         )
         .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "get_volume_migration_status is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let operation_id = if inner.operation_id.is_empty() {
             inner
@@ -8577,11 +8565,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "cancel_volume_migration")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "cancel_volume_migration is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let operation_id = if inner.operation_id.is_empty() {
             inner
@@ -8621,11 +8604,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::CommitVolumeMigrationResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "commit_volume_migration")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "commit_volume_migration is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let operation_id = if inner.operation_id.is_empty() {
             inner
@@ -8699,11 +8677,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "close_volume_migration")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "close_volume_migration is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let operation_id = if inner.operation_id.is_empty() {
             inner
@@ -8743,11 +8716,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "destroy_volume_migration")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "destroy_volume_migration is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let operation_id = if inner.operation_id.is_empty() {
             inner
@@ -9485,7 +9453,7 @@ mod tests {
     /// `AddDiskParams` the handler built (#985). The temp dir keeps the
     /// runtime/stord paths inside the test's lifetime; no stord connection is
     /// made by `add_disk`.
-    fn test_server_with_mock_runtime() -> (
+    pub(super) fn test_server_with_mock_runtime() -> (
         AgentServer,
         Arc<MockCloudHypervisorAdapter>,
         tempfile::TempDir,
@@ -9655,7 +9623,7 @@ mod tests {
         );
     }
 
-    fn test_meta(desired_state_version: &str) -> proto::RequestMeta {
+    pub(super) fn test_meta(desired_state_version: &str) -> proto::RequestMeta {
         proto::RequestMeta {
             operation_id: "op-1".to_string(),
             requested_by: "cp".to_string(),
@@ -20505,7 +20473,7 @@ mod tests {
     }
 
     row89_effectors! {
-        // Row 8/9 legacy-only gRPC effectors (22): fail closed in core-managed.
+        // Row 8/9 legacy-only gRPC effectors (16): fail closed in core-managed.
         ApplyNodeDesiredState => ("apply_node_desired_state", "9", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         ApplyVolumeDesiredState => ("apply_volume_desired_state", "9", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         ApplyNetworkDesiredState => ("apply_network_desired_state", "8", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
@@ -20522,12 +20490,6 @@ mod tests {
         UpdateOverlay => ("update_overlay", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         SendGratuitousArp => ("send_gratuitous_arp", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         CancelMigration => ("cancel_migration", "9", "grpc-migration-control", FailClosedLegacyOnly, "fail closed gRPC unimplemented; legacy cancel/reaper retained; Row 5 owns the Core migration/re-homing lane", FAIL_CLOSED_EVIDENCE),
-        MigrateVolume => ("migrate_volume", "E08", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented in core-managed; offline legacy local->nfs copy retained", FAIL_CLOSED_EVIDENCE),
-        GetVolumeMigrationStatus => ("get_volume_migration_status", "E08", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented in core-managed; read-only legacy copy status retained", FAIL_CLOSED_EVIDENCE),
-        CancelVolumeMigration => ("cancel_volume_migration", "E08", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented in core-managed; legacy copy cancel retained", FAIL_CLOSED_EVIDENCE),
-        CommitVolumeMigration => ("commit_volume_migration", "E08", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented in core-managed; legacy copy commit retained", FAIL_CLOSED_EVIDENCE),
-        CloseVolumeMigration => ("close_volume_migration", "E08", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented in core-managed; legacy copy-close retained", FAIL_CLOSED_EVIDENCE),
-        DestroyVolumeMigration => ("destroy_volume_migration", "E08", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented in core-managed; legacy temp reaping retained", FAIL_CLOSED_EVIDENCE),
 
         // Core-routed compatibility handlers (20), including Row 9 pause/resume.
         ApplyVmDesiredState => ("apply_vm_desired_state", "baseline/7", "grpc-reconcile", CoreRouted, "core-routed in core-managed: generation 1 is baseline VM create, generation ≥ 2 is Row 7 compute-only UpdateVm; legacy implementation retained", CORE_ROUTED_EVIDENCE),
@@ -20555,8 +20517,20 @@ mod tests {
         AttachNetworkCommand => ("AttachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
         DetachNetworkCommand => ("DetachNetwork", "8", "core-executor", CoreExecutorUnsupported, "no gRPC RPC; Core executor returns Unsupported; no cache/projection side effect", "row_8_network_attachment_commands_return_unsupported"),
 
-        // Shared carve-out, inverse gate, observation surface, and control-plane-only action.
+        // Shared carve-outs, inverse gate, observation surface, and control-plane-only action.
         ApplyNetworkPolicy => ("apply_network_policy", "8", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as shared firewall-policy carrier (#355 M2.2b carve-out); retain", "apply_network_policy_accepted_in_core_managed_mode"),
+        // E08 (6): core-managed CP-journaled storage carriers. The CP owns the
+        // MigrateVolume operation + volume_migrations journal and volume_lease;
+        // the agent relays stord copy/commit/close/reap under that lease and
+        // Core models no byte-copy operation kind. NFS is core-managed-only
+        // (storage.nfs.enabled is fenced on legacy), so these RPCs must remain
+        // reachable in core-managed mode, like the network-policy carrier.
+        MigrateVolume => ("migrate_volume", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-journaled offline local->nfs storage carrier (D-E08-1); CP owns the operation row, volume_migrations journal and volume_lease; legacy byte-copy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        GetVolumeMigrationStatus => ("get_volume_migration_status", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the read-only status/progress carrier for the CP-journaled migration; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        CancelVolumeMigration => ("cancel_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-orchestrated copy-cancel carrier; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        CommitVolumeMigration => ("commit_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-orchestrated verified-rename carrier (CP compares digests first); legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        CloseVolumeMigration => ("close_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-orchestrated copy-session close carrier; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
+        DestroyVolumeMigration => ("destroy_volume_migration", "E08", "grpc-lifecycle", SharedCarveOut, "accepted in core-managed as the CP-reaper temp-destroy carrier; legacy body retained", "core_managed_e08_volume_migration_carrier_is_reachable"),
         ResolveInspectRequiredOperation => ("resolve_inspect_required_operation", "gate", "grpc-lifecycle", CoreOnlyInverseGate, "core-managed only; legacy fails closed gRPC unimplemented", "legacy_mode_resolve_inspect_required_fails_closed"),
         GetOperationStatus => ("get_operation_status", "gate", "grpc-lifecycle", ObservationSurface, "legacy succeeds with typed ObservationUnsupported; core reads journal read-only; never gRPC unimplemented", "core_operation_status_legacy_mode_reports_observation_unsupported"),
         RemoveNode => ("remove_node", "gate", "grpc-lifecycle", ControlPlaneOnly, "control-plane lifecycle action; agent always refuses gRPC unimplemented in both modes", "remove_node_is_control_plane_only_in_both_authority_modes"),
@@ -20873,10 +20847,10 @@ mod tests {
                 .filter(|effector| effector.class() == class)
                 .count()
         };
-        assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 22);
+        assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 16);
         assert_eq!(count(EffectorClass::CoreRouted), 20);
         assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 2);
-        assert_eq!(count(EffectorClass::SharedCarveOut), 1);
+        assert_eq!(count(EffectorClass::SharedCarveOut), 7);
         assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
         assert_eq!(count(EffectorClass::ObservationSurface), 1);
         assert_eq!(count(EffectorClass::ControlPlaneOnly), 1);
@@ -20949,7 +20923,7 @@ mod tests {
             );
         }
         assert_eq!(
-            checked, 22,
+            checked, 16,
             "all fail-closed Row 8/9 effectors must be exercised"
         );
     }
@@ -21291,6 +21265,44 @@ mod tests {
             .expect_err("disconnected authority is a read failure");
         assert_eq!(err.code(), tonic::Code::Unavailable);
         assert_ne!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    /// E08 is a shared core-managed carrier, not a core-managed-refused
+    /// legacy effector: `storage.nfs.enabled` is fenced on legacy, so the CP
+    /// can only reach these six RPCs on a core-managed node. With an
+    /// authority attached each handler must pass the gate into request
+    /// validation (`InvalidArgument`), never `Unimplemented`.
+    #[tokio::test]
+    async fn core_managed_e08_volume_migration_carrier_is_reachable() {
+        let mut core = test_server();
+        core.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let e08 = [
+            Row89Effector::MigrateVolume,
+            Row89Effector::GetVolumeMigrationStatus,
+            Row89Effector::CancelVolumeMigration,
+            Row89Effector::CommitVolumeMigration,
+            Row89Effector::CloseVolumeMigration,
+            Row89Effector::DestroyVolumeMigration,
+        ];
+        for effector in e08 {
+            assert_eq!(effector.class(), EffectorClass::SharedCarveOut);
+            let err = effector
+                .invoke(&core)
+                .await
+                .expect_err("a degenerate request reaches request validation");
+            assert_eq!(
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "{} must stay reachable in core-managed mode",
+                effector.name()
+            );
+            assert_ne!(
+                err.code(),
+                tonic::Code::Unimplemented,
+                "{} must not be gated in core-managed mode",
+                effector.name()
+            );
+        }
     }
 
     /// `remove_node` is a control-plane lifecycle action, never an agent
@@ -27263,6 +27275,7 @@ mod tests {
 #[cfg(test)]
 mod e08_volume_copy_tests {
     use super::{build_volume_copy_request, volume_copy_phase_name};
+    use crate::agent_server::tests::{test_meta, test_server_with_mock_runtime};
     use control_plane_node_api::control_plane_node_api as proto;
 
     fn request() -> proto::MigrateVolumeRequest {
@@ -27283,6 +27296,32 @@ mod e08_volume_copy_tests {
             chunk_bytes: 1024,
             ..Default::default()
         }
+    }
+
+    /// The composition gate: a valid E08 copy request on a node with a Core
+    /// authority attached passes the carrier gate and reaches the stord relay
+    /// (here the test socket is absent, so it fails `Unavailable`, never the
+    /// old `Unimplemented` core-managed refusal).
+    #[tokio::test]
+    async fn core_managed_migrate_volume_passes_the_gate_into_stord_relay() {
+        let (mut server, _mock, _dir) = test_server_with_mock_runtime();
+        server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let mut req = request();
+        req.meta = Some(test_meta("1"));
+        req.node_id = "node-1".to_string();
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_volume(
+            &server,
+            tonic::Request::new(req),
+        )
+        .await
+        .expect_err("the absent test stord socket must fail the relay");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_ne!(err.code(), tonic::Code::Unimplemented);
+        assert!(
+            err.message().contains("stord unavailable"),
+            "the request must reach the stord relay: {}",
+            err.message()
+        );
     }
 
     /// D-E08-10: the agent derives both locators; the CP never supplies one.

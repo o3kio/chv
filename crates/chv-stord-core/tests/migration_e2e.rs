@@ -1094,6 +1094,7 @@ async fn destination_capacity_rejection_is_synchronous_and_same_token_retry_succ
         volume_id: "vol-cap".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
+        copy_id: None,
         export_kind: "raw".to_string(),
         export_path: src_dir
             .path()
@@ -1267,6 +1268,7 @@ async fn pause_signal_latches_for_senders_not_yet_at_their_gate() {
         volume_id: "vol-latch".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
+        copy_id: None,
         export_kind: "raw".to_string(),
         export_path: src_dir
             .path()
@@ -1395,6 +1397,7 @@ async fn resume_after_completion_is_a_benign_noop() {
         volume_id: "vol-resume".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
+        copy_id: None,
         export_kind: "raw".to_string(),
         export_path: src_dir
             .path()
@@ -1737,6 +1740,7 @@ async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partia
                 volume_id: "vol-restart".to_string(),
                 vm_id: None,
                 attachment_handle: handle.clone(),
+                copy_id: None,
                 export_kind: "raw".to_string(),
                 export_path: src_path
                     .join("vol-restart.img")
@@ -2007,6 +2011,7 @@ async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partia
         volume_id: "vol-restart".to_string(),
         vm_id: None,
         attachment_handle: handle.clone(),
+        copy_id: None,
         export_kind: "raw".to_string(),
         export_path: src_dir
             .path()
