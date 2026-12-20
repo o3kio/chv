@@ -245,14 +245,19 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 		await expect(cloneButton).toBeVisible();
 		await expect(cloneButton).toHaveText(/clone starter/i);
 
-		// Dirty the starter first: leave an unsaved YAML draft and a generated
-		// plan behind so we can prove the cloned architecture starts clean.
+		// Dirty the starter first: leave an unsaved YAML draft, an open metadata
+		// edit form with A drafts, and a generated plan behind so we can prove the
+		// cloned architecture starts clean.
 		await page.getByTestId('tab-yaml').click();
 		await page.getByTestId('yaml-edit-button').click();
 		await page.getByTestId('yaml-editor').fill('kind: CHVArchitecture\n# unsaved starter draft\n');
 		await page.getByTestId('tab-plan').click();
 		await page.getByTestId('plan-generate-button').click();
 		await expect(page.getByTestId('plan-summary-create')).toContainText(/create\s+1/i);
+		await page.getByRole('button', { name: /^edit metadata$/i }).click();
+		await page.locator('#meta-display-name').fill('Starter unsaved metadata draft');
+		await page.locator('#meta-description').fill('Starter unsaved metadata description');
+		await expect(page.getByTestId('architecture-meta-edit-form')).toBeVisible();
 
 		await cloneButton.click();
 
@@ -260,11 +265,20 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 		await expect(page).toHaveURL(/\/architectures\/arch-clone-1$/);
 
 		// The reused route controller resets on id transition: clone opens on the
-		// default overview tab, with no inherited YAML draft or ready plan.
+		// default overview tab, with no inherited YAML draft, metadata draft, or
+		// ready plan.
 		await expect(page.getByTestId('architecture-detail-page')).toBeVisible();
 		await expect(page.getByTestId('tab-overview')).toHaveAttribute('aria-selected', 'true');
 		await expect(page.getByTestId('yaml-editor')).toHaveCount(0);
+		await expect(page.getByTestId('architecture-meta-edit-form')).toHaveCount(0);
+		await expect(page.getByTestId('meta-name')).toHaveText('Single Linux Dev VM (clone)');
+		await expect(page.getByTestId('meta-description')).toHaveText(
+			'Single Linux Dev VM starter topology'
+		);
 		await expect(page.getByTestId('starter-banner')).toHaveCount(0);
+		await page.getByRole('button', { name: /^edit metadata$/i }).click();
+		await expect(page.locator('#meta-display-name')).toHaveValue('Single Linux Dev VM (clone)');
+		await page.getByRole('button', { name: /^cancel$/i }).click();
 
 		await page.getByTestId('tab-yaml').click();
 		await expect(page.getByTestId('yaml-editor')).toHaveCount(0);
@@ -293,6 +307,184 @@ test.describe('Architecture Designer — Stage C starter topologies', () => {
 		expect(body.environment).toBe('development');
 		expect(body.design_graph_json).toContain('"version":"1.0"');
 		expect(body.latest_yaml).toContain('CHVArchitecture');
+	});
+
+	test('deferred metadata save success from starter is discarded after cloning', async ({
+		page
+	}) => {
+		const starter = SIX_STARTERS[0]!;
+		const clonedArch: MockArch = {
+			...starter,
+			id: 'arch-clone-1',
+			name: '01-single-vm-clone-abc',
+			display_name: 'Single Linux Dev VM (clone)',
+			owner_user_id: 'u-test'
+		};
+		await installMocks(page, {
+			architectures: [starter],
+			getOverrides: new Map([
+				[
+					starter.id,
+					{
+						architecture: starter,
+						design_graph_json: '{"version":"1.0","nodes":[],"edges":[]}',
+						latest_yaml: 'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\n'
+					}
+				],
+				[
+					'arch-clone-1',
+					{
+						architecture: clonedArch,
+						design_graph_json: '{"version":"1.0","nodes":[],"edges":[]}',
+						latest_yaml: 'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\n'
+					}
+				]
+			]),
+			createdId: 'arch-clone-1'
+		});
+
+		let releaseUpdate!: () => void;
+		const holdUpdate = new Promise<void>((resolve) => {
+			releaseUpdate = resolve;
+		});
+		let updateSeen!: () => void;
+		const sawUpdate = new Promise<void>((resolve) => {
+			updateSeen = resolve;
+		});
+		let updateFinished!: () => void;
+		const finishedUpdate = new Promise<void>((resolve) => {
+			updateFinished = resolve;
+		});
+		const updateBodies: { id: string }[] = [];
+		await page.route('**/v1/architectures/update', async (route) => {
+			updateBodies.push(route.request().postDataJSON() as { id: string });
+			updateSeen();
+			await holdUpdate;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					architecture: {
+						...starter,
+						display_name: 'Stale A metadata result',
+						version_number: 2
+					}
+				})
+			});
+			updateFinished();
+		});
+
+		await page.goto(`/architectures/${starter.id}`);
+		await waitForHydration(page);
+		await page.getByRole('button', { name: /^edit metadata$/i }).click();
+		await page.locator('#meta-display-name').fill('A metadata save pending');
+		await page.getByRole('button', { name: /save metadata/i }).click();
+		await sawUpdate;
+		expect(updateBodies).toHaveLength(1);
+		expect(updateBodies[0]!.id).toBe(starter.id);
+
+		// Navigate to the clone while A's metadata save is still in flight.
+		await page.getByTestId('clone-starter').click();
+		await expect(page).toHaveURL(/\/architectures\/arch-clone-1$/);
+		await expect(page.getByTestId('meta-name')).toHaveText('Single Linux Dev VM (clone)');
+
+		releaseUpdate();
+		await finishedUpdate;
+		await page.waitForTimeout(100);
+
+		await expect(page).toHaveURL(/\/architectures\/arch-clone-1$/);
+		await expect(page.getByTestId('architecture-meta-edit-form')).toHaveCount(0);
+		await expect(page.getByTestId('stale-version-banner')).toHaveCount(0);
+		await expect(page.getByTestId('meta-name')).toHaveText('Single Linux Dev VM (clone)');
+		await expect(page.getByTestId('meta-description')).toHaveText(
+			'Single Linux Dev VM starter topology'
+		);
+		await page.getByRole('button', { name: /^edit metadata$/i }).click();
+		await expect(page.locator('#meta-display-name')).toHaveValue('Single Linux Dev VM (clone)');
+	});
+
+	test('deferred metadata StaleVersionError from starter is discarded after cloning', async ({
+		page
+	}) => {
+		const starter = SIX_STARTERS[0]!;
+		const clonedArch: MockArch = {
+			...starter,
+			id: 'arch-clone-1',
+			name: '01-single-vm-clone-abc',
+			display_name: 'Single Linux Dev VM (clone)',
+			owner_user_id: 'u-test'
+		};
+		await installMocks(page, {
+			architectures: [starter],
+			getOverrides: new Map([
+				[
+					starter.id,
+					{
+						architecture: starter,
+						design_graph_json: '{"version":"1.0","nodes":[],"edges":[]}',
+						latest_yaml: 'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\n'
+					}
+				],
+				[
+					'arch-clone-1',
+					{
+						architecture: clonedArch,
+						design_graph_json: '{"version":"1.0","nodes":[],"edges":[]}',
+						latest_yaml: 'apiVersion: chv.kubedo.io/v1alpha1\nkind: CHVArchitecture\n'
+					}
+				]
+			]),
+			createdId: 'arch-clone-1'
+		});
+
+		let releaseUpdate!: () => void;
+		const holdUpdate = new Promise<void>((resolve) => {
+			releaseUpdate = resolve;
+		});
+		let updateSeen!: () => void;
+		const sawUpdate = new Promise<void>((resolve) => {
+			updateSeen = resolve;
+		});
+		let updateFinished!: () => void;
+		const finishedUpdate = new Promise<void>((resolve) => {
+			updateFinished = resolve;
+		});
+		await page.route('**/v1/architectures/update', async (route) => {
+			updateSeen();
+			await holdUpdate;
+			await route.fulfill({
+				status: 409,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					message: 'Stale architecture version',
+					code: 'STALE_VERSION'
+				})
+			});
+			updateFinished();
+		});
+
+		await page.goto(`/architectures/${starter.id}`);
+		await waitForHydration(page);
+		await page.getByRole('button', { name: /^edit metadata$/i }).click();
+		await page.locator('#meta-display-name').fill('A stale metadata save');
+		await page.getByRole('button', { name: /save metadata/i }).click();
+		await sawUpdate;
+
+		await page.getByTestId('clone-starter').click();
+		await expect(page).toHaveURL(/\/architectures\/arch-clone-1$/);
+		await expect(page.getByTestId('meta-name')).toHaveText('Single Linux Dev VM (clone)');
+
+		releaseUpdate();
+		await finishedUpdate;
+		await page.waitForTimeout(100);
+
+		await expect(page).toHaveURL(/\/architectures\/arch-clone-1$/);
+		await expect(page.getByTestId('stale-version-banner')).toHaveCount(0);
+		await expect(page.getByTestId('architecture-meta-edit-form')).toHaveCount(0);
+		await expect(page.getByTestId('meta-name')).toHaveText('Single Linux Dev VM (clone)');
+		await expect(page.getByTestId('meta-description')).toHaveText(
+			'Single Linux Dev VM starter topology'
+		);
 	});
 
 	test('starter-banner-not-shown-for-user-architectures', async ({ page }) => {

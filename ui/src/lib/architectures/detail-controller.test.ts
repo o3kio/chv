@@ -15,6 +15,7 @@ vi.mock('#lib/stores/live-state.svelte.ts', () => ({
 }));
 vi.mock('#lib/stores/architecture-store.svelte.ts', () => ({
 	architectureStore: {
+		update: vi.fn(),
 		validate: vi.fn(),
 		create: vi.fn(),
 		plan: vi.fn(),
@@ -36,6 +37,10 @@ vi.mock('#lib/stores/architecture-drift-store.svelte.ts', () => ({
 
 import DetailControllerHarness from '../../../tests/support/DetailControllerHarness.svelte';
 import { architectureCanvasStore } from '#lib/stores/architecture-canvas-store.svelte.ts';
+import {
+	architectureStore,
+	StaleVersionError
+} from '#lib/stores/architecture-store.svelte.ts';
 import type { ArchitectureDetailController } from './detail-controller.svelte.ts';
 import type { ArchitectureDetailModel } from './detail-model.ts';
 import type {
@@ -272,5 +277,200 @@ describe('ArchitectureDetailController architecture-id transitions', () => {
 		expect(controller.canvasDirty).toBe(true);
 		expect(architectureCanvasStore.selectedNodeId).toBe('node-instance-old');
 		expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-instance-old']);
+	});
+
+	it('discards a deferred canvas save from A after transitioning to B and keeps B state', async () => {
+		const updateMock = vi.mocked(architectureStore.update);
+		const validateMock = vi.mocked(architectureStore.validate);
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const first = readyDetail('arch-1', {
+			nodeName: 'a-node',
+			architecture: { version_number: 2 }
+		});
+		const { rerender, getByTestId } = render(DetailControllerHarness, {
+			props: { detail: first, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-1'));
+
+		architectureCanvasStore.addNode('host', { x: 1, y: 2 }, 'a-dirty');
+		controller.handleCanvasChange();
+		let resolveUpdate!: (value: Architecture) => void;
+		updateMock.mockReturnValueOnce(
+			new Promise<Architecture>((resolve) => {
+				resolveUpdate = resolve;
+			})
+		);
+		const pendingSave = controller.handleCanvasSave();
+		expect(controller.canvasSaving).toBe(true);
+		expect(updateMock).toHaveBeenCalledTimes(1);
+		expect(updateMock.mock.calls[0][0]).toBe('arch-1');
+		expect(updateMock.mock.calls[0][1]).toBe(2);
+		const firstPayload = updateMock.mock.calls[0][2] as { design_graph_json: string };
+		expect(JSON.parse(firstPayload.design_graph_json).nodes.map((n: { id: string }) => n.id)).toContain(
+			'node-host-a-dirty'
+		);
+
+		const second = readyDetail('arch-2', {
+			nodeName: 'b-node',
+			architecture: { version_number: 4 },
+			latestYaml: 'kind: CHVArchitecture\n# arch-2\n'
+		});
+		await rerender({ detail: second, onReady });
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-2'));
+		await tick();
+
+		// Build distinct B dirty/context state that A's late response must not touch.
+		architectureCanvasStore.addNode('instance', { x: 3, y: 4 }, 'b-dirty');
+		controller.handleCanvasChange();
+		controller.staleVersion = true;
+		controller.validationResult = INVALID_VALIDATION;
+		controller.linkedFinding = {
+			path: 'instances[0].memory_mb',
+			resourceRef: 'instances/b',
+			sourceTab: 'overview',
+			code: 'B_CODE'
+		};
+		validateMock.mockClear();
+
+		resolveUpdate(arch('arch-1', { version_number: 3, display_name: 'A stale' }));
+		await pendingSave;
+		await tick();
+
+		expect(controller.current?.id).toBe('arch-2');
+		expect(controller.current?.display_name).not.toBe('A stale');
+		expect(controller.canvasDirty).toBe(true);
+		expect(controller.canvasSaving).toBe(false);
+		expect(controller.staleVersion).toBe(true);
+		expect(controller.validationResult).toEqual(INVALID_VALIDATION);
+		expect(controller.linkedFinding).toMatchObject({
+			resourceRef: 'instances/b',
+			code: 'B_CODE'
+		});
+		expect(architectureCanvasStore.dirty).toBe(true);
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toContain('node-instance-b-dirty');
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).not.toContain('node-host-a-dirty');
+		expect(validateMock).not.toHaveBeenCalled();
+
+		// A subsequent save must target B with B's graph, never overwrite A.
+		updateMock.mockResolvedValueOnce(
+			arch('arch-2', { version_number: 5, display_name: 'B saved' })
+		);
+		validateMock.mockResolvedValueOnce(INVALID_VALIDATION);
+		await controller.handleCanvasSave();
+
+		expect(updateMock).toHaveBeenCalledTimes(2);
+		expect(updateMock.mock.calls[1][0]).toBe('arch-2');
+		expect(updateMock.mock.calls[1][1]).toBe(4);
+		const secondPayload = updateMock.mock.calls[1][2] as { design_graph_json: string };
+		const secondGraph = JSON.parse(secondPayload.design_graph_json) as {
+			nodes: Array<{ id: string }>;
+		};
+		expect(secondGraph.nodes.map((n) => n.id)).toContain('node-instance-b-dirty');
+		expect(secondGraph.nodes.map((n) => n.id)).not.toContain('node-host-a-dirty');
+		expect(controller.current?.id).toBe('arch-2');
+		expect(controller.current?.display_name).toBe('B saved');
+		expect(controller.canvasDirty).toBe(false);
+		expect(architectureCanvasStore.dirty).toBe(false);
+		expect(validateMock).toHaveBeenCalledWith('arch-2');
+	});
+
+	it('ignores a deferred StaleVersionError from A after transitioning to B', async () => {
+		const updateMock = vi.mocked(architectureStore.update);
+		const validateMock = vi.mocked(architectureStore.validate);
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const first = readyDetail('arch-1', {
+			nodeName: 'a-node',
+			architecture: { version_number: 2 }
+		});
+		const { rerender, getByTestId } = render(DetailControllerHarness, {
+			props: { detail: first, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-1'));
+
+		architectureCanvasStore.addNode('host', { x: 1, y: 2 }, 'a-dirty');
+		controller.handleCanvasChange();
+		let rejectUpdate!: (error: unknown) => void;
+		updateMock.mockReturnValueOnce(
+			new Promise<Architecture>((_resolve, reject) => {
+				rejectUpdate = reject;
+			})
+		);
+		const pendingSave = controller.handleCanvasSave();
+		expect(controller.canvasSaving).toBe(true);
+
+		const second = readyDetail('arch-2', {
+			nodeName: 'b-node',
+			architecture: { version_number: 4 },
+			latestYaml: 'kind: CHVArchitecture\n# arch-2\n'
+		});
+		await rerender({ detail: second, onReady });
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-2'));
+		await tick();
+
+		architectureCanvasStore.addNode('instance', { x: 3, y: 4 }, 'b-dirty');
+		controller.handleCanvasChange();
+		controller.linkedFinding = {
+			path: 'instances[0].memory_mb',
+			resourceRef: 'instances/b',
+			sourceTab: 'overview',
+			code: 'B_CODE'
+		};
+		validateMock.mockClear();
+
+		rejectUpdate(new StaleVersionError('arch-1', 2, 'stale A'));
+		await pendingSave;
+		await tick();
+
+		expect(controller.current?.id).toBe('arch-2');
+		expect(controller.staleVersion).toBe(false);
+		expect(controller.canvasDirty).toBe(true);
+		expect(controller.canvasSaving).toBe(false);
+		expect(controller.validationResult).toBeNull();
+		expect(controller.linkedFinding).toMatchObject({
+			resourceRef: 'instances/b',
+			code: 'B_CODE'
+		});
+		expect(architectureCanvasStore.dirty).toBe(true);
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toContain('node-instance-b-dirty');
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).not.toContain('node-host-a-dirty');
+		expect(validateMock).not.toHaveBeenCalled();
+	});
+
+	it('ignores stale metadata update/stale callbacks from A after transitioning to B', async () => {
+		let controller!: ArchitectureDetailController;
+		const onReady = (value: ArchitectureDetailController) => {
+			controller = value;
+		};
+		const first = readyDetail('arch-1', { nodeName: 'a-node' });
+		const { rerender, getByTestId } = render(DetailControllerHarness, {
+			props: { detail: first, onReady }
+		});
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-1'));
+
+		const second = readyDetail('arch-2', { nodeName: 'b-node' });
+		await rerender({ detail: second, onReady });
+		await waitFor(() => expect(getByTestId('controller-current').textContent).toBe('arch-2'));
+		await tick();
+
+		const staleA = arch('arch-1', { display_name: 'A stale' });
+		controller.handleUpdated(staleA, 'arch-1');
+		expect(controller.current?.id).toBe('arch-2');
+		expect(controller.current?.display_name).toBeNull();
+		controller.handleUpdated(staleA);
+		expect(controller.current?.id).toBe('arch-2');
+		controller.handleStaleVersion('arch-1');
+		expect(controller.staleVersion).toBe(false);
+
+		const currentB = arch('arch-2', { display_name: 'B renamed', version_number: 2 });
+		controller.handleUpdated(currentB, 'arch-2');
+		expect(controller.current?.display_name).toBe('B renamed');
+		controller.handleStaleVersion('arch-2');
+		expect(controller.staleVersion).toBe(true);
 	});
 });

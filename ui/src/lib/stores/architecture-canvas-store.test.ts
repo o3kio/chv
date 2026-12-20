@@ -277,4 +277,42 @@ describe('architectureCanvasStore — persist', () => {
 		await expect(architectureCanvasStore.persist('arch-1', 7)).rejects.toThrow('boom');
 		expect(architectureCanvasStore.dirty).toBe(true);
 	});
+
+	it('does not clear a new session dirty flag when an earlier persist resolves', async () => {
+		architectureCanvasStore.addNode('host', { x: 0, y: 0 }, 'h-a');
+		let resolveUpdate!: (value: unknown) => void;
+		updateMock.mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveUpdate = resolve;
+			})
+		);
+		const pending = architectureCanvasStore.persist('arch-1', 7);
+		const firstPayload = updateMock.mock.calls[0][2] as { design_graph_json: string };
+		expect(JSON.parse(firstPayload.design_graph_json).nodes[0].id).toBe('node-host-h-a');
+
+		// Simulate transitioning to architecture B: load re-keys the session and
+		// B immediately gains unsaved edits.
+		architectureCanvasStore.load(null);
+		architectureCanvasStore.addNode('instance', { x: 10, y: 20 }, 'b-only');
+		expect(architectureCanvasStore.dirty).toBe(true);
+
+		resolveUpdate({
+			id: 'arch-1',
+			name: 'a',
+			display_name: null,
+			description: null,
+			environment: null,
+			status: 'draft',
+			owner_user_id: null,
+			last_validation_status: null,
+			last_fleet_check_status: null,
+			version_number: 8,
+			created_at: '',
+			updated_at: '',
+			archived_at: null
+		});
+		await expect(pending).resolves.toMatchObject({ id: 'arch-1' });
+		expect(architectureCanvasStore.dirty).toBe(true);
+		expect(architectureCanvasStore.nodes.map((n) => n.id)).toEqual(['node-instance-b-only']);
+	});
 });

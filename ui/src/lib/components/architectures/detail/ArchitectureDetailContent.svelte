@@ -64,11 +64,13 @@
 			<StarterBanner />
 		{/if}
 
-		<ArchitectureMetaPanel
-			architecture={current}
-			onUpdated={(next) => controller.handleUpdated(next)}
-			onStaleVersion={() => controller.handleStaleVersion()}
-		/>
+		{#key current.id}
+			<ArchitectureMetaPanel
+				architecture={current}
+				onUpdated={(next) => controller.handleUpdated(next, current.id)}
+				onStaleVersion={() => controller.handleStaleVersion(current.id)}
+			/>
+		{/key}
 
 		<ArchitectureTabs
 			active={controller.activeTab}

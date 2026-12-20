@@ -339,11 +339,15 @@ export class ArchitectureDetailController {
 		}
 	}
 
-	handleUpdated(next: Architecture) {
+	handleUpdated(next: Architecture, expectedId?: string) {
+		if (!this.current) return;
+		if (expectedId !== undefined && expectedId !== this.current.id) return;
+		if (next.id !== this.current.id) return;
 		this.current = next;
 	}
 
-	handleStaleVersion() {
+	handleStaleVersion(expectedId?: string) {
+		if (expectedId !== undefined && expectedId !== this.current?.id) return;
 		this.staleVersion = true;
 	}
 
@@ -541,24 +545,28 @@ export class ArchitectureDetailController {
 
 	async handleCanvasSave() {
 		if (!this.current || this.canvasSaving) return;
+		const id = this.current.id;
+		const version = this.current.version_number;
+		const gen = this.generation;
 		this.canvasSaving = true;
 		try {
-			const updated = await architectureCanvasStore.persist(
-				this.current.id,
-				this.current.version_number
-			);
+			const updated = await architectureCanvasStore.persist(id, version);
+			if (gen !== this.generation || this.current?.id !== id) return;
 			this.current = updated;
 			this.canvasDirty = false;
 			// Findings re-fetch so per-node badges reflect the freshly persisted
 			// graph. handleRevalidate() already toasts on its own errors.
 			await this.handleRevalidate();
 		} catch (err) {
+			if (gen !== this.generation || this.current?.id !== id) return;
 			if (err instanceof StaleVersionError) {
 				this.staleVersion = true;
 			}
 			// Any other error has already been toasted by mutateWithRefresh.
 		} finally {
-			this.canvasSaving = false;
+			if (gen === this.generation && this.current?.id === id) {
+				this.canvasSaving = false;
+			}
 		}
 	}
 }

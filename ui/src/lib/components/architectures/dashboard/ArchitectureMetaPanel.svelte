@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
 	import { architectureStore, StaleVersionError } from '#lib/stores/architecture-store.svelte.ts';
 	import {
@@ -16,27 +17,37 @@
 
 	let editing = $state(false);
 	let saving = $state(false);
-	// Drafts are component-local $state. We deliberately do NOT reset them on a
-	// StaleVersionError so the user does not lose typing on conflict (PR review
-	// finding M5). The drafts are also intentionally NOT a $derived view of
-	// `architecture` — a fresh server copy after Reload must not silently
-	// overwrite in-flight typing.
+	// Component-local drafts survive stale-version reloads (M5) but are reset
+	// when the route moves to a different architecture id.
 	let draftDisplayName = $state('');
 	let draftDescription = $state('');
 	let draftEnvironment = $state('');
-	// `draftsDirty` flips to true the moment the user starts editing and stays
-	// true until they explicitly Cancel or a Save succeeds. This lets us
-	// preserve their typing across a Reload (the parent swaps `architecture`
-	// for the fresh server copy after a stale-version conflict): we leave edit
-	// mode so the refreshed metadata is visible, but on the next click of Edit
-	// we re-seed from the server only if the drafts have NOT been touched.
 	let draftsDirty = $state(false);
-	// Track the architecture identity we're editing against. If the parent
-	// loader replaces `architecture` with a fresh server copy (Reload after a
-	// stale-version banner), we drop out of edit mode so the user sees the
-	// new metadata; their drafts are preserved by `draftsDirty` above.
 	let editingId = $state<string | null>(null);
 	let editingVersion = $state<number | null>(null);
+	let metaArchitectureId: string | null = null;
+	let saveToken = 0;
+
+	onDestroy(() => {
+		saveToken += 1;
+	});
+
+	$effect(() => {
+		const id = architecture.id;
+		if (metaArchitectureId === id) return;
+		const first = metaArchitectureId === null;
+		metaArchitectureId = id;
+		if (first) return;
+		saveToken += 1;
+		editing = false;
+		saving = false;
+		draftsDirty = false;
+		draftDisplayName = '';
+		draftDescription = '';
+		draftEnvironment = '';
+		editingId = null;
+		editingVersion = null;
+	});
 
 	$effect(() => {
 		if (
@@ -46,18 +57,12 @@
 			editingVersion !== null &&
 			architecture.version_number !== editingVersion
 		) {
-			// External version bump while in edit mode — typically a Reload
-			// after a stale-version conflict. Exit edit mode but keep drafts
-			// (draftsDirty stays true), so re-clicking Edit shows the user's
-			// in-flight text instead of overwriting it from the server copy.
+			// External version bump while editing: exit edit mode but keep drafts.
 			editing = false;
 		}
 	});
 
 	function startEdit() {
-		// Only seed drafts from the server when there is no in-flight edit to
-		// preserve. M5: a user who lost a save to a stale-version conflict
-		// should keep their typing when they re-open the editor.
 		if (!draftsDirty) {
 			draftDisplayName = architecture.display_name ?? architecture.name;
 			draftDescription = architecture.description ?? '';
@@ -74,44 +79,39 @@
 
 	function cancelEdit() {
 		editing = false;
-		// Cancel discards drafts on purpose — the user has chosen not to save.
 		draftsDirty = false;
 	}
 
 	async function saveEdit() {
 		if (saving) return;
+		const targetId = architecture.id;
+		const targetVersion = architecture.version_number;
+		const token = saveToken;
 		saving = true;
 		markDirty();
 		try {
 			const next = await architectureStore.update(
-				architecture.id,
-				architecture.version_number,
+				targetId,
+				targetVersion,
 				{
 					display_name: draftDisplayName.trim(),
 					description: draftDescription.trim(),
-					// Empty string -> null so the server clears the column rather
-					// than storing an empty environment label.
 					environment: draftEnvironment.trim().length > 0 ? draftEnvironment.trim() : null
 				}
 			);
+			if (token !== saveToken || architecture.id !== targetId) return;
 			onUpdated(next);
 			editing = false;
 			draftsDirty = false;
 		} catch (err) {
+			if (token !== saveToken || architecture.id !== targetId) return;
 			if (err instanceof StaleVersionError) {
-				// PR review M5: preserve the user's draft on conflict so they
-				// don't lose their typing. We stay in edit mode and DO NOT reset
-				// `draftDisplayName/draftDescription/draftEnvironment`. The
-				// parent renders the StaleVersionBanner; once the user clicks
-				// Reload, the $effect above flips us out of edit mode so the
-				// fresh server metadata becomes visible, but the drafts (and
-				// `draftsDirty`) survive so the next Edit click re-opens the
-				// user's in-flight text.
+				// Preserve drafts on conflict (M5); parent renders the stale banner.
 				onStaleVersion();
 			}
 			// Other errors are already toasted by mutateWithRefresh.
 		} finally {
-			saving = false;
+			if (token === saveToken && architecture.id === targetId) saving = false;
 		}
 	}
 

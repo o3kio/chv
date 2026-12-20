@@ -147,6 +147,8 @@ class ArchitectureCanvasStore {
 	edges = $state<CanvasEdge[]>([]);
 	selectedNodeId = $state<string | null>(null);
 	dirty = $state(false);
+	/** Incremented whenever the store is re-keyed/reset so stale persists cannot clear dirty. */
+	private graphSession = 0;
 
 	/**
 	 * Hydrate from a persisted graph blob, or reset to empty when given
@@ -154,6 +156,7 @@ class ArchitectureCanvasStore {
 	 * synced with the server.
 	 */
 	load(graph: GraphPayload | null): void {
+		this.graphSession += 1;
 		if (graph === null) {
 			this.nodes = [];
 			this.edges = [];
@@ -306,13 +309,16 @@ class ArchitectureCanvasStore {
 	 * `StaleVersionError` propagates so the page can render a Reload banner.
 	 */
 	async persist(architectureId: string, expectedVersion: number): Promise<Architecture> {
+		const session = this.graphSession;
 		const graphJson = JSON.stringify(this.serialize());
 		const yamlBlob = this.generateYaml();
 		const arch = await architectureStore.update(architectureId, expectedVersion, {
 			design_graph_json: graphJson,
 			latest_yaml: yamlBlob
 		});
-		this.dirty = false;
+		// A load/reset while this request was in flight belongs to another
+		// architecture session; never clear the new session's dirty state.
+		if (session === this.graphSession) this.dirty = false;
 		return arch;
 	}
 }
