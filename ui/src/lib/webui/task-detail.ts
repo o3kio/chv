@@ -4236,64 +4236,94 @@ function isSafeRelaxedContainerKey(key: string): boolean {
 	return lower === 'value' || lower === 'name';
 }
 
-const identifierFallbackVocabulary = new Set<string>([
+const identifierCompoundLexiconWords = new Set([
+	'word',
+	'hash',
+	'code',
+	'value',
+	'string',
+	'phrase',
+	'salt',
+	'digest',
+	'key',
+	'keys',
+	'api',
+	'url',
+	'user',
+	'db',
+	'basic',
+	'proxy',
+	'id',
+	'name',
+	'data',
+	'field',
+	'raw',
+	'plain',
+	'encrypted',
+	'config',
+	'env',
+	'var',
+	'input',
+	'output',
+	'credential',
+	'secret',
+	'token',
+	'password',
+	'passphrase',
+	'authorization',
+	'cookie',
+	'session'
+]);
+
+const identifierSegmentationVocabulary = new Set<string>([
 	...sensitiveIdentifierWords,
 	...passSafeContextWords,
 	...authSafeContextWords,
 	...counterMetricWords,
 	...diagnosticFieldWords,
+	...identifierCompoundLexiconWords,
 	'auth',
 	'pass'
 ]);
 for (const [first, second] of sensitiveKeyPairs) {
-	identifierFallbackVocabulary.add(first);
-	identifierFallbackVocabulary.add(second);
+	identifierSegmentationVocabulary.add(first);
+	identifierSegmentationVocabulary.add(second);
 }
-const identifierFallbackMaxWordLength = Math.max(
-	...Array.from(identifierFallbackVocabulary, (word) => word.length)
+const identifierSegmentationMaxWordLength = Math.max(
+	...Array.from(identifierSegmentationVocabulary, (word) => word.length)
 );
 
-function hasAbnormalIdentifierCasing(name: string): boolean {
-	// Arbitrary mixed-case identifiers (`pASSWORDHash`, `tOKENHash`,
-	// `uSERpASSWORD`) contain lowercase-to-uppercase runs that do not expose
-	// reliable camel-case word boundaries.
-	return /[a-z][A-Z]{2,}/.test(name);
-}
-
-function segmentCollapsedIdentifier(collapsed: string): string[] {
-	const words: string[] = [];
-	let i = 0;
-	while (i < collapsed.length) {
-		let matched = '';
-		const maxLength = Math.min(identifierFallbackMaxWordLength, collapsed.length - i);
-		for (let length = maxLength; length >= 1; length -= 1) {
-			const candidate = collapsed.slice(i, i + length);
-			if (identifierFallbackVocabulary.has(candidate)) {
-				matched = candidate;
-				break;
+function segmentCollapsedIdentifier(collapsed: string): string[] | null {
+	if (!collapsed) return null;
+	const bestCount = new Array<number>(collapsed.length + 1).fill(-1);
+	const bestPrev = new Array<number>(collapsed.length + 1).fill(-1);
+	const bestWord = new Array<string>(collapsed.length + 1).fill('');
+	bestCount[0] = 0;
+	for (let start = 0; start < collapsed.length; start += 1) {
+		if (bestCount[start] < 0) continue;
+		const maxEnd = Math.min(
+			collapsed.length,
+			start + identifierSegmentationMaxWordLength
+		);
+		for (let end = start + 1; end <= maxEnd; end += 1) {
+			const word = collapsed.slice(start, end);
+			if (!identifierSegmentationVocabulary.has(word)) continue;
+			const count = bestCount[start] + 1;
+			if (count > bestCount[end]) {
+				bestCount[end] = count;
+				bestPrev[end] = start;
+				bestWord[end] = word;
 			}
 		}
-		if (matched) {
-			words.push(matched);
-			i += matched.length;
-			continue;
-		}
-		let end = i + 1;
-		while (end < collapsed.length) {
-			const remaining = Math.min(identifierFallbackMaxWordLength, collapsed.length - end);
-			let nextMatch = false;
-			for (let length = remaining; length >= 1; length -= 1) {
-				if (identifierFallbackVocabulary.has(collapsed.slice(end, end + length))) {
-					nextMatch = true;
-					break;
-				}
-			}
-			if (nextMatch) break;
-			end += 1;
-		}
-		words.push(collapsed.slice(i, end));
-		i = end;
 	}
+	if (bestCount[collapsed.length] <= 0) return null;
+	const words: string[] = [];
+	let cursor = collapsed.length;
+	while (cursor > 0) {
+		words.push(bestWord[cursor]);
+		cursor = bestPrev[cursor];
+	}
+	words.reverse();
 	return words;
 }
 
@@ -4363,10 +4393,8 @@ function isSensitiveIdentifier(name: string): boolean {
 	if (sensitiveKeyPairs.some(([first, second]) => collapsed === `${first}${second}`)) {
 		return true;
 	}
-	if (hasAbnormalIdentifierCasing(name)) {
-		return identifierWordsAreSensitive(segmentCollapsedIdentifier(collapsed));
-	}
-	return false;
+	const segmented = segmentCollapsedIdentifier(collapsed);
+	return segmented !== null && identifierWordsAreSensitive(segmented);
 }
 
 function isSensitiveDiagnosticKey(key: string): boolean {
@@ -6110,13 +6138,6 @@ function hasStructuredEnvLabelBeforeFragment(text: string, start: number): boole
 	return structuredEnvLabelBeforeFragmentPattern.test(text.slice(0, start));
 }
 
-function isInlineJsonFragmentStart(text: string, start: number): boolean {
-	if (start === 0) return true;
-	const previous = text[start - 1];
-	if (/\s/.test(previous)) return true;
-	return '([{,;:='.includes(previous);
-}
-
 function hasSensitiveAssignmentBeforeFragment(text: string, start: number): boolean {
 	const prefix = text.slice(0, start);
 	const match =
@@ -6135,10 +6156,6 @@ function protectInlineJsonFragments(text: string, depth: number): ProtectedInlin
 	while (i < text.length) {
 		const ch = text[i];
 		if (ch !== '{' && ch !== '[') {
-			i += 1;
-			continue;
-		}
-		if (!isInlineJsonFragmentStart(text, i)) {
 			i += 1;
 			continue;
 		}
@@ -6162,6 +6179,16 @@ function protectInlineJsonFragments(text: string, depth: number): ProtectedInlin
 			}
 			if (parsed === null || typeof parsed !== 'object') {
 				i += 1;
+				continue;
+			}
+			const isBracketIndexExpression =
+				ch === '[' &&
+				i > 0 &&
+				/[A-Za-z0-9_$"'\])]/.test(text[i - 1]) &&
+				Array.isArray(parsed) &&
+				parsed.every((entry) => entry === null || typeof entry !== 'object');
+			if (isBracketIndexExpression) {
+				i = fragmentEnd;
 				continue;
 			}
 			if (hasStructuredEnvLabelBeforeFragment(text, i)) {

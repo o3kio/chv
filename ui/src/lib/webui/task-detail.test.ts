@@ -4807,6 +4807,41 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('uses exact lexeme segmentation for mixed-case compound credential keys without over-redacting safe words', () => {
+		for (const [input, key] of [
+			['{"PASSWORDHASH":"deepsecret0"}', 'PASSWORDHASH'],
+			['{"pAsswordHash":"deepsecret0"}', 'pAsswordHash'],
+			['{"\\u0070AsswordHash":"deepsecret0"}', '\\u0070AsswordHash'],
+			['{"USERPASSWORD":"deepsecret0"}', 'USERPASSWORD']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			const parsed = JSON.parse(cleaned ?? '') as Record<string, string>;
+			expect(parsed).toEqual({ [JSON.parse(`"${key}"`)]: '[redacted]' });
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"PASSWORDHASH\\":\\"deepsecret0\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"PASSWORDHASH\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('deepsecret0');
+
+		for (const preserved of [
+			'{"tOKENizer":"failed"}',
+			'{"tokenizer":"failed"}',
+			'{"pASSWORDless":true}',
+			'{"passwordless":true}',
+			'{"mAXAPIKEYS":4}',
+			'{"maxApiKeys":4}',
+			'{"max_api_keys":3}',
+			'{"maxapikeys":4}',
+			'{"sECRETary":"ok"}',
+			'{"secretary":"ok"}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('protects valid inline JSON fragments from prose redactors and preserves exact boundaries', () => {
 		for (const [input, expected] of [
 			[
@@ -4828,6 +4863,31 @@ describe('task-get response normalization', () => {
 			[
 				'keep __CHV_INLINE_JSON_FRAGMENT_0__ then {"password":"deepsecret0"} done',
 				'keep __CHV_INLINE_JSON_FRAGMENT_0__ then {"password":"[redacted]"} done'
+			],
+			[
+				'prefix-{"message":"{\\"password\\":\\"deepsecret0\\"}"} suffix',
+				'prefix-{"message":"{\\"password\\":\\"[redacted]\\"}"} suffix'
+			],
+			[
+				'prefix.{"message":"function foo { echo SEKRET; }"} suffix',
+				'prefix.{"message":"[redacted environment dump]"} suffix'
+			],
+			[
+				'prefix-{"env":"{\\"PATH\\":\\"/usr/bin\\",\\"HOME\\":\\"/root\\"}"} suffix',
+				'prefix-{"env":"[redacted environment]"} suffix'
+			],
+			[
+				'a {"env":"production"}{"env":"{\\"PATH\\":\\"/usr/bin\\"}"} suffix',
+				'a {"env":"production"}{"env":"[redacted environment]"} suffix'
+			],
+			['prefix-{"password":"deepsecret0"} suffix', 'prefix-{"password":"[redacted]"} suffix'],
+			[
+				'prefix-[{"password":"deepsecret0"}] suffix',
+				'prefix-[{"password":"[redacted]"}] suffix'
+			],
+			[
+				'prefix"{"password":"deepsecret0"}"suffix',
+				'prefix"{"password":"[redacted]"}"suffix'
 			]
 		] as Array<[string, string]>) {
 			const cleaned = sanitizeDiagnosticText(input);
@@ -4836,7 +4896,9 @@ describe('task-get response normalization', () => {
 		}
 		for (const preserved of [
 			'ordinary prose {"message":"auth = oauth","status":"ok"} suffix',
-			'prefix {"message":"Basic authentication failed"} suffix'
+			'prefix {"message":"Basic authentication failed"} suffix',
+			'a {"message":"auth = oauth"}{"message":"pass = 100% (ok)"} b',
+			'prefix-{"message":"auth = oauth"} suffix'
 		]) {
 			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
 		}
