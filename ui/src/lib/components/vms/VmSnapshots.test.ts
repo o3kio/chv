@@ -50,7 +50,7 @@ describe('VmSnapshots delete outcomes', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: /^Delete$/ }));
 	}
 
-	it('shows an ambiguous notice and does not report success when delete has no operation reference', async () => {
+	it('shows an ambiguous notice and does not report success when delete has no task reference', async () => {
 		vi.mocked(deleteSnapshot).mockResolvedValue({
 			accepted: true,
 			task_id: null,
@@ -64,7 +64,7 @@ describe('VmSnapshots delete outcomes', () => {
 		const notice = await screen.findByTestId('operation-outcome');
 		expect(notice.getAttribute('data-phase')).toBe('ambiguous');
 		expect(notice.textContent).toContain('Delete snapshot accepted for vm-1/snap-1');
-		expect(notice.textContent).toContain('no operation reference was returned');
+		expect(notice.textContent).toContain('no task reference was returned');
 		expect(notice.textContent?.toLowerCase()).not.toContain('deleted');
 		await waitFor(() => expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1));
 		expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);

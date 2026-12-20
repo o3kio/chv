@@ -38,7 +38,7 @@
 						targetKind: 'vm',
 						targetId: vmId,
 						targetLabel: `${vmId} (${createName.trim()})`,
-						pendingNote: 'The snapshot is not available until the operation completes.',
+						pendingNote: 'The snapshot is not available until the task completes.',
 						expectOperationReference: true
 					}
 				}

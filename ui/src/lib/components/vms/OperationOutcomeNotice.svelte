@@ -2,8 +2,8 @@
 	import { operationOutcomes, type OperationOutcomeEntry } from '#lib/stores/operation-outcome.svelte.ts';
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { getStoredToken } from '#lib/api/client.ts';
-	import { operationRetryGuidance } from '#lib/webui/operation-outcome.ts';
-
+	import { operationRetryGuidance, sanitizeOutcomeDisplay } from '#lib/webui/operation-outcome.ts';
+	import { taskDetailHref } from '#lib/webui/tasks.ts';
 	interface Props {
 		entry: OperationOutcomeEntry;
 		fallbackTarget?: string;
@@ -16,13 +16,11 @@
 	const entryIdentity = $derived(`${entry.key}:${entry.operationId ?? ''}:${entry.phase}`);
 	const guidance = $derived(operationRetryGuidance(entry.phase));
 	const entryRevision = $derived(`${entryIdentity}:${entry.updatedAt}`);
-
 	// A local reconcile error belongs to the entry phase that produced it. Clear
 	// it when an external terminal update (for example SSE) advances the entry.
 	$effect(() => {
 		if (entryRevision) reconcileError = '';
 	});
-
 	const targetPatterns: Record<string, string> = {
 		vm: 'vms:',
 		snapshot: 'vms:',
@@ -61,14 +59,24 @@
 	const taskQuery = $derived(entry.operationId ?? entry.targetId ?? entry.targetLabel ?? fallbackTarget);
 	const taskHref = $derived(
 		entry.operationId
-			? `/tasks?query=${encodeURIComponent(entry.operationId)}`
+			? taskDetailHref(entry.operationId)
 			: taskQuery
 				? `/tasks?query=${encodeURIComponent(taskQuery)}`
 				: '/tasks'
 	);
+	const display = $derived(sanitizeOutcomeDisplay(entry, reconcileError));
+
+	function isCurrentEntry(startedEpoch: number, startedKey: string): boolean {
+		return (
+			operationOutcomes.epoch === startedEpoch && entry.key === startedKey &&
+			operationOutcomes.byKey(startedKey) !== undefined
+		);
+	}
 
 	async function reconcile() {
 		if (!entry.operationId || reconciling) return;
+		const startedEpoch = operationOutcomes.epoch;
+		const startedKey = entry.key;
 		const startedIdentity = entryIdentity;
 		const hadRefreshError = Boolean(entry.refreshError);
 		reconciling = true;
@@ -78,18 +86,20 @@
 				entry.operationId,
 				getStoredToken() ?? undefined
 			);
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
 			if (!updated) {
 				if (entryIdentity === startedIdentity) {
-					reconcileError = `Task ${entry.operationId} was not found; inspect task history before retrying.`;
+					reconcileError = `Task ${entry.operationId} was not found. Inspect task history before retrying.`;
 				}
 				return;
 			}
 			reconcileError = '';
 			if (hadRefreshError) await refreshState();
 		} catch (err) {
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
 			if (entryIdentity !== startedIdentity) return;
 			const reason = err instanceof Error && err.message ? err.message : 'request failed';
-			reconcileError = `Could not reconcile operation ${entry.operationId}: ${reason}.`;
+			reconcileError = `Could not reconcile task ${entry.operationId}: ${reason}.`;
 		} finally {
 			reconciling = false;
 		}
@@ -97,6 +107,9 @@
 
 	async function refreshState() {
 		if (refreshing) return;
+		const startedEpoch = operationOutcomes.epoch;
+		const startedKey = entry.key;
+		const startedIdentity = entryIdentity;
 		refreshing = true;
 		const failedScope = entry.refreshScope;
 		const derivedPattern = entry.targetKind
@@ -112,8 +125,12 @@
 		};
 		try {
 			await liveState.invalidateAndRefresh(refreshOpts);
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
+			if (entryIdentity !== startedIdentity) return;
 			operationOutcomes.recordRefreshSuccess(refreshOpts);
 		} catch (err) {
+			if (!isCurrentEntry(startedEpoch, startedKey)) return;
+			if (entryIdentity !== startedIdentity) return;
 			const reason = err instanceof Error && err.message ? err.message : 'refresh failed';
 			operationOutcomes.recordRefreshUnknown(
 				{
@@ -148,16 +165,16 @@
 			<code class="outcome-id" data-testid="operation-reference">{entry.operationId}</code>
 		{/if}
 	</div>
-	<p class="outcome-message">{entry.message}</p>
+	<p class="outcome-message">{display.message}</p>
 	{#if entry.phase === 'terminal-success'}
-		<p class="outcome-target">The operation completed successfully; no retry is needed.</p>
+		<p class="outcome-target">The operation completed successfully. No retry is needed.</p>
 	{:else if guidance}
 		<p class="outcome-target" data-testid="operation-guidance">{guidance}</p>
 	{/if}
-	{#if entry.errorCode || entry.errorMessage}
+	{#if display.errorCode || display.errorMessage}
 		<p class="outcome-cause">
-			{#if entry.errorCode}<span data-testid="operation-error-code">{entry.errorCode}</span>{/if}
-			{#if entry.errorMessage}<span data-testid="operation-error-message">{entry.errorMessage}</span>{/if}
+			{#if display.errorCode}<span data-testid="operation-error-code">{display.errorCode}</span>{/if}
+			{#if display.errorMessage}<span data-testid="operation-error-message">{display.errorMessage}</span>{/if}
 		</p>
 	{/if}
 	{#if entry.targetLabel || entry.targetId}
@@ -165,27 +182,27 @@
 	{/if}
 	{#if entry.retriedAfter}
 		<p class="outcome-target" data-testid="operation-retried-after">
-			Retried after operation {entry.retriedAfter}
+			Retried after task {entry.retriedAfter}
 		</p>
 	{/if}
-	{#if entry.refreshError && entry.phase !== 'refresh-unknown'}
+	{#if display.refreshError && entry.phase !== 'refresh-unknown'}
 		<p class="outcome-target" data-testid="operation-refresh-error">
-			Last state refresh failed: {entry.refreshError}. Displayed data may be stale; retry the state refresh before relying on it.
+			Last state refresh failed: {display.refreshError}. Displayed data may be stale, so retry the state refresh before relying on it.
 		</p>
 	{/if}
-	{#if reconcileError}
+	{#if display.reconcileError}
 		<p class="outcome-reconcile-error" role="alert" data-testid="operation-reconcile-error">
-			{reconcileError}
+			{display.reconcileError}
 		</p>
 	{/if}
 	<div class="outcome-actions">
 		{#if entry.operationId}
 			<a
 				href={taskHref}
-				aria-label={`View operation ${entry.operationId} in task history`}
+				aria-label={`View task ${entry.operationId}`}
 				data-testid="operation-link"
 			>
-				View operation {entry.operationId}
+				View task {entry.operationId}
 			</a>
 		{:else}
 			<a href={taskHref} data-testid="operation-link">Inspect task history before retrying</a>

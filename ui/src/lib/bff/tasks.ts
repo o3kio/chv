@@ -9,12 +9,14 @@ import type {
 
 export async function listTasks(
 	req: ListTasksRequest,
-	token?: string
+	token?: string,
+	signal?: AbortSignal
 ): Promise<ListTasksResponse> {
 	return bffFetch<ListTasksResponse>(BFFEndpoints.listTasks, {
 		method: 'POST',
 		body: JSON.stringify(req),
-		token
+		token,
+		...(signal ? { signal } : {})
 	});
 }
 

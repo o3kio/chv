@@ -1,6 +1,7 @@
 import { PUBLIC_CHV_API_BASE_URL } from '$app/env/public';
 import { goto } from '$app/navigation';
 import { toast } from '#lib/stores/toast.svelte.ts';
+import { notifySessionReset } from '#lib/stores/session-reset.ts';
 import type {
   APIErrorEnvelope,
   Event,
@@ -74,6 +75,9 @@ export function storeToken(_token: string): void {
 export function clearToken(): void {
   deleteCookie(AUTH_HINT_COOKIE);
   deleteCookie(ROLE_COOKIE);
+  // Drop account-scoped UI state (task tray, operation outcomes) together
+  // with the hint cookies so late responses cannot leak across accounts.
+  notifySessionReset();
 }
 
 /** True when the server has set the authenticated-session hint cookie. */
@@ -240,6 +244,7 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
 
       // Handle 401 Unauthorized - clear token and redirect to login
       if (response.status === 401) {
+        notifySessionReset({ reason: 'auth', sessionTerminated: true });
         clearToken();
         try {
           const { clearSessionScopedState } = await import('#lib/shell/session-scope.ts');
@@ -273,6 +278,16 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
       // The BFF returns a flat object: { code: 'PASSWORD_CHANGE_REQUIRED', ... }
       // Some legacy endpoints may return nested: { error: { code: '...' } }
       const code = payload?.error?.code || (payload as { code?: string } | undefined)?.code;
+      if (response.status === 403) {
+        // Any authorization failure ends the current account's visible task
+        // and outcome context. Only PASSWORD_CHANGE_REQUIRED terminates the
+        // session; an ordinary per-action 403 keeps mounted live streams and
+        // inventory polling running.
+        notifySessionReset({
+          reason: 'auth',
+          sessionTerminated: code === 'PASSWORD_CHANGE_REQUIRED'
+        });
+      }
       if (response.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
         if (typeof window !== 'undefined') {
           window.location.href = '/change-password';
@@ -285,20 +300,20 @@ export function createAPIClient(options?: { baseUrl?: string; token?: string }) 
       console.error('API Error:', {
         path,
         status: response.status,
-        code: payload?.error.code,
-        message: payload?.error.message,
-        retryable: payload?.error.retryable,
-        hint: payload?.error.hint,
+        code: payload?.error?.code,
+        message: payload?.error?.message,
+        retryable: payload?.error?.retryable,
+        hint: payload?.error?.hint,
         timestamp: new Date().toISOString()
       });
 
       // Create APIError with full details
       const error = new APIError(
-        payload?.error.message ?? `Request failed with status ${response.status}`,
+        payload?.error?.message ?? `Request failed with status ${response.status}`,
         response.status,
-        payload?.error.code ?? 'UNKNOWN_ERROR',
-        payload?.error.retryable ?? false,
-        payload?.error.hint
+        payload?.error?.code ?? 'UNKNOWN_ERROR',
+        payload?.error?.retryable ?? false,
+        payload?.error?.hint
       );
 
       // Show toast for server errors (5xx) and unexpected errors

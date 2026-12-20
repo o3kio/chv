@@ -3,12 +3,14 @@ import {
 	formatAcceptedMessage,
 	formatAmbiguousMessage,
 	formatAcceptedWithoutReferenceMessage,
+	formatRefreshFailureMessage,
 	formatTerminalMessage,
 	normalizeMutationResponse,
 	normalizeRecordedStatus,
 	operationLink,
 	operationRetryGuidance
 } from './operation-outcome.ts';
+import { sanitizeDiagnosticText } from './task-detail.ts';
 
 describe('operation-outcome normalization', () => {
 	it('normalizes the canonical create task_id response into an operation reference', () => {
@@ -89,7 +91,7 @@ describe('operation-outcome normalization', () => {
 		expect(normalizeRecordedStatus('nonsense')).toBe('unknown');
 	});
 
-	it('formats accepted copy as pending with target and operation link, never deleted', () => {
+	it('formats accepted copy as pending with target and task link, never deleted', () => {
 		const message = formatAcceptedMessage(
 			{ action: 'DeleteVm', actionLabel: 'Delete VM', targetLabel: 'web-1' },
 			'op-del-1'
@@ -99,8 +101,8 @@ describe('operation-outcome normalization', () => {
 		expect(message).toContain('op-del-1');
 		expect(message.toLowerCase()).not.toContain('deleted');
 		expect(operationLink('op-1')).toEqual({
-			href: '/tasks?query=op-1',
-			label: 'View operation'
+			href: '/tasks/op-1',
+			label: 'View task'
 		});
 	});
 
@@ -174,5 +176,40 @@ describe('operation-outcome normalization', () => {
 		expect(operationRetryGuidance('ambiguous')).toContain('before retrying');
 		expect(operationRetryGuidance('rejected')).toContain('no operation was accepted');
 		expect(operationRetryGuidance('terminal-success')).toBe('');
+	});
+
+	it('keeps UI-generated guidance and reconciliation copy intact through diagnostic sanitization', () => {
+		const ctx = { action: 'CreateVm', actionLabel: 'Create VM', targetLabel: 'web-1' };
+		const guidedPhases = [
+			'submitting',
+			'accepted-running',
+			'terminal-failure',
+			'terminal-cancelled',
+			'refresh-unknown',
+			'ambiguous',
+			'rejected'
+		];
+		const copy = [
+			...guidedPhases.map((phase) => operationRetryGuidance(phase)),
+			formatRefreshFailureMessage(ctx, 'op-1', 'inventory 503'),
+			formatAmbiguousMessage(ctx, 'inventory 503'),
+			'Task op-1 was not found. Inspect task history before retrying.',
+			'The operation completed successfully. No retry is needed.',
+			'Request was accepted or completed, but state refresh failed. Displayed data may be stale, so reconcile before retrying.',
+			'State refresh failed: inventory 503. Displayed data may be stale, so reconcile before retrying.',
+			'Request completed after the session changed. Response discarded.'
+		];
+		for (const text of copy) {
+			const cleaned = sanitizeDiagnosticText(text);
+			expect(cleaned).toBe(text);
+			expect(cleaned).not.toContain('[redacted environment dump]');
+		}
+		const acceptedGuidance = operationRetryGuidance('accepted-running');
+		expect(acceptedGuidance).toContain('Wait for a terminal result before retrying');
+		expect(acceptedGuidance).not.toContain(';');
+		const ambiguousGuidance = operationRetryGuidance('ambiguous');
+		expect(ambiguousGuidance).toContain('The outcome is unknown');
+		expect(ambiguousGuidance).toContain('Check task history and current inventory before retrying');
+		expect(ambiguousGuidance).not.toContain(';');
 	});
 });

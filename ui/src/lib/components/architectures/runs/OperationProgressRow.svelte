@@ -30,11 +30,11 @@
 	{#if op.operation_id}
 		<a
 			class="link"
-			href="/operations/{op.operation_id}"
+			href="/tasks/{encodeURIComponent(op.operation_id)}"
 			data-testid="operation-progress-link"
-			aria-label={`Open operation ${op.operation_id}`}
+			aria-label={`Open task ${op.operation_id}`}
 		>
-			View operation →
+			View task →
 		</a>
 	{/if}
 </li>

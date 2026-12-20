@@ -65,7 +65,7 @@
 						targetKind: 'snapshot',
 						targetId: target.snapshot_id,
 						targetLabel: `${vmId}/${target.snapshot_id}`,
-						pendingNote: 'The guest state is not restored until the operation completes.',
+						pendingNote: 'The guest state is not restored until the task completes.',
 						expectOperationReference: true
 					}
 				}

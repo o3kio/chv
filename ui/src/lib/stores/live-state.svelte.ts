@@ -14,6 +14,11 @@ import {
 } from '#lib/webui/freshness.ts';
 import { normalizeNodeStatus } from '#lib/webui/node-state.ts';
 import { dashboard } from './dashboard.svelte.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener,
+	type SessionResetOptions
+} from './session-reset.ts';
 
 export interface CacheFetchState {
 	lastSuccessAt: number | null;
@@ -30,7 +35,7 @@ export class StaleSessionError extends Error {
 	readonly code = 'STALE_SESSION';
 
 	constructor() {
-		super('Request completed after the session changed; response discarded.');
+		super('Request completed after the session changed. Response discarded.');
 		this.name = 'StaleSessionError';
 	}
 }
@@ -101,10 +106,12 @@ class LiveState {
 	}
 
 	private handleTaskCompleted(task: TaskUpdate) {
+		const sessionEpoch = operationOutcomes.epoch;
 		// Terminal evidence flows through the outcome store first so the
 		// operation reference retains its target across route changes and
 		// duplicate SSE/poll/reconnect events are ignored there too.
 		operationOutcomes.recordTerminalTask(task);
+		if (operationOutcomes.epoch !== sessionEpoch) return;
 		const pattern = this.patternForTask(task);
 		if (!pattern) return;
 		const refreshOpts = {
@@ -118,8 +125,10 @@ class LiveState {
 			...(task.resource_id ? { detailId: task.resource_id } : {})
 		};
 		this.invalidateAndRefresh(refreshOpts).then(() => {
+			if (operationOutcomes.epoch !== sessionEpoch) return;
 			operationOutcomes.recordRefreshSuccess(refreshScope);
 		}).catch((err) => {
+			if (operationOutcomes.epoch !== sessionEpoch) return;
 			const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
 			operationOutcomes.recordRefreshUnknown(
 				{
@@ -333,7 +342,13 @@ class LiveState {
 	}
 
 	/** Drop account-scoped inventory and cached API data on session changes. */
-	resetInventory() {
+	resetInventory(options?: Pick<SessionResetOptions, 'sessionTerminated'>) {
+		// An ordinary per-action 403 clears account-scoped data but leaves the
+		// mounted shell's inventory polling alive; only a terminating session
+		// reset (logout/401/password change) stops it.
+		const restartPolling =
+			!isSessionTerminatingReset(options) && this.inventoryPollId !== null;
+		const pollIntervalMs = this.inventoryPollIntervalMs;
 		this.inventoryGeneration += 1;
 		this.authEpochValue += 1;
 		this.stopInventoryPolling();
@@ -349,6 +364,9 @@ class LiveState {
 		this.inventoryLastAttemptAt = null;
 		this.inventoryUpdating = false;
 		this.inventoryInFlightCount = 0;
+		if (restartPolling) {
+			this.startInventoryPolling(pollIntervalMs);
+		}
 	}
 
 	// Cache
@@ -773,10 +791,12 @@ class LiveState {
 
 	// Polling
 	private inventoryPollId: ReturnType<typeof setInterval> | null = null;
+	private inventoryPollIntervalMs = FRESHNESS_POLICY.poll.inventoryMs;
 
 	startInventoryPolling(intervalMs = FRESHNESS_POLICY.poll.inventoryMs) {
 		// Idempotent: repeated mounts/recoveries must not stack pollers.
 		if (this.inventoryPollId) return;
+		this.inventoryPollIntervalMs = intervalMs;
 		this.inventoryPollId = setInterval(() => {
 			if (this.authExpired || !isLoggedIn()) return;
 			this.fetchInventory().catch(() => {
@@ -827,6 +847,7 @@ class LiveState {
 
 	async invalidateAndRefresh(opts: InvalidateOpts = {}) {
 		if (!browser) return;
+		const sessionEpoch = operationOutcomes.epoch;
 		const refreshScope = {
 			patterns: opts.patterns,
 			sidebar: opts.sidebar === true,
@@ -845,15 +866,24 @@ class LiveState {
 			}
 		}
 
-		if (opts.sidebar) {
-			await this.fetchInventory();
+		try {
+			if (opts.sidebar) {
+				await this.fetchInventory();
+				if (operationOutcomes.epoch !== sessionEpoch) return;
+			}
+			await refreshAll();
+		} catch (err) {
+			// A refresh failing after the session was cleared must not propagate
+			// into stale error/outcome reporting.
+			if (operationOutcomes.epoch !== sessionEpoch) return;
+			throw err;
 		}
-
-		await refreshAll();
+		if (operationOutcomes.epoch !== sessionEpoch) return;
 		operationOutcomes.recordRefreshSuccess(refreshScope);
 
 		if (opts.delayMs && opts.delayMs > 0) {
 			setTimeout(() => {
+				if (operationOutcomes.epoch !== sessionEpoch) return;
 				const tasks: Promise<unknown>[] = [];
 				if (opts.patterns) {
 					for (const p of opts.patterns) {
@@ -869,15 +899,17 @@ class LiveState {
 				tasks.push(refreshAll());
 				Promise.all(tasks)
 					.then(() => {
+						if (operationOutcomes.epoch !== sessionEpoch) return;
 						operationOutcomes.recordRefreshSuccess(refreshScope);
 					})
 					.catch((err) => {
+						if (operationOutcomes.epoch !== sessionEpoch) return;
 						if (opts.onDeferredRefreshError) {
 							opts.onDeferredRefreshError(err);
 						} else {
 							const message = err instanceof Error && err.message ? err.message : 'Refresh failed';
 							toast.error(
-								`State refresh failed: ${message}. Displayed data may be stale; reconcile before retrying.`,
+								`State refresh failed: ${message}. Displayed data may be stale, so reconcile before retrying.`,
 								{ action: { label: 'Inspect tasks', href: '/tasks', ariaLabel: 'Inspect task history before retrying' }, duration: undefined }
 							);
 						}
@@ -891,3 +923,4 @@ class LiveState {
 }
 
 export const liveState = new LiveState();
+registerSessionResetListener((options) => liveState.resetInventory(options));

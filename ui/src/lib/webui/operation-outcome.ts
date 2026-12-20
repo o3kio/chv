@@ -8,6 +8,35 @@
  * a real operation reference without ever inventing an id.
  */
 
+import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
+
+export interface OutcomeDisplaySource {
+	message: string;
+	errorCode?: string | null;
+	errorMessage?: string | null;
+	refreshError?: string | null;
+}
+
+/** Sanitize every diagnostic string rendered by an operation outcome notice. */
+export function sanitizeOutcomeDisplay(
+	source: OutcomeDisplaySource,
+	reconcileError: string
+): {
+	message: string;
+	errorCode: string | null;
+	errorMessage: string | null;
+	refreshError: string | null;
+	reconcileError: string | null;
+} {
+	return {
+		message: sanitizeDiagnosticText(source.message) ?? source.message,
+		errorCode: sanitizeDiagnosticText(source.errorCode),
+		errorMessage: sanitizeDiagnosticText(source.errorMessage),
+		refreshError: sanitizeDiagnosticText(source.refreshError),
+		reconcileError: sanitizeDiagnosticText(reconcileError)
+	};
+}
+
 export type OperationOutcomePhase =
 	| 'submitting'
 	| 'accepted-running'
@@ -330,8 +359,8 @@ export function describeAction(ctx: Partial<OperationContext>): string {
 
 export function operationLink(operationId: string): { href: string; label: string } {
 	return {
-		href: `/tasks?query=${encodeURIComponent(operationId)}`,
-		label: 'View operation'
+		href: `/tasks/${encodeURIComponent(operationId)}`,
+		label: 'View task'
 	};
 }
 
@@ -343,7 +372,7 @@ export function formatAcceptedMessage(
 	const label = describeAction(ctx);
 	const target = describeTarget(ctx);
 	const note = extra?.pendingNote ?? ctx.pendingNote;
-	const base = `${label} accepted for ${target} — operation ${operationId} is pending.`;
+	const base = `${label} accepted for ${target} — task ${operationId} is pending.`;
 	return note ? `${base} ${note}` : base;
 }
 
@@ -369,16 +398,16 @@ export function formatTerminalMessage(
 			: '';
 
 	if (options.state === 'terminal-success') {
-		return `Completed: ${label} for ${target} — operation ${operationId}${statusSuffix}.`;
+		return `Completed: ${label} for ${target} — task ${operationId}${statusSuffix}.`;
 	}
 	const causeParts: string[] = [];
 	if (options.errorCode) causeParts.push(`[${options.errorCode}]`);
 	if (options.errorMessage) causeParts.push(options.errorMessage);
 	const cause = causeParts.length > 0 ? ` ${causeParts.join(' ')}` : '';
 	if (options.state === 'terminal-cancelled') {
-		return `Cancelled: ${label} for ${target} — operation ${operationId}${statusSuffix}.${cause}`;
+		return `Cancelled: ${label} for ${target} — task ${operationId}${statusSuffix}.${cause}`;
 	}
-	return `Failed: ${label} for ${target} — operation ${operationId}${statusSuffix}.${cause}`;
+	return `Failed: ${label} for ${target} — task ${operationId}${statusSuffix}.${cause}`;
 }
 
 export function formatRefreshFailureMessage(
@@ -387,8 +416,8 @@ export function formatRefreshFailureMessage(
 	errorMessage: string
 ): string {
 	const target = describeTarget(ctx);
-	const ref = operationId ? `operation ${operationId}` : 'the request';
-	return `State refresh failed after ${ref} for ${target}: ${errorMessage}. Displayed data may be stale; reconcile before retrying.`;
+	const ref = operationId ? `task ${operationId}` : 'the request';
+	return `State refresh failed after ${ref} for ${target}: ${errorMessage}. Displayed data may be stale, so reconcile before retrying.`;
 }
 
 export function formatAmbiguousMessage(
@@ -402,7 +431,7 @@ export function formatAmbiguousMessage(
 	if (errorCode) parts.push(`[${errorCode}]`);
 	if (errorMessage) parts.push(errorMessage);
 	const detail = parts.join(' ') || 'outcome could not be confirmed';
-	return `Request outcome unknown for ${label} (${target}): ${detail}. No success or failure is confirmed; reconcile before retrying.`;
+	return `Request outcome unknown for ${label} (${target}): ${detail}. No success or failure is confirmed, so reconcile before retrying.`;
 }
 
 export function formatAcceptedWithoutReferenceMessage(
@@ -412,7 +441,7 @@ export function formatAcceptedWithoutReferenceMessage(
 	const target = describeTarget(ctx);
 	// Do not echo the server summary here: legacy handlers can say
 	// "deleted" even though this response carries no terminal confirmation.
-	return `${label} accepted for ${target}, but no operation reference was returned. Check the current state before retrying.`;
+	return `${label} accepted for ${target}, but no task reference was returned. Check the current state before retrying.`;
 }
 
 export function formatRejectedMessage(
@@ -438,7 +467,7 @@ export function operationRetryGuidance(phase: string): string {
 		case 'submitting':
 			return 'Submitting the request. Wait for the control plane response before retrying.';
 		case 'accepted-running':
-			return 'The request is accepted but not complete. Wait for a terminal result before retrying; inspect the task if it does not finish.';
+			return 'The request is accepted but not complete. Wait for a terminal result before retrying, and inspect the task if it does not finish.';
 		case 'terminal-failure':
 			return 'The operation failed. Review the recorded cause and target, check task history and current inventory, and confirm no duplicate resource exists before retrying.';
 		case 'terminal-cancelled':
@@ -446,7 +475,7 @@ export function operationRetryGuidance(phase: string): string {
 		case 'refresh-unknown':
 			return 'The request was accepted or completed, but displayed state is stale. Reconcile the operation or retry the state refresh before retrying the create.';
 		case 'ambiguous':
-			return 'The outcome is unknown; a request may already have been accepted. Check task history and current inventory before retrying.';
+			return 'The outcome is unknown, and a request may already have been accepted. Check task history and current inventory before retrying.';
 		case 'rejected':
 			return 'The control plane rejected the request and no operation was accepted. Correct the reported problem before submitting again.';
 		default:

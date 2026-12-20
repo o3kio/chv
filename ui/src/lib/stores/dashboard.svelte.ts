@@ -9,6 +9,11 @@ import {
 } from '#lib/helpers/dashboard.ts';
 import { FRESHNESS_POLICY, isAuthExpiryError } from '#lib/webui/freshness.ts';
 import { liveState } from './live-state.svelte.ts';
+import {
+	isSessionTerminatingReset,
+	registerSessionResetListener,
+	type SessionResetOptions
+} from './session-reset.ts';
 
 const POLL_INTERVAL_MS = FRESHNESS_POLICY.poll.dashboardMs;
 
@@ -31,6 +36,7 @@ export class DashboardStore {
 	/** Whether the dashboard route is currently mounted. */
 	private routeActive = $state(true);
 	private intervalId: ReturnType<typeof setInterval> | null = null;
+	private pollIntervalMs = POLL_INTERVAL_MS;
 
 	/** Route-scoped stale notice: hidden off-route, retained until recovery. */
 	get stale(): boolean {
@@ -180,7 +186,13 @@ export class DashboardStore {
 	 * settlements are ignored, and reset auth/route/polling state to a fresh
 	 * store default.
 	 */
-	reset(): void {
+	reset(options?: Pick<SessionResetOptions, 'sessionTerminated'>): void {
+		// An ordinary per-action 403 clears account-scoped dashboard data but
+		// leaves a mounted dashboard's background polling alive; only a
+		// terminating session reset (logout/401/password change) stops it.
+		const restartPolling =
+			!isSessionTerminatingReset(options) && this.intervalId !== null;
+		const pollIntervalMs = this.pollIntervalMs;
 		this.authEpochValue += 1;
 		this.dataGeneration += 1;
 		this.refreshSeq += 1;
@@ -195,6 +207,9 @@ export class DashboardStore {
 		this.overviewStale = false;
 		this.authExpired = false;
 		this.routeActive = true;
+		if (restartPolling) {
+			this.startPolling(pollIntervalMs);
+		}
 	}
 
 	markAuthExpired(): void {
@@ -229,6 +244,7 @@ export class DashboardStore {
 
 	startPolling(intervalMs: number = POLL_INTERVAL_MS): void {
 		if (this.intervalId) return;
+		this.pollIntervalMs = intervalMs;
 		this.intervalId = setInterval(() => {
 			void this.refresh();
 		}, intervalMs);
@@ -243,3 +259,4 @@ export class DashboardStore {
 }
 
 export const dashboard = new DashboardStore();
+registerSessionResetListener((options) => dashboard.reset(options));

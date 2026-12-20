@@ -383,7 +383,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(outcome).toHaveAttribute('data-phase', 'terminal-success');
 		await expect(outcome).toContainText(/Completed/i);
 		await expect(page.getByTestId('operation-reference')).toHaveText('task-guided-ok');
-		await expect(outcome).toContainText('The operation completed successfully; no retry is needed.');
+		await expect(outcome).toContainText('The operation completed successfully. No retry is needed.');
 		await expect(page.getByTestId('operation-reference')).toHaveCount(1);
 
 		const payload = harness.getCreatePayload();
@@ -868,10 +868,10 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 			'Wait for a terminal result before retrying'
 		);
 		await expect(notice).toContainText(/pending/i);
-		await expect(notice).toContainText(/The guest is not running until the operation completes/);
+		await expect(notice).toContainText(/The guest is not running until the task completes/);
 		await expect(page.getByTestId('operation-link')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-guided-fail'
+			'/tasks/task-guided-fail'
 		);
 
 		releaseStream(
@@ -908,7 +908,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(notice).toContainText('fail-01');
 		await expect(page.getByTestId('operation-link')).toHaveAttribute(
 			'href',
-			'/tasks?query=task-guided-fail'
+			'/tasks/task-guided-fail'
 		);
 		await expect(page.locator('.toast--success')).toHaveCount(0);
 

@@ -79,7 +79,8 @@ app-shell metadata aliases are not interchangeable:
 | `/templates` | SvelteKit 307 redirect to `/images` (`ui/src/routes/templates/+page.ts`) | Images | Images and templates share the image library |
 | `/observability` | SvelteKit 307 redirect to `/` (`ui/src/routes/observability/+page.ts`) | Overview | Former fabricated telemetry page removed; monitoring is contextual on host/instance detail |
 | `/overview` | SvelteKit 307 redirect to `/` (`ui/src/routes/overview/+page.ts`) | Overview | Legacy overview path |
-| `/operations` | App-shell metadata alias in `getPageDefinition`; no standalone route directory | Tasks | Older "Operation Pipeline" label retired |
+| `/operations` | SvelteKit 307 redirect to `/tasks` (`ui/src/routes/operations/+page.ts`); `getPageDefinition` also retains the metadata alias for active-state compatibility | Tasks | Older "Operation Pipeline" label retired; legacy bookmarks and links resolve to the canonical Tasks page |
+| `/operations/{id}` | SvelteKit 307 redirect to `/tasks/{id}` (`ui/src/routes/operations/[id]/+page.ts`) | Tasks / Task detail | Legacy operation-detail links and bookmarks resolve to the canonical deep-linkable task detail route |
 | `/quotas` | Renders its own quota-usage page (`ui/src/routes/quotas/+page.svelte`) linked from the Settings Administration area and command search; the app-shell metadata alias maps it to the Settings definition | Settings / Quotas | Resource quotas are part of Settings; this is not a redirect to `/settings` |
 
 The global left panel intentionally lists the seven sections above. Maintenance
@@ -200,8 +201,9 @@ Cons:
   and routes are intentionally decoupled until a separate ADR addresses route
   rename cost vs. churn.
 - Compatibility redirects and metadata aliases must stay truthful as routes
-  evolve; `/operations` is a metadata alias only, and `/quotas` remains a quota
-  page linked from Settings Administration rather than a redirect.
+  evolve; `/operations` and `/operations/{id}` are SvelteKit 307 redirects to
+  the canonical task routes, and `/quotas` remains a quota page linked from
+  Settings Administration rather than a redirect.
 
 ## Related ADRs
 - Supersedes: [ADR-045 WebUI Navigation Model](045-webui-navigation-model.md)

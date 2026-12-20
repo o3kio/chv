@@ -12,7 +12,10 @@ vi.mock('$app/navigation', () => ({
 	refreshAll: vi.fn()
 }));
 
-import { TaskStreamStore, type TaskUpdate } from './task-stream.svelte';
+import { TaskStreamStore, taskStream, type TaskUpdate } from './task-stream.svelte';
+import { operationOutcomes } from './operation-outcome.svelte';
+import { notifySessionReset } from './session-reset.ts';
+import { toast } from './toast.svelte';
 
 function makeMockReader(chunks: Uint8Array[], hang = false) {
 	let idx = 0;
@@ -40,6 +43,41 @@ function mockFetchWithStream(chunks: Uint8Array[], status = 200, hang = false) {
 		} as unknown as Response)
 	);
 	return reader;
+}
+
+function makeControlledReader() {
+	const pending: Array<(result: { done: boolean; value?: Uint8Array }) => void> = [];
+	const queued: Array<{ done: boolean; value?: Uint8Array }> = [];
+	const reader = {
+		read: vi.fn(() => {
+			if (queued.length > 0) {
+				return Promise.resolve(queued.shift()!);
+			}
+			return new Promise<{ done: boolean; value?: Uint8Array }>((resolve) => {
+				pending.push(resolve);
+			});
+		}),
+		releaseLock: vi.fn()
+	};
+	return {
+		reader,
+		push(value: Uint8Array) {
+			const result = { done: false, value };
+			const resolve = pending.shift();
+			if (resolve) resolve(result);
+			else queued.push(result);
+		},
+		end() {
+			const result = { done: true };
+			const resolve = pending.shift();
+			if (resolve) resolve(result);
+			else queued.push(result);
+		}
+	};
+}
+
+async function flushAsync(ms = 20): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function setLoggedIn(loggedIn: boolean): void {
@@ -515,6 +553,150 @@ describe('TaskStreamStore', () => {
 		expect(fetchMock.read).toHaveBeenCalledTimes(1);
 		expect(fetchMock.read).toHaveBeenCalled();
 		expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+		store.disconnect();
+	});
+
+	it('ignores in-flight SSE events after session clear, even after a new login reconnects', async () => {
+		const oldStream = makeControlledReader();
+		const newStream = makeControlledReader();
+		let fetchCount = 0;
+		globalThis.fetch = vi.fn(() => {
+			fetchCount += 1;
+			const reader = fetchCount === 1 ? oldStream.reader : newStream.reader;
+			return Promise.resolve({
+				ok: true,
+				status: 200,
+				body: { getReader: () => reader }
+			} as unknown as Response);
+		});
+
+		const task: TaskUpdate = {
+			task_id: 'op-old-session',
+			status: 'Succeeded',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-old',
+			event_unix_ms: Date.now()
+		};
+		const encoder = new TextEncoder();
+		const payload = encoder.encode(`data: ${JSON.stringify({ items: [task] })}\n\n`);
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const outcomeSpy = vi.spyOn(operationOutcomes, 'recordTerminalTask');
+
+		taskStream.onTaskCompleted = (event) => operationOutcomes.recordTerminalTask(event);
+		taskStream.resetSession();
+		operationOutcomes.clear();
+		toast.clear();
+		successSpy.mockClear();
+		outcomeSpy.mockClear();
+
+		// Old authenticated connection is open and waiting for terminal events.
+		void taskStream.connect();
+		await flushAsync();
+		expect(taskStream.status).toBe('open');
+
+		// A 403 reset clears session state and invalidates the old stream.
+		notifySessionReset();
+		expect(taskStream.status).toBe('idle');
+		expect(operationOutcomes.entries).toEqual([]);
+
+		// A new login clears state again and opens a new stream/connection.
+		notifySessionReset();
+		void taskStream.connect();
+		await flushAsync();
+		expect(fetchCount).toBe(2);
+
+		// The old task finishes and arrives on the stale SSE reader after login.
+		oldStream.push(payload);
+		await flushAsync();
+		expect(outcomeSpy).not.toHaveBeenCalled();
+		expect(successSpy).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries).toEqual([]);
+
+		// The same task id can still be delivered by the new session stream
+		// because dedupe state was reset with the session.
+		newStream.push(payload);
+		await flushAsync();
+		expect(outcomeSpy).toHaveBeenCalledTimes(1);
+		expect(successSpy).toHaveBeenCalledTimes(1);
+		expect(operationOutcomes.byOperationId('op-old-session')).toMatchObject({
+			phase: 'terminal-success'
+		});
+
+		taskStream.disconnect();
+		taskStream.onTaskCompleted = null;
+		taskStream.resetSession();
+		operationOutcomes.clear();
+		toast.clear();
+	});
+
+	it('ignores an in-flight polling fallback response after session reset', async () => {
+		let resolveFetch!: (value: Response) => void;
+		globalThis.fetch = vi.fn(
+			() =>
+				new Promise<Response>((resolve) => {
+					resolveFetch = resolve;
+				})
+		);
+		const handler = vi.fn();
+		const store = new TaskStreamStore();
+		store.onTaskCompleted = handler;
+		store.startPollingFallback(10);
+		await flushAsync(15);
+		expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+
+		store.resetSession();
+		resolveFetch({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				items: [
+					{
+						task_id: 'op-old-poll',
+						status: 'Failed',
+						operation: 'StartVm',
+						resource_kind: 'vm',
+						resource_id: 'vm-old',
+						finished_unix_ms: Date.now()
+					}
+				]
+			})
+		} as unknown as Response);
+		await flushAsync();
+		expect(handler).not.toHaveBeenCalled();
+		store.disconnect();
+	});
+
+	it('clears dedupe state on session reset while retaining dedupe within a session', async () => {
+		const task: TaskUpdate = {
+			task_id: 'op-reset-dedupe',
+			status: 'Completed',
+			summary: 'CreateVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-123',
+			event_unix_ms: Date.now()
+		};
+		const encoder = new TextEncoder();
+		const payload = encoder.encode(`data: ${JSON.stringify({ items: [task] })}\n\n`);
+		const handler = vi.fn();
+		const store = new TaskStreamStore();
+		store.onTaskCompleted = handler;
+
+		mockFetchWithStream([payload]);
+		store.connect();
+		await flushAsync(30);
+		store.disconnect();
+		mockFetchWithStream([payload]);
+		store.connect();
+		await flushAsync(30);
+		expect(handler).toHaveBeenCalledTimes(1);
+
+		store.disconnect();
+		store.resetSession();
+		mockFetchWithStream([payload]);
+		store.connect();
+		await flushAsync(30);
+		expect(handler).toHaveBeenCalledTimes(2);
 		store.disconnect();
 	});
 

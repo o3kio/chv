@@ -7,6 +7,7 @@
  * started on another page.
  */
 import { toast, type ToastAction } from './toast.svelte';
+import { registerSessionResetListener } from './session-reset.ts';
 import { getTask } from '#lib/bff/tasks.ts';
 import type { TaskListItem } from '#lib/bff/types.ts';
 import {
@@ -171,7 +172,7 @@ function toastActionFor(operationId: string): ToastAction {
 	return {
 		label: link.label,
 		href: link.href,
-		ariaLabel: `View operation ${operationId} in task history`
+		ariaLabel: `View task ${operationId}`
 	};
 }
 
@@ -188,6 +189,7 @@ function reconcileActionFor(ctx: Partial<OperationContext>): ToastAction | undef
 export class OperationOutcomeStore {
 	entries = $state<OperationOutcomeEntry[]>([]);
 	private requestSeq = 0;
+	private sessionEpoch = 0;
 	private terminalNotified = new Set<string>();
 	private terminalOrder: string[] = [];
 
@@ -231,6 +233,11 @@ export class OperationOutcomeStore {
 			updatedAt: now
 		});
 		return key;
+	}
+
+	/** Increments whenever session-scoped state is cleared (logout/401/403/account switch). */
+	get epoch(): number {
+		return this.sessionEpoch;
 	}
 
 	byKey(key: string | null | undefined): OperationOutcomeEntry | undefined {
@@ -764,7 +771,7 @@ export class OperationOutcomeStore {
 			key,
 			operationId,
 			phase,
-			action: mergedContext.action || existing?.action || 'Operation',
+			action: mergedContext.action || existing?.action || 'Task',
 			actionLabel: mergedContext.actionLabel,
 			targetKind: mergedContext.targetKind,
 			targetId: mergedContext.targetId,
@@ -838,7 +845,7 @@ export class OperationOutcomeStore {
 					targetLabel: existing.targetLabel
 				}
 			: {
-					action: task.summary || task.operation || 'Operation',
+					action: task.summary || task.operation || 'Task',
 					targetKind: task.resource_kind,
 					targetId: task.resource_id,
 					targetLabel: task.resource_id
@@ -857,7 +864,12 @@ export class OperationOutcomeStore {
 	}
 
 	async reconcile(operationId: string, token?: string): Promise<OperationOutcomeEntry | null> {
+		const epoch = this.sessionEpoch;
 		const res = await getTask({ task_id: operationId }, token);
+		// The session may have been cleared (logout, 401/403, account switch)
+		// while the lookup was in flight. A late response must not repopulate or
+		// overwrite the cleared outcome state or emit toasts.
+		if (this.sessionEpoch !== epoch) return null;
 		const detail = res?.detail as TaskListItem | undefined;
 		if (!detail) return null;
 		const terminal = this.recordTerminalTask({
@@ -910,11 +922,14 @@ export class OperationOutcomeStore {
 	}
 
 	clear(): void {
+		this.sessionEpoch += 1;
 		this.entries = [];
 		this.terminalNotified.clear();
 		this.terminalOrder = [];
-		this.requestSeq = 0;
+		// Keep requestSeq monotonic so a late continuation carrying an old
+		// `request:N` key can never match or remove a new session placeholder.
 	}
 }
 
 export const operationOutcomes = new OperationOutcomeStore();
+registerSessionResetListener(() => operationOutcomes.clear());

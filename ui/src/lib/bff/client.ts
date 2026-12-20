@@ -1,3 +1,5 @@
+import { notifySessionReset } from '#lib/stores/session-reset.ts';
+
 export class BFFError extends Error {
 	public readonly status: number;
 	public readonly code: string;
@@ -119,7 +121,19 @@ export async function bffFetch<T>(
 		const message = payload?.message ?? `Request failed with status ${response.status}`;
 		const code = payload?.code ?? 'UNKNOWN_ERROR';
 		
-		// Clear stale tokens so the user can re-authenticate
+		const passwordChangeRequired =
+			response.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED';
+
+		// Clear stale tokens and session-scoped UI state so the user can
+		// re-authenticate without seeing prior task/outcome data. Only 401 and
+		// PASSWORD_CHANGE_REQUIRED terminate the session; an ordinary per-action
+		// 403 must not permanently stop mounted live streams/inventory polling.
+		if (response.status === 401 || response.status === 403) {
+			notifySessionReset({
+				reason: 'auth',
+				sessionTerminated: response.status === 401 || passwordChangeRequired
+			});
+		}
 		if (response.status === 401) {
 			try {
 				const { clearToken } = await import('#lib/api/client.ts');
@@ -135,7 +149,7 @@ export async function bffFetch<T>(
 		}
 
 		// Force password rotation when the backend signals it
-		if (response.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
+		if (passwordChangeRequired) {
 			if (typeof window !== 'undefined') {
 				window.location.href = '/change-password';
 			}

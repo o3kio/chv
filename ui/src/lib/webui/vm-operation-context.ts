@@ -8,47 +8,47 @@ const ACTION_META: Record<
 	delete: {
 		action: 'DeleteVm',
 		actionLabel: ACTION_LABELS.deleteInstance,
-		pendingNote: 'The instance remains until the deletion operation completes.'
+		pendingNote: 'The instance remains until the deletion task completes.'
 	},
 	start: {
 		action: 'StartVm',
 		actionLabel: ACTION_LABELS.startInstance,
-		pendingNote: 'The guest is not running until the operation completes.'
+		pendingNote: 'The guest is not running until the task completes.'
 	},
 	stop: {
 		action: 'StopVm',
 		actionLabel: ACTION_LABELS.shutdownInstance,
-		pendingNote: 'The guest is not stopped until the operation completes.'
+		pendingNote: 'The guest is not stopped until the task completes.'
 	},
 	shutdown: {
 		action: 'StopVm',
 		actionLabel: ACTION_LABELS.shutdownInstance,
-		pendingNote: 'The guest is not stopped until the operation completes.'
+		pendingNote: 'The guest is not stopped until the task completes.'
 	},
 	poweroff: {
 		action: 'ForceStopVm',
 		actionLabel: ACTION_LABELS.powerOffInstance,
-		pendingNote: 'The guest is not stopped until the operation completes.'
+		pendingNote: 'The guest is not stopped until the task completes.'
 	},
 	forceoff: {
 		action: 'ForceStopVm',
 		actionLabel: ACTION_LABELS.powerOffInstance,
-		pendingNote: 'The guest is not stopped until the operation completes.'
+		pendingNote: 'The guest is not stopped until the task completes.'
 	},
 	restart: {
 		action: 'RebootVm',
 		actionLabel: ACTION_LABELS.restartInstance,
-		pendingNote: 'The guest is not restarted until the operation completes.'
+		pendingNote: 'The guest is not restarted until the task completes.'
 	},
 	reboot: {
 		action: 'RebootVm',
 		actionLabel: ACTION_LABELS.restartInstance,
-		pendingNote: 'The guest is not restarted until the operation completes.'
+		pendingNote: 'The guest is not restarted until the task completes.'
 	},
 	migrate: {
 		action: 'MigrateVm',
 		actionLabel: ACTION_LABELS.migrateInstance,
-		pendingNote: 'The migration target is not confirmed until the operation completes.'
+		pendingNote: 'The migration target is not confirmed until the task completes.'
 	}
 };
 
@@ -75,7 +75,7 @@ export function createVmOperationContext(name: string): Partial<OperationContext
 		actionLabel: ACTION_LABELS.createInstance,
 		targetKind: 'vm',
 		targetLabel: name.trim(),
-		pendingNote: 'The guest is not running until the operation completes.',
+		pendingNote: 'The guest is not running until the task completes.',
 		expectOperationReference: true
 	};
 }

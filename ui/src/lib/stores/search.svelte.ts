@@ -1,3 +1,4 @@
+import { registerSessionResetListener } from './session-reset.ts';
 import { browser } from '$app/env';
 import Fuse from 'fuse.js';
 import type { FuseResultMatch } from 'fuse.js';
@@ -733,3 +734,5 @@ export function highlightMatches(text: string, matches: readonly FuseResultMatch
   result += escapeHtml(text.slice(lastIndex));
   return result;
 }
+
+registerSessionResetListener(resetSearchSession);

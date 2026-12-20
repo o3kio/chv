@@ -11,7 +11,7 @@
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import TaskListSidebar from '#lib/components/tasks/TaskListSidebar.svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
-	import { getTaskStatusMeta, normalizeTaskStatus } from '#lib/webui/tasks.ts';
+	import { getTaskStatusMeta, normalizeTaskStatus, taskDetailHref } from '#lib/webui/tasks.ts';
 	import {
 		clearFiltersHref,
 		filterChangeHref,
@@ -217,8 +217,8 @@
 						{#snippet cell({ column, row })}
 							{#if column.key === 'operation'}
 								<div class="op-cell">
-									<span class="op-name">{row.operation}</span>
-									<span class="op-id">{row.task_id}</span>
+									<a href={taskDetailHref(row.task_id)} class="op-name no-underline hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" data-testid="task-row-link">{row.operation}</a>
+									<a href={taskDetailHref(row.task_id)} class="op-id no-underline hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary" data-testid="task-row-id-link">{row.task_id}</a>
 								</div>
 							{:else if column.key === 'resource'}
 								<ResourceLink kind={row.resource_kind} id={row.resource_id} name={row.resource_name} compact />
