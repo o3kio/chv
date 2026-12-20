@@ -643,8 +643,14 @@ pub struct MockCloudHypervisorAdapter {
     /// without recording the artifact. Lets E04 tests pin that a failed
     /// running-VM snapshot still resumes the guest.
     pub fail_snapshot: Arc<Mutex<bool>>,
+    /// Typed one-shot `snapshot_vm` failure. Consumed on use, without
+    /// recording the snapshot call/artifact.
+    pub next_snapshot_error: Arc<Mutex<Option<ChvError>>>,
     /// VM ids passed to `pause_vm`, in call order.
     pub pause_calls: Arc<Mutex<Vec<String>>>,
+    /// Typed one-shot `pause_vm` failure. The pause attempt is still recorded
+    /// in `pause_calls`/`lifecycle_calls`; the VM state is left unchanged.
+    pub next_pause_error: Arc<Mutex<Option<ChvError>>>,
     /// E07: hot-plugged disks in call order: `(vm_id, path, read_only)`.
     pub added_disks: Arc<Mutex<Vec<(String, std::path::PathBuf, bool)>>>,
     /// m4: the full hot-plug params in call order, so a test can assert the
@@ -749,6 +755,16 @@ impl MockCloudHypervisorAdapter {
     /// Arm a one-shot typed `vm_info` failure.
     pub fn fail_next_vm_info_with(&self, error: ChvError) {
         *self.next_vm_info_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot typed `pause_vm` failure.
+    pub fn fail_next_pause_with(&self, error: ChvError) {
+        *self.next_pause_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot typed `snapshot_vm` failure.
+    pub fn fail_next_snapshot_with(&self, error: ChvError) {
+        *self.next_snapshot_error.lock().unwrap() = Some(error);
     }
 
     /// Arm a one-shot typed `update_vm_compute` failure.
@@ -935,6 +951,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .push(format!("pause:{vm_id}"));
+        if let Some(error) = self.next_pause_error.lock().unwrap().take() {
+            return Err(error);
+        }
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -1109,6 +1128,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         destination: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if let Some(error) = self.next_snapshot_error.lock().unwrap().take() {
+            return Err(error);
+        }
         if std::mem::take(&mut *self.fail_snapshot.lock().unwrap()) {
             return Err(ChvError::Internal {
                 reason: "forced snapshot failure (fail_snapshot knob)".to_string(),

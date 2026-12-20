@@ -16,7 +16,11 @@
 //!   confirmation (CP release accepted, no local live open remains, no cached
 //!   hint survives). The tombstone (`desired_status = 'Deleting'`) also
 //!   refuses any new acquisition in the same store transaction as the grant;
-//! * attach/detach-time lease gating is still out of scope for v1.
+//! * attach acquires the write lease before opening the volume and detach
+//!   closes then releases that same epoch, so a conflicting live writer is
+//!   refused before the volume is opened;
+//! * the admin-only force-release route clears only `suspect`/`fenced` rows
+//!   with holder/epoch/second-confirmation evidence; healthy live rows refuse.
 //!
 //! Activation of a prepared handoff is intentionally absent from this agent
 //! RPC surface: it is a control-plane-internal store operation for the E09

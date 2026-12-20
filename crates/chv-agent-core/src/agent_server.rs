@@ -21224,6 +21224,84 @@ mod tests {
         join.join().await.unwrap();
     }
 
+    /// E04 P5-C3: core-managed snapshot_vm validates the destination at the
+    /// handler/adapter boundary before journaling. Invalid shapes return
+    /// InvalidArgument and leave no SnapshotVm row; a safe absolute path with
+    /// a safe leaf still journals as in-progress.
+    #[tokio::test]
+    async fn core_managed_snapshot_vm_refuses_invalid_destination_before_journaling() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_id = "vm-core-snap-invalid";
+        submit_restore_test_vm(&authority, vm_id).await;
+
+        for (index, destination) in [
+            "",
+            "../escape",
+            "a/b",
+            ".",
+            "..",
+            "bad\\name",
+            "/var//snap",
+            "/var/./snap",
+            "bad name",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let operation_id = format!("op-invalid-snap-{index}");
+            let error = proto::lifecycle_service_server::LifecycleService::snapshot_vm(
+                &server,
+                Request::new(proto::SnapshotVmRequest {
+                    meta: Some(lifecycle_meta(&operation_id, "1")),
+                    node_id: "node-1".to_string(),
+                    vm_id: vm_id.to_string(),
+                    destination: destination.to_string(),
+                }),
+            )
+            .await
+            .expect_err("invalid snapshot destination must be refused");
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{destination:?} must be InvalidArgument, got {error}"
+            );
+        }
+        assert!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.operation.kind != cellhv_core_types::OperationKind::SnapshotVm),
+            "refused snapshot destinations must journal nothing"
+        );
+
+        let accepted = proto::lifecycle_service_server::LifecycleService::snapshot_vm(
+            &server,
+            Request::new(proto::SnapshotVmRequest {
+                meta: Some(lifecycle_meta("op-valid-snap", "1")),
+                node_id: "node-1".to_string(),
+                vm_id: vm_id.to_string(),
+                destination: format!("/var/lib/chv/vms/{vm_id}/snapshots/snap-valid"),
+            }),
+        )
+        .await
+        .expect("a structurally valid absolute destination must journal");
+        assert_eq!(
+            accepted.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        assert!(authority
+            .operations()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.operation.kind == cellhv_core_types::OperationKind::SnapshotVm));
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
     async fn submit_restore_test_vm(
         authority: &cellhv_core_operations::AuthorityHandle,
         vm_id: &str,

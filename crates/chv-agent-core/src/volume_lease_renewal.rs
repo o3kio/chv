@@ -2047,6 +2047,73 @@ mod tests {
         );
     }
 
+    /// P5-C1 active-I/O expiry ladder: a local confirmed live open whose
+    /// renewal repeatedly fails past the TTL must run the complete pause ->
+    /// stop -> `write_unfenced` path when the VMM is unresponsive, keep the
+    /// local grant/hint, and retry the unfenced VM on the next tick.
+    #[tokio::test(start_paused = true)]
+    async fn active_grant_past_ttl_with_unconfirmed_pause_and_stop_reports_write_unfenced() {
+        let (authority, pauser, cache, mut renewer) = fixture(None).await;
+        put_hint(&cache, "vol-1", hint("vol-1", 7, "nfs")).await;
+        attach(&cache, "vm-1", "vol-1").await;
+        grant_live(&renewer, "vol-1").await;
+        pauser.set_hang(true);
+        pauser.set_stop_fail(ChvError::Internal {
+            reason: "vmm gone".to_string(),
+        });
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Unavailable);
+        authority.push("vol-1", RenewOutcome::Unavailable);
+
+        let start = 500_000;
+        let first = renewer.tick(start).await;
+        assert_eq!(first.failed, 1);
+        assert!(pauser.calls().is_empty(), "must not pause before the TTL");
+
+        let second = renewer.tick(start + LEASE_TTL_MS + 1).await;
+        assert_eq!(second.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 1).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 1).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+
+        assert_eq!(pauser.calls(), vec!["vm-1".to_string()]);
+        assert_eq!(pauser.stop_calls(), vec!["vm-1".to_string()]);
+        assert!(enforcement_unfenced(&renewer, "vol-1", "vm-1"));
+        assert!(!enforcement_confirmed(&renewer, "vol-1", "vm-1"));
+        let reports = authority.reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].0, "vol-1");
+        assert_eq!(reports[0].1, 7);
+        assert_eq!(
+            reports[0].2,
+            crate::volume_lease_client::VIOLATION_WRITE_UNFENCED
+        );
+        assert!(reports[0].3.contains("stop failed"), "{}", reports[0].3);
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(7));
+        assert!(
+            cache.lock().await.volume_leases.contains_key("vol-1"),
+            "a failed enforcement episode must not release the local lease/hint"
+        );
+
+        // The next tick still fails renewal and retries the unfenced VM; this
+        // time the stop hangs too, covering the stop-timeout branch.
+        pauser.set_stop_hang(true);
+        let retry = renewer.tick(start + LEASE_TTL_MS + 2).await;
+        assert_eq!(retry.enforcement_dispatched, vec!["vol-1".to_string()]);
+        yield_until(|| pauser.calls().len() == 2).await;
+        tokio::time::advance(LEASE_PAUSE_CONFIRM_TIMEOUT).await;
+        yield_until(|| pauser.stop_calls().len() == 2).await;
+        tokio::time::advance(LEASE_STOP_CONFIRM_TIMEOUT).await;
+        wait_enforcement_idle(&renewer, "vol-1").await;
+        assert_eq!(
+            pauser.stop_calls(),
+            vec!["vm-1".to_string(), "vm-1".to_string()],
+            "the unfenced VM is retried on the next tick"
+        );
+        assert_eq!(authority.reports().len(), 2);
+    }
+
     #[tokio::test]
     async fn definitive_stale_pauses_immediately_and_stops_renewing_that_volume() {
         let (authority, pauser, cache, mut renewer) = fixture(None).await;

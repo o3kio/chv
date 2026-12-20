@@ -59,7 +59,7 @@ All runbooks assume:
 | Scheduled VM backups with S3/NFS shipping | ❌ Fenced (`501 NOT_IMPLEMENTED`) | Not available — use your own tooling |
 | On-demand VM backup | ❌ Fenced (`501 NOT_IMPLEMENTED`) | Not available — use your own tooling |
 | Retention enforcement for CHV backup rows | ❌ Inert (no new jobs are created) | Pre-fence rows are drained and failed, never deleted silently |
-| VM snapshot restore (local) | ⚠️ Automated, authority-dependent | API `POST /v1/vms/snapshots/restore` with `snapshot_id`; Core-managed nodes also require a positive matching `expected_generation` (UI sends none, so Core-managed UI fails closed; see [VM Snapshot Restore](vm-snapshot-restore.md)) |
+| VM snapshot restore (local) | ⚠️ Automated, authority-dependent | API `POST /v1/vms/snapshots/restore` with `snapshot_id`; Core-managed nodes also require a positive matching `expected_generation` (read from the observed VM `desired_generation` via `/v1/vms`, `/v1/vms/get`, or `chvctl vm get`; the Web UI sends it or fails closed when missing/zero/invalid; see [VM Snapshot Restore](vm-snapshot-restore.md)) |
 | Volume snapshot restore (local/Ceph) | ✅ Automated | API `POST /v1/volumes/restore-snapshot` |
 | Volume snapshot restore (LVM/iSCSI) | ❌ Not implemented | Manual disk replacement required |
 | Restore from an external S3/NFS artifact | ❌ No CHV worker | Follow [Backup Artifact Restore](backup-artifact-restore.md); artifacts must come from outside CHV |

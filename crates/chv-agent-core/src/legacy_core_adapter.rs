@@ -285,6 +285,7 @@ pub fn adapt_legacy_vm_mutation(
             snapshot_name,
         } => {
             require_non_empty("snapshot_name", &snapshot_name)?;
+            validate_restore_snapshot_path(&snapshot_name)?;
             let vm_id = VmId::new(vm_id)?;
             (
                 vm_id.clone(),
@@ -3139,6 +3140,45 @@ mod tests {
         );
         assert_eq!(intent.submission.expected_vm_version, Some(version(4)));
         assert_eq!(intent.version.expected_core_version, Some(version(4)));
+    }
+
+    #[test]
+    fn vm_snapshot_refuses_invalid_destination_pre_journal() {
+        for (index, destination) in [
+            "",
+            "../escape",
+            "a/b",
+            ".",
+            "..",
+            "bad\\name",
+            "/var//snap",
+            "/var/./snap",
+            "/var/snap/",
+            "bad name",
+            "/tmp/bad name",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut request_meta = meta();
+            request_meta.operation_id = format!("op-invalid-snap-{index}");
+            let error = adapt_legacy_vm_mutation(
+                &request_meta,
+                "node-a",
+                LegacyVmMutation::Snapshot {
+                    vm_id: "vm-a".into(),
+                    snapshot_name: destination.into(),
+                },
+                version(3),
+            )
+            .expect_err(&format!(
+                "destination {destination:?} must be refused before journaling"
+            ));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "destination {destination:?} must be InvalidArgument, got {error:?}"
+            );
+        }
     }
 
     #[test]

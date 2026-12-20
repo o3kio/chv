@@ -11,6 +11,8 @@ export type VmDetailModel = {
 		power_state: string;
 		/** #799: the control-plane desired power state (projection). */
 		desired_power_state?: string;
+		/** P5-L4: control-plane desired-state generation; 0 when absent. */
+		desired_generation?: number;
 		/** #799: the observed power state; null when unobserved. */
 		observed_power_state?: string | null;
 		/** #799: where `power_state` came from. */

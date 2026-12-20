@@ -113,9 +113,12 @@ failure marks the export `Degraded` and blocks attach of its volumes.
 | Same mount path | Legacy/unlinked CP record vs local, normalized. The E07 linked-export resolver does **not** require equality with the registry's informational `mount_path`; migration preflight keeps its own destination-path gate. | `MIGRATION_DEST_PATH_MISMATCH` |
 | Free space | `statfs` free > `export.min_free_bytes` | `NFS_LOW_SPACE` (degrades) |
 
-The identity check prevents "same export" with one host on a different dataset.
-An `fsid` change after a rebuild is a **new export** (§9.6), never silently
-accepted.
+This stord/migration identity check prevents "same export" with one host on a
+different dataset. An `fsid` change after a rebuild is a **new export** (§9.6),
+never silently accepted. The E07 portable `export_ref` resolver itself proves
+only canonical `(server, export_path)` linkage and does not compare `fsid` or
+prove dataset lineage (§9.8); stord/agent identity validation remains the
+rebuild fence.
 
 **Wire-code reconciliation.** The migration preflight emits the
 `MIGRATION_*` family defined in the live-migration contract. Two storage-profile
@@ -366,9 +369,15 @@ the row to the existing `suspect` state and records
 owner, epoch, or expiry. From then on acquire, renew, release, and CP-internal
 handoff activation all refuse `NFS_LEASE_SUSPECT`, and `GetVolumeLease` exposes
 the state and reason. A replay of the same violation is idempotent (`recorded =
-false`) and does not emit a second error-level event. v1 has **no operator
-reconciliation tool** for the resulting `suspect` row; the volume stays closed
-until one is added or the row is manually reconciled with recorded evidence.
+false`) and does not emit a second error-level event. The resulting `suspect`
+row (and a `fenced` row) can be cleared only through the admin-only
+`POST /admin/volumes/:id/lease/force-release` path: the operator must present
+the observed holder + epoch, re-type the holder (and, for `suspect`, echo its
+durable `violation_reason`), and supply a non-empty reason; the route records
+`operator-force-release: <admin>: <reason>` and an audit row, and refuses a
+healthy `held`/handoff row (`NFS_FORCE_RELEASE_REFUSED`). It is an attestation,
+not proof that the old holder is dead, and there is no automatic or bulk
+reconciliation.
 The agent-side pause → stop → report ladder is implemented: an unconfirmed
 pause is followed by a hard stop, and a failed stop (or a report delivery
 failure) keeps the VM in the retry set while the next renewal tick retries the

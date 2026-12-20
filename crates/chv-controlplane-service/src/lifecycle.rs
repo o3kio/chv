@@ -8277,6 +8277,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+        validate_restore_snapshot_path(&request.destination)?;
 
         let (operation_id, _, operation_created) = self
             .create_operation_and_emit_with_correlation(

@@ -2031,6 +2031,44 @@ fn submit_snapshot_volume(volume: &str, op: &str) -> SubmitMutation {
     }
 }
 
+fn submit_snapshot_vm(vm: &str, destination: &str, op: &str) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(ResourceVersion::ONE),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::SnapshotVm {
+            vm_id: VmId::new(vm).unwrap(),
+            snapshot_name: destination.to_owned(),
+        },
+    }
+}
+
+/// Complete a VM create so later SnapshotVm commands have an existing VM at
+/// resource version 1 without leaving another non-terminal operation around.
+async fn create_vm_for_snapshot(f: &Fixture, vm: &str) {
+    f.authority
+        .submit(submit(vm, &format!("create-{vm}")))
+        .await
+        .unwrap();
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime, 1, 2).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 1);
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 1);
+    assert!(report.failures.is_empty());
+}
+
 fn submit_clone_volume(source: &str, target: &str, op: &str) -> SubmitMutation {
     SubmitMutation {
         operation_id: OperationId::new(op).unwrap(),
@@ -2237,6 +2275,273 @@ async fn restart_mid_copy_marks_a_running_volume_operation_inspect_required() {
         "the runtime must not be invoked for an in-doubt copy"
     );
     executor.shutdown().await.unwrap();
+    stop(f).await;
+}
+
+/// E04 P5-C3: a SnapshotVm claimed when the agent died is in doubt (the
+/// artifact may be half-written or the guest may still be paused). Restart
+/// classification must surface it as `InspectRequired`, never retry it, keep
+/// it non-terminal until operator resolution, and then terminalize it.
+#[tokio::test]
+async fn restart_mid_snapshot_vm_is_inspect_required_and_never_retried() {
+    let f = fixture();
+    create_vm_for_snapshot(&f, "vm-snap-restart").await;
+    f.authority
+        .submit(submit_snapshot_vm(
+            "vm-snap-restart",
+            "snap-restart",
+            "op-snap-restart",
+        ))
+        .await
+        .unwrap();
+    let id = OperationId::new("op-snap-restart").unwrap();
+    f.execution
+        .claim_attempt(id.clone(), AttemptToken::new("dead-snap-attempt").unwrap())
+        .await
+        .unwrap();
+    f.execution.classify_restart_interrupted().await.unwrap();
+
+    let pending = f.execution.restart_operations().await.unwrap();
+    let classified = pending
+        .iter()
+        .find(|operation| operation.entry.operation.id == id)
+        .expect("interrupted snapshot must be reported");
+    assert_eq!(
+        classified.disposition,
+        RestartDisposition::InspectRequired,
+        "a crashed running snapshot must never be classified Ready"
+    );
+    assert!(classified.recovery_assessment.is_some());
+
+    let entry = f.authority.operation(id.clone()).await.unwrap();
+    assert_eq!(entry.operation.kind, OperationKind::SnapshotVm);
+    assert_eq!(
+        entry.operation.status,
+        OperationStatus::Running,
+        "an in-doubt snapshot stays non-terminal for inspection"
+    );
+    assert!(entry.recovery_assessment.is_some());
+
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    let report = executor.scan_ready().await.unwrap();
+    assert_eq!(report.inspect_required, vec![id.clone()]);
+    assert!(
+        report.scheduled.is_empty(),
+        "an in-doubt snapshot must never be handed back to the runtime"
+    );
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        0,
+        "the runtime must not be invoked for an in-doubt snapshot"
+    );
+    executor.shutdown().await.unwrap();
+
+    let resolved = f
+        .authority
+        .resolve_inspect_required(
+            id.clone(),
+            false,
+            "operator verified snapshot artifact and guest state".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.entry.operation.status, OperationStatus::Failed);
+    assert_eq!(
+        resolved
+            .entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("OPERATOR_RESOLUTION")
+    );
+    let pending = f.execution.restart_operations().await.unwrap();
+    assert!(
+        pending
+            .iter()
+            .all(|operation| operation.entry.operation.id != id),
+        "resolved snapshot must leave the restart-inspection set"
+    );
+    stop(f).await;
+}
+
+/// E04 P5-C3: an ambiguous SnapshotVm (for example a failed resume after a
+/// successful snapshot) must stay Running for inspection and quarantine a
+/// same-VM successor rather than marking a definite failure or retrying. An
+/// explicit operator resolution then unblocks the successor.
+#[tokio::test]
+async fn ambiguous_snapshot_vm_is_inspect_required_and_quarantines_vm() {
+    struct AmbiguousSnapshot {
+        calls: std::sync::Mutex<Vec<OperationKind>>,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for AmbiguousSnapshot {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.lock().unwrap().push(entry.operation.kind);
+            if entry.operation.kind == OperationKind::SnapshotVm {
+                Err(RuntimeFailure::Ambiguous)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    let f = fixture();
+    create_vm_for_snapshot(&f, "vm-snap-ambiguous").await;
+    f.authority
+        .submit(submit_snapshot_vm(
+            "vm-snap-ambiguous",
+            "snap-ambiguous",
+            "op-snap-ambiguous",
+        ))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_start_version("vm-snap-ambiguous", "start-after", 1))
+        .await
+        .unwrap();
+
+    let runtime = Arc::new(AmbiguousSnapshot {
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 4).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 2);
+    let snapshot_id = OperationId::new("op-snap-ambiguous").unwrap();
+    let successor_id = OperationId::new("start-after").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let observed = loop {
+        let scan = executor.scan_ready().await.unwrap();
+        if scan.inspect_required.contains(&snapshot_id) && scan.quarantined.contains(&successor_id)
+        {
+            break scan;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ambiguous snapshot was not inspect-required/quarantined: {scan:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(observed.inspect_required.contains(&snapshot_id));
+    assert!(observed.quarantined.contains(&successor_id));
+    assert_eq!(
+        runtime.calls.lock().unwrap().clone(),
+        vec![OperationKind::SnapshotVm],
+        "the quarantined same-VM successor must never reach the runtime"
+    );
+
+    let entry = f.authority.operation(snapshot_id.clone()).await.unwrap();
+    assert_eq!(
+        entry.operation.status,
+        OperationStatus::Running,
+        "ambiguous snapshot must stay non-terminal for inspection"
+    );
+    assert!(entry.recovery_assessment.is_some());
+
+    let report = executor.shutdown().await.unwrap();
+    assert!(report.failures.iter().any(|failure| {
+        failure.code == ExecutionFailureCode::RuntimeAmbiguous
+            && failure.operation_id.as_ref() == Some(&snapshot_id)
+    }));
+
+    let resolved = f
+        .authority
+        .resolve_inspect_required(
+            snapshot_id.clone(),
+            false,
+            "operator confirmed snapshot not retained and guest inspected".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.entry.operation.status, OperationStatus::Failed);
+    assert_eq!(
+        resolved
+            .entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("OPERATOR_RESOLUTION")
+    );
+
+    // Once the snapshot is resolved terminal, a fresh executor can admit the
+    // previously quarantined successor.
+    let successor_runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: None,
+    });
+    let successor_executor =
+        JournalExecutor::start(f.execution.clone(), successor_runtime.clone(), 1, 2).unwrap();
+    let scan = successor_executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled, vec![successor_id]);
+    let report = successor_executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 1);
+    assert_eq!(successor_runtime.calls.load(Ordering::SeqCst), 1);
+    stop(f).await;
+}
+
+/// E04 P5-C3: SnapshotVm holds the single-writer VM subject lock, so two
+/// snapshots of the same VM never overlap inside the executor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_vm_serializes_same_vm_operations() {
+    struct SnapshotConcurrency {
+        active: AtomicUsize,
+        max: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for SnapshotConcurrency {
+        async fn execute(
+            &self,
+            _op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(active, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    create_vm_for_snapshot(&f, "vm-snap-serialize").await;
+    f.authority
+        .submit(submit_snapshot_vm(
+            "vm-snap-serialize",
+            "snap-one",
+            "op-snap-one",
+        ))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_snapshot_vm(
+            "vm-snap-serialize",
+            "snap-two",
+            "op-snap-two",
+        ))
+        .await
+        .unwrap();
+    let runtime = Arc::new(SnapshotConcurrency {
+        active: AtomicUsize::new(0),
+        max: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 2).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 2);
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 2);
+    assert!(report.failures.is_empty());
+    assert_eq!(
+        runtime.max.load(Ordering::SeqCst),
+        1,
+        "two snapshots of the same VM must serialize on the VM subject lock"
+    );
     stop(f).await;
 }
 

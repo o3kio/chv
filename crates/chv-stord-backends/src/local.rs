@@ -7465,6 +7465,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zero_fsid_is_accepted_but_only_fences_exact_equality() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero = "0000000000000000";
+
+        // The canonical 16-hex form admits all-zero (the lab kernel reports
+        // zero fsid for NFSv4 mounts), so locator parsing does not refuse it.
+        assert_eq!(canonical_nfs_fsid(zero).unwrap(), zero);
+
+        // Zero matches zero: two different exports (or a rebuilt export) can
+        // both report zero, so this proves only exact equality, not dataset
+        // lineage. This is the disclosed zero-fsid limitation.
+        verify_nfs_export_with(dir.path(), zero, |_| Ok((0x6969, 0)))
+            .expect("zero fsid matches zero");
+
+        // Any different observation is still refused as an identity mismatch.
+        let error = verify_nfs_export_with(dir.path(), zero, |_| Ok((0x6969, 0xab))).unwrap_err();
+        let (backend, reason) = backend_unavailable_reason(error);
+        assert_eq!(backend, "nfs");
+        assert!(
+            reason.starts_with("NFS_EXPORT_IDENTITY_MISMATCH:"),
+            "unexpected reason: {reason}"
+        );
+    }
+
     #[tokio::test]
     async fn provision_creates_exact_sized_raw_carrier_and_refuses_overwrite() {
         let dir = tempfile::tempdir().unwrap();

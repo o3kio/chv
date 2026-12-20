@@ -20,6 +20,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node-control handler serialization assumes a single-writer control-plane
   deployment. No multi-host evacuation or `PauseNodeScheduling` capability
   claim is made; #1050 remains OPEN/NO-GO.
+- **VM `desired_generation` read exposure and snapshot-restore fence.**
+  Post-cut work on `main` after rc.23 (not in `v0.4.0-rc.22` or
+  `v0.4.0-rc.23`): `/v1/vms` and `/v1/vms/get` now expose read-only
+  `vm_desired_state.desired_generation` (as `0` when no desired-state row
+  exists) on the additive BFF/proto/CLI JSON contract, and the VM detail/UI
+  snapshot-restore flow displays it and sends it as `expected_generation`,
+  failing closed before any API call when the generation is missing, zero, or
+  invalid and surfacing stale `409 CONFLICT` outcomes truthfully. Row 4 remains
+  narrow stopped-VM artifact qualification only; running/attached restore,
+  snapshot integrity, memory, device/firmware compatibility, and broader
+  restore cases remain unsupported/unqualified.
+- **Core-managed running-VM snapshot hardening (E04, #866).** Post-cut work
+  on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`): the
+  Core-managed `SnapshotVm` path now validates journal kind/VM subject before
+  effects, rejects traversal, symlink components, and pre-planted destination
+  entries at admission/check time (the residual same-host check-to-open TOCTOU
+  is not closed atomically and is documented in the E04 evidence), serializes the
+  per-VM `vm.info` → pause → snapshot → resume lifecycle under the adapter
+  lock, maps post-send pause/snapshot/resume transport loss to
+  `Ambiguous`/inspection instead of a definite failure, re-checks the durable
+  lease-fence gate immediately before internal resume and leaves the guest
+  paused on refusal, and keeps interrupted snapshot operations in
+  `InspectRequired` recovery. Crash-paused guests still require operator
+  inspection and explicit `ResumeVm` (no durable paused marker/auto-resume
+  effector); the nested-KVM running-VM lane, restart mid-copy, cross-node and
+  5-node lanes remain unrun, #866 remains open, and no qualification or E11
+  claim is made.
 - **Row 8/9 legacy-authority disposition audit.** Post-cut test/documentation
   audit on `main` after rc.23 (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`): adds
   an executable disposition table for the 42 legacy `AgentServer`/Core-executor
