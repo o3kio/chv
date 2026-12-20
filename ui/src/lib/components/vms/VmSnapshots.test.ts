@@ -15,7 +15,8 @@ vi.mock('#lib/stores/live-state.svelte.ts', () => ({
 	liveState: { invalidateAndRefresh: vi.fn() }
 }));
 
-import { deleteSnapshot } from '#lib/bff/snapshots.ts';
+import { deleteSnapshot, restoreSnapshot } from '#lib/bff/snapshots.ts';
+import { BFFError } from '#lib/bff/client.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 import { toast } from '#lib/stores/toast.svelte.ts';
@@ -90,6 +91,91 @@ describe('VmSnapshots delete outcomes', () => {
 		);
 		expect(screen.queryByTestId('operation-outcome')).toBeNull();
 		expect(toast.toasts.some((entry) => entry.type === 'info')).toBe(true);
+		expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);
+	});
+});
+
+
+describe('VmSnapshots restore generation fencing', () => {
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		vi.mocked(deleteSnapshot).mockReset();
+		vi.mocked(restoreSnapshot).mockReset();
+		vi.mocked(liveState.invalidateAndRefresh).mockReset().mockResolvedValue(undefined);
+		operationOutcomes.clear();
+		toast.clear();
+	});
+
+	afterEach(() => {
+		cleanup();
+		toast.clear();
+	});
+
+	async function confirmRestore() {
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore snapshot' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Restore Snapshot' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: /^Restore$/ }));
+	}
+
+	it('sends the observed desired_generation as expected_generation', async () => {
+		vi.mocked(restoreSnapshot).mockResolvedValue({
+			accepted: true,
+			task_id: 'task-restore-1',
+			vm_id: 'vm-1',
+			summary: 'Restoring snapshot snap-1'
+		} as any);
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', desiredGeneration: 7, snapshots: [SNAPSHOT] }
+		});
+
+		await confirmRestore();
+
+		await waitFor(() =>
+			expect(restoreSnapshot).toHaveBeenCalledWith(
+				{ vm_id: 'vm-1', snapshot_id: 'snap-1', expected_generation: 7 },
+				'test-token'
+			)
+		);
+		await waitFor(() => expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1));
+		expect(operationOutcomes.byOperationId('task-restore-1')?.phase).toBe('accepted-running');
+		expect(screen.queryByTestId('snapshot-restore-error')).toBeNull();
+	});
+
+	it.each([undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+		'fails closed without calling the API for invalid desired_generation %s',
+		async (generation) => {
+			render(VmSnapshots, {
+				props: { vmId: 'vm-1', desiredGeneration: generation, snapshots: [SNAPSHOT] }
+			});
+
+			await confirmRestore();
+
+			const alert = await screen.findByTestId('snapshot-restore-error');
+			expect(alert.textContent).toContain('desired generation');
+			expect(restoreSnapshot).not.toHaveBeenCalled();
+			expect(liveState.invalidateAndRefresh).not.toHaveBeenCalled();
+			expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);
+			expect(screen.queryByTestId('operation-outcome')).toBeNull();
+		}
+	);
+
+	it('surfaces a stale-generation conflict truthfully without reporting success', async () => {
+		vi.mocked(restoreSnapshot).mockRejectedValue(
+			new BFFError(
+				'snapshot restore conflicts with the current VM generation',
+				409,
+				'CONFLICT'
+			)
+		);
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', desiredGeneration: 7, snapshots: [SNAPSHOT] }
+		});
+
+		await confirmRestore();
+
+		const alert = await screen.findByTestId('snapshot-restore-error');
+		expect(alert.textContent).toContain('conflicts with the current VM generation');
+		expect(screen.queryByTestId('operation-outcome')).toBeNull();
 		expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);
 	});
 });

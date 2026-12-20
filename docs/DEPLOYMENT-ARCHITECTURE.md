@@ -850,10 +850,13 @@ found it.
   Separately, VM snapshot restore (row 4) has a narrow post-rc.23 Core-managed
   path for stopped VMs only via a Core-journaled `RestoreSnapshot` with a
   positive matching `expected_generation`, confined structural artifact/config
-  validation, and durable restore markers; the Web UI sends no
-  `expected_generation` and fails closed on Core-managed nodes, and no
-  snapshot-integrity/memory/device/firmware or KVM/lab/release qualification is
-  claimed. Current boundaries are authoritative in
+  validation, and durable restore markers; P5-L4 exposes read-only VM
+  `desired_generation` through `/v1/vms`, `/v1/vms/get`, `chvctl vm get`, and
+  UI detail, and the Web UI restore sends it as `expected_generation` or fails
+  closed when missing/zero/invalid. Running-VM restore, changed/unmatched
+  attached-disk or device configurations, snapshot-integrity/memory/device/
+  firmware compatibility, and KVM/lab/release qualification are not claimed.
+  Current boundaries are authoritative in
   [`docs/specs/ops/mode-feature-matrix.md`](specs/ops/mode-feature-matrix.md)
   and
   [`docs/specs/ops/legacy-authority-retirement.md`](specs/ops/legacy-authority-retirement.md).

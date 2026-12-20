@@ -91,6 +91,7 @@
 {:else if detail.currentTab === 'snapshots'}
 	<VmSnapshots
 		vmId={detail.summary.vm_id}
+		desiredGeneration={detail.summary.desired_generation}
 		{snapshots}
 		loading={snapshotsLoading}
 		error={snapshotsError}

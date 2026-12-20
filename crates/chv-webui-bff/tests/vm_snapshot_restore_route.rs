@@ -231,14 +231,13 @@ async fn build_state(mutations: Arc<RecordingMutations>) -> AppState {
     }
 }
 
-async fn seed_jwt_as(state: &AppState, role: &str) -> String {
-    let user_id = format!("u-{role}");
+async fn seed_jwt_as_user(state: &AppState, user_id: &str, role: &str) -> String {
     sqlx::query(
         "INSERT INTO users (user_id, username, password_hash, role, must_change_password) \
          VALUES (?, ?, 'x', ?, 0)",
     )
-    .bind(&user_id)
-    .bind(role)
+    .bind(user_id)
+    .bind(user_id)
     .bind(role)
     .execute(&state.pool)
     .await
@@ -250,8 +249,8 @@ async fn seed_jwt_as(state: &AppState, role: &str) -> String {
         .as_secs()
         + 3600;
     let claims = chv_webui_bff::auth::Claims {
-        sub: user_id,
-        username: role.to_string(),
+        sub: user_id.to_string(),
+        username: user_id.to_string(),
         role: role.to_string(),
         exp,
         must_change_password: false,
@@ -266,6 +265,10 @@ async fn seed_jwt_as(state: &AppState, role: &str) -> String {
             .expect("test secret is non-empty"),
     )
     .expect("encode test token")
+}
+
+async fn seed_jwt_as(state: &AppState, role: &str) -> String {
+    seed_jwt_as_user(state, &format!("u-{role}"), role).await
 }
 
 /// Seed a stopped VM owned by the operator plus one restore-ready snapshot.
@@ -491,5 +494,67 @@ async fn vm_snapshot_restore_preserves_typed_mutation_errors() {
     assert_eq!(
         mutations.calls(),
         vec![format!("vm-snap-1:{SNAPSHOT_PATH}:none:u-operator")]
+    );
+}
+
+/// P5-L4: restore remains operator/admin-gated and owner-scoped. Anonymous,
+/// viewer, and non-owner operator callers are refused before any dispatch;
+/// an admin can restore another owner's snapshot. The caller's positive
+/// expected_generation is forwarded unchanged.
+#[tokio::test]
+async fn vm_snapshot_restore_enforces_auth_ownership_and_forwards_admin_generation() {
+    let mutations = Arc::new(RecordingMutations::new(StubOutcome::Ok));
+    let state = build_state(mutations.clone()).await;
+    let owner_token = seed_snapshot(&state).await;
+    let viewer_token = seed_jwt_as_user(&state, "u-viewer-restore", "viewer").await;
+    let other_operator_token =
+        seed_jwt_as_user(&state, "u-other-operator-restore", "operator").await;
+    let admin_token = seed_jwt_as_user(&state, "u-admin-restore", "admin").await;
+    let body = serde_json::json!({"snapshot_id": "snap-1", "expected_generation": 1});
+
+    // No bearer token -> 401, nothing dispatched.
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/vms/snapshots/restore")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(mutations.calls().is_empty());
+
+    // Viewer and a different operator are refused before dispatch.
+    for (role, token) in [
+        ("viewer", &viewer_token),
+        ("non-owner operator", &other_operator_token),
+    ] {
+        let (status, response) = post_restore(state.clone(), token, body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{role} restore must be refused: {response}"
+        );
+        assert!(
+            mutations.calls().is_empty(),
+            "{role} refusal must not dispatch restore"
+        );
+    }
+
+    // Owner operator succeeds and forwards the observed generation.
+    let (status, response) = post_restore(state.clone(), &owner_token, body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        mutations.calls(),
+        vec![format!("vm-snap-1:{SNAPSHOT_PATH}:1:u-operator")]
+    );
+    mutations.calls.lock().unwrap().clear();
+
+    // Admin bypasses the owner check and forwards the observed generation.
+    let (status, response) = post_restore(state, &admin_token, body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        mutations.calls(),
+        vec![format!("vm-snap-1:{SNAPSHOT_PATH}:1:u-admin-restore")]
     );
 }
