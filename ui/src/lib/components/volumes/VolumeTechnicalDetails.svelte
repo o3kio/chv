@@ -4,12 +4,12 @@
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 	import type { RelatedTask } from '#lib/bff/types.ts';
-	import { normalizeTone } from '#lib/webui/volume-detail-view.ts';
 	import {
 		notAvailable,
 		notObserved,
 		readOnlyPresentation,
 		recordedFailures,
+		taskStatusTone,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
 
@@ -98,7 +98,7 @@
 			{#each failures as task (task.task_id)}
 				<div class="failure-row">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={normalizeTone(task.status)} />
+					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>

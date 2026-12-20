@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import VolumeTechnicalDetails from './VolumeTechnicalDetails.svelte';
 import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 
-function makeDetail(readOnly: boolean | undefined): VolumeDetailModel {
+function makeDetail(
+	readOnly: boolean | undefined,
+	recentTasks: VolumeDetailModel['recent_tasks'] = []
+): VolumeDetailModel {
 	return {
 		state: 'ready',
 		currentTab: 'summary',
@@ -24,7 +27,7 @@ function makeDetail(readOnly: boolean | undefined): VolumeDetailModel {
 			last_task: 'volume-attached'
 		},
 		sections: [{ id: 'summary', label: 'Summary' }],
-		recent_tasks: [],
+		recent_tasks: recentTasks,
 		configuration: []
 	};
 }
@@ -57,5 +60,25 @@ describe('VolumeTechnicalDetails', () => {
 
 		await rerender({ detail: makeDetail(true) });
 		expect(within(readOnlyProperty()).getByText('Yes')).toBeTruthy();
+	});
+
+	it('tones rejected recorded failures as failed via the shared task vocabulary', () => {
+		render(VolumeTechnicalDetails, {
+			props: {
+				detail: makeDetail(false, [
+					{
+						task_id: 'task-rejected',
+						status: 'Rejected',
+						summary: 'Attach volume',
+						operation: 'AttachVolume',
+						started_unix_ms: 1,
+						error_code: 'POLICY_REJECTED'
+					}
+				])
+			}
+		});
+		const failures = screen.getByTestId('recorded-failures');
+		const badge = within(failures).getByText('Rejected', { exact: true });
+		expect(badge.getAttribute('data-tone')).toBe('failed');
 	});
 });

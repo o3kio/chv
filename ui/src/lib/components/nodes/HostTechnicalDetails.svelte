@@ -8,9 +8,9 @@
 		formatBytes,
 		notAvailable,
 		recordedFailures,
+		taskStatusTone,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
-	import { nodeDetailTone } from '#lib/webui/node-detail-view.ts';
 
 	interface Props {
 		summary: NodeDetailModel['summary'];
@@ -134,7 +134,7 @@
 			{#each failedTasks as task (task.task_id)}
 				<div class="failure-row">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={nodeDetailTone(task.status)} />
+					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>

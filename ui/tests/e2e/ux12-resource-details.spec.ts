@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import {
 	loginAsAdmin,
 	mockApiResponse,
@@ -628,6 +628,113 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(volumeExpert).toContainText(
 			'Read-only flag was not supplied by the control plane.'
 		);
+	});
+
+	test('task status tones use the shared vocabulary across host, instance and volume surfaces', async ({
+		page
+	}) => {
+		const statusTasks = [
+			{
+				task_id: 'task-rejected',
+				status: 'Rejected',
+				summary: 'Rejected operation',
+				operation: 'ResourceAction',
+				started_unix_ms: NOW - 1_000,
+				error_code: 'POLICY_REJECTED'
+			},
+			{
+				task_id: 'task-retry',
+				status: 'RetryPending',
+				summary: 'Retry operation',
+				operation: 'ResourceAction',
+				started_unix_ms: NOW - 2_000
+			},
+			{
+				task_id: 'task-awaiting',
+				status: 'AwaitingOperatorInput',
+				summary: 'Awaiting operation',
+				operation: 'ResourceAction',
+				started_unix_ms: NOW - 3_000
+			},
+			{
+				task_id: 'task-succeeded',
+				status: 'Succeeded',
+				summary: 'Completed operation',
+				operation: 'ResourceAction',
+				started_unix_ms: NOW - 4_000
+			}
+		];
+
+		await page.route('**/v1/nodes/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ ...NODE_DETAIL, recentTasks: statusTasks })
+			});
+		});
+		await page.route('**/v1/vms/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					...VM_DETAIL,
+					summary: { ...VM_DETAIL.summary, recent_tasks: statusTasks }
+				})
+			});
+		});
+		await page.route('**/v1/volumes/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					...VOLUME_DETAIL,
+					summary: { ...VOLUME_DETAIL.summary, recent_tasks: statusTasks }
+				})
+			});
+		});
+
+		async function expectTaskTimelineTones(container: Locator) {
+			await expect(container.getByText('Rejected', { exact: true })).toHaveAttribute(
+				'data-tone',
+				'failed'
+			);
+			await expect(container.getByText('RetryPending', { exact: true })).toHaveAttribute(
+				'data-tone',
+				'warning'
+			);
+			await expect(container.getByText('AwaitingOperatorInput', { exact: true })).toHaveAttribute(
+				'data-tone',
+				'warning'
+			);
+			await expect(container.getByText('Succeeded', { exact: true })).toHaveAttribute(
+				'data-tone',
+				'healthy'
+			);
+		}
+
+		async function expectRejectedFailureTone(expert: Locator) {
+			await expert.locator('summary').click();
+			const failures = expert.getByTestId('recorded-failures');
+			await expect(failures.getByText('Rejected', { exact: true })).toHaveAttribute(
+				'data-tone',
+				'failed'
+			);
+		}
+
+		await gotoReady(page, '/vms/vm-1');
+		await expectRejectedFailureTone(page.getByTestId('expert-disclosure').first());
+		await gotoReady(page, '/vms/vm-1?tab=tasks');
+		await expectTaskTimelineTones(cardForHeading(page, 'Instance tasks'));
+
+		await gotoReady(page, '/nodes/node-1');
+		await expectRejectedFailureTone(page.getByTestId('expert-disclosure').first());
+		await gotoReady(page, '/nodes/node-1?tab=tasks');
+		await expectTaskTimelineTones(cardForHeading(page, 'Host tasks'));
+
+		await gotoReady(page, '/volumes/vol-1');
+		await expectRejectedFailureTone(page.getByTestId('expert-disclosure').first());
+		await gotoReady(page, '/volumes/vol-1?tab=tasks');
+		await expectTaskTimelineTones(cardForHeading(page, 'Volume tasks'));
 	});
 
 	for (const viewport of [

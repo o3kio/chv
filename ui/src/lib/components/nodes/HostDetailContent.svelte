@@ -8,8 +8,7 @@
 	import TargetMonitoringPanel from '#lib/components/monitoring/TargetMonitoringPanel.svelte';
 	import { Activity, Box, Info } from 'lucide-svelte';
 	import type { NodeDetailModel } from '#lib/webui/node-detail-model.ts';
-	import { nodeDetailTone } from '#lib/webui/node-detail-view.ts';
-	import { valueOrNotAvailable } from '#lib/webui/detail-presentation.ts';
+	import { taskStatusTone, valueOrNotAvailable } from '#lib/webui/detail-presentation.ts';
 
 	interface Props {
 		detail: NodeDetailModel;
@@ -20,7 +19,7 @@
 	let { detail, nowMs, receivedAtMs }: Props = $props();
 
 	const timelineTasks = $derived(
-		detail.recent_tasks.map((task) => ({ ...task, tone: nodeDetailTone(task.status) }))
+		detail.recent_tasks.map((task) => ({ ...task, tone: taskStatusTone(task.status) }))
 	);
 
 	const configProps = $derived(

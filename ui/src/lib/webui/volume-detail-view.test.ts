@@ -89,6 +89,46 @@ describe('volume-detail-view', () => {
 		expect(view.timelineTasks[0]).toMatchObject({ task_id: 'task-1', tone: 'failed' });
 	});
 
+	it('tones volume task timelines with the shared task status vocabulary', () => {
+		const tasks: RelatedTask[] = [
+			{
+				task_id: 'task-rejected',
+				status: 'Rejected',
+				summary: 'Rejected attach',
+				operation: 'AttachVolume',
+				started_unix_ms: 1
+			},
+			{
+				task_id: 'task-retry',
+				status: 'RetryPending',
+				summary: 'Retry attach',
+				operation: 'AttachVolume',
+				started_unix_ms: 2
+			},
+			{
+				task_id: 'task-awaiting',
+				status: 'AwaitingOperatorInput',
+				summary: 'Awaiting attach',
+				operation: 'AttachVolume',
+				started_unix_ms: 3
+			},
+			{
+				task_id: 'task-succeeded',
+				status: 'Succeeded',
+				summary: 'Attached volume',
+				operation: 'AttachVolume',
+				started_unix_ms: 4
+			}
+		];
+		const view = buildVolumeDetailView(summary, [], tasks);
+		expect(view.timelineTasks.map((task) => task.tone)).toEqual([
+			'failed',
+			'warning',
+			'warning',
+			'healthy'
+		]);
+	});
+
 	it('labels missing volume fields honestly with source explanations', () => {
 		const view = buildVolumeDetailView(
 			{

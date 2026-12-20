@@ -1,6 +1,10 @@
 import type { RelatedTask } from '#lib/bff/types.ts';
 import type { ShellTone } from '#lib/shell/app-shell.ts';
-import { healthPresentation, readOnlyPresentation } from './detail-presentation.ts';
+import {
+	healthPresentation,
+	readOnlyPresentation,
+	taskStatusTone
+} from './detail-presentation.ts';
 
 type VolumeSummaryView = {
 	status: string;
@@ -165,7 +169,7 @@ export function buildVolumeDetailView(
 		}),
 		timelineTasks: recentTasks.map((task) => ({
 			...task,
-			tone: normalizeTone(task.status)
+			tone: taskStatusTone(task.status)
 		}))
 	};
 }

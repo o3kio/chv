@@ -151,4 +151,37 @@ describe('VmDetailSummaryTab', () => {
 		const summaryCard = screen.getByText('Instance summary').closest('section')!;
 		expect(within(summaryCard).getByText('Migrate VM (RetryPending)')).toBeTruthy();
 	});
+
+	it('tones rejected recorded failures as failed in VM technical details', () => {
+		render(VmDetailSummaryTab, {
+			props: {
+				vmId: 'vm-1',
+				name: 'web-server',
+				nodeId: 'node-1',
+				desiredPowerState: 'running',
+				powerState: 'running',
+				observedPowerState: 'running',
+				powerStateSource: 'observed',
+				health: 'healthy',
+				cpu: '2',
+				memory: '4 GiB',
+				volumes: [],
+				nics: [],
+				recentTasks: [
+					{
+						task_id: 'task-rejected',
+						status: 'Rejected',
+						summary: 'Start VM',
+						operation: 'StartVm',
+						started_unix_ms: 1,
+						error_code: 'POLICY_REJECTED'
+					}
+				]
+			}
+		});
+		const failures = screen.getByTestId('recorded-failures');
+		expect(within(failures).getByText('Rejected', { exact: true }).getAttribute('data-tone')).toBe(
+			'failed'
+		);
+	});
 });

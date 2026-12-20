@@ -14,7 +14,8 @@
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
 	import { Activity } from 'lucide-svelte';
-	import { normalizeTone, reportedPowerLabel } from '#lib/webui/vm-detail-power.ts';
+	import { reportedPowerLabel } from '#lib/webui/vm-detail-power.ts';
+	import { taskStatusTone } from '#lib/webui/detail-presentation.ts';
 	import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 	import type { InfrastructureEvent, VmSnapshotItem } from '#lib/bff/types.ts';
 
@@ -69,7 +70,7 @@
 	);
 
 	const recentTaskTimeline = $derived(
-		detail.recent_tasks.map((task) => ({ ...task, tone: normalizeTone(task.status) }))
+		detail.recent_tasks.map((task) => ({ ...task, tone: taskStatusTone(task.status) }))
 	);
 </script>
 
