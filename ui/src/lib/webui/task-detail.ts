@@ -4295,6 +4295,17 @@ const safeIdentifierLexemes = new Set([
 	'extended'
 ]);
 
+// `password` can otherwise decompose into the shorter `pass` + `word`
+// lexemes, which lets a leading safe-context metric hide the credential stem.
+// Keep these compound credential lexemes preferred during segmentation.
+const compoundCredentialLexemes = new Set([
+	'password',
+	'passwords',
+	'passwd',
+	'passphrase',
+	'passphrases'
+]);
+
 const identifierSegmentationVocabulary = new Set<string>([
 	...sensitiveIdentifierWords,
 	...passSafeContextWords,
@@ -4318,10 +4329,12 @@ function segmentCollapsedIdentifier(collapsed: string): string[] | null {
 	if (!collapsed) return null;
 	const size = collapsed.length + 1;
 	const bestSafeChars = new Array<number>(size).fill(-1);
+	const bestCompoundCredentialChars = new Array<number>(size).fill(-1);
 	const bestCount = new Array<number>(size).fill(-1);
 	const bestPrev = new Array<number>(size).fill(-1);
 	const bestWord = new Array<string>(size).fill('');
 	bestSafeChars[0] = 0;
+	bestCompoundCredentialChars[0] = 0;
 	bestCount[0] = 0;
 	for (let start = 0; start < collapsed.length; start += 1) {
 		if (bestCount[start] < 0) continue;
@@ -4333,15 +4346,23 @@ function segmentCollapsedIdentifier(collapsed: string): string[] | null {
 			const word = collapsed.slice(start, end);
 			if (!identifierSegmentationVocabulary.has(word)) continue;
 			// Prefer safe longer lexemes (for example `tokenizer` over a shorter
-			// `token` prefix), while maximizing segment coverage within tokens.
+			// `token` prefix), then explicit credential compounds over `pass`+`word`,
+			// then maximize segment coverage within tokens.
 			const safeChars =
 				bestSafeChars[start] + (safeIdentifierLexemes.has(word) ? word.length : 0);
+			const compoundCredentialChars =
+				bestCompoundCredentialChars[start] +
+				(compoundCredentialLexemes.has(word) ? word.length : 0);
 			const count = bestCount[start] + 1;
 			if (
 				safeChars > bestSafeChars[end] ||
-				(safeChars === bestSafeChars[end] && count > bestCount[end])
+				(safeChars === bestSafeChars[end] &&
+					(compoundCredentialChars > bestCompoundCredentialChars[end] ||
+						(compoundCredentialChars === bestCompoundCredentialChars[end] &&
+							count > bestCount[end])))
 			) {
 				bestSafeChars[end] = safeChars;
+				bestCompoundCredentialChars[end] = compoundCredentialChars;
 				bestCount[end] = count;
 				bestPrev[end] = start;
 				bestWord[end] = word;
@@ -4411,6 +4432,12 @@ function identifierWordsAreSensitive(words: string[]): boolean {
 		if (word !== 'pass' && word !== 'auth') continue;
 		const previous = words[i - 1] ?? '';
 		const next = words[i + 1] ?? '';
+		if (
+			word === 'pass' &&
+			(next === 'word' || next === 'phrase' || next === 'phrases')
+		) {
+			return true;
+		}
 		const safeContext = word === 'pass' ? passSafeContextWords : authSafeContextWords;
 		if (safeContext.has(previous) || safeContext.has(next)) continue;
 		return true;
@@ -4449,21 +4476,7 @@ function identifierWordsAreSensitive(words: string[]): boolean {
 	return false;
 }
 
-function isSensitiveIdentifier(name: string): boolean {
-	if (isRelaxedCredentialKey(name)) return true;
-	const words = splitIdentifierWords(name);
-	if (identifierWordsAreSensitive(words)) return true;
-	// Arbitrary mixed-case identifiers (`pASSWORD`, `tOKEN`, `sEcReT`) do not
-	// expose reliable camel-case word boundaries. Re-run the same word rules on
-	// lowercased identifier text and check the collapsed form against exact
-	// credential words/pairs, preserving metric and safe-context exemptions.
-	const lowerWords = splitIdentifierWords(name.toLowerCase());
-	if (
-		lowerWords.join('\u0000') !== words.join('\u0000') &&
-		identifierWordsAreSensitive(lowerWords)
-	) {
-		return true;
-	}
+function normalizedIdentifierSensitivity(name: string): boolean | null {
 	const collapsed = name.toLowerCase().replace(/[^a-z0-9]+/g, '');
 	if (!collapsed) return false;
 	if (sensitiveIdentifierWords.has(collapsed)) return true;
@@ -4485,11 +4498,34 @@ function isSensitiveIdentifier(name: string): boolean {
 			return identifierWordsAreSensitive(digitlessSegmented);
 		}
 	}
-	return (
+	if (
 		normalizedIdentifierContainsCredentialStem(collapsed) ||
 		(withoutDigits !== collapsed &&
 			normalizedIdentifierContainsCredentialStem(withoutDigits))
-	);
+	) {
+		return true;
+	}
+	return null;
+}
+
+function isSensitiveIdentifier(name: string): boolean {
+	if (isRelaxedCredentialKey(name)) return true;
+	// Normalize mixed-case identifiers before trusting camel-case split
+	// boundaries. This preserves recognized safe lexemes (`tokenizer`,
+	// `passwordless`, `secretive`, ...) and metric exemptions even when their
+	// internal capitalization is abnormal (`passWoRDlessMoDe`, `mAX_TOKENS`).
+	const normalized = normalizedIdentifierSensitivity(name);
+	if (normalized !== null) return normalized;
+	const words = splitIdentifierWords(name);
+	if (identifierWordsAreSensitive(words)) return true;
+	const lowerWords = splitIdentifierWords(name.toLowerCase());
+	if (
+		lowerWords.join('\u0000') !== words.join('\u0000') &&
+		identifierWordsAreSensitive(lowerWords)
+	) {
+		return true;
+	}
+	return false;
 }
 
 function isSensitiveDiagnosticKey(key: string): boolean {

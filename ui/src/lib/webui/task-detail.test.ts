@@ -4933,6 +4933,42 @@ describe('task-get response normalization', () => {
 		}
 	});
 
+	it('redacts maxpassword compounds while preserving abnormal-case safe lexeme and metric identifiers', () => {
+		for (const [input, key] of [
+			['{"maxpassword":"deepsecret0"}', 'maxpassword'],
+			['{"MAXPASSWORD":"deepsecret0"}', 'MAXPASSWORD'],
+			['{"maxpasswordHash":"deepsecret0"}', 'maxpasswordHash'],
+			['{"modepassword":"deepsecret0"}', 'modepassword'],
+			['{"statuspassword":"deepsecret0"}', 'statuspassword']
+		] as Array<[string, string]>) {
+			const cleaned = sanitizeDiagnosticText(input);
+			expect(cleaned).not.toContain('deepsecret0');
+			expect(() => JSON.parse(cleaned ?? '')).not.toThrow();
+			const parsed = JSON.parse(cleaned ?? '') as Record<string, string>;
+			expect(parsed).toEqual({ [key]: '[redacted]' });
+		}
+		const inline = sanitizeDiagnosticText(
+			'start {"message":"{\\"maxpassword\\":\\"deepsecret0\\"}"} end'
+		);
+		expect(inline).toBe('start {"message":"{\\"maxpassword\\":\\"[redacted]\\"}"} end');
+		expect(inline).not.toContain('deepsecret0');
+		expect(sanitizeDiagnosticText('maxpassword=deepsecret0')).toBe('maxpassword=[redacted]');
+		expect(sanitizeDiagnosticText('maxpassword: deepsecret0')).toBe('maxpassword: [redacted]');
+
+		for (const preserved of [
+			'{"passWoRDlessMoDe":"ok"}',
+			'passWoRDlessMoDe=ok',
+			'{"SecretAryGENEraL":"ok"}',
+			'{"tokenIzer_cOnfIG":"ok"}',
+			'{"TOKENIzE":"ok"}',
+			'{"mAX_TOKENS":"ok"}',
+			'{"pROMPT_TOKENS":"ok"}',
+			'{"mAX_API_KEYS":4}'
+		]) {
+			expect(sanitizeDiagnosticText(preserved)).toBe(preserved);
+		}
+	});
+
 	it('sanitizes JSON array and index fragments while preserving benign bracket prose', () => {
 		for (const [input, expected, forbidden] of [
 			[
