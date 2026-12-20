@@ -646,28 +646,44 @@ after the rc.23 cut, not in rc.22/rc.23):
   `meta.operation_id` reuses the recorded row. Fresh-id retries from the
   BFF/WebUI (empty `meta.operation_id` + auto-generation) atomically reuse
   the newest retryable `Pending`/legacy `Accepted`/`Failed` row for the same
-  node/control and, after the required writes and audit commit succeed,
-  reconcile remaining stale retryable siblings to `Succeeded` for all five
-  controls; a process-wide lock serializes the five handlers across service
-  clones so a retry cannot complete another in-process handler's in-flight
-  `Pending` row before its writes are known committed (the lock is not
-  cross-process; single-writer control-plane deployment is assumed).
+  node/control; an explicit `meta.operation_id` with the auto-generation
+  handoff resolves its exact `request:<id>` key, and a legacy NULL-generation
+  row reserves and records a generation in the same `BEGIN IMMEDIATE` reuse
+  transaction while keeping that key resolvable. Reuse reads the node's
+  durable desired generation in that transaction and allocates/records a
+  strictly newer generation for a reused retryable row whose recorded
+  generation is missing or not newer (and refreshes an older recorded
+  generation on a fixed-key replay while keeping strict terminal status and
+  failure fields immutable); node desired-state patches refuse lower
+  generations and tombstoned nodes. Reuse also revalidates node liveness in
+  the transaction and reactivates a legacy retryable `Failed` row to active
+  `Pending` so a concurrent removal terminalizes it `Failed/NODE_REMOVED`.
+  After the required writes and audit commit succeed, remaining stale
+  retryable siblings are reconciled to `Succeeded` for all five controls; a
+  process-wide lock serializes the five handlers across service clones so a
+  retry cannot complete another in-process handler's in-flight `Pending` row
+  before its writes are known committed (the lock is not cross-process;
+  single-writer control-plane deployment is assumed).
   Legacy `Accepted` or retryable `Failed` rows (including
   `Failed/DISPATCH_FAILED`) complete to
   `Succeeded` on retry only after the control's state is applied, while
   `Failed/NODE_REMOVED` stays terminal. `EnterMaintenance` on an
   already-Maintenance node re-applies/verifies the membership projection
   before terminalizing; an already-draining `DrainNode` retry whose
-  `allow_workload_stop=true` `StopVm` journal fails fails its
-  requested/recorded retryable row truthfully as `Failed/DRAIN_BLOCKED`
-  instead of leaving an orphaned claimable row. Already-applied acks return
-  the newest recorded operation id (including strict terminal history) over a
-  synthetic id. Intent or required membership-write failure fails the active
-  or requested row truthfully; `RemoveNode` remains on its own
-  removal/tombstone terminalization. Evidence:
+  `allow_workload_stop=true` `StopVm` journal fails fails every retryable row
+  for that node/control truthfully as `Failed/DRAIN_BLOCKED` (per-row guarded
+  updates and events; strict terminal rows unchanged; no claimable row) and
+  returns 409 instead of leaving an orphaned claimable row. Already-applied
+  acks return the newest recorded operation id (including strict terminal
+  history) over a synthetic id. Intent or required membership-write failure
+  fails the active or requested row truthfully; `RemoveNode` remains on its
+  own removal/tombstone terminalization. Evidence:
   `complete_node_control_succeeded_is_truthful_and_retry_safe`,
   `fail_node_control_retryable_is_guarded_and_retry_safe`,
   `create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_terminal`,
+  `create_or_reuse_auto_node_control_reactivates_failed_row_and_refuses_removed_node`,
+  `node_desired_state_patches_refuse_lowering_generation_and_removed_nodes`,
+  `test_auto_generation_fixed_key_backfills_legacy_null_generation`,
   `latest_completable_node_control_operation_skips_strict_terminal_states`,
   `test_node_controls_terminalize_succeeded_without_agent_dispatch`,
   `test_node_controls_terminalize_succeeded_in_core_managed_mode`,
@@ -676,7 +692,10 @@ after the rc.23 cut, not in rc.22/rc.23):
   `test_node_control_retry_of_legacy_accepted_row_completes_succeeded`,
   `test_node_control_auto_fresh_id_retry_reuses_and_reconciles_stale_rows`,
   `test_node_control_membership_failure_does_not_mark_succeeded`,
+  `fixed_key_replay_of_stale_succeeded_row_refreshes_generation_without_rewriting_status`,
   `test_node_control_node_removed_race_preserves_node_removed_outcome`,
+  `test_node_control_auto_retry_legacy_failed_row_races_node_removal`,
+  `test_node_control_explicit_id_auto_retry_backfills_legacy_null_generation_row`,
   `test_enter_maintenance_already_maintenance_applies_membership_before_completion`,
   `test_enter_maintenance_already_maintenance_membership_failure_fails_recorded_rows_truthfully`,
   `test_drain_stop_journal_failure_terminalizes_drain_blocked_and_retry_succeeds`,

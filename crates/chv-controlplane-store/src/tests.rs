@@ -10427,7 +10427,8 @@ async fn create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_ter
     let sequence_after_first = sequence_value(&pool).await;
 
     // The next fresh auto retry reuses the same row and recorded generation
-    // without burning another sequence number.
+    // without burning another sequence number while that recorded generation
+    // is still newer than the node's durable desired-state generation.
     let (again, again_generation) = repo
         .create_or_reuse_auto_node_control_operation(&input("op-reuse-new-2"), key(), "node-reuse")
         .await
@@ -10436,6 +10437,50 @@ async fn create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_ter
     assert_eq!(again.operation_id.as_str(), "op-reuse-pending");
     assert_eq!(again_generation.get(), generation.get());
     assert_eq!(sequence_value(&pool).await, sequence_after_first);
+
+    // Once the node's durable desired-state generation has advanced to (or
+    // past) the recorded operation generation, reuse must allocate a strictly
+    // newer generation and update the reused row atomically instead of
+    // regressing `node_desired_state.desired_generation`.
+    let current_node_generation = i64::try_from(generation.get()).unwrap() + 10;
+    sqlx::query(
+        "INSERT INTO node_desired_state \
+         (node_id, desired_generation, desired_state, requested_at, updated_at, scheduling_paused) \
+         VALUES ('node-reuse', ?, 'TenantReady', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', false)",
+    )
+    .bind(current_node_generation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (monotonic, monotonic_generation) = repo
+        .create_or_reuse_auto_node_control_operation(&input("op-reuse-new-3"), key(), "node-reuse")
+        .await
+        .unwrap();
+    assert!(!monotonic.created);
+    assert_eq!(monotonic.operation_id.as_str(), "op-reuse-pending");
+    assert!(
+        monotonic_generation.get() > u64::try_from(current_node_generation).unwrap(),
+        "reusing a stale or non-newer recorded generation must mint above the node's current generation"
+    );
+    assert!(monotonic_generation.get() > generation.get());
+    let recorded_after_monotonic: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations WHERE operation_id = 'op-reuse-pending'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded_after_monotonic,
+        Some(i64::try_from(monotonic_generation.get()).unwrap()),
+        "the reused row must record the fresh monotonic generation atomically"
+    );
+    assert_eq!(
+        sequence_value(&pool).await,
+        i64::try_from(monotonic_generation.get()).unwrap(),
+        "the fresh generation must advance the durable sequence"
+    );
+    let last_generation = monotonic_generation;
 
     // A completed row is strict terminal: the next request mints a fresh row.
     assert!(repo
@@ -10448,7 +10493,7 @@ async fn create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_ter
         .unwrap();
     assert!(fresh.created);
     assert_eq!(fresh.operation_id.as_str(), "op-reuse-fresh");
-    assert!(fresh_generation.get() > generation.get());
+    assert!(fresh_generation.get() > last_generation.get());
 
     // Failed/NODE_REMOVED is strict terminal too, even when it is the newest
     // row; a fresh request still creates a new operation instead of reusing it.
@@ -10474,6 +10519,381 @@ async fn create_or_reuse_auto_node_control_reuses_retryable_and_skips_strict_ter
         "op-reuse-after-removed"
     );
     assert!(after_removed_generation.get() > fresh_generation.get());
+}
+
+#[tokio::test]
+async fn create_or_reuse_auto_node_control_reactivates_failed_row_and_refuses_removed_node() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    let insert_node = || {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-reuse-failed', 'node-reuse-failed', 'node-reuse-failed')",
+        )
+        .execute(&pool)
+    };
+
+    insert_node().await.unwrap();
+    // The node's durable desired generation is ahead of the legacy row's
+    // recorded generation, so reuse must both reactivate the row and refresh
+    // its generation to avoid regressing the node's fencing value.
+    sqlx::query(
+        "INSERT INTO node_desired_state \
+         (node_id, desired_generation, desired_state, requested_at, updated_at, scheduling_paused) \
+         VALUES ('node-reuse-failed', 5, 'TenantReady', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', false)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, error_code, error_message, desired_generation, requested_by, \
+          completed_at, requested_at, created_at, updated_at) \
+         VALUES ('op-reuse-failed', 'legacy:failed', 'node', 'node-reuse-failed', 'DrainNode', \
+                 'Failed', 'DISPATCH_FAILED', 'legacy failure', 1, 'legacy', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let input = |operation_id: &str| AutoOperationCreateInput {
+        operation_id: OperationId::new(operation_id).unwrap(),
+        resource_kind: ResourceKind::Node,
+        resource_id: Some(ResourceId::new("node-reuse-failed").unwrap()),
+        operation_type: "DrainNode".into(),
+        status: OperationStatus::Pending,
+        requested_by: Some("bff".into()),
+        updated_by: None,
+        observed_generation: None,
+        correlation_id: None,
+        requested_unix_ms: 1_000,
+    };
+    let key = || {
+        AutoOperationKey::PerGeneration(Box::new(|generation| {
+            format!("drain-reuse-failed:{}", generation)
+        }))
+    };
+
+    let (reused, generation) = repo
+        .create_or_reuse_auto_node_control_operation(
+            &input("op-reuse-failed-new-1"),
+            key(),
+            "node-reuse-failed",
+        )
+        .await
+        .unwrap();
+    assert!(!reused.created);
+    assert_eq!(reused.operation_id.as_str(), "op-reuse-failed");
+    assert_eq!(
+        reused.status,
+        OperationStatus::Pending,
+        "the reused legacy Failed row must become active Pending"
+    );
+    let (status, error_code, error_message, completed_at, desired_generation): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT status, error_code, error_message, completed_at, desired_generation \
+         FROM operations WHERE operation_id = 'op-reuse-failed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Pending");
+    assert_eq!(error_code, None);
+    assert_eq!(error_message, None);
+    assert_eq!(completed_at, None);
+    assert!(
+        generation.get() > 5,
+        "reactivating a legacy Failed row must allocate above the node's durable generation"
+    );
+    assert_eq!(
+        desired_generation,
+        Some(i64::try_from(generation.get()).unwrap()),
+        "a recorded generation older than the durable node generation is refreshed"
+    );
+
+    // Once the node is tombstoned, the reuse transaction must refuse before
+    // touching the legacy row (it stays Failed/Pending as-is, never
+    // reactivated or rewritten after removal).
+    sqlx::query(
+        "UPDATE operations SET status = 'Failed', error_code = 'DISPATCH_FAILED', \
+                error_message = 'legacy failure', completed_at = '2026-01-01T00:00:00Z' \
+         WHERE operation_id = 'op-reuse-failed'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE nodes SET removed_at = '2026-03-01T00:00:00Z' \
+         WHERE node_id = 'node-reuse-failed'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = repo
+        .create_or_reuse_auto_node_control_operation(
+            &input("op-reuse-failed-new-2"),
+            key(),
+            "node-reuse-failed",
+        )
+        .await
+        .expect_err("a removed node must not reuse or reactivate a legacy row");
+    assert!(matches!(error, StoreError::NotFound { entity: "node", .. }));
+    let (status, error_code, completed_at): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, error_code, completed_at FROM operations \
+             WHERE operation_id = 'op-reuse-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+    assert_eq!(completed_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+}
+
+#[tokio::test]
+async fn fixed_key_replay_of_stale_succeeded_row_refreshes_generation_without_rewriting_status() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-stale-replay', 'node-stale-replay', 'node-stale-replay')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_desired_state \
+         (node_id, desired_generation, desired_state, requested_at, updated_at, scheduling_paused) \
+         VALUES ('node-stale-replay', 5, 'TenantReady', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', false)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_by, completed_at, requested_at, created_at, updated_at) \
+         VALUES ('op-stale-succeeded', 'request:stale-replay', 'node', 'node-stale-replay', \
+                 'DrainNode', 'Succeeded', 1, 'legacy', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let input = AutoOperationCreateInput {
+        operation_id: OperationId::new("op-stale-replay-new").unwrap(),
+        resource_kind: ResourceKind::Node,
+        resource_id: Some(ResourceId::new("node-stale-replay").unwrap()),
+        operation_type: "DrainNode".into(),
+        status: OperationStatus::Pending,
+        requested_by: Some("bff".into()),
+        updated_by: None,
+        observed_generation: None,
+        correlation_id: None,
+        requested_unix_ms: 1_000,
+    };
+    let key = || AutoOperationKey::Fixed("request:stale-replay".into());
+
+    let (replayed, generation) = repo
+        .create_or_reuse_auto_node_control_operation(&input, key(), "node-stale-replay")
+        .await
+        .unwrap();
+    assert!(!replayed.created);
+    assert_eq!(replayed.operation_id.as_str(), "op-stale-succeeded");
+    assert_eq!(replayed.status, OperationStatus::Succeeded);
+    assert!(
+        generation.get() > 5,
+        "a strict terminal fixed-key replay must refresh a generation behind the node"
+    );
+    let (status, recorded_generation, recorded_key, completed_at): (
+        String,
+        Option<i64>,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, desired_generation, idempotency_key, completed_at \
+         FROM operations WHERE operation_id = 'op-stale-succeeded'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Succeeded");
+    assert_eq!(
+        recorded_generation,
+        Some(i64::try_from(generation.get()).unwrap())
+    );
+    assert_eq!(recorded_key, "request:stale-replay");
+    assert_eq!(completed_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+    let sequence_after_refresh = sequence_value(&pool).await;
+    let (node_generation,): (i64,) =
+        sqlx::query_as("SELECT desired_generation FROM node_desired_state WHERE node_id = ?")
+            .bind("node-stale-replay")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(node_generation, 5);
+
+    // An idempotent replay now sees a recorded generation ahead of the node
+    // and must neither allocate again nor rewrite the strict terminal row.
+    let (again, again_generation) = repo
+        .create_or_reuse_auto_node_control_operation(&input, key(), "node-stale-replay")
+        .await
+        .unwrap();
+    assert_eq!(again.operation_id.as_str(), "op-stale-succeeded");
+    assert_eq!(again_generation.get(), generation.get());
+    assert_eq!(sequence_value(&pool).await, sequence_after_refresh);
+}
+
+#[tokio::test]
+async fn node_desired_state_patches_refuse_lowering_generation_and_removed_nodes() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-patch-guard").unwrap();
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ($1, 'host', 'host')")
+        .bind(node_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO node_desired_state \
+         (node_id, desired_generation, desired_state, requested_at, updated_at, scheduling_paused) \
+         VALUES ($1, 5, 'TenantReady', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', false)",
+    )
+    .bind(node_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let state_patch = |generation| NodeStatePatchInput {
+        node_id: node_id.clone(),
+        desired_state: NodeState::Maintenance,
+        desired_generation: Generation::new(generation),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        state_reason: Some("upgrade".into()),
+        requested_unix_ms: 2_000,
+    };
+    let scheduling_patch = |generation| NodeSchedulingPatchInput {
+        node_id: node_id.clone(),
+        desired_generation: Generation::new(generation),
+        scheduling_paused: true,
+        requested_by: Some("test".into()),
+        updated_by: None,
+        requested_unix_ms: 2_000,
+    };
+    let drain_patch = |generation| NodeDrainIntentInput {
+        node_id: node_id.clone(),
+        desired_generation: Generation::new(generation),
+        allow_workload_stop: Some(true),
+        requested_by: Some("test".into()),
+        updated_by: None,
+        requested_unix_ms: 2_000,
+    };
+
+    for result in [
+        repo.set_state_preserving_policy(&state_patch(4), None)
+            .await,
+        repo.set_scheduling_paused(&scheduling_patch(4), None).await,
+        repo.set_drain_intent(&drain_patch(4), None).await,
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(StoreError::StaleGeneration { entity: "node", .. })
+            ),
+            "a lower desired_generation patch must be refused as StaleGeneration, got {result:?}"
+        );
+    }
+    let (state, paused, allow_stop, generation): (String, i64, Option<i64>, i64) = sqlx::query_as(
+        "SELECT desired_state, scheduling_paused, allow_workload_stop, desired_generation \
+             FROM node_desired_state WHERE node_id = ?",
+    )
+    .bind(node_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "TenantReady");
+    assert_eq!(paused, 0);
+    assert_eq!(allow_stop, None);
+    assert_eq!(generation, 5);
+
+    // Even a newer generation cannot patch a tombstoned node.
+    sqlx::query("UPDATE nodes SET removed_at = '2026-03-01T00:00:00Z' WHERE node_id = ?")
+        .bind(node_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    for result in [
+        repo.set_state_preserving_policy(&state_patch(9), None)
+            .await,
+        repo.set_scheduling_paused(&scheduling_patch(9), None).await,
+        repo.set_drain_intent(&drain_patch(9), None).await,
+    ] {
+        assert!(
+            matches!(result, Err(StoreError::NotFound { entity: "node", .. })),
+            "a tombstoned node must refuse a desired-state patch as NotFound, got {result:?}"
+        );
+    }
+    let (state, paused, allow_stop, generation): (String, i64, Option<i64>, i64) = sqlx::query_as(
+        "SELECT desired_state, scheduling_paused, allow_workload_stop, desired_generation \
+             FROM node_desired_state WHERE node_id = ?",
+    )
+    .bind(node_id.as_str())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "TenantReady");
+    assert_eq!(paused, 0);
+    assert_eq!(allow_stop, None);
+    assert_eq!(generation, 5);
+
+    // Upsert-shaped patches must also not create a desired-state row for a
+    // tombstoned node without an existing row.
+    let removed_without_desired = NodeId::new("node-patch-removed-no-row").unwrap();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name, removed_at) \
+         VALUES ($1, 'host', 'host', '2026-03-01T00:00:00Z')",
+    )
+    .bind(removed_without_desired.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let state_without_row = NodeStatePatchInput {
+        node_id: removed_without_desired.clone(),
+        ..state_patch(9)
+    };
+    let drain_without_row = NodeDrainIntentInput {
+        node_id: removed_without_desired.clone(),
+        ..drain_patch(9)
+    };
+    assert!(repo
+        .set_state_preserving_policy(&state_without_row, None)
+        .await
+        .is_err());
+    assert!(repo
+        .set_drain_intent(&drain_without_row, None)
+        .await
+        .is_err());
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_desired_state WHERE node_id = ?")
+        .bind(removed_without_desired.as_str())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
 }
 
 #[tokio::test]
@@ -11502,6 +11922,68 @@ async fn test_auto_generation_reserves_once_and_replay_does_not_burn() {
         sequence_after_first,
         "an idempotent replay must not burn or change a generation"
     );
+}
+
+/// A legacy fixed-key (`request:<id>`) row with no recorded generation is
+/// backfilled atomically in the same BEGIN IMMEDIATE transaction that reserves
+/// the generation, preserving the key so later replays resolve instead of
+/// failing InvalidConfiguration.
+#[tokio::test]
+async fn test_auto_generation_fixed_key_backfills_legacy_null_generation() {
+    let (_dir, pool) = clone_race_test_pool().await;
+    let repo = OperationRepository::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_by, requested_at, created_at, updated_at) \
+         VALUES ('op-legacy-fixed', 'request:caller-fixed', 'vm', 'vm-auto', 'StartVm', \
+                 'Pending', NULL, 'legacy', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let before = sequence_value(&pool).await;
+
+    let (receipt, generation) = repo
+        .create_or_get_auto_generation(
+            &auto_operation_input("op-fixed-replay-1", "vm-auto"),
+            AutoOperationKey::Fixed("request:caller-fixed".into()),
+        )
+        .await
+        .expect("legacy fixed-key replay must backfill a generation");
+    assert!(!receipt.created);
+    assert_eq!(receipt.operation_id.as_str(), "op-legacy-fixed");
+    assert!(generation.get() > u64::try_from(before).unwrap());
+    let (recorded_generation, recorded_key): (Option<i64>, String) = sqlx::query_as(
+        "SELECT desired_generation, idempotency_key FROM operations \
+         WHERE operation_id = 'op-legacy-fixed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded_generation,
+        Some(i64::try_from(generation.get()).unwrap()),
+        "the reserved generation must be recorded on the legacy row"
+    );
+    assert_eq!(
+        recorded_key, "request:caller-fixed",
+        "the fixed key must stay resolvable after backfill"
+    );
+    let sequence_after_backfill = sequence_value(&pool).await;
+
+    let (replayed, replayed_generation) = repo
+        .create_or_get_auto_generation(
+            &auto_operation_input("op-fixed-replay-2", "vm-auto"),
+            AutoOperationKey::Fixed("request:caller-fixed".into()),
+        )
+        .await
+        .expect("subsequent fixed-key replay must resolve the recorded generation");
+    assert!(!replayed.created);
+    assert_eq!(replayed.operation_id.as_str(), "op-legacy-fixed");
+    assert_eq!(replayed_generation.get(), generation.get());
+    assert_eq!(sequence_value(&pool).await, sequence_after_backfill);
 }
 
 /// A refused node admission rolls the reservation back with the INSERT: the

@@ -418,7 +418,7 @@ INSERT INTO node_desired_state (
     requested_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     $3,
@@ -429,6 +429,9 @@ VALUES (
     NULL,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
+WHERE EXISTS (
+    SELECT 1 FROM nodes
+    WHERE node_id = $1 AND removed_at IS NULL
 )
 ON CONFLICT (node_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -438,6 +441,11 @@ ON CONFLICT (node_id) DO UPDATE SET
     state_reason = EXCLUDED.state_reason,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
+WHERE node_desired_state.desired_generation <= EXCLUDED.desired_generation
+  AND EXISTS (
+      SELECT 1 FROM nodes
+      WHERE node_id = $1 AND removed_at IS NULL
+  )
 "#;
 
 const PATCH_NODE_SCHEDULING_SQL: &str = r#"
@@ -449,6 +457,11 @@ UPDATE node_desired_state SET
     requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch'),
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch')
 WHERE node_id = $1
+  AND desired_generation <= $2
+  AND EXISTS (
+      SELECT 1 FROM nodes
+      WHERE node_id = $1 AND removed_at IS NULL
+  )
 "#;
 
 const PATCH_NODE_DRAIN_INTENT_SQL: &str = r#"
@@ -464,7 +477,7 @@ INSERT INTO node_desired_state (
     requested_at,
     updated_at
 )
-VALUES (
+SELECT
     $1,
     $2,
     'Draining',
@@ -475,6 +488,9 @@ VALUES (
     $5,
     strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch')
+WHERE EXISTS (
+    SELECT 1 FROM nodes
+    WHERE node_id = $1 AND removed_at IS NULL
 )
 ON CONFLICT (node_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -484,6 +500,11 @@ ON CONFLICT (node_id) DO UPDATE SET
     allow_workload_stop = EXCLUDED.allow_workload_stop,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
+WHERE node_desired_state.desired_generation <= EXCLUDED.desired_generation
+  AND EXISTS (
+      SELECT 1 FROM nodes
+      WHERE node_id = $1 AND removed_at IS NULL
+  )
 "#;
 
 const NODE_LIFECYCLE_SQL: &str = r#"
@@ -1490,9 +1511,10 @@ impl NodeRepository {
         conn: &mut sqlx::SqliteConnection,
         input: &NodeStatePatchInput,
     ) -> Result<(), StoreError> {
-        sqlx::query(PATCH_NODE_STATE_PRESERVING_POLICY_SQL)
+        let incoming = generation_to_i64(input.desired_generation)?;
+        let result = sqlx::query(PATCH_NODE_STATE_PRESERVING_POLICY_SQL)
             .bind(input.node_id.as_str())
-            .bind(generation_to_i64(input.desired_generation)?)
+            .bind(incoming)
             .bind(input.desired_state.as_str())
             .bind(&input.requested_by)
             .bind(&input.updated_by)
@@ -1500,6 +1522,9 @@ impl NodeRepository {
             .bind(input.requested_unix_ms)
             .execute(&mut *conn)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(Self::node_patch_refused_on(conn, input.node_id.as_str(), incoming).await?);
+        }
         Ok(())
     }
 
@@ -1534,9 +1559,10 @@ impl NodeRepository {
         conn: &mut sqlx::SqliteConnection,
         input: &NodeSchedulingPatchInput,
     ) -> Result<(), StoreError> {
+        let incoming = generation_to_i64(input.desired_generation)?;
         let result = sqlx::query(PATCH_NODE_SCHEDULING_SQL)
             .bind(input.node_id.as_str())
-            .bind(generation_to_i64(input.desired_generation)?)
+            .bind(incoming)
             .bind(&input.requested_by)
             .bind(&input.updated_by)
             .bind(input.scheduling_paused)
@@ -1545,13 +1571,44 @@ impl NodeRepository {
             .await?;
 
         if result.rows_affected() == 0 {
-            return Err(StoreError::NotFound {
-                entity: "node_desired_state",
-                id: input.node_id.to_string(),
-            });
+            return Err(Self::node_patch_refused_on(conn, input.node_id.as_str(), incoming).await?);
         }
 
         Ok(())
+    }
+
+    /// Explain a zero-row node desired-state patch: a missing or tombstoned
+    /// node is `NotFound`, while a live node whose durable generation is
+    /// already at or above the incoming value is `StaleGeneration`.
+    async fn node_patch_refused_on(
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &str,
+        incoming: i64,
+    ) -> Result<StoreError, StoreError> {
+        let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT n.removed_at, nds.desired_generation \
+             FROM nodes n \
+             LEFT JOIN node_desired_state nds ON nds.node_id = n.node_id \
+             WHERE n.node_id = ?",
+        )
+        .bind(node_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(match row {
+            Some((None, Some(current))) if current >= incoming => StoreError::StaleGeneration {
+                entity: "node",
+                id: node_id.to_string(),
+                incoming,
+            },
+            Some((None, None)) => StoreError::NotFound {
+                entity: "node_desired_state",
+                id: node_id.to_string(),
+            },
+            _ => StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            },
+        })
     }
 
     /// Record a node's drain intent.
@@ -1583,15 +1640,19 @@ impl NodeRepository {
         conn: &mut sqlx::SqliteConnection,
         input: &NodeDrainIntentInput,
     ) -> Result<(), StoreError> {
-        sqlx::query(PATCH_NODE_DRAIN_INTENT_SQL)
+        let incoming = generation_to_i64(input.desired_generation)?;
+        let result = sqlx::query(PATCH_NODE_DRAIN_INTENT_SQL)
             .bind(input.node_id.as_str())
-            .bind(generation_to_i64(input.desired_generation)?)
+            .bind(incoming)
             .bind(&input.requested_by)
             .bind(&input.updated_by)
             .bind(input.allow_workload_stop)
             .bind(input.requested_unix_ms)
             .execute(&mut *conn)
             .await?;
+        if result.rows_affected() == 0 {
+            return Err(Self::node_patch_refused_on(conn, input.node_id.as_str(), incoming).await?);
+        }
         Ok(())
     }
 

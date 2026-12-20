@@ -3402,6 +3402,68 @@ impl OperationRepository {
         let (idempotency_key, generation) = match key {
             AutoOperationKey::Fixed(key) => {
                 if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
+                    if row.2.is_none() {
+                        // A legacy fixed-key (`request:<id>`) row can predate
+                        // auto-generation and carry no recorded generation.
+                        // Reserve and record one in the same BEGIN IMMEDIATE
+                        // transaction while preserving the fixed key so later
+                        // replays resolve the row instead of failing with
+                        // InvalidConfiguration. A mismatched replay is refused
+                        // before touching the unrelated row.
+                        let (operation_id_raw, status_raw, _, operation_type, resource_id_raw, _) =
+                            row;
+                        let recorded_resource = resource_id_raw.as_deref();
+                        let requested_resource = input.resource_id.as_ref().map(ResourceId::as_str);
+                        if operation_type != input.operation_type
+                            || recorded_resource != requested_resource
+                        {
+                            let reason = format!(
+                                "already exists for {} on resource {}, not this {} on resource {}",
+                                operation_type,
+                                recorded_resource.unwrap_or("<none>"),
+                                input.operation_type,
+                                requested_resource.unwrap_or("<none>"),
+                            );
+                            tx.rollback().await?;
+                            return Err(StoreError::Conflict {
+                                entity: "operation",
+                                id: operation_id_raw,
+                                reason,
+                            });
+                        }
+                        let generation = allocate_generation(&mut tx).await?;
+                        sqlx::query(
+                            "UPDATE operations SET desired_generation = $2 \
+                             WHERE operation_id = $1 AND desired_generation IS NULL",
+                        )
+                        .bind(&operation_id_raw)
+                        .bind(generation_to_i64(generation)?)
+                        .execute(&mut *tx)
+                        .await?;
+                        let receipt = OperationReceipt {
+                            operation_id: OperationId::new(operation_id_raw).map_err(|e| {
+                                StoreError::InvalidConfiguration {
+                                    reason: e.to_string(),
+                                }
+                            })?,
+                            status: status_raw.parse().map_err(|e: _| {
+                                StoreError::InvalidConfiguration {
+                                    reason: format!("invalid operation status in database: {e}"),
+                                }
+                            })?,
+                            operation_type,
+                            resource_id: resource_id_raw.map(ResourceId::new).transpose().map_err(
+                                |e| StoreError::InvalidConfiguration {
+                                    reason: format!(
+                                        "invalid operation resource id in database: {e}"
+                                    ),
+                                },
+                            )?,
+                            created: false,
+                        };
+                        tx.commit().await?;
+                        return Ok((receipt, generation));
+                    }
                     let (receipt, generation) = auto_replay_receipt(row)?;
                     tx.rollback().await?;
                     return Ok((receipt, generation));
@@ -4414,11 +4476,29 @@ impl OperationRepository {
     }
 
     /// Auto-generation node-control create that reuses a recorded row instead
-    /// of minting a duplicate on a retry from a caller with no operation id
-    /// (the BFF/WebUI shape).
+    /// of minting a duplicate on a retry (the BFF/WebUI auto shape, or a
+    /// caller-supplied operation id replayed with the auto sentinel).
     ///
-    /// The selection, replay and insert run inside one `BEGIN IMMEDIATE`
-    /// transaction:
+    /// The liveness check, selection, replay and insert run inside one
+    /// `BEGIN IMMEDIATE` transaction:
+    /// - the node must still be live (`removed_at IS NULL`) when the
+    ///   transaction runs; a removed/missing node is refused with
+    ///   `NotFound` before any legacy row can be reactivated or reused.
+    /// - a legacy retryable `Failed` row is transitioned back to active
+    ///   `Pending` (clearing its error fields/completion timestamp) so a
+    ///   concurrent removal terminalizes it `Failed/NODE_REMOVED` instead of
+    ///   skipping an already-`Failed` legacy row.
+    /// - the node's current durable `node_desired_state.desired_generation`
+    ///   is read in this same transaction. If the reused row has no recorded
+    ///   generation, or a retryable reused row's recorded generation is not
+    ///   newer than the node's current durable generation, a fresh generation
+    ///   is allocated and recorded on the reused row atomically; a stale
+    ///   retry can therefore never lower
+    ///   `node_desired_state.desired_generation` or be rejected by the guarded
+    ///   desired-state patch. A strict terminal row keeps its recorded
+    ///   generation on an idempotent replay (equal to the node generation) but
+    ///   refreshes it if the node has advanced, while its terminal status and
+    ///   failure fields stay immutable.
     /// - an existing active or legacy retryable (`Failed` except
     ///   `NODE_REMOVED`) row for the same node/control is reused so the
     ///   retry addresses the recorded operation instead of minting a
@@ -4432,113 +4512,145 @@ impl OperationRepository {
     ///   update commit atomically.
     /// - with no reusable row, a fresh generation-derived key and `Pending`
     ///   row are inserted under the node admission guard.
+    ///
+    /// A [`AutoOperationKey::Fixed`] key (caller-supplied `meta.operation_id`,
+    /// `request:<id>`) first resolves that exact key so the recorded operation
+    /// id and key remain replayable; when the key is absent it inserts a new
+    /// row under that key rather than reusing an unrelated sibling.
     pub async fn create_or_reuse_auto_node_control_operation(
         &self,
         input: &AutoOperationCreateInput,
         key: AutoOperationKey,
         node_id: &str,
     ) -> Result<(OperationReceipt, Generation), StoreError> {
-        type Row = (String, String, Option<i64>, String, Option<String>);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
-        let existing = sqlx::query_as::<_, Row>(
-            r#"
-            SELECT operation_id, status, desired_generation, operation_type, resource_id
-            FROM operations
-            WHERE operation_type = $1
-              AND resource_kind = $2
-              AND resource_id = $3
-              AND (
-                  status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
-                  OR (
-                      status = 'Failed'
-                      AND COALESCE(error_code, '') != 'NODE_REMOVED'
-                  )
-              )
-            ORDER BY rowid DESC
-            LIMIT 1
-            "#,
-        )
-        .bind(input.operation_type.as_str())
-        .bind(input.resource_kind.as_str())
-        .bind(input.resource_id.as_ref().map(ResourceId::as_str))
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some((operation_id, status, desired_generation, operation_type, resource_id)) =
-            existing
-        {
-            let receipt = OperationReceipt {
-                operation_id: OperationId::new(operation_id).map_err(|e| {
-                    StoreError::InvalidConfiguration {
-                        reason: e.to_string(),
-                    }
-                })?,
-                status: status
-                    .parse()
-                    .map_err(|e: _| StoreError::InvalidConfiguration {
-                        reason: format!("invalid operation status in database: {e}"),
-                    })?,
-                operation_type,
-                resource_id: resource_id.map(ResourceId::new).transpose().map_err(|e| {
-                    StoreError::InvalidConfiguration {
-                        reason: format!("invalid operation resource id in database: {e}"),
-                    }
-                })?,
-                created: false,
-            };
-            let generation = match desired_generation {
-                Some(generation) => {
-                    let generation = u64::try_from(generation).map_err(|_| {
-                        StoreError::InvalidConfiguration {
-                            reason: format!(
-                                "recorded generation for operation '{}' is negative",
-                                receipt.operation_id
-                            ),
-                        }
-                    })?;
-                    tx.rollback().await?;
-                    Generation::new(generation)
-                }
-                None => {
-                    let generation = allocate_generation(&mut tx).await?;
-                    // Record the generation that this retried request will
-                    // persist into the node desired state. The legacy row
-                    // keeps its original idempotency key (so explicit
-                    // `request:<id>` replays still resolve), but the journal
-                    // now reflects the generation it actually carried.
-                    sqlx::query(
-                        "UPDATE operations SET desired_generation = $2 \
-                         WHERE operation_id = $1 AND desired_generation IS NULL",
-                    )
-                    .bind(receipt.operation_id.as_str())
-                    .bind(generation_to_i64(generation)?)
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    generation
-                }
-            };
-            return Ok((receipt, generation));
+
+        // Revalidate node liveness inside the reuse transaction. The service
+        // checks liveness before entering this method, but removal can commit
+        // between that check and this write transaction. A removed node must
+        // never reuse/reactivate a legacy operation row.
+        let removed_at: Option<Option<String>> =
+            sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = ?")
+                .bind(node_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match removed_at {
+            Some(None) => {}
+            _ => {
+                tx.rollback().await?;
+                return Err(StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                });
+            }
         }
 
-        let (idempotency_key, generation) = match key {
+        let (existing, fixed_key) = match key {
             AutoOperationKey::Fixed(key) => {
-                if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
-                    let (receipt, generation) = auto_replay_receipt(row)?;
-                    tx.rollback().await?;
-                    return Ok((receipt, generation));
-                }
-                let generation = allocate_generation(&mut tx).await?;
-                (key, generation)
+                let row = sqlx::query_as::<_, NodeControlReuseRow>(
+                    r#"
+                    SELECT operation_id, status, desired_generation, operation_type,
+                           resource_id, error_code
+                    FROM operations
+                    WHERE idempotency_key = $1
+                    "#,
+                )
+                .bind(&key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                (row, Some(key))
             }
             AutoOperationKey::PerGeneration(build) => {
-                let generation = allocate_generation(&mut tx).await?;
-                (build(generation), generation)
+                let row = sqlx::query_as::<_, NodeControlReuseRow>(
+                    r#"
+                    SELECT operation_id, status, desired_generation, operation_type,
+                           resource_id, error_code
+                    FROM operations
+                    WHERE operation_type = $1
+                      AND resource_kind = $2
+                      AND resource_id = $3
+                      AND (
+                          status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+                          OR (
+                              status = 'Failed'
+                              AND COALESCE(error_code, '') != 'NODE_REMOVED'
+                          )
+                      )
+                    ORDER BY rowid DESC
+                    LIMIT 1
+                    "#,
+                )
+                .bind(input.operation_type.as_str())
+                .bind(input.resource_kind.as_str())
+                .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+                .fetch_optional(&mut *tx)
+                .await?;
+                match row {
+                    Some(row) => (Some(row), None),
+                    None => {
+                        let generation = allocate_generation(&mut tx).await?;
+                        let generated_key = build(generation);
+                        let result = Self::insert_node_control_operation_tx(
+                            &mut tx,
+                            input,
+                            &generated_key,
+                            generation,
+                            node_id,
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        return Ok(result);
+                    }
+                }
             }
         };
 
+        if let Some(row) = existing {
+            let recorded_resource = row.4.as_deref();
+            let requested_resource = input.resource_id.as_ref().map(ResourceId::as_str);
+            if row.3 != input.operation_type || recorded_resource != requested_resource {
+                let reason = format!(
+                    "already exists for {} on resource {}, not this {} on resource {}",
+                    row.3,
+                    recorded_resource.unwrap_or("<none>"),
+                    input.operation_type,
+                    requested_resource.unwrap_or("<none>"),
+                );
+                tx.rollback().await?;
+                return Err(StoreError::Conflict {
+                    entity: "operation",
+                    id: row.0,
+                    reason,
+                });
+            }
+            let result = reuse_node_control_row_on(&mut tx, input, node_id, row).await?;
+            tx.commit().await?;
+            return Ok(result);
+        }
+
+        // Only the Fixed-key branch can find no existing row here; the
+        // PerGeneration branch returned from its match above.
+        let fixed_key = fixed_key.ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: "node-control auto create reached insert without a fixed key".into(),
+        })?;
+        let generation = allocate_generation(&mut tx).await?;
+        let result =
+            Self::insert_node_control_operation_tx(&mut tx, input, &fixed_key, generation, node_id)
+                .await?;
+        tx.commit().await?;
+        Ok(result)
+    }
+
+    async fn insert_node_control_operation_tx(
+        conn: &mut SqliteConnection,
+        input: &AutoOperationCreateInput,
+        idempotency_key: &str,
+        generation: Generation,
+        node_id: &str,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
         let insert = sqlx::query(INSERT_OPERATION_SQL)
             .bind(input.operation_id.as_str())
-            .bind(idempotency_key.as_str())
+            .bind(idempotency_key)
             .bind(input.resource_kind.as_str())
             .bind(input.resource_id.as_ref().map(ResourceId::as_str))
             .bind(&input.operation_type)
@@ -4556,20 +4668,17 @@ impl OperationRepository {
             .bind(Option::<&str>::None)
             .bind(input.requested_unix_ms)
             .bind(Some(node_id))
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         if insert.rows_affected() == 0 {
-            if let Some(row) = select_operation_by_key(&mut tx, &idempotency_key).await? {
-                let (receipt, generation) = auto_replay_receipt(row)?;
-                tx.rollback().await?;
-                return Ok((receipt, generation));
+            if let Some(row) = select_operation_by_key(&mut *conn, idempotency_key).await? {
+                return auto_replay_receipt(row);
             }
             return Err(StoreError::NotFound {
                 entity: "node",
                 id: node_id.to_string(),
             });
         }
-        tx.commit().await?;
         Ok((
             OperationReceipt {
                 operation_id: input.operation_id.clone(),
@@ -7428,6 +7537,165 @@ async fn select_operation_by_key(
     .bind(idempotency_key)
     .fetch_optional(conn)
     .await?)
+}
+
+type NodeControlReuseRow = (
+    String,
+    String,
+    Option<i64>,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+/// Apply the node-control reuse rules to an existing operation row inside the
+/// caller's `BEGIN IMMEDIATE` transaction: backfill/reserve a strictly newer
+/// generation when the recorded generation is missing or not newer than the
+/// node's durable desired-state generation, and reactivate a retryable legacy
+/// `Failed` row to active `Pending` so removal terminalizes it.
+async fn reuse_node_control_row_on(
+    conn: &mut SqliteConnection,
+    input: &AutoOperationCreateInput,
+    node_id: &str,
+    row: NodeControlReuseRow,
+) -> Result<(OperationReceipt, Generation), StoreError> {
+    let (operation_id_raw, status_raw, recorded_i64, operation_type, resource_id_raw, error_code) =
+        row;
+    let operation_id =
+        OperationId::new(operation_id_raw).map_err(|e| StoreError::InvalidConfiguration {
+            reason: e.to_string(),
+        })?;
+    let status: OperationStatus =
+        status_raw
+            .parse()
+            .map_err(|e: _| StoreError::InvalidConfiguration {
+                reason: format!("invalid operation status in database: {e}"),
+            })?;
+    let resource_id = resource_id_raw
+        .map(ResourceId::new)
+        .transpose()
+        .map_err(|e| StoreError::InvalidConfiguration {
+            reason: format!("invalid operation resource id in database: {e}"),
+        })?;
+    let recorded = match recorded_i64 {
+        Some(value) => {
+            let value = u64::try_from(value).map_err(|_| StoreError::InvalidConfiguration {
+                reason: format!(
+                    "recorded generation for operation '{}' is negative",
+                    operation_id
+                ),
+            })?;
+            Some(Generation::new(value))
+        }
+        None => None,
+    };
+    let retryable = matches!(
+        status_raw.as_str(),
+        "Pending" | "Accepted" | "Running" | "RetryPending"
+    ) || (status_raw == "Failed" && error_code.as_deref() != Some("NODE_REMOVED"));
+
+    let current_generation_i64: Option<i64> =
+        sqlx::query_scalar("SELECT desired_generation FROM node_desired_state WHERE node_id = ?")
+            .bind(node_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let current_generation = match current_generation_i64 {
+        Some(value) => {
+            Some(
+                u64::try_from(value).map_err(|_| StoreError::InvalidConfiguration {
+                    reason: format!(
+                        "node_desired_state generation for node '{node_id}' is negative"
+                    ),
+                })?,
+            )
+        }
+        None => None,
+    };
+
+    let missing_generation = recorded.is_none();
+    let recorded_not_newer = match (recorded, current_generation) {
+        (Some(recorded), Some(current)) => recorded.get() <= current,
+        _ => false,
+    };
+    let recorded_older = match (recorded, current_generation) {
+        (Some(recorded), Some(current)) => recorded.get() < current,
+        _ => false,
+    };
+    // Backfill a legacy row with no recorded generation even when it is
+    // strict terminal (a fixed-key replay must stay resolvable instead of
+    // failing InvalidConfiguration). A retryable row being reused for a new
+    // transition needs a strictly newer generation whenever its recorded value
+    // is not newer than the node's durable generation. A strict terminal
+    // replay keeps its recorded generation when it is equal to the node's
+    // generation (idempotent replay), but refreshes it when the node has
+    // advanced past it so the guarded desired-state patch cannot regress or
+    // refuse the replay.
+    let should_allocate = missing_generation || (retryable && recorded_not_newer) || recorded_older;
+    let generation = if should_allocate {
+        allocate_generation(conn).await?
+    } else {
+        recorded.ok_or_else(|| StoreError::InvalidConfiguration {
+            reason: format!(
+                "reused operation '{}' has no recorded generation after reuse decided not to allocate",
+                operation_id
+            ),
+        })?
+    };
+    let reactivate = retryable && status_raw == "Failed";
+
+    if should_allocate || reactivate {
+        let desired_generation_bind = if should_allocate {
+            Some(generation_to_i64(generation)?)
+        } else {
+            None
+        };
+        let reactivate_bind = i64::from(reactivate);
+        sqlx::query(
+            r#"
+            UPDATE operations SET
+                desired_generation = COALESCE($2, desired_generation),
+                status = CASE
+                    WHEN $3 = 1 AND status = 'Failed' THEN 'Pending'
+                    ELSE status
+                END,
+                error_code = CASE
+                    WHEN $3 = 1 AND status = 'Failed' THEN NULL
+                    ELSE error_code
+                END,
+                error_message = CASE
+                    WHEN $3 = 1 AND status = 'Failed' THEN NULL
+                    ELSE error_message
+                END,
+                completed_at = CASE
+                    WHEN $3 = 1 AND status = 'Failed' THEN NULL
+                    ELSE completed_at
+                END,
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch')
+            WHERE operation_id = $1
+            "#,
+        )
+        .bind(operation_id.as_str())
+        .bind(desired_generation_bind)
+        .bind(reactivate_bind)
+        .bind(input.requested_unix_ms)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    Ok((
+        OperationReceipt {
+            operation_id,
+            status: if reactivate {
+                OperationStatus::Pending
+            } else {
+                status
+            },
+            operation_type,
+            resource_id,
+            created: false,
+        },
+        generation,
+    ))
 }
 
 /// Description of an already-recorded auto-generation operation.

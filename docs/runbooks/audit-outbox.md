@@ -133,22 +133,34 @@ completes truthfully (including legacy `Accepted` or
 `Failed/DISPATCH_FAILED` rows). Fresh-id retries from the BFF/WebUI
 (empty `meta.operation_id` with the auto-generation handoff) atomically
 reuse the newest retryable `Pending`/legacy `Accepted`/`Failed` row for
-the same node and control instead of minting a duplicate (a legacy row
-with no generation gets one reserved and recorded), and after the state
-writes and audit commit succeed every remaining stale retryable sibling
-row for that node/control is reconciled `Succeeded`; strict terminal rows
-(`Succeeded`, `Rejected`, `Cancelled`, `Stale`, `Conflict`,
-`Failed/NODE_REMOVED`) are never reused or rewritten. The five handlers
-serialize on a process-wide lock across service clones so an in-process
-retry cannot complete another handler's in-flight `Pending` row before
-its required writes are known committed (this lock is not cross-process;
-single-writer control-plane deployment is assumed). An already-applied
-retry (`DrainNode` on an already-Draining node or `EnterMaintenance` on an
-already-Maintenance node) re-applies/verifies its required membership
-write when applicable, reconciles stale retryable rows, and returns the
-newest recorded operation id (including a strict terminal history row)
-instead of a synthetic id; a synthetic id is returned only when no row
-exists.
+the same node and control instead of minting a duplicate; an explicit
+`meta.operation_id` with the auto-generation handoff resolves its exact
+`request:<id>` key instead. A legacy row with no generation gets one
+reserved and recorded in the same reuse transaction while the key stays
+resolvable, and reuse checks the node's durable desired generation in the
+transaction and allocates a strictly newer generation for a reused
+retryable row whose recorded generation is missing or not newer (and
+refreshes an older recorded generation on a fixed-key replay while keeping
+strict terminal status and failure fields immutable) so
+`node_desired_state.desired_generation` never regresses. Reuse also
+revalidates node liveness in the transaction and reactivates a legacy
+retryable `Failed` row to active `Pending` so a concurrent removal
+terminalizes it `Failed/NODE_REMOVED`. After the state writes and audit
+commit succeed every remaining stale retryable sibling row for that
+node/control is reconciled `Succeeded`; fresh-id auto retries never reuse
+or rewrite strict terminal rows (`Succeeded`, `Rejected`, `Cancelled`,
+`Stale`, `Conflict`, `Failed/NODE_REMOVED`), while an explicit fixed-key
+replay may only backfill or refresh the recorded generation (status and
+failure fields stay immutable). The five handlers serialize on a
+process-wide lock across service clones so an in-process retry cannot
+complete another handler's in-flight `Pending` row before its required
+writes are known committed (this lock is not cross-process; single-writer
+control-plane deployment is assumed). An already-applied retry (`DrainNode`
+on an already-Draining node or `EnterMaintenance` on an already-Maintenance
+node) re-applies/verifies its required membership write when applicable,
+reconciles stale retryable rows, and returns the newest recorded operation
+id (including a strict terminal history row) instead of a synthetic id; a
+synthetic id is returned only when no row exists.
 
 An intent failure (e.g. pause/resume on a node with no
 `node_desired_state` row) rolls the enqueue back and writes exactly one
@@ -157,12 +169,13 @@ membership write failure fails an active/requested operation truthfully
 (`Failed/INTENT_PERSISTENCE_FAILED`) and patches the committed outbox row
 to `failed` with the error's non-2xx status; the applied intent state and
 its evidence remain. An already-draining `DrainNode` retry whose
-`allow_workload_stop=true` path fails to journal a `StopVm` fails the
-requested/recorded retryable row truthfully as `Failed/DRAIN_BLOCKED`
-(guarded update with one `OperationFailed` event, no claimable row left
-behind) and returns 409; that branch changes no node state, so it
-enqueues no outbox row and the adapter records the one direct failed
-audit row (gRPC FailedPrecondition maps to 412).
+`allow_workload_stop=true` path fails to journal a `StopVm` fails every
+retryable row for that node/control truthfully as `Failed/DRAIN_BLOCKED`
+(each row gets a guarded update with its own `OperationFailed` event,
+strict terminal rows stay unchanged, no claimable row is left behind) and
+returns 409; that branch changes no node state, so it enqueues no outbox
+row and the adapter records the one direct failed audit row (gRPC
+FailedPrecondition maps to 412).
 
 **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot` commit the row with the **intent write**

@@ -3144,9 +3144,7 @@ impl LifecycleServiceImplementation {
         meta: &proto::RequestMeta,
         idempotency_discriminator: Option<String>,
     ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
-        if meta.desired_state_version != DESIRED_GENERATION_AUTO
-            || !meta.operation_id.trim().is_empty()
-        {
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
             return self
                 .create_operation_and_emit(
                     operation_type,
@@ -3173,25 +3171,35 @@ impl LifecycleServiceImplementation {
             chv_common::gen_resource_id()
         ))
         .map_err(|e| ControlPlaneServiceError::Internal(format!("invalid operation_id: {}", e)))?;
-        let operation_type_for_key = operation_type.to_string();
-        let node_for_key = node_id.to_string();
-        let resource_for_key = resource_id_str;
-        let key = AutoOperationKey::PerGeneration(Box::new(move |generation| {
-            match idempotency_discriminator {
-                Some(discriminator) => format!(
-                    "{}:{}:{}:{}:{}",
-                    operation_type_for_key,
-                    node_for_key,
-                    resource_for_key,
-                    generation,
-                    discriminator
-                ),
-                None => format!(
-                    "{}:{}:{}:{}",
-                    operation_type_for_key, node_for_key, resource_for_key, generation
-                ),
-            }
-        }));
+        let caller_operation_id = meta.operation_id.trim();
+        let caller_correlation_id = if caller_operation_id.is_empty() {
+            None
+        } else {
+            Some(caller_operation_id.to_string())
+        };
+        let key = if caller_operation_id.is_empty() {
+            let operation_type_for_key = operation_type.to_string();
+            let node_for_key = node_id.to_string();
+            let resource_for_key = resource_id_str;
+            AutoOperationKey::PerGeneration(Box::new(move |generation| {
+                match idempotency_discriminator {
+                    Some(discriminator) => format!(
+                        "{}:{}:{}:{}:{}",
+                        operation_type_for_key,
+                        node_for_key,
+                        resource_for_key,
+                        generation,
+                        discriminator
+                    ),
+                    None => format!(
+                        "{}:{}:{}:{}",
+                        operation_type_for_key, node_for_key, resource_for_key, generation
+                    ),
+                }
+            }))
+        } else {
+            AutoOperationKey::Fixed(format!("request:{caller_operation_id}"))
+        };
         let input = AutoOperationCreateInput {
             operation_id,
             resource_kind,
@@ -3201,7 +3209,7 @@ impl LifecycleServiceImplementation {
             requested_by: Self::normalize_requested_by(meta),
             updated_by: None,
             observed_generation: None,
-            correlation_id: None,
+            correlation_id: caller_correlation_id.clone(),
             requested_unix_ms: now,
         };
         let (receipt, generation) = self
@@ -3214,6 +3222,20 @@ impl LifecycleServiceImplementation {
                 }
                 other => other.into(),
             })?;
+        if !receipt.created {
+            let recorded_resource = receipt.resource_id.as_ref().map(ResourceId::as_str);
+            let requested_resource = resource_id.as_ref().map(ResourceId::as_str);
+            if receipt.operation_type != operation_type || recorded_resource != requested_resource {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} already exists for {} on resource {}, not this {} on resource {}",
+                    receipt.operation_id,
+                    receipt.operation_type,
+                    recorded_resource.unwrap_or("<none>"),
+                    operation_type,
+                    requested_resource.unwrap_or("<none>"),
+                )));
+            }
+        }
         self.event_repo
             .append(&EventAppendInput {
                 occurred_unix_ms: now,
@@ -3225,7 +3247,7 @@ impl LifecycleServiceImplementation {
                 operation_id: Some(receipt.operation_id.clone()),
                 actor_id: None,
                 requested_by: Self::normalize_requested_by(meta),
-                correlation_id: None,
+                correlation_id: caller_correlation_id,
                 message: format!("{} started", operation_type),
                 details: None,
             })
@@ -4505,6 +4527,45 @@ impl LifecycleServiceImplementation {
             .cloned()
             .map(|id| Self::parse_recorded_node_control_operation_id(operation_type, id))
             .transpose()
+    }
+
+    /// Fail every retryable row for one node control after a Drain StopVm
+    /// journal failure. Strict terminal rows (`Succeeded`, `Rejected`,
+    /// `Cancelled`, `Stale`, `Conflict`, `Failed/NODE_REMOVED`) are never
+    /// listed or rewritten; each row that actually transitions gets its own
+    /// guarded failure update and `OperationFailed` event, leaving zero
+    /// claimable rows. A concurrent removal outcome (`NODE_REMOVED`) wins and
+    /// is reported as the removed-node refusal.
+    async fn fail_all_retryable_node_control_operations(
+        &self,
+        operation_type: &str,
+        node_id: &NodeId,
+        code: &str,
+        message: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let ids = self
+            .operation_repo
+            .completable_node_control_operation_ids(operation_type, "node", node_id.as_str())
+            .await?;
+        let mut node_removed = false;
+        for id in ids {
+            let operation_id = Self::parse_recorded_node_control_operation_id(operation_type, id)?;
+            self.fail_node_control_operation(&operation_id, code, message)
+                .await?;
+            if self
+                .operation_failed_with_code(&operation_id, "NODE_REMOVED")
+                .await?
+            {
+                // Keep processing the remaining siblings so a concurrent
+                // removal cannot leave another claimable row behind; report
+                // the removed-node outcome after reconciliation finishes.
+                node_removed = true;
+            }
+        }
+        if node_removed {
+            return Err(Self::node_removed_during_admission());
+        }
+        Ok(())
     }
 
     async fn fail_requested_or_recorded_node_control_operation(
@@ -7168,10 +7229,9 @@ impl LifecycleService for LifecycleServiceImplementation {
                             "failed to journal StopVm for drain of {}: {}",
                             workload.vm_id, err
                         );
-                        self.fail_requested_or_recorded_node_control_operation(
+                        self.fail_all_retryable_node_control_operations(
                             "DrainNode",
                             &node_id,
-                            &meta,
                             "DRAIN_BLOCKED",
                             &message,
                         )
@@ -7221,14 +7281,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                         "failed to journal StopVm for drain of {}: {}",
                         workload.vm_id, err
                     );
-                    self.fail_node_control_operation(&operation_id, "DRAIN_BLOCKED", &message)
-                        .await?;
-                    if self
-                        .operation_failed_with_code(&operation_id, "NODE_REMOVED")
-                        .await?
-                    {
-                        return Err(Self::node_removed_during_admission());
-                    }
+                    self.fail_all_retryable_node_control_operations(
+                        "DrainNode",
+                        &node_id,
+                        "DRAIN_BLOCKED",
+                        &message,
+                    )
+                    .await?;
                     return Err(Self::cluster_refusal(409, "DRAIN_BLOCKED", message));
                 }
             }

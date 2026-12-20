@@ -658,12 +658,26 @@ retryable `Failed` row from the old accept-for-dispatch model (including
 control's state is applied; `Failed/NODE_REMOVED` remains terminal. A
 fresh-id BFF/WebUI retry (empty `meta.operation_id` plus the
 auto-generation handoff) atomically reuses the newest retryable row for
-the same node/control instead of minting a duplicate (reserving and
-recording a generation for a legacy row with none), and after the state
-writes and audit commit succeed reconciles any remaining stale retryable
-sibling rows for that node/control to `Succeeded`; strict terminal rows
-(`Succeeded`, `Rejected`, `Cancelled`, `Stale`, `Conflict`,
-`Failed/NODE_REMOVED`) are never reused or rewritten. An
+the same node/control instead of minting a duplicate, and a caller-supplied
+`meta.operation_id` with the auto handoff resolves its exact
+`request:<id>` key instead; a legacy row with no recorded generation
+reserves and records one in that same reuse transaction while the key
+stays resolvable, and reuse reads the node's durable
+`node_desired_state.desired_generation` in the transaction and allocates a
+strictly newer generation for a retried retryable row whose recorded
+generation is missing or not newer (and refreshes an older recorded
+generation on a fixed-key replay while keeping strict terminal status and
+failure fields immutable; node desired-state patches also refuse lower
+generations and tombstoned nodes). Reuse revalidates node liveness in
+that transaction and reactivates a legacy retryable `Failed` row to active
+`Pending` so a concurrent removal terminalizes it `Failed/NODE_REMOVED`
+instead of skipping it as already `Failed`. After the state writes and
+audit commit succeed, any remaining stale retryable sibling rows for that
+node/control are reconciled to `Succeeded`; fresh-id auto retries never
+reuse or rewrite strict terminal rows (`Succeeded`, `Rejected`, `Cancelled`,
+`Stale`, `Conflict`, `Failed/NODE_REMOVED`) (an explicit fixed-key replay may
+backfill or refresh only its recorded generation while status and failure
+fields stay immutable). An
 already-applied retry (`DrainNode` on Draining, `EnterMaintenance` on
 Maintenance) applies/verifies the required membership write when
 applicable and returns the newest recorded operation id — including a
@@ -674,10 +688,11 @@ in-flight `Pending` row before its required writes are known committed;
 this lock is not cross-process, so a second control-plane process writing
 the same database remains outside the guarantee (single-writer
 control-plane deployment assumption). `DrainNode` on an already-draining
-node with `allow_workload_stop=true` fails its requested/recorded
-retryable row truthfully as `Failed/DRAIN_BLOCKED` when a `StopVm` journal
-write fails, leaving no claimable row, and its audit is one direct failed
-row (no state changed).
+node with `allow_workload_stop=true` fails every retryable row for that
+node/control truthfully as `Failed/DRAIN_BLOCKED` when a `StopVm` journal
+write fails (guarded per-row updates with one `OperationFailed` event per
+transition, strict terminal rows left unchanged, zero claimable rows), and
+its audit is one direct failed row (no state changed).
 
 Journal-anchoring these five (putting the outbox row in the operation
 INSERT) was **rejected** for this slice: that row commits before the
