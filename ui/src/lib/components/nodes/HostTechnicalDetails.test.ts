@@ -48,4 +48,49 @@ describe('HostTechnicalDetails', () => {
 		const failures = screen.getByTestId('recorded-failures');
 		expect(badgeTone(failures, 'Rejected')).toBe('failed');
 	});
+
+	it('sanitizes recorded failure diagnostics while preserving complete non-sensitive prose', () => {
+		render(HostTechnicalDetails, {
+			props: {
+				summary,
+				tasks: [
+					{
+						task_id: 'task-failed',
+						status: 'Failed',
+						summary: 'Drain host',
+						operation: 'DrainNode',
+						started_unix_ms: 1,
+						error_code: 'DRAIN_FAILED',
+						error_message: [
+							'Drain failed: instance checkout-api-047 did not stop in time.',
+							'Retry maintenance after the guest shuts down.',
+							'password=host-password-secret',
+							'Authorization: Bearer host-bearer-secret',
+							'session_token=host-session-secret',
+							'PATH=/usr/local/sbin:/usr/bin',
+							'failure context {"env":{"HOME":"/root/host-secret-home"}}'
+						].join('\n')
+					}
+				],
+				nowMs: 1_000,
+				receivedAtMs: null
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		const text = failures.textContent ?? '';
+		expect(text).toContain(
+			'Drain failed: instance checkout-api-047 did not stop in time.'
+		);
+		expect(text).toContain('Retry maintenance after the guest shuts down.');
+		for (const secret of [
+			'host-password-secret',
+			'host-bearer-secret',
+			'host-session-secret',
+			'/usr/local/sbin',
+			'/root/host-secret-home'
+		]) {
+			expect(text).not.toContain(secret);
+		}
+	});
 });

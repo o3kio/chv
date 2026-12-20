@@ -4,6 +4,7 @@
 	import CopyableId from '#lib/components/shell/CopyableId.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import type { AttachedNic, AttachedVolume, RelatedTask } from '#lib/bff/types.ts';
+	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
 	import {
 		formatInterfaceAddresses,
 		recordedFailures,
@@ -32,7 +33,13 @@
 		snapshotCount = 0
 	}: Props = $props();
 
-	const failedTasks = $derived(recordedFailures(recentTasks));
+	const failedTasks = $derived(
+		recordedFailures(recentTasks).map((task) => ({
+			...task,
+			error_code: sanitizeDiagnosticText(task.error_code),
+			error_message: sanitizeDiagnosticText(task.error_message)
+		}))
+	);
 	const host = $derived(
 		valueOrNotAvailable(nodeId, 'Host placement was not supplied for this instance.')
 	);

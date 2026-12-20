@@ -81,4 +81,44 @@ describe('VolumeTechnicalDetails', () => {
 		const badge = within(failures).getByText('Rejected', { exact: true });
 		expect(badge.getAttribute('data-tone')).toBe('failed');
 	});
+
+	it('sanitizes recorded failure diagnostics while preserving complete non-sensitive prose', () => {
+		render(VolumeTechnicalDetails, {
+			props: {
+				detail: makeDetail(false, [
+					{
+						task_id: 'task-failed',
+						status: 'Failed',
+						summary: 'Attach volume',
+						operation: 'AttachVolume',
+						started_unix_ms: 1,
+						error_code: 'ATTACH_FAILED',
+						error_message: [
+							'Attach failed: device vdb is already in use.',
+							'Detach the device and retry.',
+							'password=volume-password-secret',
+							'Authorization: Bearer volume-bearer-secret',
+							'session_token=volume-session-secret',
+							'PATH=/usr/local/sbin:/usr/bin',
+							'failure context {"env":{"PATH":"/opt/volume-secret-path"}}'
+						].join('\n')
+					}
+				])
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		const text = failures.textContent ?? '';
+		expect(text).toContain('Attach failed: device vdb is already in use.');
+		expect(text).toContain('Detach the device and retry.');
+		for (const secret of [
+			'volume-password-secret',
+			'volume-bearer-secret',
+			'volume-session-secret',
+			'/usr/local/sbin',
+			'/opt/volume-secret-path'
+		]) {
+			expect(text).not.toContain(secret);
+		}
+	});
 });

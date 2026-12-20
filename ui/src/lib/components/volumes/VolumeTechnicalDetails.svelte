@@ -4,6 +4,7 @@
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import type { VolumeDetailModel } from '#lib/webui/volume-detail-model.ts';
 	import type { RelatedTask } from '#lib/bff/types.ts';
+	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
 	import {
 		notAvailable,
 		notObserved,
@@ -20,7 +21,13 @@
 	let { detail }: Props = $props();
 
 	const summary = $derived(detail.summary);
-	const failures = $derived(recordedFailures<RelatedTask>(detail.recent_tasks));
+	const failures = $derived(
+		recordedFailures<RelatedTask>(detail.recent_tasks).map((task) => ({
+			...task,
+			error_code: sanitizeDiagnosticText(task.error_code),
+			error_message: sanitizeDiagnosticText(task.error_message)
+		}))
+	);
 	const readOnly = $derived(readOnlyPresentation(summary.read_only));
 
 	const technicalProps = $derived([

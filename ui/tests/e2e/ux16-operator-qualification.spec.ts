@@ -21,15 +21,17 @@ import {
  *
  * These are deterministic, mocked browser journeys against the shared
  * 120-instance fixture in ux16-qualification-fixtures.ts. They prove
- * functional behavior, role authorization, keyboard/focus behavior, Axe
- * checks and reflow-equivalence. They are NOT production proof and do not
- * replace the human usability study recorded in docs/evidence/webui-ux.
+ * functional behavior, client-side role-cookie UI gating, keyboard/focus
+ * behavior, Axe checks and reflow-equivalence. Mocked BFF/API responses are
+ * identical across roles, so server-side authorization is NOT exercised.
+ * They are NOT production proof and do not replace the human usability study
+ * recorded in docs/evidence/webui-ux.
  */
 
 test.describe.configure({ timeout: 180_000 });
 
 type ChecklistEntry = {
-	status: 'passed' | 'observed-unresolved' | 'pending';
+	status: 'passed' | 'observed-unresolved' | 'blocked' | 'pending';
 	source: 'assertion' | 'observed-output' | 'pending-manual';
 	detail: string;
 };
@@ -62,6 +64,8 @@ interface ScreenshotResult {
 	bytes?: number;
 	width?: number;
 	height?: number;
+	pixelWidth?: number | null;
+	pixelHeight?: number | null;
 	error?: string;
 }
 
@@ -143,7 +147,8 @@ async function readSessionMetrics(page: Page) {
 async function finishJourney(
 	page: Page,
 	fixture: QualificationFixture,
-	meta: JourneyMeta
+	meta: JourneyMeta,
+	status: 'passed' | 'failed' = 'passed'
 ): Promise<void> {
 	const sessionMetrics = await readSessionMetrics(page);
 	const durationMs = Date.now() - meta.startedAt;
@@ -156,7 +161,7 @@ async function finishJourney(
 		role: meta.role,
 		theme: meta.theme,
 		viewport: meta.viewport,
-		status: 'passed',
+		status,
 		durationMs,
 		startedAt: new Date(meta.startedAt).toISOString(),
 		finishedAt: new Date().toISOString(),
@@ -254,32 +259,49 @@ function rowCheckbox(page: Page, vmId: string, name: string) {
 async function captureScreenshot(
 	page: Page,
 	name: string,
-	dimensions?: { width: number; height: number }
+	dimensions: { width: number; height: number }
 ): Promise<ScreenshotResult> {
 	const dir = qualificationScreenshotDir();
 	fs.mkdirSync(dir, { recursive: true });
 	const file = `${name}.png`;
+	const absolute = path.join(dir, file);
 	try {
 		const buffer = await page.screenshot({ animations: 'disabled' });
-		fs.writeFileSync(path.join(dir, file), buffer);
 		const pngSignature = '89504e470d0a1a0a';
 		const isPng =
-			buffer.length >= 24 && buffer.subarray(0, 8).toString('hex') === pngSignature;
+			buffer.length >= 24 &&
+			buffer.subarray(0, 8).toString('hex') === pngSignature &&
+			buffer.readUInt32BE(8) === 13 &&
+			buffer.subarray(12, 16).toString('ascii') === 'IHDR';
+		if (!isPng) {
+			throw new Error(`Captured file ${name} is not a valid PNG with an IHDR header`);
+		}
+		const pixelWidth = buffer.readUInt32BE(16);
+		const pixelHeight = buffer.readUInt32BE(20);
+		if (pixelWidth !== dimensions.width || pixelHeight !== dimensions.height) {
+			throw new Error(
+				`Captured PNG ${name} was ${pixelWidth}x${pixelHeight}, expected ${dimensions.width}x${dimensions.height}`
+			);
+		}
+		fs.writeFileSync(absolute, buffer);
 		return {
 			name,
 			file: `screenshots/${file}`,
 			status: 'captured',
 			bytes: buffer.length,
-			width: dimensions?.width,
-			height: dimensions?.height,
-			pixelWidth: isPng ? buffer.readUInt32BE(16) : null,
-			pixelHeight: isPng ? buffer.readUInt32BE(20) : null
+			width: dimensions.width,
+			height: dimensions.height,
+			pixelWidth,
+			pixelHeight
 		};
 	} catch (error) {
+		fs.rmSync(absolute, { force: true });
 		return {
 			name,
 			file: `screenshots/${file}`,
 			status: 'blocked',
+			width: dimensions.width,
+			height: dimensions.height,
 			error: error instanceof Error ? error.message : String(error)
 		};
 	}
@@ -748,45 +770,36 @@ test.describe('UX16 operator qualification journeys', () => {
 			'One disclosure contained stable IDs, host link, state source, snapshots=2, 2 volume attachments with devices, 2 NICs with addresses'
 		);
 
-		// Honest unresolved finding: this surface renders raw error_message in
-		// recorded-failures with no client sanitizer. Record the observation
-		// instead of asserting redaction that the implementation does not have.
+		// Recorded failure diagnostics share the canonical task-detail sanitizer.
+		// Non-sensitive prose must remain complete while credentials/session/PATH
+		// markers are absent.
 		const recordedFailures = disclosure.getByTestId('recorded-failures');
 		await expect(recordedFailures).toContainText('PLACEMENT_FAILED');
-		const rawFailureText = await recordedFailures.innerText();
-		const leakedMarkers = [
+		await expect(recordedFailures).toContainText(
+			'Placement rejected: no schedulable host has 8 GiB free memory. Desired running, observed stopped.'
+		);
+		await expect(recordedFailures).toContainText(
+			'Retry after freeing capacity or pinning a host.'
+		);
+		const failureText = await recordedFailures.innerText();
+		for (const marker of [
 			'qual-password-secret-047',
 			'qual-bearer-secret-047',
 			'qual-session-secret-047',
 			'/usr/local/sbin'
-		].filter((marker) => rawFailureText.includes(marker));
-		if (leakedMarkers.length > 0) {
-			meta.findings?.push({
-				id: 'technical-details-raw-failure-message',
-				status: 'observed-unresolved',
-				detail: `VmTechnicalDetails recorded-failures rendered unsanitized error_message markers: ${leakedMarkers.join(', ')}`
-			});
-			markChecklist(
-				meta,
-				'technicalDetailsRedaction',
-				`Observed unresolved leak in VmTechnicalDetails recorded-failures (${leakedMarkers.length} fixture secret markers rendered raw). Sanitized tray/task-detail surfaces remain verified separately.`,
-				'observed-unresolved',
-				'observed-output'
-			);
-			recordCheck(
-				meta,
-				'technical-details-raw-failure-leak',
-				`observed unsanitized markers: ${leakedMarkers.join(', ')}`
-			);
-		} else {
-			markChecklist(
-				meta,
-				'technicalDetailsRedaction',
-				'No fixture secret markers appeared in recorded-failures output during this run.',
-				'passed',
-				'observed-output'
-			);
+		]) {
+			expect(failureText).not.toContain(marker);
 		}
+		recordCheck(
+			meta,
+			'technical-details-failure-redaction',
+			'recorded-failures preserved complete placement failure prose and omitted password/bearer/session/PATH markers'
+		);
+		markChecklist(
+			meta,
+			'technicalDetailsRedaction',
+			'VmTechnicalDetails recorded-failures sanitized fixture password/bearer/session/PATH markers while preserving complete non-sensitive failure prose as text.'
+		);
 
 		// Migration modal from More actions menu. Cancel/Escape must not mutate.
 		const more = page.getByRole('button', { name: 'More actions' });
@@ -1459,7 +1472,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		markChecklist(
 			meta,
 			'roleAuthorization',
-			'Viewer bulk actions disabled with shared role reason; detail lifecycle/Migrate/Delete disabled/aria-disabled; keyboard activation produced no dialog and zero mutation/network write requests.'
+			'Client-side role gating only: viewer chv_role cookie disabled bulk actions with shared role reason and detail lifecycle/Migrate/Delete disabled/aria-disabled; keyboard activation produced no dialog and browser issued zero mutation/network write requests. Mocked BFF responses are identical across roles; server-side authorization enforcement was not tested.'
 		);
 		await finishJourney(page, fixture, meta);
 	});
@@ -1849,34 +1862,54 @@ test.describe('UX16 operator qualification journeys', () => {
 		}
 		await zoomClient.send('Emulation.clearDeviceMetricsOverride');
 
+		const expectedScreenshotCount = 4 * 2 * 4 + 2 * 2 * 2 + 2;
+		const capturedCount = screenshots.filter((shot) => shot.status === 'captured').length;
+		const blockedCount = blockers.length;
+		const screenshotsComplete =
+			screenshots.length === expectedScreenshotCount &&
+			capturedCount === expectedScreenshotCount &&
+			blockedCount === 0;
 		meta.screenshots = screenshots as unknown as Array<Record<string, unknown>>;
 		meta.extra = {
-			expectedScreenshotCount: 4 * 2 * 4 + 2 * 2 * 2 + 2,
-			capturedCount: screenshots.filter((shot) => shot.status === 'captured').length,
-			blockedCount: blockers.length,
+			expectedScreenshotCount,
+			capturedCount,
+			blockedCount,
+			missingCount: Math.max(expectedScreenshotCount - screenshots.length, 0),
 			blockers
 		};
 		recordCheck(
 			meta,
 			'screenshot-captures',
-			`${meta.extra.capturedCount}/${meta.extra.expectedScreenshotCount} screenshots captured; ${blockers.length} blocked`
+			`${capturedCount}/${expectedScreenshotCount} screenshots captured; ${blockedCount} blocked`
 		);
-		expect(screenshots.length).toBe(meta.extra.expectedScreenshotCount as number);
 
-		markChecklist(
-			meta,
-			'screenshotsBothThemesWidths',
-			`${meta.extra.capturedCount} actual PNG screenshots were produced across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); ${blockers.length} capture blocker(s) recorded.`
-		);
-		if (blockers.length > 0) {
+		if (screenshotsComplete) {
+			markChecklist(
+				meta,
+				'screenshotsBothThemesWidths',
+				`${capturedCount} actual PNG screenshots were produced and dimension-validated across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 0 capture blockers recorded.`
+			);
+		} else {
+			markChecklist(
+				meta,
+				'screenshotsBothThemesWidths',
+				`Required screenshot evidence incomplete: ${capturedCount}/${expectedScreenshotCount} captured, ${blockedCount} blocked, ${meta.extra.missingCount} missing.`,
+				'blocked',
+				'observed-output'
+			);
 			meta.findings?.push({
 				id: 'screenshot-capture-blockers',
 				status: 'blocked',
-				detail: `${blockers.length} screenshot capture(s) failed: ${blockers
+				detail: `${blockedCount} screenshot capture(s) failed and ${meta.extra.missingCount} missing: ${blockers
 					.map((blocker) => `${blocker.name}: ${blocker.error}`)
 					.join('; ')}`
 			});
 		}
-		await finishJourney(page, fixture, meta);
+		await finishJourney(page, fixture, meta, screenshotsComplete ? 'passed' : 'failed');
+		expect(screenshots.length, 'required screenshot entries recorded').toBe(
+			expectedScreenshotCount
+		);
+		expect(blockedCount, 'blocked expected screenshots must be zero').toBe(0);
+		expect(capturedCount, 'captured expected screenshots').toBe(expectedScreenshotCount);
 	});
 });

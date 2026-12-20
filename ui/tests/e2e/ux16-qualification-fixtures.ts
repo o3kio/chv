@@ -8,10 +8,13 @@ import { mockHypervisorSettings, waitForHydration } from './helpers';
  * P4-UX16 / #1133 deterministic operator qualification fixtures.
  *
  * One reproducible dataset (120 instances, 4 hosts, mixed observed/desired/
- * failed/stale states, capabilities, roles and delayed/failed operations) is
- * shared by every qualification journey. All timestamps are anchored to a
- * fixed instant and every read/mutation is intercepted via Playwright routes
- * so the qualification suite never depends on host services.
+ * failed/stale states, capabilities, client role cookies and delayed/failed
+ * operations) is shared by every qualification journey. All timestamps are
+ * anchored to a fixed instant and every read/mutation is intercepted via
+ * Playwright routes so the qualification suite never depends on host services.
+ * Role selection is client-side only: install() sets the chv_role cookie read
+ * by the UI, while all mocked BFF/API responses are identical across roles and
+ * do not enforce server-side authorization.
  */
 
 export const QUAL_NOW_ISO = '2026-12-20T12:00:00.000Z';
@@ -27,6 +30,8 @@ export const QUALIFICATION_WIDTHS = [
 	{ width: 390, height: 844 }
 ] as const;
 
+// Only selects the client-side chv_role cookie consumed by UI gating.
+// Mocked BFF/API responses are identical for every role.
 export type QualificationRole = 'admin' | 'operator' | 'viewer';
 
 export interface Ux16VmRecord {

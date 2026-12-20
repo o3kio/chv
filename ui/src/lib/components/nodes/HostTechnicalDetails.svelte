@@ -3,6 +3,7 @@
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import type { NodeDetailModel } from '#lib/webui/node-detail-model.ts';
+	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
 	import { nodeObservationFromPlacement } from '#lib/webui/node-state.ts';
 	import {
 		formatBytes,
@@ -24,7 +25,13 @@
 	const observation = $derived(
 		nodeObservationFromPlacement(summary.placement, nowMs, receivedAtMs)
 	);
-	const failedTasks = $derived(recordedFailures(tasks));
+	const failedTasks = $derived(
+		recordedFailures(tasks).map((task) => ({
+			...task,
+			error_code: sanitizeDiagnosticText(task.error_code),
+			error_message: sanitizeDiagnosticText(task.error_message)
+		}))
+	);
 
 	const technicalProps = $derived.by(() => {
 		const items: Array<{

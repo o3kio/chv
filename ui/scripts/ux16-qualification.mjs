@@ -18,6 +18,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+	inspectScreenshotFile,
+	qualificationHasBlockingFailure
+} from './ux16-qualification-lib.mjs';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..', '..');
@@ -180,6 +184,7 @@ function summarizeConsequences(journeys) {
 	const counts = {
 		passed: 0,
 		'observed-unresolved': 0,
+		blocked: 0,
 		pending: 0,
 		total: 0
 	};
@@ -214,25 +219,25 @@ function inspectScreenshots(outDir, journeys) {
 				.filter((name) => name.endsWith('.png'))
 				.sort()
 		: [];
-	const files = reported.map((shot) => {
-		const absolute = path.resolve(outDir, String(shot.file ?? ''));
-		const exists = fs.existsSync(absolute);
-		const bytes = exists ? fs.statSync(absolute).size : null;
-		let status = shot.status ?? 'unknown';
-		if (status === 'captured' && (!exists || !bytes)) status = 'missing';
-		return {
-			...shot,
-			status,
-			exists,
-			bytesActual: bytes
-		};
-	});
+	const files = reported.map((shot) =>
+		inspectScreenshotFile(path.resolve(outDir, String(shot.file ?? '')), shot)
+	);
 	const reportedNames = new Set(files.map((shot) => shot.name));
 	const unreportedFiles = filesOnDisk.filter((file) => !reportedNames.has(file.replace(/\.png$/, '')));
 	const verifiedCaptured = files.filter(
-		(shot) => shot.status === 'captured' && shot.exists && (shot.bytesActual ?? 0) > 0
+		(shot) =>
+			shot.status === 'captured' &&
+			shot.exists &&
+			(shot.bytesActual ?? 0) > 0 &&
+			shot.pngSignatureValid &&
+			shot.ihdrValid &&
+			shot.dimensionMatchesExpected &&
+			shot.dimensionMatchesMetadata
 	).length;
 	const blocked = files.filter((shot) => shot.status !== 'captured');
+	const missingCount = files.filter((shot) => shot.status === 'missing').length;
+	const invalidCount = files.filter((shot) => shot.status === 'invalid-png').length;
+	const dimensionMismatchCount = files.filter((shot) => shot.status === 'dimension-mismatch').length;
 	return {
 		directory: 'screenshots',
 		expectedCount: screenshotJourney?.extra?.expectedScreenshotCount ?? null,
@@ -240,6 +245,9 @@ function inspectScreenshots(outDir, journeys) {
 		reportedBlockedCount: screenshotJourney?.extra?.blockedCount ?? null,
 		verifiedCapturedCount: verifiedCaptured,
 		actualPngFiles: filesOnDisk.length,
+		missingCount,
+		invalidCount,
+		dimensionMismatchCount,
 		unreportedFiles,
 		blocked,
 		files
@@ -500,7 +508,13 @@ async function main() {
 	if (screenshotInspection.expectedCount !== screenshotInspection.verifiedCapturedCount) {
 		failures.push({
 			kind: 'screenshot-count-mismatch',
-			detail: `Expected ${screenshotInspection.expectedCount} screenshots, verified ${screenshotInspection.verifiedCapturedCount} captured files on disk, ${screenshotInspection.blocked.length} blocked.`
+			detail: `Expected ${screenshotInspection.expectedCount} screenshots, verified ${screenshotInspection.verifiedCapturedCount} captured PNG files on disk, ${screenshotInspection.blocked.length} blocked.`
+		});
+	}
+	if (screenshotInspection.blocked.length > 0 || screenshotInspection.invalidCount > 0) {
+		failures.push({
+			kind: 'screenshot-verification-failed',
+			detail: `Screenshot verification found ${screenshotInspection.missingCount} missing, ${screenshotInspection.invalidCount} invalid PNG, ${screenshotInspection.dimensionMismatchCount} dimension mismatch, and ${screenshotInspection.reportedBlockedCount ?? 0} reported blocked capture(s).`
 		});
 	}
 	if (unmatchedMetricFiles.length > 0) {
@@ -602,6 +616,8 @@ async function main() {
 				targetInstance: 'vm-047 checkout-api-047 on node-2',
 				unobservedInstance: 'vm-063 ledger-worker-063 on node-3',
 				roles: ['admin', 'operator', 'viewer'],
+				roleSelectionModel:
+					'Client-side only: the fixture sets the chv_role cookie consumed by the UI. Mocked BFF/API responses are identical across roles and do not enforce server-side authorization.',
 				modes:
 					'Mixed observed/desired/failed/unobserved states, delayed/failed mutation gates, bounded concurrency, drift report, and deterministic task/event data mocked through Playwright routes.'
 			},
@@ -633,7 +649,7 @@ async function main() {
 		consequenceChecklist: {
 			counts: consequenceChecklist.counts,
 			note:
-				'Entries are derived from assertions/observed output recorded by the journey run. observed-unresolved entries are real findings; pending entries have not been verified.',
+				'Entries are derived from assertions/observed output recorded by the journey run. observed-unresolved entries are real findings; blocked entries mean required evidence was not produced; pending entries have not been verified.',
 			entries: consequenceChecklist.entries
 		},
 		screenshots: screenshotInspection,
@@ -645,6 +661,7 @@ async function main() {
 			'Automated click/key-activation counts are not human usability metrics; timings are wall-clock test runtimes, not human task times.',
 			'Axe accessibility checks exclude color-contrast (owned by UX02 #1119) and do not replace manual keyboard/screen-reader verification.',
 			'Human usability study participants, completion rates, timings, and feedback are PENDING/NOT RUN.',
+			'Role authorization evidence exercises client-side UI gating via the chv_role cookie only; mocked BFF responses are identical across roles and server-side authorization enforcement is not verified.',
 			'Baseline metrics are recorded only if an isolated baseline attempt actually ran; otherwise they are explicitly unavailable/blocked and are not inferred.'
 		]
 	};
@@ -669,7 +686,15 @@ async function main() {
 		)
 	);
 
-	if (results.summary.failedTests > 0 || playwrightResult.exitCode !== 0) {
+	if (
+		qualificationHasBlockingFailure({
+			failedTests: results.summary.failedTests,
+			playwrightExitCode: playwrightResult.exitCode,
+			screenshotInspection,
+			unmatchedMetricFiles,
+			playwrightGlobalErrors
+		})
+	) {
 		process.exitCode = 1;
 	}
 }
