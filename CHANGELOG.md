@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Enterprise WebUI visual system and compact resource workspaces (#1175, #1176–#1186).**
+  The SvelteKit UI now uses bundled IBM Plex Sans/Mono fonts, shared compact
+  button/input/status/help/control primitives, a resizable/collapsible shell
+  with docked task controls, compact full-width inventories with optional
+  inspectors, compact resource details, Overview triage, task diagnostics,
+  provisioning/confirmation dialogs, and Architecture Designer surfaces.
+  Automated qualification covers 12 mocked-BFF journeys, 42 verified
+  screenshots, Axe non-contrast/reflow checks, and 4/4 density measurements
+  (Instances table header 173.38 px with 20 complete rows at 1440×900; 17 rows
+  at 1280×800). Existing lifecycle/authorization/mutation/redaction semantics
+  and backend contracts are unchanged. Manual keyboard/screen-reader and human
+  operator qualification remain pending under #1187, #1123, and #1133; #1175
+  and #1187 are not closed by automated evidence.
 - **Core-managed volume snapshot/clone copy authority — row 10 slice.**
   Post-cut work on `main` after rc.23 (not in `v0.4.0-rc.22` or
   `v0.4.0-rc.23`): core-managed `SnapshotVolume`/`CloneVolume` now resolve
