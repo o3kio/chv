@@ -530,6 +530,9 @@ Evidence artifacts under `docs/evidence/cluster-1.0/033-live-migration/`.
 - [`../component/live-migration-spec.md`](../component/live-migration-spec.md)
   (extended; state machine, reaper, #656 gate, #394 boundary); [ADR-031 —
   Shared-Storage Migration Substrate](031-shared-storage-migration-substrate.md)
+- [`../cluster/core-managed-live-migration-design.md`](../cluster/core-managed-live-migration-design.md)
+  (Proposed Phase 7 P7-2 addendum for Core-managed authority and explicit
+  drain/re-homing; design only, no behavior or qualification claim)
 - [ADR-032 — Cluster Network and VLAN Model](032-cluster-network-vlan-model.md)
 - [ADR-034 — HA Fencing and Failure Recovery](034-ha-fencing-and-failure-recovery.md)
   (superseded by ADR-051; ownership/lease invariants remain in force)

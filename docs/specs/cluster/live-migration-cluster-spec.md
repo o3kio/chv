@@ -6,6 +6,7 @@
 
 **Extends:** [`docs/specs/component/live-migration-spec.md`](../component/live-migration-spec.md), which remains authoritative for disk pre-copy, convergence constants, the stord migration protocol, flow control, finalize digests, and the pause-first disk path. This spec adds **shared-storage, memory-only** mode and cluster behavior; it does not restate or modify the disk protocol.
 **Contract:** proposed [`chv-live-migration-v1`](../contracts/chv-live-migration-v1.md); [`chv-cluster-api-v1`](../contracts/chv-cluster-api-v1.md) for the BFF surface.
+**Core-managed design:** [`core-managed-live-migration-design.md`](core-managed-live-migration-design.md) (Proposed design, Phase 7 P7-2; design only, no behavior or qualification claim).
 **Program:** [`docs/plans/2026-12-08-chv-cluster-program-brief.md`](../../plans/2026-12-08-chv-cluster-program-brief.md) §D3.
 
 ## 1. Purpose
