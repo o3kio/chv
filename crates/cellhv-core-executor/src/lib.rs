@@ -71,6 +71,35 @@ pub enum RuntimeFailure {
     /// non-terminal for inspection rather than being marked Failed and blindly
     /// retried.
     Ambiguous,
+    /// Contract migration refusals preserved through the Core executor
+    /// boundary. Only the normative `chv-live-migration-v1` codes are carried;
+    /// none changes an existing `RuntimeFailure` meaning.
+    MigrationInProgress,
+    MigrationPreconditionFailed,
+    MigrationLeaseConflict,
+    MigrationDestConflict,
+    MigrationNetworkUnisolated,
+    MigrationDestCapacity,
+    /// Existing live-migration contract preflight refusals preserved verbatim
+    /// so the runtime never collapses a deterministic disk/network refusal
+    /// into a generic conflict.
+    MigrationUnsupportedLocalStorage,
+    MigrationUnsupportedQcow2,
+    MigrationVolumeReadOnly,
+    MigrationUnsupportedNetwork,
+    MigrationDiskBufferedIo,
+    MigrationMemoryNotShared,
+    /// Post-send migration outcome unknown. Non-terminal: the executor leaves
+    /// the operation running / InspectRequired and never retries or resumes
+    /// the source.
+    MigrationCutoverUnknown,
+    /// Destination activation/promotion failed or timed out after cutover.
+    /// Non-terminal NeedsAttention/InspectRequired, never rollback/resume.
+    MigrationActivationFailed,
+    /// Typed ADR-033 signal that send failed and Cloud Hypervisor resumed the
+    /// source. Clears source intent only under explicit proof/recovery rules;
+    /// never an implicit source-start authorization.
+    MigrationSourceResumed,
     RuntimeUnavailable,
     Internal,
 }
@@ -99,6 +128,21 @@ impl RuntimeFailure {
             Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
             Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",
             Self::Ambiguous => "AMBIGUOUS",
+            Self::MigrationInProgress => "MIGRATION_IN_PROGRESS",
+            Self::MigrationPreconditionFailed => "MIGRATION_PRECONDITION_FAILED",
+            Self::MigrationLeaseConflict => "MIGRATION_LEASE_CONFLICT",
+            Self::MigrationDestConflict => "MIGRATION_DEST_CONFLICT",
+            Self::MigrationNetworkUnisolated => "MIGRATION_NETWORK_UNISOLATED",
+            Self::MigrationDestCapacity => "MIGRATION_DEST_CAPACITY",
+            Self::MigrationUnsupportedLocalStorage => "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+            Self::MigrationUnsupportedQcow2 => "MIGRATION_UNSUPPORTED_QCOW2",
+            Self::MigrationVolumeReadOnly => "MIGRATION_VOLUME_READ_ONLY",
+            Self::MigrationUnsupportedNetwork => "MIGRATION_UNSUPPORTED_NETWORK",
+            Self::MigrationDiskBufferedIo => "MIGRATION_DISK_BUFFERED_IO",
+            Self::MigrationMemoryNotShared => "MIGRATION_MEMORY_NOT_SHARED",
+            Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
+            Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
+            Self::MigrationSourceResumed => "MIGRATION_SOURCE_RESUMED",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         }
@@ -115,6 +159,11 @@ pub trait CoreVmRuntime: Send + Sync + 'static {
         &self,
         operation: OperationJournalEntry,
     ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure>;
+
+    /// Binds the durable Core authority handle used by the migration effector
+    /// for source-intent/send/listener/activation markers. Default is a
+    /// no-op for simple runtimes that never handle migration operations.
+    async fn bind_migration_authority(&self, _authority: cellhv_core_operations::AuthorityHandle) {}
 }
 
 #[derive(Debug, Error)]
@@ -147,6 +196,8 @@ pub enum ExecutionFailureCode {
     TaskCancelled,
     VmQuarantined,
     RuntimeAmbiguous,
+    MigrationCutoverUnknown,
+    MigrationActivationFailed,
 }
 
 impl ExecutionFailureCode {
@@ -162,6 +213,8 @@ impl ExecutionFailureCode {
             Self::TaskCancelled => "TASK_CANCELLED",
             Self::VmQuarantined => "VM_QUARANTINED",
             Self::RuntimeAmbiguous => "RUNTIME_AMBIGUOUS",
+            Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
+            Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
         }
     }
 }
@@ -238,7 +291,19 @@ struct Work {
 /// arrives through a canonical envelope whose `lock_subjects` contains BOTH
 /// source and target.
 fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubject> {
-    let mut locks = match CanonicalRequest::try_from_value(&entry.request) {
+    let parsed = CanonicalRequest::try_from_value(&entry.request);
+    // Cancellation is an effect-free control that must run while the matching
+    // migration role holds the VM single-writer lock; it therefore takes no
+    // exclusive subject lock even though the journal subject is the VM.
+    if let Ok(Some(request)) = &parsed {
+        if matches!(
+            request.command,
+            cellhv_core_operations::MutationCommand::CancelMigration { .. }
+        ) {
+            return Vec::new();
+        }
+    }
+    let mut locks = match parsed {
         Ok(Some(request)) => request.command.lock_subjects(),
         _ => vec![entry.operation.subject.clone()],
     };
@@ -987,6 +1052,24 @@ async fn execute_one(
                 operation_id: Some(work.operation_id),
                 subject: work.subject,
                 code: ExecutionFailureCode::RuntimeAmbiguous,
+            })
+        }
+        // Migration post-send/post-cutover unknown outcomes are never
+        // terminal-Failed (which could look retryable) and never retried or
+        // resumed: leave the operation Running, mark it InspectRequired via
+        // the abandonment path, and failure-quarantine the VM subject.
+        Err(RuntimeFailure::MigrationCutoverUnknown) => {
+            return WorkOutcome::Failure(ExecutionFailure {
+                operation_id: Some(work.operation_id),
+                subject: work.subject,
+                code: ExecutionFailureCode::MigrationCutoverUnknown,
+            })
+        }
+        Err(RuntimeFailure::MigrationActivationFailed) => {
+            return WorkOutcome::Failure(ExecutionFailure {
+                operation_id: Some(work.operation_id),
+                subject: work.subject,
+                code: ExecutionFailureCode::MigrationActivationFailed,
             })
         }
         Err(error) => TerminalOutcome::Failed(error.into_json()),

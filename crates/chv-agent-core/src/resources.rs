@@ -24,7 +24,9 @@
 
 use crate::cache::NodeCache;
 use crate::daemon_clients::{NwdClient, StordClient};
-use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE, REASON_VOLUME_DELETE};
+use crate::volume_lease_client::{
+    Promotion, VolumeLeaseManager, REASON_VM_DELETE, REASON_VOLUME_DELETE,
+};
 use async_trait::async_trait;
 use chv_agent_runtime_ch::core_runtime::{VolumeGenerationOracle, VolumeInUseOracle};
 use chv_errors::ChvError;
@@ -198,6 +200,130 @@ impl HostResourceController for AgentResourceController {
                 }
                 Err(error)
             }
+        }
+    }
+
+    async fn open_volume_standby(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires a non-empty operation id"
+                ),
+            })?;
+        if backend_class != "nfs" {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires backend class nfs, got {backend_class:?}"
+                ),
+            });
+        }
+        let manager = self
+            .volume_leases
+            .as_ref()
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                "standby open for volume {volume_id} requires a configured volume lease authority"
+            ),
+            })?;
+        // Verify/acquire the destination's non-writable handoff ticket. This
+        // returns no write grant; presenting one here would fence the live
+        // source at E.
+        if let Err(error) = manager
+            .acquire_handoff_prepare_with_options(
+                volume_id,
+                backend_class,
+                locator,
+                &options,
+                operation_id,
+            )
+            .await
+        {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby ticket verification failed for volume {volume_id}: {error}"
+                ),
+            });
+        }
+        let mut client = match StordClient::connect(&self.stord_socket).await {
+            Ok(client) => client,
+            Err(error) => {
+                if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                    tracing::warn!(
+                        volume_id,
+                        error = %release_error,
+                        "standby ticket release after stord connect failure also failed"
+                    );
+                }
+                return Err(error);
+            }
+        };
+        match client
+            .open_volume_with_options(
+                volume_id,
+                backend_class,
+                locator,
+                options,
+                None,
+                true,
+                Some(operation_id),
+            )
+            .await
+        {
+            Ok(opened) => {
+                manager.note_prepared_open(volume_id);
+                Ok(opened)
+            }
+            Err(error) => {
+                // No standby handle exists: release only the prepared ticket
+                // (the ticket release path never touches the source's E
+                // witness).
+                if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
+                    tracing::warn!(
+                        volume_id,
+                        error = %release_error,
+                        "standby ticket release after failed open also failed"
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn promote_standby_volume(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        if operation_id.is_none_or(|value| value.trim().is_empty()) {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "standby activation observation for volume {volume_id} requires an operation id"
+                ),
+            });
+        }
+        let manager = self.volume_leases.as_ref().ok_or_else(|| ChvError::Precondition {
+            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+            reason: format!(
+                "standby activation observation for volume {volume_id} requires a configured volume lease authority"
+            ),
+        })?;
+        match manager.promote_prepared(volume_id).await? {
+            Promotion::Promoted => Ok(true),
+            Promotion::StillPrepared => Ok(false),
         }
     }
 

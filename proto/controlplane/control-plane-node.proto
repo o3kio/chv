@@ -1402,6 +1402,20 @@ enum CoreOperationKind {
   // current VM resource version before journaling. Journal-only: no desired
   // VM state or version bump.
   CORE_OPERATION_KIND_RESTORE_SNAPSHOT = 10;
+  // Core-managed live migration source role (`MutationCommand::MigrateVm`
+  // with role=source, shared-storage memory mode). Journal-only VM-subject
+  // operation; the durable migration record source intent is persisted
+  // before any send. The subject is the VM.
+  CORE_OPERATION_KIND_MIGRATE_VM_SOURCE = 11;
+  // Core-managed live migration destination role (`MutationCommand::MigrateVm`
+  // with role=destination). Journal-only VM-subject operation; standby creation
+  // and receiver readiness are proven before cutover and activation is observed
+  // only after the control plane activates E+1.
+  CORE_OPERATION_KIND_MIGRATE_VM_DESTINATION = 12;
+  // Idempotent migration cancellation control (`MutationCommand::CancelMigration`).
+  // Journal-only VM-subject control that writes a dispatch-scoped durable
+  // cancellation marker and performs no hypervisor effect itself.
+  CORE_OPERATION_KIND_CANCEL_MIGRATION = 13;
 }
 
 // Journal-derived state of one Core operation.

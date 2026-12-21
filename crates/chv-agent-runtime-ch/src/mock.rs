@@ -67,6 +67,12 @@ pub struct MockVolumeSession {
 ///
 /// Exported `pub` (not `cfg(test)`) so OTHER crates' integration tests can
 /// drive the Core runtime, mirroring `MockCloudHypervisorAdapter`.
+/// Recorded destination standby open call:
+/// `(volume_id, backend_class, locator, operation_id)`.
+pub type StandbyOpenCall = (String, String, String, Option<String>);
+/// Recorded destination standby promotion call: `(volume_id, operation_id)`.
+pub type StandbyPromoteCall = (String, Option<String>);
+
 #[derive(Debug, Default)]
 pub struct MockHostResourceController {
     /// Canonical log of controller invocations in call order.
@@ -114,6 +120,18 @@ pub struct MockHostResourceController {
     pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
     /// Validated requests passed to `resize_volume` (row 16), in call order.
     pub resize_calls: Arc<Mutex<Vec<VolumeResizeRequest>>>,
+    /// `(volume_id, backend_class, locator, operation_id)` passed to
+    /// `open_volume_standby`, in call order.
+    pub standby_open_calls: Arc<Mutex<Vec<StandbyOpenCall>>>,
+    /// `(volume_id, operation_id)` passed to `promote_standby_volume`, in
+    /// call order.
+    pub standby_promote_calls: Arc<Mutex<Vec<StandbyPromoteCall>>>,
+    /// Whether the CP has "activated" the destination; `promote_standby_volume`
+    /// returns `Ok(true)` only once this is set. Defaults false so activation
+    /// is never observable before a test models the CP commit.
+    pub migration_activation: Arc<Mutex<bool>>,
+    /// One-shot typed `open_volume_standby` failure.
+    pub next_standby_open_error: Arc<Mutex<Option<ChvError>>>,
 }
 
 impl MockHostResourceController {
@@ -138,7 +156,21 @@ impl MockHostResourceController {
             restore_snapshot_fences: Arc::new(Mutex::new(Vec::new())),
             provision_calls: Arc::new(Mutex::new(Vec::new())),
             resize_calls: Arc::new(Mutex::new(Vec::new())),
+            standby_open_calls: Arc::new(Mutex::new(Vec::new())),
+            standby_promote_calls: Arc::new(Mutex::new(Vec::new())),
+            migration_activation: Arc::new(Mutex::new(false)),
+            next_standby_open_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Model the control plane having committed destination activation.
+    pub fn activate_migration(&self) {
+        *self.migration_activation.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot typed standby-open failure.
+    pub fn fail_next_standby_open_with(&self, error: ChvError) {
+        *self.next_standby_open_error.lock().unwrap() = Some(error);
     }
 
     /// Register a live stord session for `(volume_id, vm_id)`, so a
@@ -276,6 +308,46 @@ impl HostResourceController for MockHostResourceController {
             format!("handle-{volume_id}"),
             format!("/dev/mock/{volume_id}"),
         ))
+    }
+
+    async fn open_volume_standby(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        _options: HashMap<String, String>,
+        operation_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        if let Some(error) = self.next_standby_open_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        self.begin_step("standby_open")?;
+        self.record("standby_open", volume_id);
+        self.standby_open_calls.lock().unwrap().push((
+            volume_id.to_string(),
+            backend_class.to_string(),
+            locator.to_string(),
+            operation_id.map(str::to_string),
+        ));
+        Ok((
+            volume_id.to_string(),
+            format!("standby-handle-{volume_id}"),
+            format!("/dev/mock/{volume_id}"),
+        ))
+    }
+
+    async fn promote_standby_volume(
+        &self,
+        volume_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        self.begin_step("promote_standby")?;
+        self.record("promote_standby", volume_id);
+        self.standby_promote_calls
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), operation_id.map(str::to_string)));
+        Ok(*self.migration_activation.lock().unwrap())
     }
 
     async fn attach_volume_to_vm(
@@ -541,6 +613,48 @@ impl HostResourceController for MockHostResourceController {
 /// `(vm_id, snapshot_dir, operation_id)` recorded for a fresh restore call.
 pub type RestoreSnapshotFreshCall = (String, String, Option<String>);
 
+/// Broadcast wakeup used by mock migration receive controls to model the
+/// standby VMM deletion interrupting an in-flight receive/readiness wait.
+/// Receivers subscribe before waiting, so an abort signal cannot be lost to a
+/// scheduling gap; the counter is incremented on every `fire()`.
+#[derive(Debug, Clone)]
+pub struct MigrationAbortSignal {
+    generation: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for MigrationAbortSignal {
+    fn default() -> Self {
+        Self {
+            generation: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+impl MigrationAbortSignal {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    fn fire(&self) {
+        self.generation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+}
+
+async fn wait_for_abort(receiver: &mut tokio::sync::watch::Receiver<u64>, mut seen: u64) -> bool {
+    loop {
+        let current = *receiver.borrow_and_update();
+        if current != seen {
+            return true;
+        }
+        seen = current;
+        if receiver.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockCloudHypervisorAdapter {
     pub vms: Arc<Mutex<HashMap<String, VmConfig>>>,
@@ -629,6 +743,44 @@ pub struct MockCloudHypervisorAdapter {
     /// not prove the sender stopped. Send-only: destination semantics are
     /// unchanged.
     pub migration_backend_unavailable: Arc<Mutex<bool>>,
+    /// Migration adapter invocations in call order:
+    /// `send:<vm>:<url>:<op>`, `receive:<vm>:<url>:<op>`,
+    /// `ready:<url>`. Allows tests to prove a refusal/cancel never reached
+    /// the hypervisor or that the standby existed before receive.
+    pub migration_calls: Arc<Mutex<Vec<String>>>,
+    /// When true, `receive_migration_ready` fails with `Timeout`.
+    pub migration_receive_ready_failure: Arc<Mutex<bool>>,
+    /// One-shot deterministic park inside `receive_migration` after the call
+    /// is recorded and `migration_receive_started` fires; the call waits for
+    /// `migration_receive_release` or the standby VMM being deleted
+    /// (`migration_receive_aborted`). Lets tests cancel while the receiver
+    /// task is awaiting the incoming transfer without force-dropping it.
+    pub migration_receive_park: Arc<Mutex<bool>>,
+    pub migration_receive_started: Arc<tokio::sync::Notify>,
+    pub migration_receive_release: Arc<tokio::sync::Notify>,
+    /// One-shot deterministic park inside `receive_migration_ready` after the
+    /// ready call is recorded and `migration_receive_ready_started` fires; the
+    /// wait ends on `migration_receive_ready_release` or standby deletion.
+    /// Lets tests cancel while the runtime is awaiting receiver readiness.
+    pub migration_receive_ready_park: Arc<Mutex<bool>>,
+    pub migration_receive_ready_started: Arc<tokio::sync::Notify>,
+    pub migration_receive_ready_release: Arc<tokio::sync::Notify>,
+    /// Incremented whenever `delete_vm` succeeds, modelling the real adapter
+    /// closing the standby VMM API socket so an in-flight receive fails.
+    pub migration_receive_aborted: Arc<MigrationAbortSignal>,
+    /// Fires once a parked `receive_migration` exits (release or abort).
+    pub migration_receive_finished: Arc<tokio::sync::Notify>,
+    /// One-shot deterministic park inside `send_migration` after the call is
+    /// recorded and before it returns: `migration_send_started` fires and the
+    /// call waits for `migration_send_release`. Lets tests inspect durable
+    /// source intent/send markers while `send_migration` is actually in flight.
+    pub migration_send_park: Arc<Mutex<bool>>,
+    pub migration_send_started: Arc<tokio::sync::Notify>,
+    pub migration_send_release: Arc<tokio::sync::Notify>,
+    /// Optional state recorded by `create_vm`; absent keeps the historical
+    /// `Running` default. Destination standby tests set `Created` so the
+    /// runtime must not observe a running guest before receive/activation.
+    pub create_vm_state: Arc<Mutex<Option<String>>>,
     /// Per-VM state returned by `vm_info`; a VM absent from this map reports
     /// `Running` (the historical mock behaviour). `pause_vm`/`start_vm`/
     /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
@@ -795,6 +947,26 @@ impl MockCloudHypervisorAdapter {
         *self.skip_restore_snapshot_fresh_marker.lock().unwrap() = true;
     }
 
+    /// Park the next `send_migration` call after it records the call and fires
+    /// `migration_send_started`/awaits `migration_send_release`. One-shot.
+    pub fn park_next_migration_send(&self) {
+        *self.migration_send_park.lock().unwrap() = true;
+    }
+
+    /// Park the next `receive_migration` call after it records the call and
+    /// fires `migration_receive_started`; it waits for release or standby
+    /// deletion. One-shot.
+    pub fn park_next_migration_receive(&self) {
+        *self.migration_receive_park.lock().unwrap() = true;
+    }
+
+    /// Park the next `receive_migration_ready` call after it records the call
+    /// and fires `migration_receive_ready_started`; it waits for release or
+    /// standby deletion. One-shot.
+    pub fn park_next_migration_receive_ready(&self) {
+        *self.migration_receive_ready_park.lock().unwrap() = true;
+    }
+
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
     /// tests to distinguish a running guest from an already paused/stopped
     /// one without driving a full create.
@@ -846,10 +1018,16 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .insert(config.vm_id.clone(), config.clone());
+        let state = self
+            .create_vm_state
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "Running".to_string());
         self.vm_states
             .lock()
             .unwrap()
-            .insert(config.vm_id.clone(), "Running".to_string());
+            .insert(config.vm_id.clone(), state);
         Ok(config.vm_id.clone())
     }
 
@@ -923,6 +1101,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             });
         }
         self.vm_states.lock().unwrap().remove(vm_id);
+        self.migration_receive_aborted.fire();
         Ok(())
     }
 
@@ -1275,9 +1454,17 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     async fn send_migration(
         &self,
         vm_id: &str,
-        _destination_url: &str,
-        _operation_id: Option<&str>,
+        destination_url: &str,
+        operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.migration_calls.lock().unwrap().push(format!(
+            "send:{vm_id}:{destination_url}:{}",
+            operation_id.unwrap_or("-")
+        ));
+        if std::mem::take(&mut *self.migration_send_park.lock().unwrap()) {
+            self.migration_send_started.notify_one();
+            self.migration_send_release.notified().await;
+        }
         if *self.migration_timeout.lock().unwrap() {
             return Err(ChvError::Timeout {
                 operation: "send-migration (mock)".to_string(),
@@ -1310,15 +1497,41 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 vm_id: vm_id.to_string(),
             });
         }
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Stopped".to_string());
+        }
         Ok(())
     }
 
     async fn receive_migration(
         &self,
-        _vm_id: &str,
-        _receiver_url: &str,
-        _operation_id: Option<&str>,
+        vm_id: &str,
+        receiver_url: &str,
+        operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.migration_calls.lock().unwrap().push(format!(
+            "receive:{vm_id}:{receiver_url}:{}",
+            operation_id.unwrap_or("-")
+        ));
+        let mut abort = self.migration_receive_aborted.subscribe();
+        let abort_seen = *abort.borrow();
+        if std::mem::take(&mut *self.migration_receive_park.lock().unwrap()) {
+            self.migration_receive_started.notify_one();
+            tokio::select! {
+                _ = self.migration_receive_release.notified() => {}
+                _ = wait_for_abort(&mut abort, abort_seen) => {
+                    self.migration_receive_finished.notify_one();
+                    return Err(ChvError::NotFound {
+                        resource: "vm".to_string(),
+                        id: vm_id.to_string(),
+                    });
+                }
+            }
+            self.migration_receive_finished.notify_one();
+        }
         if *self.migration_timeout.lock().unwrap() {
             return Err(ChvError::Timeout {
                 operation: "receive-migration (mock)".to_string(),
@@ -1334,6 +1547,43 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         if *self.migration_definitive_failure.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "receive-migration failed (mock)".to_string(),
+            });
+        }
+        if self.vms.lock().unwrap().contains_key(vm_id) {
+            self.vm_states
+                .lock()
+                .unwrap()
+                .insert(vm_id.to_string(), "Running".to_string());
+        }
+        Ok(())
+    }
+
+    async fn receive_migration_ready(
+        &self,
+        receiver_url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), ChvError> {
+        self.migration_calls
+            .lock()
+            .unwrap()
+            .push(format!("ready:{receiver_url}"));
+        let mut abort = self.migration_receive_aborted.subscribe();
+        let abort_seen = *abort.borrow();
+        if std::mem::take(&mut *self.migration_receive_ready_park.lock().unwrap()) {
+            self.migration_receive_ready_started.notify_one();
+            tokio::select! {
+                _ = self.migration_receive_ready_release.notified() => {}
+                _ = wait_for_abort(&mut abort, abort_seen) => {
+                    return Err(ChvError::Internal {
+                        reason: "standby VMM deleted while awaiting receiver readiness".to_string(),
+                    });
+                }
+            }
+        }
+        if *self.migration_receive_ready_failure.lock().unwrap() {
+            return Err(ChvError::Timeout {
+                operation: format!("waiting for the migration receiver on {receiver_url}"),
+                secs: timeout.as_secs(),
             });
         }
         Ok(())

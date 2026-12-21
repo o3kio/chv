@@ -331,7 +331,9 @@ impl ProjectingCoreRuntime {
             | MutationCommand::DeleteVolumeSnapshot { .. }
             | MutationCommand::CreateVolume { .. }
             | MutationCommand::ResizeVolume { .. }
-            | MutationCommand::RestoreVolume { .. } => false,
+            | MutationCommand::RestoreVolume { .. }
+            | MutationCommand::MigrateVm { .. }
+            | MutationCommand::CancelMigration { .. } => false,
         }
     }
 }
@@ -354,6 +356,10 @@ fn attribution(entry: &OperationJournalEntry) -> (String, String) {
 
 #[async_trait::async_trait]
 impl CoreVmRuntime for ProjectingCoreRuntime {
+    async fn bind_migration_authority(&self, authority: cellhv_core_operations::AuthorityHandle) {
+        self.inner.bind_migration_authority(authority).await;
+    }
+
     async fn execute(
         &self,
         entry: OperationJournalEntry,

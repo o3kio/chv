@@ -742,6 +742,47 @@ pub trait HostResourceController: Send + Sync + 'static {
         mac_address: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
+
+    /// Open one migration-destination standby volume under a verified
+    /// `handoff_prepare` ticket.
+    ///
+    /// Implementations MUST verify the prepared ticket names this node and
+    /// the operation, open with `standby=true` and **no** write lease grant
+    /// (never an ordinary `open_volume` grant that would fence the live
+    /// source), and release only that ticket if the open fails. The default
+    /// fails closed so an implementer that has not wired standby semantics
+    /// can never turn a destination migration into a write open.
+    async fn open_volume_standby(
+        &self,
+        _volume_id: &str,
+        _backend_class: &str,
+        _locator: &str,
+        _options: HashMap<String, String>,
+        _operation_id: Option<&str>,
+    ) -> Result<(String, String, String), ChvError> {
+        Err(ChvError::Precondition {
+            code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+            reason: "host resource controller does not implement standby migration volume opens"
+                .to_string(),
+        })
+    }
+
+    /// Observe control-plane activation by retrying a write acquire for a
+    /// prepared standby volume and promoting it once to the handed-off epoch.
+    /// Returns `Ok(true)` only when CP activation was observed/promoted and
+    /// `Ok(false)` while the ticket remains prepared. Never self-promotes
+    /// before the control plane commits activation. The default fails closed.
+    async fn promote_standby_volume(
+        &self,
+        _volume_id: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<bool, ChvError> {
+        Err(ChvError::Precondition {
+            code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+            reason: "host resource controller does not implement migration standby activation observation"
+                .to_string(),
+        })
+    }
 }
 
 /// One VM NIC attachment observed by a durable [`ObservedAttachmentSource`]

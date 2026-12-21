@@ -2975,3 +2975,527 @@ async fn attach_detach_and_delete_serialize_on_shared_volume_lock() {
     );
     stop(f).await;
 }
+
+fn submit_migrate(
+    vm: &str,
+    migration: &str,
+    role: cellhv_core_types::MigrationRole,
+    expected_version: u64,
+) -> SubmitMutation {
+    let migration_id = cellhv_core_types::MigrationId::new(migration).unwrap();
+    let operation_id = cellhv_core_types::migration_operation_id(&migration_id, role).unwrap();
+    SubmitMutation {
+        operation_id,
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(format!("migrate-{migration}-{role}")).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(expected_version).unwrap()),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-migrate".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::MigrateVm {
+            migration_id,
+            vm_id: VmId::new(vm).unwrap(),
+            role,
+            peer_node_id: cellhv_core_types::HostId::new("peer-node").unwrap(),
+            mode: cellhv_core_types::MigrationMode::SharedStorageMemory,
+            expected_placement_generation: ResourceVersion::new(2).unwrap(),
+            handoff_epoch: ResourceVersion::new(2).unwrap(),
+            receiver_url: "tcp://192.0.2.10:49152".to_owned(),
+        },
+    }
+}
+
+fn submit_cancel(
+    vm: &str,
+    migration: &str,
+    target_role: cellhv_core_types::MigrationRole,
+    expected_version: u64,
+) -> SubmitMutation {
+    let migration_id = cellhv_core_types::MigrationId::new(migration).unwrap();
+    let target_operation_id =
+        cellhv_core_types::migration_operation_id(&migration_id, target_role).unwrap();
+    let operation_id =
+        cellhv_core_types::migration_cancel_operation_id(&migration_id, target_role).unwrap();
+    SubmitMutation {
+        operation_id,
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(format!("cancel-{migration}-{target_role}")).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(expected_version).unwrap()),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-cancel".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::CancelMigration {
+            migration_id,
+            vm_id: VmId::new(vm).unwrap(),
+            target_role,
+            target_operation_id,
+            expected_placement_generation: ResourceVersion::new(2).unwrap(),
+            handoff_epoch: ResourceVersion::new(2).unwrap(),
+        },
+    }
+}
+
+#[test]
+fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
+    let expected = [
+        (RuntimeFailure::MigrationInProgress, "MIGRATION_IN_PROGRESS"),
+        (
+            RuntimeFailure::MigrationPreconditionFailed,
+            "MIGRATION_PRECONDITION_FAILED",
+        ),
+        (
+            RuntimeFailure::MigrationLeaseConflict,
+            "MIGRATION_LEASE_CONFLICT",
+        ),
+        (
+            RuntimeFailure::MigrationDestConflict,
+            "MIGRATION_DEST_CONFLICT",
+        ),
+        (
+            RuntimeFailure::MigrationNetworkUnisolated,
+            "MIGRATION_NETWORK_UNISOLATED",
+        ),
+        (
+            RuntimeFailure::MigrationDestCapacity,
+            "MIGRATION_DEST_CAPACITY",
+        ),
+        (
+            RuntimeFailure::MigrationUnsupportedLocalStorage,
+            "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+        ),
+        (
+            RuntimeFailure::MigrationUnsupportedQcow2,
+            "MIGRATION_UNSUPPORTED_QCOW2",
+        ),
+        (
+            RuntimeFailure::MigrationVolumeReadOnly,
+            "MIGRATION_VOLUME_READ_ONLY",
+        ),
+        (
+            RuntimeFailure::MigrationUnsupportedNetwork,
+            "MIGRATION_UNSUPPORTED_NETWORK",
+        ),
+        (
+            RuntimeFailure::MigrationDiskBufferedIo,
+            "MIGRATION_DISK_BUFFERED_IO",
+        ),
+        (
+            RuntimeFailure::MigrationMemoryNotShared,
+            "MIGRATION_MEMORY_NOT_SHARED",
+        ),
+        (
+            RuntimeFailure::MigrationCutoverUnknown,
+            "MIGRATION_CUTOVER_UNKNOWN",
+        ),
+        (
+            RuntimeFailure::MigrationActivationFailed,
+            "MIGRATION_ACTIVATION_FAILED",
+        ),
+        (
+            RuntimeFailure::MigrationSourceResumed,
+            "MIGRATION_SOURCE_RESUMED",
+        ),
+    ];
+    for (failure, code) in expected {
+        assert_eq!(failure.code(), code);
+        assert_eq!(failure.into_json(), serde_json::json!({"code": code}));
+    }
+
+    for role in [
+        cellhv_core_types::MigrationRole::Source,
+        cellhv_core_types::MigrationRole::Destination,
+    ] {
+        let command = submit_migrate("vm-a", "mig-lock", role, 1).command;
+        let request = serde_json::json!({
+            "command": serde_json::to_value(command).unwrap(),
+            "expected_vm_version": 1,
+        });
+        let entry = OperationJournalEntry {
+            operation: Operation {
+                id: OperationId::new(format!("mig-{role}")).unwrap(),
+                kind: OperationKind::MigrateVm,
+                subject: OperationSubject::Vm(VmId::new("vm-a").unwrap()),
+                status: OperationStatus::Accepted,
+                request_fingerprint: "fingerprint".to_owned(),
+                attempt_count: 0,
+                max_attempts: 3,
+            },
+            request,
+            result: None,
+            error: None,
+            request_metadata: None,
+            recovery_assessment: None,
+        };
+        assert_eq!(
+            lock_subjects_for_entry(&entry),
+            vec![OperationSubject::Vm(VmId::new("vm-a").unwrap())],
+            "the {role} migration role must hold the VM single-writer lock"
+        );
+    }
+
+    let cancel_command = submit_cancel(
+        "vm-a",
+        "mig-lock",
+        cellhv_core_types::MigrationRole::Source,
+        1,
+    )
+    .command;
+    let cancel = OperationJournalEntry {
+        operation: Operation {
+            id: OperationId::new("cancel-mig-lock").unwrap(),
+            kind: OperationKind::CancelMigration,
+            subject: OperationSubject::Vm(VmId::new("vm-a").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: "fingerprint".to_owned(),
+            attempt_count: 0,
+            max_attempts: 3,
+        },
+        request: serde_json::json!({
+            "command": serde_json::to_value(cancel_command).unwrap(),
+            "expected_vm_version": 1,
+        }),
+        result: None,
+        error: None,
+        request_metadata: None,
+        recovery_assessment: None,
+    };
+    assert!(
+        lock_subjects_for_entry(&cancel).is_empty(),
+        "cancel is an effect-free control and must not wait on the migration's VM lock"
+    );
+}
+
+#[tokio::test]
+async fn migration_deterministic_refusal_is_terminal_failed_with_contract_code() {
+    struct RefuseMigration;
+    #[async_trait]
+    impl CoreVmRuntime for RefuseMigration {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            if entry.operation.kind == OperationKind::MigrateVm {
+                Err(RuntimeFailure::MigrationDestConflict)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+    let f = fixture();
+    f.authority
+        .submit(submit("vm-1", "create-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_migrate(
+            "vm-1",
+            "mig-refusal",
+            cellhv_core_types::MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let migration_id = cellhv_core_types::MigrationId::new("mig-refusal").unwrap();
+    let operation_id = cellhv_core_types::migration_operation_id(
+        &migration_id,
+        cellhv_core_types::MigrationRole::Destination,
+    )
+    .unwrap();
+    let executor =
+        JournalExecutor::start(f.execution.clone(), Arc::new(RefuseMigration), 1, 4).unwrap();
+    executor.scan_ready().await.unwrap();
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(report.completed, 2, "create and migrate both completed");
+    let entry = f.authority.operation(operation_id.clone()).await.unwrap();
+    assert_eq!(entry.operation.status, OperationStatus::Failed);
+    assert_eq!(
+        entry
+            .error
+            .as_ref()
+            .and_then(|error| error.get("code"))
+            .and_then(serde_json::Value::as_str),
+        Some("MIGRATION_DEST_CONFLICT"),
+        "the contract refusal code must survive the executor boundary"
+    );
+    assert!(
+        report
+            .failures
+            .iter()
+            .all(|failure| failure.operation_id.as_ref() != Some(&operation_id)),
+        "a deterministic pre-send refusal is terminal Failed, not ambiguous/inspect-required"
+    );
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn migration_post_send_unknown_is_inspect_required_quarantined_and_never_retried() {
+    struct PostSendUnknown {
+        calls: std::sync::Mutex<Vec<OperationKind>>,
+        sentinel_started: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for PostSendUnknown {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.lock().unwrap().push(entry.operation.kind);
+            match entry.operation.kind {
+                OperationKind::MigrateVm => Err(RuntimeFailure::MigrationCutoverUnknown),
+                _ => {
+                    // The scheduler has concurrency 1, so this unrelated VM's
+                    // execute starts only after the preceding migration
+                    // failure was classified and marked abandoned.
+                    if entry
+                        .operation
+                        .require_vm_id()
+                        .is_ok_and(|vm| vm.as_str() == "vm-2")
+                    {
+                        self.sentinel_started.notify_one();
+                    }
+                    Ok(None)
+                }
+            }
+        }
+    }
+    let f = fixture();
+    f.authority
+        .submit(submit("vm-1", "create-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_migrate(
+            "vm-1",
+            "mig-unknown",
+            cellhv_core_types::MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    // Unrelated sentinel on another VM, scheduled after the failing migration.
+    f.authority
+        .submit(submit("vm-2", "create-2"))
+        .await
+        .unwrap();
+    let migration_id = cellhv_core_types::MigrationId::new("mig-unknown").unwrap();
+    let migration_op = cellhv_core_types::migration_operation_id(
+        &migration_id,
+        cellhv_core_types::MigrationRole::Destination,
+    )
+    .unwrap();
+    let runtime = Arc::new(PostSendUnknown {
+        calls: std::sync::Mutex::new(Vec::new()),
+        sentinel_started: tokio::sync::Notify::new(),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 4).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 3);
+    runtime.sentinel_started.notified().await;
+    let scan = executor.scan_ready().await.unwrap();
+    assert!(
+        scan.inspect_required.contains(&migration_op),
+        "post-send unknown migration was not marked InspectRequired: {scan:?}"
+    );
+    // A successor start on the same VM must stay quarantined behind the
+    // in-doubt migration and never reach the runtime.
+    f.authority
+        .submit(submit_start_version("vm-1", "start-after", 1))
+        .await
+        .unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert!(
+        scan.quarantined
+            .contains(&OperationId::new("start-after").unwrap()),
+        "the in-doubt VM subject must be quarantined"
+    );
+    let entry = f.authority.operation(migration_op.clone()).await.unwrap();
+    assert_eq!(
+        entry.operation.status,
+        OperationStatus::Running,
+        "ambiguous post-send outcome must stay non-terminal"
+    );
+    assert!(entry.recovery_assessment.is_some());
+    let calls = runtime.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            OperationKind::CreateVm,
+            OperationKind::MigrateVm,
+            OperationKind::CreateVm
+        ],
+        "post-send unknown must never be retried or allow a same-VM start"
+    );
+    let report = executor.shutdown().await.unwrap();
+    assert!(report.failures.iter().any(|failure| {
+        failure.code == ExecutionFailureCode::MigrationCutoverUnknown
+            && failure.operation_id.as_ref() == Some(&migration_op)
+    }));
+    assert!(
+        report
+            .failures
+            .iter()
+            .all(|failure| { failure.code != ExecutionFailureCode::MigrationActivationFailed }),
+        "the migration cutover-unknown code must be preserved"
+    );
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn cancel_migration_runs_while_migration_role_holds_vm_lock() {
+    struct CancelDuringMigration {
+        migration_entered: tokio::sync::Notify,
+        release_migration: tokio::sync::Semaphore,
+        cancel_completed: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for CancelDuringMigration {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            match entry.operation.kind {
+                OperationKind::MigrateVm => {
+                    self.migration_entered.notify_one();
+                    self.release_migration.acquire().await.unwrap().forget();
+                    Ok(None)
+                }
+                OperationKind::CancelMigration => {
+                    self.cancel_completed.notify_one();
+                    Ok(None)
+                }
+                _ => Ok(None),
+            }
+        }
+    }
+    let f = fixture();
+    f.authority
+        .submit(submit("vm-1", "create-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_migrate(
+            "vm-1",
+            "mig-cancel",
+            cellhv_core_types::MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_completed = Arc::new(tokio::sync::Notify::new());
+    let runtime = Arc::new(CancelDuringMigration {
+        migration_entered: tokio::sync::Notify::new(),
+        release_migration: tokio::sync::Semaphore::new(0),
+        cancel_completed: cancel_completed.clone(),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 4).unwrap();
+    executor.scan_ready().await.unwrap();
+    runtime.migration_entered.notified().await;
+    f.authority
+        .submit(submit_cancel(
+            "vm-1",
+            "mig-cancel",
+            cellhv_core_types::MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    executor.scan_ready().await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        cancel_completed.notified(),
+    )
+    .await
+    .expect("cancel must run without waiting for the migration VM lock");
+    let migration_id = cellhv_core_types::MigrationId::new("mig-cancel").unwrap();
+    let migration_op = cellhv_core_types::migration_operation_id(
+        &migration_id,
+        cellhv_core_types::MigrationRole::Destination,
+    )
+    .unwrap();
+    assert_eq!(
+        f.authority
+            .operation(migration_op)
+            .await
+            .unwrap()
+            .operation
+            .status,
+        OperationStatus::Running,
+        "the migration operation is still holding its VM lock while cancel completed"
+    );
+    runtime.release_migration.add_permits(1);
+    executor.shutdown().await.unwrap();
+    stop(f).await;
+}
+
+#[tokio::test]
+async fn migration_role_lock_serializes_same_vm_start() {
+    struct BlockingMigration {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+        calls: std::sync::Mutex<Vec<OperationKind>>,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for BlockingMigration {
+        async fn execute(
+            &self,
+            entry: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            self.calls.lock().unwrap().push(entry.operation.kind);
+            if entry.operation.kind == OperationKind::MigrateVm {
+                self.entered.notify_one();
+                self.release.acquire().await.unwrap().forget();
+            }
+            Ok(None)
+        }
+    }
+    let f = fixture();
+    f.authority
+        .submit(submit("vm-1", "create-1"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_migrate(
+            "vm-1",
+            "mig-lock-serial",
+            cellhv_core_types::MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_start_version("vm-1", "start-after", 1))
+        .await
+        .unwrap();
+    let runtime = Arc::new(BlockingMigration {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+        calls: std::sync::Mutex::new(Vec::new()),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 2, 4).unwrap();
+    let scan = executor.scan_ready().await.unwrap();
+    assert_eq!(scan.scheduled.len(), 3);
+    runtime.entered.notified().await;
+    assert_eq!(
+        runtime.calls.lock().unwrap().as_slice(),
+        &[OperationKind::CreateVm, OperationKind::MigrateVm],
+        "the same-VM StartVm must not execute while MigrateVm holds the VM lock"
+    );
+    runtime.release.add_permits(1);
+    executor.shutdown().await.unwrap();
+    assert_eq!(
+        runtime.calls.lock().unwrap().as_slice(),
+        &[
+            OperationKind::CreateVm,
+            OperationKind::MigrateVm,
+            OperationKind::StartVm
+        ],
+        "the StartVm runs only after the migration role releases the VM lock"
+    );
+    stop(f).await;
+}
