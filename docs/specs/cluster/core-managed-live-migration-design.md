@@ -413,13 +413,15 @@ on health failure.
      truthful per-VM reason, not a legacy request. Non-migratable or
      preflight-refused VMs remain blocked entries; the node does not enter
      `Maintenance` automatically.
-   - `allow_workload_stop=true` retains its existing explicit stop semantics
-     (`StopVm`); it is never silently converted into migration, and migration
-     never silently stops a VM. The re-home plan considers only migratable,
-     preflight-clean VMs; non-migratable/preflight-blocked VMs remain reported
-     blocked entries even when the stop flag is set, and the operator may stop
-     them explicitly as a separate action. No additive evacuation flag is
-     required for P7-6.
+   - `allow_workload_stop=true` retains the existing explicit `StopVm`
+     semantics for workloads that cannot be evacuated: the re-home plan still
+     evacuates migratable, preflight-clean VMs, while non-migratable or
+     preflight-blocked workloads (and all workloads when migration
+     capability/config/prerequisites are absent) are stopped through the
+     existing explicit stop path instead of blocking. The flag is never
+     silently converted into migration, and migration never silently stops a
+     VM; a post-send `NeedsAttention` migration is never auto-stopped or rolled
+     back by the plan. No additive evacuation flag is required for P7-6.
    - `EnterMaintenance` with running/preflight-blocked workloads remains
      refused `DRAIN_BLOCKED` unless `force=true` with a non-empty reason;
      force records the audited reason but performs no migration/stop and must
