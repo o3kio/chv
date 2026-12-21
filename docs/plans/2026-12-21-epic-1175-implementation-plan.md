@@ -6,9 +6,9 @@ This plan turns [epic #1175](https://github.com/o3kio/chv/issues/1175) and its t
 
 Reviewed implementation base: 7306dc64fd6c255dc7336016b374c7eec4292344 (2026-12-21), with the epic source document at 2026-12-21-enterprise-webui-design-campaign.md. Implementation work is on branch codex/1175-enterprise-webui, based directly on that commit. This branch is not integrated into main.
 
-This document now records both the planned sequence and execution status. The branch contains a UI-only implementation across the shared design system, shell, inventory/detail/task/provisioning/overview/Architecture Designer surfaces, focused test updates, and generated UX16 screenshots. It does not change Rust, proto contracts, or backend action authority. GitHub child-issue status has not been refreshed in this work session; this branch must not be interpreted as closing any child issue.
+This document now records both the planned sequence and execution status. The branch contains a UI-only implementation across the shared design system, shell, inventory/detail/task/provisioning/overview/Architecture Designer surfaces, focused test updates, generated UX16 screenshots, and verified before/after density measurements. It does not change Rust, proto contracts, or backend action authority. GitHub child-issue status is governed by live issue state; this branch must not be interpreted as closing any child issue.
 
-The automated frontend and browser gates pass on this branch. The remaining epic gate is human qualification: keyboard/screen-reader review, operator sessions, and measured before/after density evidence. Do not claim #1187 complete until those results are recorded.
+The automated frontend and browser gates pass on this branch, and the compact density contract is measured at 1440×900 and 1280×800 in both themes. The remaining epic gate is human qualification: manual keyboard/screen-reader review and operator sessions coordinated with #1123/#1133. Do not claim #1187 complete until those results are actually recorded.
 
 ## Executive analysis
 
@@ -58,9 +58,9 @@ Issue dependency relationships are integration prerequisites. Preparatory work (
 
 ### Phase 0 — implementation readiness
 
-The implementation checkout was created from the reviewed main commit 7306dc64fd6c255dc7336016b374c7eec4292344, rather than the earlier stale checkout. The original design campaign and baseline evidence remain in docs/evidence/webui-ux. After correcting the matrix journey, the latest UX16 browser run captured all 42 entries without a blocked result. Child issue states have not been refreshed from GitHub during this work session.
+The implementation checkout was created from the reviewed main commit 7306dc64fd6c255dc7336016b374c7eec4292344, rather than the earlier stale checkout. The original design campaign and baseline evidence remain in docs/evidence/webui-ux. After correcting the matrix journey and qualification pipeline, the latest UX16 browser run at a0213ef0 captured all 42 entries without a blocked result, and automated before/after density measurements are recorded in docs/evidence/webui-ux/density.json and density-baseline.json.
 
-**Execution status:** correct base commit and bounded UI scope are recorded. Automated before/after density measurements and child issue state still need an explicit handoff refresh. No user study result is assumed.
+**Execution status:** correct base commit, bounded UI scope, automated journey results, and density measurements are recorded. Child issue status refresh and remaining manual/human qualification are tracked separately. No user study result is assumed.
 
 ### Phase 1 — design contract and references: #1176 / ED01
 
@@ -119,18 +119,18 @@ The working branch contains implementation changes for every child issue area, b
 
 | Issue | Implementation in this branch | Remaining qualification |
 |---|---|---|
-| #1176 ED01 | Compact typography, density/control tokens, bundled IBM Plex fonts, semantic light/dark roles | UI checks/build and both-theme captures pass; record numeric before/after table-start and row/control dimensions against the proposed targets |
+| #1176 ED01 | Compact typography, density/control tokens, bundled IBM Plex fonts, semantic light/dark roles | UI checks/build and both-theme captures pass; before/after density recorded (1440×900 table header 352.84→173.38 px, 13→20 complete rows; 1280×800 11→17 rows); manual touch/zoom and operator review remain |
 | #1177 ED02 | Typed power, health, and task visual mapping; observed Running has a passive green Play mark | Unit and browser suites pass; manually confirm non-color interpretation with assistive technology |
 | #1178 ED03 | Shared tooltip/popover primitives and progressive-help adoption | Automated focus/Escape journeys pass; manually inspect touch invocation, screen-reader announcements, and viewport placement |
 | #1179 ED04 | Compact shared controls and filter composition | Unit/browser suites pass; manually review touch targets and zoom use |
 | #1180 ED05 | Compact shell, navigation and task tray integration | Browser journeys pass; manually qualify keyboard resize/collapse and focus return |
-| #1181 ED06 | Dense inventory presentation, filter disclosure/chips, page-scoped counts and help | 120-record paging and inventory keyboard journeys pass; record density dimensions and manually review host/task tables |
+| #1181 ED06 | Dense inventory presentation, filter disclosure/chips, page-scoped counts and help | 120-record paging, inventory keyboard journeys, and automated density/coarse-target geometry pass; manually review host/task tables and touch use |
 | #1182 ED07 | Compact instance/host detail, technical disclosure, state-source vocabulary | Relationship, unknown/stale and diagnostic browser journeys pass; validate human interpretation of technical disclosures |
 | #1183 ED08 | Overview metrics and action-focused summary | Both-theme screenshot captures and automated routes pass; operator triage sessions remain |
 | #1184 ED09 | Task list/tray/detail status and technical details | Failed-task diagnosis journey passes; operator task-diagnosis session remains |
 | #1185 ED10 | Compact provisioning, review and confirmation surfaces | Validation and exact-payload journeys pass; real operator provisioning and consequence comprehension remain |
 | #1186 ED11 | Architecture Designer overview/canvas/inspector/plan/run/drift visual migration | Canvas/fleet/drift browser paths pass; operator plan/apply comprehension remains |
-| #1187 ED12 | Automated qualification journeys and screenshot evidence | Latest automated matrix has 42/42 captures; manual keyboard/screen-reader and human operator qualification remain pending. Do not claim ED12 complete. |
+| #1187 ED12 | Automated qualification journeys, density measurements, and screenshot evidence | Latest automated run at a0213ef0 has 12/12 journeys, 42/42 verified captures, and 4/4 verified density measurements; manual keyboard/screen-reader and human operator qualification remain pending. Do not claim ED12 complete. |
 
 Issue-level closure, manual qualification, and any follow-up contract/backend issue require their own linked evidence. No child issue has been marked complete by this worktree.
 
@@ -187,18 +187,19 @@ Coordinate with #1123/#1133 and run actual sessions when participants are availa
 
 | Check | Result |
 |---|---|
-| npm run check | Passed. Svelte size guard passed (309 components, 23 ratcheting legacy entries); Svelte diagnostics reported 0 errors and 0 warnings. |
-| npm test | Passed: 160 test files and 1,393 tests. |
+| npm run check | Passed. Svelte size guard passed (311 components, 23 ratcheting legacy entries); Svelte diagnostics reported 0 errors and 0 warnings. |
+| npm test | Passed: 165 test files and 1,438 tests. |
 | npm run build | Passed with the static adapter. The build emitted a non-blocking INEFFECTIVE_DYNAMIC_IMPORT warning for mixed static/dynamic imports of src/lib/api/client.ts. |
-| Full Playwright suite | Passed: 261 passed, 3 skipped, 0 failed out of 264 Chromium cases against the local mock BFF at http://127.0.0.1:8888. The three skipped cases are the real-Rust-BFF journeys gated on REAL_BFF_BASE_URL and REAL_BFF_E2E_PASSWORD; run them through the dedicated real-BFF CI job. |
-| UX16 screenshot matrix | Passed: 42 captures across both themes and 1440/1280/1024/390 widths, including extra detail, dialog, and zoom states; no blocked captures. See docs/evidence/webui-ux/.metrics/screenshot-matrix.json. |
+| Full Playwright suite | Passed: 269 passed, 3 skipped, 0 failed out of 272 Chromium cases against the local mock BFF at http://127.0.0.1:8888. The three skipped cases are the real-Rust-BFF journeys gated on REAL_BFF_BASE_URL and REAL_BFF_E2E_PASSWORD; run them through the dedicated real-BFF CI job. |
+| UX16 automated qualification | Passed on clean a0213ef0: 12/12 journeys, 22/23 consequence items passed (1 pending manual), 42/42 verified PNG captures across both themes and 1440/1280/1024/390 widths plus 640×400 CSS px @ 2× DPR zoom captures. Density runner verified 4/4 measurements. See docs/evidence/webui-ux/results.json, journeys/, screenshots/, density.json, and density-baseline.json. |
+| Compact density measurement | Verified at 1440×900 and 1280×800 in light/dark: table header 173.38 px (baseline 352.84), 20 complete rows at 1440×900 and 17 at 1280×800 (baseline 13/11), row height 32 px (baseline 37.06), page title 20 px (baseline 28), create/search/filter controls 32 px (baseline 40/37.5/absent), detail heading 20 px (baseline 24), Technical details 32 px, body 14 px; bundled IBM Plex fonts verified loaded/rendered. Baseline 7306dc64 wrote measurements before failing branch-specific font/selector assertions; see evidence.md for provenance caveats. |
 | Human qualification | Pending. No manual screen-reader session or operator usability study was run. Do not report task completion, time-on-task, or the proposed 90%/zero-accidental-action target. |
 
 ### Next-agent handoff
 
 Continue from branch codex/1175-enterprise-webui, based on 7306dc64fd6c255dc7336016b374c7eec4292344. Inspect the branch head and worktree before editing, preserve the implemented UI and evidence, and do not repeat broad repository discovery. Read this plan, DESIGN.md, and the campaign evidence, then refresh GitHub state for #1175 and #1176–#1187 before making issue-status claims.
 
-The next phase is integrated qualification: record actual before/after density measurements at 1440×900 and 1280×800, manually test keyboard and screen-reader operation, and arrange real operator sessions coordinated with #1123/#1133. Record participants/roles, build SHA, task outcomes, assistance, errors, state interpretation, and accidental actions. Run the three real-BFF journeys in their dedicated CI job when available, and re-run UI checks after any follow-up changes. The mock BFF journeys and screenshot matrix prove automated rendering and interaction only; they do not prove behavior against the real control plane or intuitive use with operators. Keep the state-source, lifecycle, authorization, mutation, redaction and confirmation invariants above. Do not close #1187 or #1175 from automated output alone.
+The next phase is human qualification on top of the recorded automated evidence: review the before/after density measurements at 1440×900 and 1280×800, manually test keyboard and screen-reader operation, and arrange real operator sessions coordinated with #1123/#1133. Record participants/roles, build SHA, task outcomes, assistance, errors, state interpretation, and accidental actions. Run the three real-BFF journeys in their dedicated CI job when available, and re-run UI checks after any follow-up changes. The mock BFF journeys, density measurements, and screenshot matrix prove automated rendering and interaction only; they do not prove behavior against the real control plane or intuitive use with operators. Keep the state-source, lifecycle, authorization, mutation, redaction and confirmation invariants above. Do not close #1187 or #1175 from automated output alone.
 
 ## Completion criteria
 

@@ -10,51 +10,57 @@
 
 | Item | Result |
 |---|---|
-| Implementation / tested commit | `21905dc72b57abb266b09f48c15a499d6c2343f4` — `Merge pull request #1163 from o3kio/fix/p5-l1-node-control-truth` (clean worktree on `docs/p6-ui-qualification-gallery`; base `origin/main` at the same commit; includes the UX16 implementation and the `e2b9ab7f` / `64e82dc6` verification and failure-redaction fixes) |
-| Automated qualification | **12/12 journeys passed**; Playwright 49.54 s, full runner 68.25 s |
+| Implementation / tested commit | `a0213ef05eeb1569b35625ad463e239b7fc00b2e` — `fix(ui): finish epic 1175 review and qualification pipeline` (clean worktree on `codex/1175-enterprise-webui`; base `7306dc64fd6c255dc7336016b374c7eec4292344`) |
+| Automated qualification | **12/12 journeys passed**; Playwright 58.68 s, full runner 82.99 s |
 | Consequence checklist | 22 passed, 0 observed-unresolved, 0 blocked, 1 pending (23 total) |
-| Screenshot inventory | **42/42 expected actual PNG files verified on disk by signature + IHDR dimensions**, 0 blockers, 0 missing, 0 invalid, 0 dimension mismatches |
-| Baseline `14606b13ee6d` | Attempted in an isolated checkout with the updated harness: **0 passed / 12 failed**; only 6/42 captures verified, 36 explicit blockers; screenshot-matrix failed and its checklist item is blocked |
-| Unresolved product findings | **None in this run** — technical-details recorded-failure redaction was fixed with the shared sanitizer; see [Verification notes and limitations](#verification-notes-and-limitations) |
+| Screenshot inventory | **42/42 expected actual PNG files verified on disk by signature + IHDR dimensions**, 0 blockers, 0 missing, 0 invalid, 0 dimension mismatches, 0 unreported files |
+| Compact density measurement | **Verified (4/4)** at 1440×900 and 1280×800 in light and dark themes. At 1440×900 the Instances table header starts at **173.38 px** (target ≤180 px) with **20 complete unexpanded rows** (target ≥20); at 1280×800 it shows 17 complete rows. Row height 32 px, table text 13 px, page title 20 px, create/search/filter 32 px; detail heading 20 px, Technical details summary 32 px; bundled IBM Plex fonts loaded and rendered |
+| Density baseline `7306dc64` | Isolated baseline measurement wrote **352.84 px** table header and **13 / 11** complete rows at 1440×900 / 1280×800, 37.06 px rows, 28 px page title, 40 px create button, 37.5 px search input, 24 px detail heading, and unbundled IBM Plex font fallback (`usesBundledFamily: false`). See [Density measurement](#density-measurement) for provenance and caveats |
+| Baseline `14606b13ee6d` | Attempted in an isolated checkout with the updated qualification harness: **0 passed / 12 failed**; only 6/42 captures verified, 36 explicit blockers; screenshot-matrix failed and its checklist item is blocked |
+| Unresolved product findings | **None in this run** — technical-details recorded-failure redaction uses the shared sanitizer; see [Verification notes and limitations](#verification-notes-and-limitations) |
 | Human usability study | **PENDING — NOT RUN** (0 participants recruited/completed) |
 | Manual keyboard / screen-reader verification | **PENDING — NOT RUN** |
 | Color contrast qualification | **Not claimed** — Axe `color-contrast` disabled (owned by UX02 / #1119) |
 
 ## Tested commit and reproduction
 
-The refreshed run started from a clean worktree at `21905dc72b57abb266b09f48c15a499d6c2343f4` (`worktreeCleanAtStart: true`, no dirty entries). The gitignored local dependency directory `ui/node_modules` is not committed.
+The refreshed run started from a clean worktree at `a0213ef05eeb1569b35625ad463e239b7fc00b2e` (`worktreeCleanAtStart: true`, no dirty entries). The gitignored local dependency directory `ui/node_modules` is not committed.
 
 ```bash
 export PATH=/tmp/opencode/node22/bin:$PATH
-node ui/scripts/ux16-qualification.mjs
+node ui/scripts/ux16-qualification.mjs --port=4650 --out=docs/evidence/webui-ux
 ```
 
-The runner reads the existing `baseline-attempt.json` in the output directory, snapshots repository cleanliness before touching output directories, builds the UI, starts an isolated preview server on port 4650 (failing if the port is occupied), runs only `tests/e2e/ux16-operator-qualification.spec.ts` with the Playwright JSON reporter (`--workers=1`), verifies every reported PNG on disk by signature and IHDR dimensions, and writes `results.json`, `journeys/*.json`, and `screenshots/*.png`. Missing, blocked, invalid, or dimension-mismatched required screenshots fail the screenshot-matrix test and make the runner exit nonzero.
+The runner reads the existing `baseline-attempt.json` in the output directory, snapshots repository cleanliness before touching output directories, builds the UI, starts an isolated preview server on port 4650 (failing if the port is occupied), runs `tests/e2e/ux16-operator-qualification.spec.ts` and then `tests/e2e/ux16-density.spec.ts` separately (`--workers=1`) against that same preview, verifies every reported PNG and the generated `density.json` on disk, and writes `results.json`, `journeys/*.json`, `screenshots/*.png`, and `density.json`. Missing, blocked, invalid, or dimension-mismatched required screenshots, unreported PNG files, or missing/invalid density output fail the run and make the runner exit nonzero.
 
-Recorded commands (Node `v22.24.0`, npm `10.9.9`, Playwright `1.66.0` / Chrome for Testing `160.0.8195.19`, Linux x64):
+Recorded commands (Node `v22.24.0`, Playwright `1.66.0` / Chrome for Testing `160.0.8195.19`, Linux x64):
 
 | Step | Command | Result | Duration |
 |---|---|---|---|
-| Build | `npm --prefix ui run build` | exit 0 | 17,292 ms |
-| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 836 ms |
-| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 50,056 ms |
+| Build | `npm --prefix ui run build` | exit 0 | 13,953 ms |
+| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 824 ms |
+| Qualification journeys | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 59,113 ms |
+| Density measurement | `ui/node_modules/.bin/playwright test tests/e2e/ux16-density.spec.ts --reporter=json --workers=1` | exit 0, 2/2 passed | 9,032 ms |
 
-Additional validation performed on the refreshed tested tree (real non-symlinked `ui/node_modules`):
+Additional validation performed on the tested tree (real non-symlinked `ui/node_modules`):
 
-- `npm --prefix ui run check` — exit 0, 0 errors / 0 warnings; Svelte size guard passed (301 components, 23 ratcheting legacy entries).
-- `npm --prefix ui test` — 156 test files / 1,382 tests passed.
-- `npm --prefix ui run build` — exit 0 (run by the qualification harness).
+- `npm --prefix ui run check` — exit 0, 0 errors / 0 warnings; Svelte size guard passed (311 components, 23 ratcheting legacy entries).
+- `npm --prefix ui test` — 165 test files / 1,438 tests passed.
+- `npm --prefix ui run build` — exit 0 (run by the qualification harness), with the non-blocking `INEFFECTIVE_DYNAMIC_IMPORT` warning for `src/lib/api/client.ts`.
+- Full Playwright suite — 269 passed, 3 skipped, 0 failed (5.2 min). The three skipped cases are the real-Rust-BFF journeys gated on `REAL_BFF_BASE_URL` / `REAL_BFF_E2E_PASSWORD`; run them in the dedicated real-BFF CI job.
 - `make docs-check` — exit 0; `git diff --check` — exit 0.
 
 Artifacts:
 
 - `docs/evidence/webui-ux/gallery.md` — curated gallery of selected actual captures with scope, fixture, reproduction, and non-claim caveats.
-- `docs/evidence/webui-ux/results.json` — machine-derived run record, journey results, commands, checklist, screenshot verification, baseline record, human-study pending status.
-- `docs/evidence/webui-ux/journeys/*.json` — one metric file per journey (checks, assertions, consequence checklist, browser instrumentation, observed mutations).
+- `docs/evidence/webui-ux/results.json` — machine-derived run record, journey results, commands, checklist, screenshot/density verification, baseline record, human-study pending status.
+- `docs/evidence/webui-ux/journeys/*.json` — one metric file per journey (checks, assertions, consequence checklist, browser instrumentation, observed mutations); canonical metric output directory.
 - `docs/evidence/webui-ux/screenshots/` — 42 actual PNG captures.
-- `docs/evidence/webui-ux/baseline-attempt.json` and `baseline-results.json` — measured baseline attempt with the updated harness and its raw runner results.
-- `ui/scripts/ux16-qualification.mjs` and `ui/scripts/ux16-qualification-lib.mjs` — reproducible runner and PNG/blocking-failure verification helpers.
-- `ui/tests/e2e/ux16-qualification-fixtures.ts` and `ui/tests/e2e/ux16-operator-qualification.spec.ts` — deterministic fixture, mocks, journeys, and assertions.
+- `docs/evidence/webui-ux/density.json` — current-branch compact density measurement for the 120-instance fixture.
+- `docs/evidence/webui-ux/density-baseline.json` — isolated `7306dc64` density baseline measurement.
+- `docs/evidence/webui-ux/baseline-attempt.json` and `baseline-results.json` — measured `14606b13` baseline qualification attempt with the updated harness and its raw runner results.
+- `ui/scripts/ux16-qualification.mjs` and `ui/scripts/ux16-qualification-lib.mjs` — reproducible runner and PNG/blocking-failure/density verification helpers.
+- `ui/tests/e2e/ux16-qualification-fixtures.ts`, `ui/tests/e2e/ux16-operator-qualification.spec.ts`, and `ui/tests/e2e/ux16-density.spec.ts` — deterministic fixture, mocks, journeys, and density assertions.
 
 ## Fixture and dataset
 
@@ -71,18 +77,18 @@ All tests run against a deterministic Playwright-routed BFF/API fixture with fix
 
 | Journey | Persona / role | Status | Metric ms | Playwright ms | Clicks | Key activations | History navigations |
 |---|---|---|---:|---:|---:|---:|---:|
-| `search-single-entry` | novice-infrastructure / admin | passed | 617 | 760 | 1 | 3 | 2 |
-| `inventory-pagination-120` | novice-infrastructure / admin | passed | 569 | 618 | 2 | 0 | 4 |
-| `stale-unknown-offline` | novice-infrastructure / admin | passed | 1,304 | 1,361 | 4 | 0 | 5 |
-| `failed-task-diagnosis` | expert-operator / admin | passed | 667 | 715 | 4 | 4 | 4 |
-| `technical-details-migrate-delete` | expert-operator / operator | passed | 11,325 | 11,373 | 14 | 2 | 1 |
-| `guided-create-from-image` | novice-infrastructure / operator | passed | 761 | 813 | 5 | 1 | 1 |
-| `bulk-bounded-concurrency` | expert-operator / operator | passed | 6,068 | 6,116 | 9 | 1 | 1 |
-| `bulk-partial-failure-shutdown` | expert-operator / admin | passed | 1,002 | 1,053 | 12 | 0 | 1 |
-| `architecture-drift` | expert-operator / operator | passed | 492 | 545 | 2 | 0 | 1 |
-| `viewer-authorization` | cross-role / viewer | passed | 673 | 718 | 2 | 2 | 2 |
-| `keyboard-axe-reflow` | cross-role / admin | passed | 11,954 | 12,011 | 4 | 4 | 16 |
-| `screenshot-matrix` | cross-role / admin | passed | 12,271 | 12,338 | 20 | 0 | 42 |
+| `search-single-entry` | novice-infrastructure / admin | passed | 657 | 740 | 1 | 3 | 2 |
+| `inventory-pagination-120` | novice-infrastructure / admin | passed | 667 | 717 | 3 | 0 | 4 |
+| `stale-unknown-offline` | novice-infrastructure / admin | passed | 1,446 | 1,496 | 4 | 0 | 5 |
+| `failed-task-diagnosis` | expert-operator / admin | passed | 765 | 812 | 4 | 4 | 4 |
+| `technical-details-migrate-delete` | expert-operator / operator | passed | 11,424 | 11,469 | 14 | 2 | 1 |
+| `guided-create-from-image` | novice-infrastructure / operator | passed | 814 | 860 | 5 | 1 | 1 |
+| `bulk-bounded-concurrency` | expert-operator / operator | passed | 926 | 970 | 9 | 1 | 1 |
+| `bulk-partial-failure-shutdown` | expert-operator / admin | passed | 11,350 | 11,400 | 12 | 0 | 1 |
+| `architecture-drift` | expert-operator / operator | passed | 696 | 758 | 5 | 0 | 1 |
+| `viewer-authorization` | cross-role / viewer | passed | 776 | 834 | 2 | 2 | 2 |
+| `keyboard-axe-reflow` | cross-role / admin | passed | 14,110 | 14,166 | 4 | 4 | 16 |
+| `screenshot-matrix` | cross-role / admin | passed | 13,634 | 13,704 | 20 | 0 | 42 |
 
 > Click, key-activation, and history-navigation counts are machine instrumentation from automated route-click journeys (`sessionStorage['__ux16_metrics']`). They are **not** human usability, effort, or task-time measurements and must not be cited as such.
 
@@ -125,7 +131,7 @@ Derived from actual assertions and observed run output (full entries in `results
 | viewer-authorization | roleAuthorization | passed | Client-side role gating only: viewer `chv_role` cookie disabled bulk with role reason and detail lifecycle/Migrate/Delete; keyboard activation opens no dialog and issues zero writes. Responses identical across roles; no server-side authz claim. |
 | keyboard-axe-reflow | keyboardAndFocus | passed | Tray Enter/Escape, palette Ctrl+K/Escape, bulk dialog Cancel focus/Escape verified via keyboard. |
 | keyboard-axe-reflow | accessibilityAxe | passed | 7 Axe runs, 0 violations (`color-contrast` excluded, not claimed). |
-| keyboard-axe-reflow | reflowAndZoomEquivalence | passed | No page overflow at 390px, 640px zoom-equivalent, and CDP 640 CSS px / 2x DPR. |
+| keyboard-axe-reflow | reflowAndZoomEquivalence | passed | No page overflow at 390px, 640×800 width/reflow, and CDP 640×400 CSS px @ 2x DPR (1280×800 at 200% browser zoom). |
 | keyboard-axe-reflow | manualKeyboardScreenReader | **pending** | PENDING — manual keyboard/screen-reader verification not run. |
 | screenshot-matrix | screenshotsBothThemesWidths | passed | 42 actual PNGs across themes/widths/zoom verified by signature/IHDR dimensions; 0 blockers. |
 
@@ -140,22 +146,22 @@ The `viewer-authorization` journey passed against the client-side role cookie: w
 
 | Axe surface | Passes | Incomplete | Violations |
 |---|---:|---:|---:|
-| dashboard 1440 light | 28 | 1 | 0 |
-| instances 1440 light | 31 | 0 | 0 |
+| dashboard 1440 light | 31 | 0 | 0 |
+| instances 1440 light | 29 | 0 | 0 |
 | instance detail with technical disclosure open 1440 light | 29 | 0 | 0 |
 | task detail 1440 light | 30 | 1 | 0 |
-| bulk confirmation dialog 1440 light | 22 | 0 | 0 |
-| dashboard 640px 200% zoom-equivalent | 24 | 1 | 0 |
-| instance detail 640px/2x DPR | 25 | 0 | 0 |
+| bulk confirmation dialog 1440 light | 23 | 0 | 0 |
+| dashboard 640px width/reflow | 29 | 0 | 0 |
+| instance detail 640×400 CSS px @ 2x DPR (200% zoom) | 27 | 0 | 0 |
 
-  `incomplete` items require manual review and are not counted as passes. During this slice an Axe `target-size` violation on `/vms` attention cards was fixed in `VmListSidebar.svelte` (44px target height) rather than excluding the rule. **Color contrast is not qualified by this evidence.**
+  `incomplete` items require manual review and are not counted as passes. **Color contrast is not qualified by this evidence.**
 
-- **Reflow/zoom:** 11 checks all recorded `documentScrollWidth === documentClientWidth === bodyScrollWidth === innerWidth` (no page-level horizontal overflow): 390×844 and 640×800 across `/`, `/vms`, `/vms/vm-047`, `/tasks/task-failed-047`, plus 640×800 at 2x DPR for `/`, `/vms`, and `/vms/vm-047` only.
+- **Reflow/zoom:** 11 checks all recorded `documentScrollWidth === documentClientWidth === bodyScrollWidth === innerWidth` (no page-level horizontal overflow): 390×844 and 640×800 across `/`, `/vms`, `/vms/vm-047`, `/tasks/task-failed-047` (8 checks), plus 3 checks at `640×400` CSS px at 2× DPR via CDP `Emulation.setDeviceMetricsOverride` with `screenWidth=1280`, `screenHeight=800`, `deviceScaleFactor=2` for `/`, `/vms`, and `/vms/vm-047` only. The asserted zoom geometry is `innerWidth=640`, `innerHeight=400`, `devicePixelRatio=2`, labelled as emulation of a 1280×800 viewport at 200% browser zoom. The plain `640×800` checks are width/reflow checks, not 200% zoom emulation.
 - **Manual keyboard/screen-reader verification remains PENDING — NOT RUN**; automated Axe/keyboard checks do not replace it.
 
 ## Screenshot inventory and PNG verification
 
-All files live under `docs/evidence/webui-ux/screenshots/`. The runner decodes the 8-byte PNG signature and the IHDR width/height from each file on disk, compares those dimensions against the expected viewport dimensions and the recorded `pixelWidth`/`pixelHeight` metadata, and counts only fully verified captures. The screenshot-matrix journey records 0 blockers and the qualification runner exits nonzero if any required screenshot is missing, blocked, invalid, or dimension-mismatched. Verification helper tests live in `ui/src/lib/webui/ux16-qualification-lib.test.ts`.
+All files live under `docs/evidence/webui-ux/screenshots/`. The runner decodes the 8-byte PNG signature and the IHDR width/height from each file on disk, compares those dimensions against the expected viewport dimensions and the recorded `pixelWidth`/`pixelHeight` metadata, and counts only fully verified captures. The screenshot-matrix journey records 0 blockers; the qualification runner fails if any required screenshot is missing, blocked, invalid, dimension-mismatched, or if an unreported PNG is present in the output directory. Verification helper tests live in `ui/src/lib/webui/ux16-qualification-lib.test.ts`.
 
 Recorded verification: **42 actual PNG files, 42 verified captured, 0 blocked, 0 missing, 0 invalid, 0 dimension mismatches, 0 unreported files**.
 
@@ -163,9 +169,32 @@ Recorded verification: **42 actual PNG files, 42 verified captured, 0 blocked, 0
 |---|---|---:|---|
 | Primary surfaces × themes × widths | `ux16-{light,dark}-{1440,1280,1024,390}-{dashboard,instances,instance-detail,task-detail}.png` | 32 | 1440×900, 1280×800, 1024×768, 390×844 |
 | Migrate dialog and drift panel | `ux16-{light,dark}-{1440,390}-{migrate-dialog,drift-panel}.png` | 8 | 1440×900, 390×844 |
-| 200% zoom-equivalent captures | `ux16-light-640-2x-{dashboard,instance-detail}.png` | 2 | PNG 640×800; asserted viewport `innerWidth=640`, `devicePixelRatio=2` via CDP metrics `640×800@2x`, screen `1280×1600` |
+| 200% zoom-equivalent captures | `ux16-light-640-2x-{dashboard,instance-detail}.png` | 2 | PNG 640×400; asserted viewport `innerWidth=640`, `innerHeight=400`, `devicePixelRatio=2` via CDP metrics `640×400@2x`, screen `1280×800` |
 
 Captures use animations disabled. Light and dark theme captures were verified distinct during generation; no screenshot blocker was required for the post-change matrix.
+
+## Density measurement
+
+`ui/tests/e2e/ux16-density.spec.ts` measures rendered browser geometry for the deterministic 120-instance fixture at `1440×900` and `1280×800` in both light and dark themes. Light and dark measurements are identical within each viewport. The qualification runner writes the branch result to `docs/evidence/webui-ux/density.json` and verifies that it contains all 4 expected measurements.
+
+| Measurement | Baseline `7306dc64` | Branch `a0213ef0` | Target / note |
+|---|---:|---:|---|
+| Instances table header top (1440×900) | 352.84 px | **173.38 px** | ≤180 px met |
+| Complete unexpanded rows (1440×900) | 13 | **20** | ≥20 met |
+| Complete unexpanded rows (1280×800) | 11 | **17** | Reviewed at 1280×800 |
+| Table row height | 37.06 px | 32 px | Compact target |
+| Table cell / header font size | 13 / 11 px | 13 / 11 px | Primary text 13 px retained |
+| Instances page title | 28 px | **20 px** | 18–20 px compact title |
+| Create / search / filter toggle heights | 40 / 37.5 / absent px | **32 / 32 / 32 px** | Compact controls |
+| Instance detail heading | 24 px | **20 px** | Compact heading |
+| Detail action button heights | 30.39 px | 30.39 px | Preserved |
+| Technical details summary height | 32 px | 32 px | Preserved |
+| Instance detail body text | 14 px | 14 px | Preserved |
+| Bundled IBM Plex fonts loaded/rendered | false | **true** | Sans + mono verified via font loading and fallback-width probe |
+
+The branch `density.json` was generated by the qualification run at `2026-12-21T20:08:31.938Z` (Chromium `160.0.8195.19`). The branch density test also passed its automated coarse-pointer scenario at 1280×800, asserting 40 px minimum targets and no viewport overflow while preserving table data/ARIA semantics; this is automated geometry, not manual touch review.
+
+**Baseline density provenance:** `docs/evidence/webui-ux/density-baseline.json` was generated at `2026-12-21T17:57:59.821Z` in an isolated detached worktree at `7306dc64fd6c255dc7336016b374c7eec4292344` with baseline application source unmodified and the branch `ux16-density.spec.ts` measurement test copied in. That baseline run wrote the JSON measurement before failing branch-specific assertions (the baseline lacks bundled IBM Plex faces and the new filter/control selectors), and the baseline coarse-pointer test failed on the missing new selector. The baseline JSON therefore records usable baseline geometry/font evidence, not a passing baseline suite. These are automated browser measurements only; comfortable/touch manual review, 200% zoom review, and operator assessment remain manual qualification work.
 
 ## Baseline attempt (`14606b13ee6d`)
 
@@ -183,19 +212,20 @@ Measured outcome (`baseline-attempt.json`, raw in `baseline-results.json`):
 
 - Preview ready in 806 ms; Playwright ran 64.77 s with exit code 1; full runner 66.27 s.
 - **0/12 passed**, **12/12 failed**. Eleven journeys failed before completion (missing command palette dialog, pager label, freshness labels, task tray panel, technical-details disclosure, guided create controls, bulk action bar, drift desired/observed text, etc.).
-- `screenshot-matrix` produced only **6/42** required captures (4 drift-panel captures plus 2 640px/2x dashboard/instance-detail captures) and recorded **36 explicit blockers** for missing baseline selectors/features. The updated screenshot-matrix test failed and marked its consequence checklist item **blocked** rather than passed. The 6 actual baseline captures passed PNG signature/IHDR dimension verification; they are not part of the post-change inventory. Blockers are enumerated in `baseline-results.json`/`baseline-attempt.json`.
+- `screenshot-matrix` produced only **6/42** required captures (4 drift-panel captures plus 2 zoom dashboard/instance-detail captures) and recorded **36 explicit blockers** for missing baseline selectors/features. The updated screenshot-matrix test failed and marked its consequence checklist item **blocked** rather than passed. The 6 actual baseline captures passed PNG signature/IHDR dimension verification; they are not part of the post-change inventory. Blockers are enumerated in `baseline-results.json`/`baseline-attempt.json`.
 - Because the 11 non-screenshot journeys failed before completion and `screenshot-matrix` failed on 36 blockers, baseline completion counts, click/navigation metrics, and consequence checklist entries are **unavailable/blocked for those journeys** and are not inferred.
 - Baseline timings were measured under reduced harness timeouts and failure short-circuiting; they are **not** directly comparable to post-change wall-clock durations and are not human task times.
 
 ## Verification notes and limitations
 
-1. **Technical-details failure redaction (resolved in this review cycle):** the earlier qualification run recorded raw `task.error_message` markers in `VmTechnicalDetails` `recorded-failures`. That finding is fixed in `64e82dc6`: VM, volume, and host technical-details surfaces now sanitize recorded failure diagnostics with the shared `sanitizeDiagnosticText` helper from `ui/src/lib/webui/task-detail.ts` (rendered as text only). Component tests assert password/bearer/session/PATH/raw-env redaction and preservation of complete non-sensitive prose. The UX16 journey now asserts the markers are absent and normal failure prose is present; `technicalDetailsRedaction` is **passed**, and there are no `observed-unresolved` checklist entries or unresolved product findings in this run.
+1. **Technical-details failure redaction:** VM, volume, and host technical-details surfaces sanitize recorded failure diagnostics with the shared `sanitizeDiagnosticText` helper from `ui/src/lib/webui/task-detail.ts` (rendered as text only). Component tests assert password/bearer/session/PATH/raw-env redaction and preservation of complete non-sensitive prose. The UX16 journey asserts the markers are absent and normal failure prose is present; `technicalDetailsRedaction` is **passed**, and there are no `observed-unresolved` checklist entries or unresolved product findings in this run.
 2. **Color contrast not qualified:** Axe `color-contrast` is disabled in UX16 and owned by UX02 / #1119; no contrast claim is made.
-3. **Axe incomplete items:** 1 incomplete item each on dashboard 1440, task detail 1440, and dashboard 640px zoom-equivalent requires manual review.
+3. **Axe incomplete item:** 1 incomplete item on task detail 1440 requires manual review; it is not counted as a pass.
 4. **Manual keyboard and screen-reader verification pending:** not run.
 5. **Human usability study pending:** no participants recruited or run; see below.
 6. **Mocked environment and client-role limitation:** all automated journey assertions run against Playwright route mocks in a preview build. They are not production proof and do not validate real backend, server-side authorization enforcement, or Cloud Hypervisor behavior. Role journeys only verify client-side UI gating from the `chv_role` cookie while responses stay identical.
-7. **Baseline limitations:** baseline results are an attempted run with many blocked journeys/captures under a bounded harness, not a full baseline measurement.
+7. **Baseline limitations:** the `14606b13` qualification attempt is an attempted run with many blocked journeys/captures under a bounded harness, not a full baseline measurement. The `7306dc64` density baseline wrote measurements before failing branch-specific assertions, and its coarse-pointer scenario failed on the new selector; use its geometry/font values with that provenance.
+8. **Density scope:** density measurements cover the deterministic 120-instance fixture at 1440×900 and 1280×800 only and do not cover exception banners, manual touch/comfortable-mode review, or operator usability.
 
 ## Human usability study protocol and targets
 

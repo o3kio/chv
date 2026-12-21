@@ -1,0 +1,1189 @@
+{
+  "schema_version": 2,
+  "generatedAt": "2026-12-21T20:08:31.938Z",
+  "surface": "Inventory (/vms) and Instance detail (/vms/vm-047)",
+  "fixture": "ux16-qualification-fixtures: 120 instances / 4 hosts / deterministic states",
+  "browser": "Chromium 160.0.8195.19 (Playwright)",
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "viewports": [
+    "1440x900",
+    "1280x800"
+  ],
+  "measurements": [
+    {
+      "viewport": "1440x900",
+      "theme": "light",
+      "inventory": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 63.5,
+            "width": 91,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px",
+            "color": "rgb(22, 22, 22)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 252,
+            "y": 48,
+            "width": 1188,
+            "height": 819
+          },
+          "pageRoot": {
+            "x": 268,
+            "y": 60,
+            "width": 1156,
+            "height": 1834.47
+          },
+          "tableRegion": {
+            "x": 268,
+            "y": 172.38,
+            "width": 1156,
+            "height": 1634.5
+          },
+          "table": {
+            "x": 269,
+            "y": 173.38,
+            "width": 1154,
+            "height": 1632.5
+          },
+          "tableWidthRatioOfMain": 0.971
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 48,
+            "bottom": 867,
+            "left": 252,
+            "right": 1440
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 1858,
+          "clientHeight": 819
+        },
+        "table": {
+          "headerTop": 173.38,
+          "headerHeight": 32.5,
+          "headerClass": "bg-(--shell-surface-muted) px-2 py-1 text-(length:--chv-text-xs) font-semibold text-(--shell-text-secondary) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgb(241, 237, 228)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 32,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 20,
+          "visibleRows": 21,
+          "lastFullyVisibleRowBottom": 845.88,
+          "lastVisibleRowBottom": 877.88
+        },
+        "controls": {
+          "createButton": {
+            "x": 1290,
+            "y": 60,
+            "width": 134,
+            "height": 32
+          },
+          "searchFilter": {
+            "x": 272.19,
+            "y": 128.19,
+            "width": 1044.66,
+            "height": 32
+          },
+          "filterToggle": {
+            "x": 1323.23,
+            "y": 128.19,
+            "width": 96.58,
+            "height": 32
+          },
+          "sortButton": {
+            "x": 309,
+            "y": 177.38,
+            "width": 53.2,
+            "height": 24
+          },
+          "metricHelp": {
+            "x": 557.98,
+            "y": 97.25,
+            "width": 20,
+            "height": 20
+          },
+          "contextToggle": {
+            "x": 268,
+            "y": 1862.47,
+            "width": 158.59,
+            "height": 32
+          }
+        },
+        "fonts": {
+          "loads": {
+            "sans": 1,
+            "mono400": 1,
+            "mono500": 1,
+            "mono600": 1
+          },
+          "faces": {
+            "sans": {
+              "total": 6,
+              "loaded": 1,
+              "loadedWeights": [
+                "400"
+              ]
+            },
+            "mono": {
+              "total": 18,
+              "loaded": 3,
+              "loadedWeights": [
+                "400",
+                "500",
+                "600"
+              ]
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 844,
+              "withSerifFallback": 844,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": true
+            },
+            "mono": {
+              "withMonospaceFallback": 870,
+              "withSansFallback": 870,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": true
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 114.94,
+            "width": 165,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 68.94,
+          "width": 1156,
+          "height": 80
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 68.94,
+          "width": 1156,
+          "height": 80
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 252,
+          "y": 56.94,
+          "width": 1188,
+          "height": 810.06
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 867.13,
+              "y": 80.94,
+              "width": 80.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 951.5,
+              "y": 80.94,
+              "width": 66.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 1021.88,
+              "y": 80.94,
+              "width": 92.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 1118.25,
+              "y": 80.94,
+              "width": 77.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 505.77,
+          "width": 1101.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 505.77,
+          "width": 1101.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 506.77,
+          "width": 1099.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+      }
+    },
+    {
+      "viewport": "1440x900",
+      "theme": "dark",
+      "inventory": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 63.5,
+            "width": 91,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px",
+            "color": "rgb(245, 242, 236)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 252,
+            "y": 48,
+            "width": 1188,
+            "height": 819
+          },
+          "pageRoot": {
+            "x": 268,
+            "y": 60,
+            "width": 1156,
+            "height": 1834.47
+          },
+          "tableRegion": {
+            "x": 268,
+            "y": 172.38,
+            "width": 1156,
+            "height": 1634.5
+          },
+          "table": {
+            "x": 269,
+            "y": 173.38,
+            "width": 1154,
+            "height": 1632.5
+          },
+          "tableWidthRatioOfMain": 0.971
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 48,
+            "bottom": 867,
+            "left": 252,
+            "right": 1440
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 1858,
+          "clientHeight": 819
+        },
+        "table": {
+          "headerTop": 173.38,
+          "headerHeight": 32.5,
+          "headerClass": "bg-(--shell-surface-muted) px-2 py-1 text-(length:--chv-text-xs) font-semibold text-(--shell-text-secondary) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgb(30, 28, 24)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 32,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 20,
+          "visibleRows": 21,
+          "lastFullyVisibleRowBottom": 845.88,
+          "lastVisibleRowBottom": 877.88
+        },
+        "controls": {
+          "createButton": {
+            "x": 1290,
+            "y": 60,
+            "width": 134,
+            "height": 32
+          },
+          "searchFilter": {
+            "x": 272.19,
+            "y": 128.19,
+            "width": 1044.66,
+            "height": 32
+          },
+          "filterToggle": {
+            "x": 1323.23,
+            "y": 128.19,
+            "width": 96.58,
+            "height": 32
+          },
+          "sortButton": {
+            "x": 309,
+            "y": 177.38,
+            "width": 53.2,
+            "height": 24
+          },
+          "metricHelp": {
+            "x": 557.98,
+            "y": 97.25,
+            "width": 20,
+            "height": 20
+          },
+          "contextToggle": {
+            "x": 268,
+            "y": 1862.47,
+            "width": 158.59,
+            "height": 32
+          }
+        },
+        "fonts": {
+          "loads": {
+            "sans": 1,
+            "mono400": 1,
+            "mono500": 1,
+            "mono600": 1
+          },
+          "faces": {
+            "sans": {
+              "total": 6,
+              "loaded": 1,
+              "loadedWeights": [
+                "400"
+              ]
+            },
+            "mono": {
+              "total": 18,
+              "loaded": 3,
+              "loadedWeights": [
+                "400",
+                "500",
+                "600"
+              ]
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 844,
+              "withSerifFallback": 844,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": true
+            },
+            "mono": {
+              "withMonospaceFallback": 870,
+              "withSansFallback": 870,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": true
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 114.94,
+            "width": 165,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 68.94,
+          "width": 1156,
+          "height": 80
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 68.94,
+          "width": 1156,
+          "height": 80
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 252,
+          "y": 56.94,
+          "width": 1188,
+          "height": 810.06
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 867.13,
+              "y": 80.94,
+              "width": 80.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 951.5,
+              "y": 80.94,
+              "width": 66.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 1021.88,
+              "y": 80.94,
+              "width": 92.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 1118.25,
+              "y": 80.94,
+              "width": 77.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 505.77,
+          "width": 1101.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 505.77,
+          "width": 1101.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 506.77,
+          "width": 1099.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+      }
+    },
+    {
+      "viewport": "1280x800",
+      "theme": "light",
+      "inventory": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 63.5,
+            "width": 91,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px",
+            "color": "rgb(22, 22, 22)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 252,
+            "y": 48,
+            "width": 1028,
+            "height": 719
+          },
+          "pageRoot": {
+            "x": 268,
+            "y": 60,
+            "width": 996,
+            "height": 1834.47
+          },
+          "tableRegion": {
+            "x": 268,
+            "y": 172.38,
+            "width": 996,
+            "height": 1634.5
+          },
+          "table": {
+            "x": 269,
+            "y": 173.38,
+            "width": 994,
+            "height": 1632.5
+          },
+          "tableWidthRatioOfMain": 0.967
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 48,
+            "bottom": 767,
+            "left": 252,
+            "right": 1280
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 1858,
+          "clientHeight": 719
+        },
+        "table": {
+          "headerTop": 173.38,
+          "headerHeight": 32.5,
+          "headerClass": "bg-(--shell-surface-muted) px-2 py-1 text-(length:--chv-text-xs) font-semibold text-(--shell-text-secondary) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgb(241, 237, 228)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 32,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 17,
+          "visibleRows": 18,
+          "lastFullyVisibleRowBottom": 749.88,
+          "lastVisibleRowBottom": 781.88
+        },
+        "controls": {
+          "createButton": {
+            "x": 1130,
+            "y": 60,
+            "width": 134,
+            "height": 32
+          },
+          "searchFilter": {
+            "x": 272.19,
+            "y": 128.19,
+            "width": 884.66,
+            "height": 32
+          },
+          "filterToggle": {
+            "x": 1163.23,
+            "y": 128.19,
+            "width": 96.58,
+            "height": 32
+          },
+          "sortButton": {
+            "x": 309,
+            "y": 177.38,
+            "width": 53.2,
+            "height": 24
+          },
+          "metricHelp": {
+            "x": 557.98,
+            "y": 97.25,
+            "width": 20,
+            "height": 20
+          },
+          "contextToggle": {
+            "x": 268,
+            "y": 1862.47,
+            "width": 158.59,
+            "height": 32
+          }
+        },
+        "fonts": {
+          "loads": {
+            "sans": 1,
+            "mono400": 1,
+            "mono500": 1,
+            "mono600": 1
+          },
+          "faces": {
+            "sans": {
+              "total": 6,
+              "loaded": 1,
+              "loadedWeights": [
+                "400"
+              ]
+            },
+            "mono": {
+              "total": 18,
+              "loaded": 3,
+              "loadedWeights": [
+                "400",
+                "500",
+                "600"
+              ]
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 844,
+              "withSerifFallback": 844,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": true
+            },
+            "mono": {
+              "withMonospaceFallback": 870,
+              "withSansFallback": 870,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": true
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 110.36,
+            "width": 165,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 64.36,
+          "width": 996,
+          "height": 80
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 64.36,
+          "width": 996,
+          "height": 80
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 252,
+          "y": 52.36,
+          "width": 1028,
+          "height": 714.64
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 707.13,
+              "y": 76.36,
+              "width": 80.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 791.5,
+              "y": 76.36,
+              "width": 66.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 861.88,
+              "y": 76.36,
+              "width": 92.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 958.25,
+              "y": 76.36,
+              "width": 77.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 501.19,
+          "width": 941.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 501.19,
+          "width": 941.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 502.19,
+          "width": 939.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+      }
+    },
+    {
+      "viewport": "1280x800",
+      "theme": "dark",
+      "inventory": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 63.5,
+            "width": 91,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px",
+            "color": "rgb(245, 242, 236)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 252,
+            "y": 48,
+            "width": 1028,
+            "height": 719
+          },
+          "pageRoot": {
+            "x": 268,
+            "y": 60,
+            "width": 996,
+            "height": 1834.47
+          },
+          "tableRegion": {
+            "x": 268,
+            "y": 172.38,
+            "width": 996,
+            "height": 1634.5
+          },
+          "table": {
+            "x": 269,
+            "y": 173.38,
+            "width": 994,
+            "height": 1632.5
+          },
+          "tableWidthRatioOfMain": 0.967
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 48,
+            "bottom": 767,
+            "left": 252,
+            "right": 1280
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 1858,
+          "clientHeight": 719
+        },
+        "table": {
+          "headerTop": 173.38,
+          "headerHeight": 32.5,
+          "headerClass": "bg-(--shell-surface-muted) px-2 py-1 text-(length:--chv-text-xs) font-semibold text-(--shell-text-secondary) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgb(30, 28, 24)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 32,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 17,
+          "visibleRows": 18,
+          "lastFullyVisibleRowBottom": 749.88,
+          "lastVisibleRowBottom": 781.88
+        },
+        "controls": {
+          "createButton": {
+            "x": 1130,
+            "y": 60,
+            "width": 134,
+            "height": 32
+          },
+          "searchFilter": {
+            "x": 272.19,
+            "y": 128.19,
+            "width": 884.66,
+            "height": 32
+          },
+          "filterToggle": {
+            "x": 1163.23,
+            "y": 128.19,
+            "width": 96.58,
+            "height": 32
+          },
+          "sortButton": {
+            "x": 309,
+            "y": 177.38,
+            "width": 53.2,
+            "height": 24
+          },
+          "metricHelp": {
+            "x": 557.98,
+            "y": 97.25,
+            "width": 20,
+            "height": 20
+          },
+          "contextToggle": {
+            "x": 268,
+            "y": 1862.47,
+            "width": 158.59,
+            "height": 32
+          }
+        },
+        "fonts": {
+          "loads": {
+            "sans": 1,
+            "mono400": 1,
+            "mono500": 1,
+            "mono600": 1
+          },
+          "faces": {
+            "sans": {
+              "total": 6,
+              "loaded": 1,
+              "loadedWeights": [
+                "400"
+              ]
+            },
+            "mono": {
+              "total": 18,
+              "loaded": 3,
+              "loadedWeights": [
+                "400",
+                "500",
+                "600"
+              ]
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 844,
+              "withSerifFallback": 844,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": true
+            },
+            "mono": {
+              "withMonospaceFallback": 870,
+              "withSansFallback": 870,
+              "fallbackDelta": 0,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": true
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 110.36,
+            "width": 165,
+            "height": 25
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+            "fontSize": 20,
+            "lineHeight": "25px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 64.36,
+          "width": 996,
+          "height": 80
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 64.36,
+          "width": 996,
+          "height": 80
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 252,
+          "y": 52.36,
+          "width": 1028,
+          "height": 714.64
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 707.13,
+              "y": 76.36,
+              "width": 80.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 791.5,
+              "y": 76.36,
+              "width": 66.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 861.88,
+              "y": 76.36,
+              "width": 92.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 958.25,
+              "y": 76.36,
+              "width": 77.38,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 501.19,
+          "width": 941.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 501.19,
+          "width": 941.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 502.19,
+          "width": 939.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans Variable\", \"IBM Plex Sans\", sans-serif"
+      }
+    }
+  ]
+}
