@@ -106,6 +106,10 @@ impl FaultRuntime {
 
 #[async_trait]
 impl CoreVmRuntime for FaultRuntime {
+    async fn bind_migration_authority(&self, authority: cellhv_core_operations::AuthorityHandle) {
+        self.inner.bind_migration_authority(authority).await;
+    }
+
     async fn execute(
         &self,
         operation: OperationJournalEntry,

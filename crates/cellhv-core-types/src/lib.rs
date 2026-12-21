@@ -124,6 +124,212 @@ identifier!(VolumeId, "volume_id");
 identifier!(OperationId, "operation_id");
 identifier!(EventId, "event_id");
 identifier!(IdempotencyKey, "idempotency_key");
+identifier!(MigrationId, "migration_id");
+
+/// Node-local role of a Core migration operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationRole {
+    Source,
+    Destination,
+}
+
+impl MigrationRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Destination => "destination",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, ChvError> {
+        match value {
+            "source" => Ok(Self::Source),
+            "destination" => Ok(Self::Destination),
+            other => Err(ChvError::InvalidArgument {
+                field: "migration.role".to_string(),
+                reason: format!("unknown migration role {other}"),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for MigrationRole {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// The only Core-managed live migration mode in the P7-3 substrate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationMode {
+    SharedStorageMemory,
+}
+
+impl MigrationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedStorageMemory => "shared_storage_memory",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, ChvError> {
+        match value {
+            "shared_storage_memory" => Ok(Self::SharedStorageMemory),
+            other => Err(ChvError::InvalidArgument {
+                field: "migration.mode".to_string(),
+                reason: format!("unknown or unsupported migration mode {other}"),
+            }),
+        }
+    }
+}
+
+/// Durable node-local migration phase. This is migration-specific progress
+/// state, not a second operation journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationPhase {
+    Accepted,
+    Prepared,
+    Transferring,
+    CutoverObserved,
+    Activated,
+    Completed,
+    Refused,
+    RolledBack,
+    NeedsAttention,
+}
+
+impl MigrationPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Prepared => "prepared",
+            Self::Transferring => "transferring",
+            Self::CutoverObserved => "cutover_observed",
+            Self::Activated => "activated",
+            Self::Completed => "completed",
+            Self::Refused => "refused",
+            Self::RolledBack => "rolled_back",
+            Self::NeedsAttention => "needs_attention",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, ChvError> {
+        match value {
+            "accepted" => Ok(Self::Accepted),
+            "prepared" => Ok(Self::Prepared),
+            "transferring" => Ok(Self::Transferring),
+            "cutover_observed" => Ok(Self::CutoverObserved),
+            "activated" => Ok(Self::Activated),
+            "completed" => Ok(Self::Completed),
+            "refused" => Ok(Self::Refused),
+            "rolled_back" => Ok(Self::RolledBack),
+            "needs_attention" => Ok(Self::NeedsAttention),
+            other => Err(ChvError::InvalidArgument {
+                field: "migration.phase".to_string(),
+                reason: format!("unknown migration phase {other}"),
+            }),
+        }
+    }
+}
+
+/// Restart classification derived exclusively from durable migration markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MigrationRestartClass {
+    /// Source never committed the send-invoked marker.
+    PreSend,
+    /// Source committed the send-invoked marker without cutover proof.
+    SendInvokedAmbiguous,
+    /// Source observed cutover proof.
+    PostCutover,
+    /// Destination was claimed but receive/cutover completion is not proven.
+    PreCutover,
+    /// Destination observed receive/cutover completion.
+    PostCutoverObserved,
+}
+
+/// Deterministic operation id binding for one node-local migration role.
+pub fn migration_operation_id(
+    migration_id: &MigrationId,
+    role: MigrationRole,
+) -> Result<OperationId, ChvError> {
+    let text = format!("migration:{}:{}", migration_id.as_str(), role.as_str());
+    if text.len() > 200 {
+        return Err(ChvError::InvalidArgument {
+            field: "migration_id".to_string(),
+            reason: "migration id is too long for a deterministic operation id".to_string(),
+        });
+    }
+    OperationId::new(text)
+}
+
+/// Deterministic operation id binding for one dispatch-scoped cancellation
+/// control targeting a migration role operation.
+pub fn migration_cancel_operation_id(
+    migration_id: &MigrationId,
+    target_role: MigrationRole,
+) -> Result<OperationId, ChvError> {
+    let text = format!(
+        "migration:{}:cancel:{}",
+        migration_id.as_str(),
+        target_role.as_str()
+    );
+    if text.len() > 200 {
+        return Err(ChvError::InvalidArgument {
+            field: "migration_id".to_string(),
+            reason: "migration id is too long for a deterministic cancellation operation id"
+                .to_string(),
+        });
+    }
+    OperationId::new(text)
+}
+
+/// Validate a migration receiver/sender endpoint using the same structural
+/// contract as the control plane: `tcp://<IPv4>:<port>` in the approved
+/// migration receiver pool, never `0.0.0.0`, a hostname, userinfo, or a path.
+pub const MIGRATION_RECEIVER_PORTS: std::ops::RangeInclusive<u16> = 49152..=49200;
+
+pub fn parse_migration_receiver_url(
+    receiver_url: &str,
+) -> Result<(std::net::Ipv4Addr, u16), String> {
+    let address = receiver_url
+        .strip_prefix("tcp://")
+        .ok_or_else(|| "receiver_url must use tcp://<ip>:<port>".to_string())?;
+    let (host, port) = address
+        .rsplit_once(':')
+        .ok_or_else(|| format!("receiver_url {receiver_url:?} has no <ip>:<port> endpoint"))?;
+    let host: std::net::Ipv4Addr = host
+        .parse()
+        .map_err(|_| format!("receiver_url {receiver_url:?} must name an IPv4 address"))?;
+    if host.is_unspecified() || host.is_loopback() || host.is_multicast() {
+        return Err(format!(
+            "receiver_url {receiver_url:?} must name a routable migration address"
+        ));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("receiver_url {receiver_url:?} has an invalid port"))?;
+    if !MIGRATION_RECEIVER_PORTS.contains(&port) {
+        return Err(format!(
+            "receiver_url {receiver_url:?} uses port {port}, outside the approved migration receiver range {}..={}",
+            MIGRATION_RECEIVER_PORTS.start(),
+            MIGRATION_RECEIVER_PORTS.end()
+        ));
+    }
+    Ok((host, port))
+}
+
+pub fn validate_migration_receiver_url(
+    receiver_url: &str,
+) -> Result<(std::net::Ipv4Addr, u16), ChvError> {
+    parse_migration_receiver_url(receiver_url).map_err(|reason| ChvError::Precondition {
+        code: "MIGRATION_NETWORK_UNISOLATED".to_string(),
+        reason,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
@@ -212,6 +418,8 @@ pub enum OperationKind {
     RestoreVolume,
     SnapshotVm,
     RestoreSnapshot,
+    MigrateVm,
+    CancelMigration,
 }
 
 impl OperationKind {

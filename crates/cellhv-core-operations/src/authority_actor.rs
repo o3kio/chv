@@ -7,11 +7,14 @@
 
 use crate::{
     AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord, LatestCreateState,
+    MigrationCancellation, MigrationCancellationOutcome, MigrationRecord, MigrationStartFence,
     OperationJournalEntry, OperationService, OperationServiceError, RequeueCreateSubmission,
     RestartOperation, SubmitMutation, TerminalOutcome,
 };
 use async_channel::Sender;
-use cellhv_core_types::{OperationEvent, OperationId, VmDefinition, VmId};
+use cellhv_core_types::{
+    MigrationId, MigrationRole, OperationEvent, OperationId, VmDefinition, VmId,
+};
 use std::sync::OnceLock;
 use std::thread;
 use thiserror::Error;
@@ -61,6 +64,110 @@ enum Request {
     ResolveInspectRequired(OperationId, bool, String, Reply<CompletionResult>),
     ClassifyRestartInterrupted(Reply<Vec<OperationId>>),
     MarkOperationAbandoned(OperationId, String, Reply<bool>),
+    MigrationRecordByOperation(OperationId, Reply<Option<MigrationRecord>>),
+    ActiveMigrationForVm(VmId, Reply<Option<MigrationRecord>>),
+    MigrationStartFence(VmId, Reply<Option<MigrationStartFence>>),
+    MigrationCancellation(OperationId, Reply<Option<MigrationCancellation>>),
+    PendingMigrationCancellation(OperationId, Reply<Option<MigrationCancellation>>),
+    ConsumeMigrationCancellation(
+        OperationId,
+        OperationId,
+        MigrationCancellationOutcome,
+        Reply<MigrationCancellation>,
+    ),
+    RecordMigrationSourceIntent(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationSendInvoked(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationSourceResumed(MigrationId, OperationId, Reply<MigrationRecord>),
+    ClearMigrationSourceIntentPreSend(MigrationId, OperationId, String, Reply<MigrationRecord>),
+    RecordMigrationStandbyPreparing(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationReceiverReady(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationReceiveStarted(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationReceiveCompleted(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationCutoverObserved(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationActivationObserved(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationActivated(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationSourceCompleted(
+        MigrationId,
+        OperationId,
+        Option<AttemptToken>,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationRefused(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        String,
+        String,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationRolledBack(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        String,
+        Reply<MigrationRecord>,
+    ),
+    RecordMigrationNeedsAttention(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        Option<String>,
+        String,
+        Reply<MigrationRecord>,
+    ),
+    ResolveMigrationNeedsAttention(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        bool,
+        String,
+        Reply<MigrationRecord>,
+    ),
     Shutdown(oneshot::Sender<()>),
     #[cfg(test)]
     Gate(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>),
@@ -325,6 +432,380 @@ impl ExecutionHandle {
     }
 }
 
+impl AuthorityHandle {
+    pub async fn migration_record_by_operation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<Option<MigrationRecord>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationRecordByOperation(operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn active_migration_for_vm(&self, vm_id: VmId) -> Result<Option<MigrationRecord>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::ActiveMigrationForVm(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn migration_start_fence(&self, vm_id: VmId) -> Result<Option<MigrationStartFence>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationStartFence(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn migration_cancellation(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<Option<MigrationCancellation>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationCancellation(operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn pending_migration_cancellation(
+        &self,
+        target_operation_id: OperationId,
+    ) -> Result<Option<MigrationCancellation>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::PendingMigrationCancellation(target_operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn consume_migration_cancellation(
+        &self,
+        operation_id: OperationId,
+        target_operation_id: OperationId,
+        outcome: MigrationCancellationOutcome,
+    ) -> Result<MigrationCancellation> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::ConsumeMigrationCancellation(
+                operation_id,
+                target_operation_id,
+                outcome,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_source_intent(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationSourceIntent(migration_id, operation_id, attempt_token, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_send_invoked(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationSendInvoked(migration_id, operation_id, attempt_token, reply),
+            receive,
+        )
+        .await
+    }
+
+    /// Records the typed `MigrationSourceResumed` proof that CH resumed the
+    /// source after a failed send. This is the only post-send transition that
+    /// clears the source intent; evidence of the send marker is retained.
+    pub async fn record_migration_source_resumed(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationSourceResumed(migration_id, operation_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn clear_migration_source_intent_pre_send(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        reason: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::ClearMigrationSourceIntentPreSend(migration_id, operation_id, reason, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_standby_preparing(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationStandbyPreparing(
+                migration_id,
+                operation_id,
+                attempt_token,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_receiver_ready(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationReceiverReady(migration_id, operation_id, attempt_token, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_receive_started(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationReceiveStarted(
+                migration_id,
+                operation_id,
+                attempt_token,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_receive_completed(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationReceiveCompleted(
+                migration_id,
+                operation_id,
+                attempt_token,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_cutover_observed(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationCutoverObserved(
+                migration_id,
+                operation_id,
+                attempt_token,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_activation_observed(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationActivationObserved(
+                migration_id,
+                operation_id,
+                attempt_token,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_activated(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationActivated(migration_id, operation_id, attempt_token, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_source_completed(
+        &self,
+        migration_id: MigrationId,
+        operation_id: OperationId,
+        attempt_token: Option<AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationSourceCompleted(
+                migration_id,
+                operation_id,
+                attempt_token,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_refused(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        code: String,
+        reason: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationRefused(migration_id, role, operation_id, code, reason, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_rolled_back(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        reason: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationRolledBack(migration_id, role, operation_id, reason, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn record_migration_needs_attention(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        code: Option<String>,
+        reason: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationNeedsAttention(
+                migration_id,
+                role,
+                operation_id,
+                code,
+                reason,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn resolve_migration_needs_attention(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        completed: bool,
+        note: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::ResolveMigrationNeedsAttention(
+                migration_id,
+                role,
+                operation_id,
+                completed,
+                note,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+}
+
 pub struct AuthorityActor;
 
 impl AuthorityActor {
@@ -407,6 +888,237 @@ impl AuthorityActor {
                         }
                         Request::MarkOperationAbandoned(id, code, reply) => {
                             let _ = reply.send(service.mark_operation_abandoned(&id, &code));
+                        }
+                        Request::MigrationRecordByOperation(id, reply) => {
+                            let _ = reply.send(service.migration_record_by_operation(&id));
+                        }
+                        Request::ActiveMigrationForVm(vm_id, reply) => {
+                            let _ = reply.send(service.active_migration_for_vm(&vm_id));
+                        }
+                        Request::MigrationStartFence(vm_id, reply) => {
+                            let _ = reply.send(service.migration_start_fence_for_vm(&vm_id));
+                        }
+                        Request::MigrationCancellation(id, reply) => {
+                            let _ = reply.send(service.migration_cancellation(&id));
+                        }
+                        Request::PendingMigrationCancellation(id, reply) => {
+                            let _ = reply.send(service.pending_migration_cancellation(&id));
+                        }
+                        Request::ConsumeMigrationCancellation(
+                            operation_id,
+                            target_operation_id,
+                            outcome,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.consume_migration_cancellation(
+                                &operation_id,
+                                &target_operation_id,
+                                outcome,
+                            ));
+                        }
+                        Request::RecordMigrationSourceIntent(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_source_intent(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationSendInvoked(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_send_invoked(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationSourceResumed(
+                            migration_id,
+                            operation_id,
+                            reply,
+                        ) => {
+                            let _ = reply.send(
+                                service
+                                    .record_migration_source_resumed(&migration_id, &operation_id),
+                            );
+                        }
+                        Request::ClearMigrationSourceIntentPreSend(
+                            migration_id,
+                            operation_id,
+                            reason,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.clear_migration_source_intent_pre_send(
+                                &migration_id,
+                                &operation_id,
+                                &reason,
+                            ));
+                        }
+                        Request::RecordMigrationStandbyPreparing(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_standby_preparing(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationReceiverReady(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_receiver_ready(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationReceiveStarted(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_receive_started(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationReceiveCompleted(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_receive_completed(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationCutoverObserved(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_cutover_observed(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationActivationObserved(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_activation_observed(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationActivated(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_activated(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationSourceCompleted(
+                            migration_id,
+                            operation_id,
+                            attempt_token,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_source_completed(
+                                &migration_id,
+                                &operation_id,
+                                attempt_token.as_ref(),
+                            ));
+                        }
+                        Request::RecordMigrationRefused(
+                            migration_id,
+                            role,
+                            operation_id,
+                            code,
+                            reason,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_refused(
+                                &migration_id,
+                                role,
+                                &operation_id,
+                                &code,
+                                &reason,
+                            ));
+                        }
+                        Request::RecordMigrationRolledBack(
+                            migration_id,
+                            role,
+                            operation_id,
+                            reason,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_rolled_back(
+                                &migration_id,
+                                role,
+                                &operation_id,
+                                &reason,
+                            ));
+                        }
+                        Request::RecordMigrationNeedsAttention(
+                            migration_id,
+                            role,
+                            operation_id,
+                            code,
+                            reason,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_needs_attention(
+                                &migration_id,
+                                role,
+                                &operation_id,
+                                code.as_deref(),
+                                &reason,
+                            ));
+                        }
+                        Request::ResolveMigrationNeedsAttention(
+                            migration_id,
+                            role,
+                            operation_id,
+                            completed,
+                            note,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.resolve_migration_needs_attention(
+                                &migration_id,
+                                role,
+                                &operation_id,
+                                completed,
+                                &note,
+                            ));
                         }
                         Request::Shutdown(reply) => {
                             receiver.close();

@@ -218,6 +218,12 @@ impl CoreRuntimeOwner {
             );
         }
         let (authority, actor_join) = AuthorityActor::spawn(service, queue_capacity)?;
+        // Bind the durable migration authority to the runtime before the
+        // executor can claim any operation. The runtime uses only
+        // `AuthorityHandle`; execution capability stays owned by the executor.
+        runtime
+            .bind_migration_authority(AuthorityHandle::clone(&authority))
+            .await;
         let execution = authority.execution_handle();
 
         let executor = match cellhv_core_executor::JournalExecutor::start(

@@ -9162,6 +9162,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }
+            // Migration role operation ids are bound deterministically to
+            // `(migration_id, role)` rather than to the legacy VM-subject
+            // identity this request carries. P7-4/P7-5 own the CP/agent
+            // migration observation parity; until then fail closed instead of
+            // deriving a legacy id that cannot name the migration row.
+            proto::CoreOperationKind::MigrateVmSource
+            | proto::CoreOperationKind::MigrateVmDestination
+            | proto::CoreOperationKind::CancelMigration => {
+                return Err(Status::unimplemented(
+                    "migration core operation status observation is not implemented yet",
+                ));
+            }
             proto::CoreOperationKind::Unspecified => {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
@@ -23016,6 +23028,11 @@ mod tests {
                         },
                     },
                 )
+            }
+            proto::CoreOperationKind::MigrateVmSource
+            | proto::CoreOperationKind::MigrateVmDestination
+            | proto::CoreOperationKind::CancelMigration => {
+                panic!("migration status rows are not supported by the legacy status helper")
             }
             proto::CoreOperationKind::Unspecified => {
                 panic!("the test helper needs a concrete core operation kind")

@@ -12,12 +12,17 @@ pub use authority_actor::{
 use cellhv_core_store::{AcceptOperation, CoreStore, RecoveryAssessmentRecord};
 pub use cellhv_core_store::{
     Acceptance, AcceptedOperation, AssessmentDisposition, HostRecord, LatestCreateState,
-    MigrationDisposition, OperationJournalEntry, RecoveryClassification, RecoveryDisposition,
+    MigrationCancellation, MigrationCancellationOutcome, MigrationDisposition, MigrationRecord,
+    MigrationStartFence, OperationJournalEntry, RecoveryClassification, RecoveryDisposition,
 };
 use cellhv_core_types::{
-    canonical_request_fingerprint, IdempotencyKey, ObservedPowerState, Operation, OperationEvent,
-    OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
-    RequestedPowerState, ResourceVersion, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
+    canonical_request_fingerprint, parse_migration_receiver_url, HostId, IdempotencyKey,
+    ObservedPowerState, Operation, OperationEvent, OperationId, OperationKind,
+    OperationRequestMetadata, OperationStatus, OperationSubject, RequestedPowerState,
+    ResourceVersion, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
+};
+pub use cellhv_core_types::{
+    MigrationId, MigrationMode, MigrationPhase, MigrationRestartClass, MigrationRole,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};
@@ -261,6 +266,34 @@ pub enum MutationCommand {
         /// positive and match the submission's expected VM version.
         expected_generation: ResourceVersion,
     },
+    /// Core-managed shared-storage memory live migration, one node-local role.
+    ///
+    /// Journal-only VM-subject command: it never changes VM desired state or
+    /// its resource version. The durable migration record (keyed by
+    /// `(migration_id, role)`) carries node-local intent/send/activation
+    /// markers and a single active migration per VM is enforced by the store.
+    MigrateVm {
+        migration_id: MigrationId,
+        vm_id: VmId,
+        role: MigrationRole,
+        peer_node_id: HostId,
+        mode: MigrationMode,
+        expected_placement_generation: ResourceVersion,
+        /// CP-committed activation handoff epoch (E+1).
+        handoff_epoch: ResourceVersion,
+        receiver_url: String,
+    },
+    /// Idempotent journal-only migration cancellation control. It performs no
+    /// hypervisor effect itself: acceptance writes a dispatch-scoped durable
+    /// cancellation marker consumed by the matching `MigrateVm` role.
+    CancelMigration {
+        migration_id: MigrationId,
+        vm_id: VmId,
+        target_role: MigrationRole,
+        target_operation_id: OperationId,
+        expected_placement_generation: ResourceVersion,
+        handoff_epoch: ResourceVersion,
+    },
 }
 
 impl MutationCommand {
@@ -285,7 +318,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. }
-            | Self::RestoreSnapshot { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
+            | Self::RestoreSnapshot { vm_id, .. }
+            | Self::MigrateVm { vm_id, .. }
+            | Self::CancelMigration { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
@@ -314,7 +349,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. }
-            | Self::RestoreSnapshot { vm_id, .. } => Some(vm_id),
+            | Self::RestoreSnapshot { vm_id, .. }
+            | Self::MigrateVm { vm_id, .. }
+            | Self::CancelMigration { vm_id, .. } => Some(vm_id),
             Self::SnapshotVolume { .. }
             | Self::CloneVolume { .. }
             | Self::DeleteVolume { .. }
@@ -401,6 +438,10 @@ impl MutationCommand {
                 }
                 subjects
             }
+            // Cancellation is an effect-free durable control: it must be
+            // executable while the migration role holds the VM single-writer
+            // lock, so it takes no exclusive subject lock itself.
+            Self::CancelMigration { .. } => Vec::new(),
             _ => vec![self.subject()],
         };
         subjects.sort();
@@ -431,6 +472,8 @@ impl MutationCommand {
             Self::RestoreVolume { .. } => OperationKind::RestoreVolume,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
             Self::RestoreSnapshot { .. } => OperationKind::RestoreSnapshot,
+            Self::MigrateVm { .. } => OperationKind::MigrateVm,
+            Self::CancelMigration { .. } => OperationKind::CancelMigration,
         }
     }
 }
@@ -521,6 +564,19 @@ pub struct RestartOperation {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MigrationStatus {
+    pub record: MigrationRecord,
+    pub entry: OperationJournalEntry,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MigrationInspection {
+    pub status: MigrationStatus,
+    pub cancellations: Vec<MigrationCancellation>,
+    pub start_fence: Option<MigrationStartFence>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecoveryAssessment {
     pub expected_assessment_revision: u64,
     pub classification: RecoveryClassification,
@@ -576,6 +632,8 @@ pub enum OperationServiceError {
     Store(#[from] cellhv_core_store::StoreError),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+    #[error("migration refused: {code} — {reason}")]
+    Refused { code: String, reason: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,6 +673,7 @@ impl OperationServiceError {
                 cellhv_core_store::StoreError::StaleVersion { .. }
                 | cellhv_core_store::StoreError::StaleGeneration { .. },
             ) => ErrorClass::Precondition,
+            Self::Refused { .. } => ErrorClass::Precondition,
             Self::Store(_) | Self::Json(_) => ErrorClass::Internal,
         }
     }
@@ -705,6 +764,7 @@ impl OperationService {
             ));
         }
         validate_submission_subject(&submission)?;
+        validate_migration_operation_binding(&submission)?;
         let request = canonical_request(&submission.command, submission.expected_vm_version);
         let fingerprint = canonical_request_fingerprint(&request)?;
         if let Some(replay) = self.store.resolve_idempotency(
@@ -726,6 +786,19 @@ impl OperationService {
             attempt_count: 0,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
         };
+        if let Some(migration) = migration_accept_for_command(&submission.command) {
+            return Ok(self.store.accept_migration_operation(
+                &cellhv_core_store::AcceptMigration {
+                    operation: &operation,
+                    request: &request,
+                    metadata: &submission.metadata,
+                    idempotency_scope: &submission.idempotency_scope,
+                    idempotency_key: &submission.idempotency_key,
+                    expected_vm_version: submission.expected_vm_version,
+                    migration,
+                },
+            )?);
+        }
         Ok(self.store.accept_operation(&AcceptOperation {
             operation: &operation,
             request: &request,
@@ -735,6 +808,346 @@ impl OperationService {
             idempotency_key: &submission.idempotency_key,
             expected_vm_version: submission.expected_vm_version,
         })?)
+    }
+
+    /// Migration-specific status view: durable role record plus its bound
+    /// operation journal entry. `None` when no record exists for the key.
+    pub fn migration_status(
+        &self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationStatus>> {
+        let Some(record) = self.store.migration_record(migration_id, role)? else {
+            return Ok(None);
+        };
+        let entry = self.store.operation_entry(&record.operation_id)?;
+        Ok(Some(MigrationStatus { record, entry }))
+    }
+
+    pub fn migration_record(
+        &self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationRecord>> {
+        Ok(self.store.migration_record(migration_id, role)?)
+    }
+
+    pub fn migration_record_by_operation(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<MigrationRecord>> {
+        Ok(self.store.migration_record_by_operation(operation_id)?)
+    }
+
+    pub fn active_migration_for_vm(&self, vm_id: &VmId) -> Result<Option<MigrationRecord>> {
+        Ok(self.store.active_migration_for_vm(vm_id)?)
+    }
+
+    pub fn migration_records(&self) -> Result<Vec<MigrationRecord>> {
+        Ok(self.store.list_migration_records()?)
+    }
+
+    pub fn source_migration_intent_for_vm(&self, vm_id: &VmId) -> Result<Option<MigrationRecord>> {
+        Ok(self.store.source_migration_intent_for_vm(vm_id)?)
+    }
+
+    pub fn unresolved_source_migration_intent(&self, vm_id: &VmId) -> Result<bool> {
+        Ok(self.store.unresolved_source_migration_intent(vm_id)?)
+    }
+
+    pub fn prepared_destination_migration_for_vm(
+        &self,
+        vm_id: &VmId,
+    ) -> Result<Option<MigrationRecord>> {
+        Ok(self.store.prepared_destination_migration_for_vm(vm_id)?)
+    }
+
+    pub fn migration_start_fence_for_vm(
+        &self,
+        vm_id: &VmId,
+    ) -> Result<Option<MigrationStartFence>> {
+        Ok(self.store.migration_start_fence_for_vm(vm_id)?)
+    }
+
+    pub fn migration_cancellation(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<MigrationCancellation>> {
+        Ok(self.store.migration_cancellation(operation_id)?)
+    }
+
+    pub fn migration_cancellations_for_target(
+        &self,
+        target_operation_id: &OperationId,
+    ) -> Result<Vec<MigrationCancellation>> {
+        Ok(self
+            .store
+            .migration_cancellations_for_target(target_operation_id)?)
+    }
+
+    pub fn pending_migration_cancellation(
+        &self,
+        target_operation_id: &OperationId,
+    ) -> Result<Option<MigrationCancellation>> {
+        Ok(self
+            .store
+            .pending_migration_cancellation(target_operation_id)?)
+    }
+
+    pub fn migration_restart_classification(
+        &self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationRestartClass>> {
+        Ok(self
+            .store
+            .migration_record(migration_id, role)?
+            .map(|record| record.restart_class()))
+    }
+
+    /// Operator inspection evidence: durable record, journal entry, pending
+    /// cancellation markers, and the current start fence without assuming any
+    /// source resume authority.
+    pub fn inspect_migration(
+        &self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationInspection>> {
+        let Some(status) = self.migration_status(migration_id, role)? else {
+            return Ok(None);
+        };
+        let cancellations = self
+            .store
+            .migration_cancellations_for_target(&status.record.operation_id)?;
+        let start_fence = self
+            .store
+            .migration_start_fence_for_vm(&status.record.vm_id)?;
+        Ok(Some(MigrationInspection {
+            status,
+            cancellations,
+            start_fence,
+        }))
+    }
+
+    pub fn consume_migration_cancellation(
+        &mut self,
+        operation_id: &OperationId,
+        target_operation_id: &OperationId,
+        outcome: MigrationCancellationOutcome,
+    ) -> Result<MigrationCancellation> {
+        Ok(self
+            .store
+            .consume_migration_cancellation(operation_id, target_operation_id, outcome)?)
+    }
+
+    pub(crate) fn record_migration_source_intent(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_source_intent(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_send_invoked(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_send_invoked(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_source_resumed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+    ) -> Result<MigrationRecord> {
+        Ok(self
+            .store
+            .record_migration_source_resumed(migration_id, operation_id)?)
+    }
+
+    pub(crate) fn clear_migration_source_intent_pre_send(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        reason: &str,
+    ) -> Result<MigrationRecord> {
+        Ok(self
+            .store
+            .clear_migration_source_intent_pre_send(migration_id, operation_id, reason)?)
+    }
+
+    pub(crate) fn record_migration_standby_preparing(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_standby_preparing(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_receiver_ready(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_receiver_ready(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_receive_started(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_receive_started(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_receive_completed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_receive_completed(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_cutover_observed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_cutover_observed(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_activation_observed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_activation_observed(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_activated(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_activated(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_source_completed(
+        &mut self,
+        migration_id: &MigrationId,
+        operation_id: &OperationId,
+        attempt_token: Option<&AttemptToken>,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_source_completed(
+            migration_id,
+            operation_id,
+            attempt_token.map(AttemptToken::as_str),
+        )?)
+    }
+
+    pub(crate) fn record_migration_refused(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        code: &str,
+        reason: &str,
+    ) -> Result<MigrationRecord> {
+        Ok(self
+            .store
+            .record_migration_refused(migration_id, role, operation_id, code, reason)?)
+    }
+
+    pub(crate) fn record_migration_rolled_back(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        reason: &str,
+    ) -> Result<MigrationRecord> {
+        Ok(self
+            .store
+            .record_migration_rolled_back(migration_id, role, operation_id, reason)?)
+    }
+
+    pub(crate) fn record_migration_needs_attention(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        code: Option<&str>,
+        reason: &str,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.record_migration_needs_attention(
+            migration_id,
+            role,
+            operation_id,
+            code,
+            reason,
+        )?)
+    }
+
+    pub(crate) fn resolve_migration_needs_attention(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        completed: bool,
+        note: &str,
+    ) -> Result<MigrationRecord> {
+        Ok(self.store.resolve_migration_needs_attention(
+            migration_id,
+            role,
+            operation_id,
+            completed,
+            note,
+        )?)
     }
 
     pub fn operation(&self, id: &OperationId) -> Result<OperationJournalEntry> {
@@ -1329,6 +1742,116 @@ impl OperationService {
                 }
                 Ok(None)
             }
+            MutationCommand::MigrateVm {
+                migration_id,
+                vm_id,
+                role,
+                peer_node_id,
+                mode,
+                expected_placement_generation,
+                handoff_epoch,
+                receiver_url,
+            } => {
+                validate_migration_fields(
+                    migration_id,
+                    vm_id,
+                    peer_node_id,
+                    expected_placement_generation,
+                    handoff_epoch,
+                    receiver_url,
+                )?;
+                let current = self.store.get_vm(vm_id)?;
+                if current.resource_version != expected {
+                    return Err(cellhv_core_store::StoreError::StaleVersion {
+                        kind: "vm",
+                        id: vm_id.to_string(),
+                        expected: expected.get(),
+                        actual: current.resource_version.get(),
+                    }
+                    .into());
+                }
+                if let Some(active) = self.store.active_migration_for_vm(vm_id)? {
+                    return Err(OperationServiceError::Refused {
+                        code: "MIGRATION_IN_PROGRESS".to_owned(),
+                        reason: format!(
+                            "vm {vm_id} already has active migration {} ({})",
+                            active.migration_id, active.role
+                        ),
+                    });
+                }
+                match role {
+                    MigrationRole::Source => {
+                        if current.observed_power_state != ObservedPowerState::Running
+                            || current.requested_power_state != RequestedPowerState::Running
+                        {
+                            return Err(OperationServiceError::Refused {
+                                code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                                reason: format!(
+                                    "source vm {vm_id} must be running for a live migration"
+                                ),
+                            });
+                        }
+                    }
+                    MigrationRole::Destination => {
+                        if matches!(
+                            current.observed_power_state,
+                            ObservedPowerState::Running
+                                | ObservedPowerState::Created
+                                | ObservedPowerState::Paused
+                        ) {
+                            return Err(OperationServiceError::Refused {
+                                code: "MIGRATION_DEST_CONFLICT".to_owned(),
+                                reason: format!(
+                                    "destination vm {vm_id} is already live ({:?})",
+                                    current.observed_power_state
+                                ),
+                            });
+                        }
+                    }
+                }
+                let _ = mode;
+                Ok(None)
+            }
+            MutationCommand::CancelMigration {
+                migration_id,
+                vm_id,
+                target_role,
+                target_operation_id,
+                expected_placement_generation,
+                handoff_epoch,
+            } => {
+                require_strict_safe_id(migration_id.as_str(), "migration_id")?;
+                require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+                let _ = target_operation_id;
+                require_positive_generation(
+                    *expected_placement_generation,
+                    "expected_placement_generation",
+                )?;
+                require_positive_generation(*handoff_epoch, "handoff_epoch")?;
+                let current = self.store.get_vm(vm_id)?;
+                if current.resource_version != expected {
+                    return Err(cellhv_core_store::StoreError::StaleVersion {
+                        kind: "vm",
+                        id: vm_id.to_string(),
+                        expected: expected.get(),
+                        actual: current.resource_version.get(),
+                    }
+                    .into());
+                }
+                if let Some(record) = self.store.migration_record(migration_id, *target_role)? {
+                    if record.operation_id != *target_operation_id
+                        || record.placement_generation != *expected_placement_generation
+                        || record.handoff_epoch != *handoff_epoch
+                        || record.vm_id != *vm_id
+                    {
+                        return Err(OperationServiceError::Refused {
+                            code: "MIGRATION_PRECONDITION_FAILED".to_owned(),
+                            reason: "cancel migration target identity or authority fence differs from the durable migration record".to_owned(),
+                        });
+                    }
+                }
+                Ok(None)
+            }
             MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
@@ -1341,6 +1864,88 @@ impl OperationService {
                 Ok(None)
             }
         }
+    }
+}
+
+fn require_positive_generation(value: ResourceVersion, field: &str) -> Result<()> {
+    if value.get() == 0 {
+        return Err(OperationServiceError::Invalid(format!(
+            "{field} must be greater than zero"
+        )));
+    }
+    if i64::try_from(value.get()).is_err() {
+        return Err(OperationServiceError::Invalid(format!(
+            "{field} must fit the signed journal column (1..={})",
+            i64::MAX
+        )));
+    }
+    Ok(())
+}
+
+fn validate_migration_fields(
+    migration_id: &MigrationId,
+    vm_id: &VmId,
+    peer_node_id: &HostId,
+    expected_placement_generation: &ResourceVersion,
+    handoff_epoch: &ResourceVersion,
+    receiver_url: &str,
+) -> Result<()> {
+    require_strict_safe_id(migration_id.as_str(), "migration_id")?;
+    require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+    require_strict_safe_id(peer_node_id.as_str(), "peer_node_id")?;
+    require_positive_generation(
+        *expected_placement_generation,
+        "expected_placement_generation",
+    )?;
+    require_positive_generation(*handoff_epoch, "handoff_epoch")?;
+    parse_migration_receiver_url(receiver_url).map_err(|reason| {
+        OperationServiceError::Refused {
+            code: "MIGRATION_NETWORK_UNISOLATED".to_owned(),
+            reason,
+        }
+    })?;
+    Ok(())
+}
+
+fn migration_accept_for_command(
+    command: &MutationCommand,
+) -> Option<cellhv_core_store::MigrationAccept<'_>> {
+    match command {
+        MutationCommand::MigrateVm {
+            migration_id,
+            vm_id,
+            role,
+            peer_node_id,
+            mode,
+            expected_placement_generation,
+            handoff_epoch,
+            receiver_url,
+        } => Some(cellhv_core_store::MigrationAccept::Migrate {
+            migration_id,
+            vm_id,
+            role: *role,
+            peer_node_id,
+            mode: *mode,
+            placement_generation: *expected_placement_generation,
+            handoff_epoch: *handoff_epoch,
+            receiver_url,
+        }),
+        MutationCommand::CancelMigration {
+            migration_id,
+            vm_id,
+            target_role,
+            target_operation_id,
+            expected_placement_generation,
+            handoff_epoch,
+        } => Some(cellhv_core_store::MigrationAccept::Cancel {
+            migration_id,
+            vm_id,
+            target_role: *target_role,
+            target_operation_id,
+            placement_generation: *expected_placement_generation,
+            handoff_epoch: *handoff_epoch,
+        }),
+        _ => None,
     }
 }
 
@@ -1916,6 +2521,48 @@ const CREATE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
 const RESIZE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
 const RESTORE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
 
+fn validate_migration_operation_binding(submission: &SubmitMutation) -> Result<()> {
+    match &submission.command {
+        MutationCommand::MigrateVm {
+            migration_id, role, ..
+        } => {
+            let expected = cellhv_core_types::migration_operation_id(migration_id, *role)
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            if submission.operation_id != expected {
+                return Err(OperationServiceError::Invalid(
+                    "migration role operation id must equal migration:{id}:{role}".to_owned(),
+                ));
+            }
+        }
+        MutationCommand::CancelMigration {
+            migration_id,
+            target_role,
+            target_operation_id,
+            ..
+        } => {
+            let expected =
+                cellhv_core_types::migration_cancel_operation_id(migration_id, *target_role)
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            if submission.operation_id != expected {
+                return Err(OperationServiceError::Invalid(
+                    "cancel migration operation id must equal migration:{id}:cancel:{role}"
+                        .to_owned(),
+                ));
+            }
+            let expected_target =
+                cellhv_core_types::migration_operation_id(migration_id, *target_role)
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            if *target_operation_id != expected_target {
+                return Err(OperationServiceError::Invalid(
+                    "cancel target_operation_id must equal migration:{id}:{role}".to_owned(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {
         OperationSubject::Vm(_) => {
@@ -1923,6 +2570,54 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                 return Err(OperationServiceError::Invalid(
                     "VM operations require an expected VM resource version".to_owned(),
                 ));
+            }
+            match &submission.command {
+                MutationCommand::MigrateVm {
+                    migration_id,
+                    vm_id,
+                    peer_node_id,
+                    expected_placement_generation,
+                    handoff_epoch,
+                    receiver_url,
+                    ..
+                } => {
+                    validate_migration_fields(
+                        migration_id,
+                        vm_id,
+                        peer_node_id,
+                        expected_placement_generation,
+                        handoff_epoch,
+                        receiver_url,
+                    )?;
+                    if let Some(version) = submission.expected_vm_version {
+                        if i64::try_from(version.get()).is_err() {
+                            return Err(OperationServiceError::Invalid(
+                                "expected_vm_version must fit the signed journal column".to_owned(),
+                            ));
+                        }
+                    }
+                }
+                MutationCommand::CancelMigration {
+                    migration_id,
+                    vm_id,
+                    target_operation_id,
+                    expected_placement_generation,
+                    handoff_epoch,
+                    ..
+                } => {
+                    require_strict_safe_id(migration_id.as_str(), "migration_id")?;
+                    require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+                    // `target_operation_id` is the deterministic role
+                    // operation id (`migration:{id}:{role}`), validated by
+                    // `validate_migration_operation_binding` above.
+                    let _ = target_operation_id;
+                    require_positive_generation(
+                        *expected_placement_generation,
+                        "expected_placement_generation",
+                    )?;
+                    require_positive_generation(*handoff_epoch, "handoff_epoch")?;
+                }
+                _ => {}
             }
             if let MutationCommand::RestoreSnapshot {
                 vm_id,
@@ -5603,5 +6298,724 @@ mod tests {
             owner_id: "u-operator".to_owned(),
             volume_kind: "data".to_owned(),
         }
+    }
+
+    // ---- P7-3 migration operation acceptance ------------------------------
+
+    fn running_vm(service: &mut OperationService, id: &str) -> (VmId, u64, u64) {
+        let vm_id = VmId::new(id).unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm { definition: vm(id) },
+                &format!("create-{id}"),
+                &format!("create-{id}-key"),
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Running)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                &format!("start-{id}"),
+                &format!("start-{id}-key"),
+                1,
+            ))
+            .unwrap();
+        // Source migration requires both observed+requested Running and the
+        // live VM version.
+        let version = service.vm(&vm_id).unwrap().resource_version.get();
+        (vm_id, version, 1)
+    }
+
+    fn migrate_command(
+        migration_id: &str,
+        vm_id: &VmId,
+        role: MigrationRole,
+        placement: u64,
+        handoff: u64,
+    ) -> MutationCommand {
+        MutationCommand::MigrateVm {
+            migration_id: MigrationId::new(migration_id).unwrap(),
+            vm_id: vm_id.clone(),
+            role,
+            peer_node_id: HostId::new("peer-node-2").unwrap(),
+            mode: MigrationMode::SharedStorageMemory,
+            expected_placement_generation: version(placement),
+            handoff_epoch: version(handoff),
+            receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+        }
+    }
+
+    fn cancel_migration_command(
+        migration_id: &str,
+        vm_id: &VmId,
+        target_role: MigrationRole,
+        placement: u64,
+        handoff: u64,
+    ) -> MutationCommand {
+        MutationCommand::CancelMigration {
+            migration_id: MigrationId::new(migration_id).unwrap(),
+            vm_id: vm_id.clone(),
+            target_role,
+            target_operation_id: cellhv_core_types::migration_operation_id(
+                &MigrationId::new(migration_id).unwrap(),
+                target_role,
+            )
+            .unwrap(),
+            expected_placement_generation: version(placement),
+            handoff_epoch: version(handoff),
+        }
+    }
+
+    #[test]
+    fn migration_acceptance_replays_conflicts_and_fences_without_side_effects() {
+        let (_dir, _path, mut service) = service();
+        let (vm_id, vm_version, _) = running_vm(&mut service, "a");
+
+        let command = migrate_command("m-1", &vm_id, MigrationRole::Source, 3, 4);
+        let source = submission(
+            command.clone(),
+            "migration:m-1:source",
+            "migrate-m-1",
+            vm_version,
+        );
+        let accepted = service.submit(source.clone()).unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::MigrateVm);
+        // Journal-only w.r.t. VM desired state/resource version.
+        let vm_after = service.vm(&vm_id).unwrap();
+        assert_eq!(vm_after.resource_version.get(), vm_version);
+        assert_eq!(vm_after.requested_power_state, RequestedPowerState::Running);
+
+        // Accepted means no effect claimed; status/inspection are durable and
+        // carry no source intent until the executor claims and records it.
+        let status = service
+            .migration_status(&MigrationId::new("m-1").unwrap(), MigrationRole::Source)
+            .unwrap()
+            .expect("migration status");
+        assert_eq!(status.entry.operation.status, OperationStatus::Accepted);
+        assert_eq!(status.record.local_phase, MigrationPhase::Accepted);
+        assert!(status.record.intent_recorded_at.is_none());
+        let inspection = service
+            .inspect_migration(&MigrationId::new("m-1").unwrap(), MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert!(inspection.cancellations.is_empty());
+        assert!(inspection.start_fence.is_none());
+
+        // Deterministic operation id binding is checked before journaling.
+        let wrong_id = service
+            .submit(submission(
+                command.clone(),
+                "not-the-bound-id",
+                "migrate-wrong-id",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(wrong_id, OperationServiceError::Invalid(_)));
+        assert!(service
+            .operation(&OperationId::new("not-the-bound-id").unwrap())
+            .is_err());
+
+        // Same key+fingerprint replays the original even after later VM
+        // changes moved the expected version; no duplicate journal or record.
+        service
+            .submit(submission(
+                MutationCommand::RebootVm {
+                    vm_id: vm_id.clone(),
+                },
+                "reboot-after-migration",
+                "reboot-after-key",
+                vm_version,
+            ))
+            .unwrap();
+        assert_eq!(
+            service.vm(&vm_id).unwrap().resource_version.get(),
+            vm_version + 1
+        );
+        let replay = service.submit(source).unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation, accepted.operation);
+        assert_eq!(service.migration_records().unwrap().len(), 1);
+
+        // Same key with conflicting payload fails closed.
+        let conflicting = service
+            .submit(submission(
+                migrate_command("m-1", &vm_id, MigrationRole::Source, 3, 5),
+                "migration:m-1:source",
+                "migrate-m-1",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            conflicting,
+            OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+        ));
+        assert_eq!(service.migration_records().unwrap().len(), 1);
+
+        // Expected VM version fence fails before journaling a new migration.
+        let stale = service
+            .submit(submission(
+                migrate_command("m-stale", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-stale:source",
+                "migrate-m-stale",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            stale,
+            OperationServiceError::Store(StoreError::StaleVersion { .. })
+        ));
+        assert!(service
+            .operation(&OperationId::new("migration:m-stale:source").unwrap())
+            .is_err());
+        assert!(service
+            .migration_record(&MigrationId::new("m-stale").unwrap(), MigrationRole::Source)
+            .unwrap()
+            .is_none());
+
+        // One active migration per VM, across roles.
+        let active = service
+            .submit(submission(
+                migrate_command("m-active", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-active:source",
+                "migrate-m-active",
+                vm_version + 1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            active,
+            OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_IN_PROGRESS"
+        ));
+
+        // Invalid receiver URLs and zero authority fences are refused before
+        // journaling.
+        let mut invalid_url = migrate_command("m-url", &vm_id, MigrationRole::Source, 3, 4);
+        if let MutationCommand::MigrateVm { receiver_url, .. } = &mut invalid_url {
+            *receiver_url = "tcp://127.0.0.1:49152".to_owned();
+        }
+        let refused = service
+            .submit(submission(
+                invalid_url,
+                "migration:m-url:source",
+                "migrate-m-url",
+                vm_version + 1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            refused,
+            OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_NETWORK_UNISOLATED"
+        ));
+        let mut unsafe_peer = migrate_command("m-peer", &vm_id, MigrationRole::Source, 3, 4);
+        if let MutationCommand::MigrateVm { peer_node_id, .. } = &mut unsafe_peer {
+            *peer_node_id = HostId::new("../peer").unwrap();
+        }
+        let unsafe_peer = service
+            .submit(submission(
+                unsafe_peer,
+                "migration:m-peer:source",
+                "migrate-m-peer",
+                vm_version + 1,
+            ))
+            .unwrap_err();
+        assert!(matches!(unsafe_peer, OperationServiceError::Invalid(_)));
+        assert_eq!(service.migration_records().unwrap().len(), 1);
+        assert!(service
+            .operation(&OperationId::new("migration:m-url:source").unwrap())
+            .is_err());
+
+        // Destination conflict when the local VM is still observed live.
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("dest"),
+                },
+                "create-dest",
+                "create-dest-key",
+                1,
+            ))
+            .unwrap();
+        let dest_id = VmId::new("dest").unwrap();
+        service
+            .persist_observed_vm_state(&dest_id, ObservedPowerState::Created)
+            .unwrap();
+        let conflict = service
+            .submit(submission(
+                migrate_command(
+                    "m-dest-conflict",
+                    &dest_id,
+                    MigrationRole::Destination,
+                    3,
+                    4,
+                ),
+                "migration:m-dest-conflict:destination",
+                "migrate-dest-conflict",
+                1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            conflict,
+            OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_DEST_CONFLICT"
+        ));
+        // A stopped/unknown destination is accepted and remains journal-only.
+        service
+            .persist_observed_vm_state(&dest_id, ObservedPowerState::Stopped)
+            .unwrap();
+        let dest_command = migrate_command("m-dest", &dest_id, MigrationRole::Destination, 3, 4);
+        let dest_accepted = service
+            .submit(submission(
+                dest_command.clone(),
+                "migration:m-dest:destination",
+                "migrate-dest",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(dest_accepted.disposition, Acceptance::Accepted);
+        assert_eq!(service.vm(&dest_id).unwrap().resource_version.get(), 1);
+        assert!(service
+            .migration_status(
+                &MigrationId::new("m-dest").unwrap(),
+                MigrationRole::Destination
+            )
+            .unwrap()
+            .is_some());
+
+        // Source must also be running to start a migration.
+        service
+            .persist_observed_vm_state(&dest_id, ObservedPowerState::Stopped)
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("stopped"),
+                },
+                "create-stopped",
+                "create-stopped-key",
+                1,
+            ))
+            .unwrap();
+        let stopped_id = VmId::new("stopped").unwrap();
+        let source_not_running = service
+            .submit(submission(
+                migrate_command("m-stopped", &stopped_id, MigrationRole::Source, 3, 4),
+                "migration:m-stopped:source",
+                "migrate-stopped",
+                1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            source_not_running,
+            OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_PRECONDITION_FAILED"
+        ));
+    }
+
+    #[test]
+    fn cancel_migration_binds_target_identity_and_replays_without_side_effects() {
+        let (_dir, _path, mut service) = service();
+        let (vm_id, vm_version, _) = running_vm(&mut service, "a");
+        let command = cancel_migration_command("m-cancel", &vm_id, MigrationRole::Source, 3, 4);
+        assert!(command.lock_subjects().is_empty());
+        assert_eq!(command.kind(), OperationKind::CancelMigration);
+        assert_eq!(command.vm_id(), Some(&vm_id));
+        let cancel_id = OperationId::new("migration:m-cancel:cancel:source").unwrap();
+        let cancel_submission = submission(
+            command.clone(),
+            cancel_id.as_str(),
+            "cancel-m-cancel",
+            vm_version,
+        );
+        // Dispatch-scoped cancel can be accepted before any migration record
+        // exists; it creates only the durable cancel marker/journal row.
+        let accepted = service.submit(cancel_submission.clone()).unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let marker = service.migration_cancellation(&cancel_id).unwrap().unwrap();
+        assert_eq!(marker.migration_id, MigrationId::new("m-cancel").unwrap());
+        assert_eq!(marker.target_role, MigrationRole::Source);
+        assert_eq!(
+            marker.target_operation_id,
+            OperationId::new("migration:m-cancel:source").unwrap()
+        );
+        assert!(service
+            .migration_record_by_operation(&marker.target_operation_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            service.vm(&vm_id).unwrap().resource_version.get(),
+            vm_version
+        );
+
+        // Wrong cancel id or target_operation_id binding is rejected before
+        // journaling.
+        let wrong_cancel_id = service
+            .submit(submission(
+                command.clone(),
+                "migration:m-cancel:source",
+                "cancel-wrong-id",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(wrong_cancel_id, OperationServiceError::Invalid(_)));
+        let mut wrong_target = command.clone();
+        if let MutationCommand::CancelMigration {
+            target_operation_id,
+            ..
+        } = &mut wrong_target
+        {
+            *target_operation_id = OperationId::new("migration:m-other:source").unwrap();
+        }
+        let wrong_target = service
+            .submit(submission(
+                wrong_target,
+                cancel_id.as_str(),
+                "cancel-wrong-target",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(wrong_target, OperationServiceError::Invalid(_)));
+
+        // Replay same key+fingerprint after a later VM change; conflicting
+        // payload fails closed.
+        service
+            .submit(submission(
+                MutationCommand::RebootVm {
+                    vm_id: vm_id.clone(),
+                },
+                "reboot-after-cancel",
+                "reboot-after-cancel-key",
+                vm_version,
+            ))
+            .unwrap();
+        let replay = service.submit(cancel_submission.clone()).unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation, accepted.operation);
+        let mut conflicting = command.clone();
+        if let MutationCommand::CancelMigration { handoff_epoch, .. } = &mut conflicting {
+            *handoff_epoch = version(9);
+        }
+        let conflict = service
+            .submit(submission(
+                conflicting,
+                cancel_id.as_str(),
+                "cancel-m-cancel",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            conflict,
+            OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+        ));
+
+        // Cancel fences against an existing durable migration record's
+        // identity/authority.
+        let migration = service
+            .submit(submission(
+                migrate_command("m-existing", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-existing:source",
+                "migrate-m-existing",
+                vm_version + 1,
+            ))
+            .unwrap();
+        assert_eq!(migration.disposition, Acceptance::Accepted);
+        let matching = service
+            .submit(submission(
+                cancel_migration_command("m-existing", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-existing:cancel:source",
+                "cancel-m-existing",
+                vm_version + 1,
+            ))
+            .unwrap();
+        assert_eq!(matching.disposition, Acceptance::Accepted);
+        let mismatched_placement = service
+            .submit(submission(
+                cancel_migration_command("m-existing", &vm_id, MigrationRole::Source, 9, 4),
+                "migration:m-existing:cancel:source",
+                "cancel-m-existing-mismatch",
+                vm_version + 1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            mismatched_placement,
+            OperationServiceError::Refused { ref code, .. } if code == "MIGRATION_PRECONDITION_FAILED"
+        ));
+        assert_eq!(
+            service
+                .migration_cancellations_for_target(
+                    &OperationId::new("migration:m-existing:source").unwrap()
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+        // Stale expected VM version is fenced before journaling cancellation.
+        let stale = service
+            .submit(submission(
+                cancel_migration_command("m-existing", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-existing:cancel:source",
+                "cancel-m-existing-stale",
+                vm_version,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            stale,
+            OperationServiceError::Store(StoreError::StaleVersion { .. })
+        ));
+        assert_eq!(
+            service
+                .migration_cancellations_for_target(
+                    &OperationId::new("migration:m-existing:source").unwrap()
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn migration_inspection_and_cancellation_evidence_preserve_no_source_resume() {
+        let (_dir, _path, mut service) = service();
+        let (vm_id, vm_version, _) = running_vm(&mut service, "a");
+        service
+            .submit(submission(
+                migrate_command("m-inspect", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-inspect:source",
+                "migrate-m-inspect",
+                vm_version,
+            ))
+            .unwrap();
+        let migration_id = MigrationId::new("m-inspect").unwrap();
+        let operation_id = OperationId::new("migration:m-inspect:source").unwrap();
+        let token = AttemptToken::new("attempt-inspect").unwrap();
+        service.claim_attempt(&operation_id, &token).unwrap();
+
+        let record = service
+            .record_migration_source_intent(&migration_id, &operation_id, Some(&token))
+            .unwrap();
+        assert_eq!(record.local_phase, MigrationPhase::Prepared);
+        assert_eq!(
+            service
+                .migration_restart_classification(&migration_id, MigrationRole::Source)
+                .unwrap(),
+            Some(MigrationRestartClass::PreSend)
+        );
+        assert!(service.unresolved_source_migration_intent(&vm_id).unwrap());
+        let record = service
+            .record_migration_send_invoked(&migration_id, &operation_id, Some(&token))
+            .unwrap();
+        assert_eq!(record.local_phase, MigrationPhase::Transferring);
+        assert_eq!(
+            service
+                .migration_restart_classification(&migration_id, MigrationRole::Source)
+                .unwrap(),
+            Some(MigrationRestartClass::SendInvokedAmbiguous)
+        );
+        let fence = service
+            .migration_start_fence_for_vm(&vm_id)
+            .unwrap()
+            .expect("send-invoked fence");
+        assert_eq!(
+            fence.restart_class,
+            MigrationRestartClass::SendInvokedAmbiguous
+        );
+        assert!(fence.reason.contains("never resume"));
+
+        // Record a dispatch-scoped cancellation after send; it is evidence
+        // only, never a source resume or rollback authority.
+        service
+            .submit(submission(
+                cancel_migration_command("m-inspect", &vm_id, MigrationRole::Source, 3, 4),
+                "migration:m-inspect:cancel:source",
+                "cancel-m-inspect",
+                vm_version,
+            ))
+            .unwrap();
+        let cancel_id = OperationId::new("migration:m-inspect:cancel:source").unwrap();
+        let inspection = service
+            .inspect_migration(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inspection.status.record.local_phase,
+            MigrationPhase::Transferring
+        );
+        assert_eq!(inspection.cancellations.len(), 1);
+        assert!(inspection.cancellations[0].consumed_at.is_none());
+        assert_eq!(
+            inspection.start_fence.expect("source fence").migration_id,
+            migration_id
+        );
+        assert!(service
+            .pending_migration_cancellation(&operation_id)
+            .unwrap()
+            .is_some());
+
+        // Cancellation consumption is idempotent for the same outcome and
+        // conflicts on a different outcome.
+        let consumed = service
+            .consume_migration_cancellation(
+                &cancel_id,
+                &operation_id,
+                MigrationCancellationOutcome::NeedsAttention,
+            )
+            .unwrap();
+        assert_eq!(
+            consumed.outcome,
+            Some(MigrationCancellationOutcome::NeedsAttention)
+        );
+        assert_eq!(
+            service
+                .consume_migration_cancellation(
+                    &cancel_id,
+                    &operation_id,
+                    MigrationCancellationOutcome::NeedsAttention,
+                )
+                .unwrap(),
+            consumed
+        );
+        assert!(matches!(
+            service.consume_migration_cancellation(
+                &cancel_id,
+                &operation_id,
+                MigrationCancellationOutcome::PreSendRollback,
+            ),
+            Err(OperationServiceError::Store(StoreError::Conflict { .. }))
+        ));
+
+        // Source intent remains unresolved across durable restart
+        // classification and inspection: no source resume is inferred.
+        assert!(service.unresolved_source_migration_intent(&vm_id).unwrap());
+        assert_eq!(
+            service
+                .migration_restart_classification(&migration_id, MigrationRole::Source)
+                .unwrap(),
+            Some(MigrationRestartClass::SendInvokedAmbiguous)
+        );
+        let inspection = service
+            .inspect_migration(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inspection
+                .start_fence
+                .expect("retained source fence")
+                .restart_class,
+            MigrationRestartClass::SendInvokedAmbiguous
+        );
+    }
+
+    #[tokio::test]
+    async fn authority_actor_exposes_migration_fence_and_standby_transitions() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let path = dir.path().join("core.db");
+        let host = cellhv_core_types::HostIdentity {
+            id: HostId::new("node-1").unwrap(),
+            resource_version: ResourceVersion::ONE,
+        };
+        let mut service = OperationService::create_new(&path, &host).unwrap();
+        let vm_id = VmId::new("dest").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("dest"),
+                },
+                "create-dest",
+                "create-dest-key",
+                1,
+            ))
+            .unwrap();
+        service
+            .persist_observed_vm_state(&vm_id, ObservedPowerState::Stopped)
+            .unwrap();
+        let vm_version = service.vm(&vm_id).unwrap().resource_version.get();
+        service
+            .submit(submission(
+                migrate_command("m-actor", &vm_id, MigrationRole::Destination, 3, 4),
+                "migration:m-actor:destination",
+                "migrate-m-actor",
+                vm_version,
+            ))
+            .unwrap();
+        let (authority, join) = AuthorityActor::spawn(service, 16).unwrap();
+        let migration_id = MigrationId::new("m-actor").unwrap();
+        let operation_id = OperationId::new("migration:m-actor:destination").unwrap();
+        let token = AttemptToken::new("attempt-actor").unwrap();
+        authority
+            .execution_handle()
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .unwrap();
+        let record = authority
+            .record_migration_standby_preparing(
+                migration_id.clone(),
+                operation_id.clone(),
+                Some(token),
+            )
+            .await
+            .unwrap();
+        assert_eq!(record.local_phase, MigrationPhase::Prepared);
+        assert_eq!(
+            authority
+                .migration_record_by_operation(operation_id.clone())
+                .await
+                .unwrap()
+                .expect("record by operation")
+                .migration_id,
+            migration_id
+        );
+        assert_eq!(
+            authority
+                .active_migration_for_vm(vm_id.clone())
+                .await
+                .unwrap()
+                .expect("active migration")
+                .operation_id,
+            operation_id
+        );
+        let fence = authority
+            .migration_start_fence(vm_id.clone())
+            .await
+            .unwrap()
+            .expect("standby fence");
+        assert_eq!(fence.role, MigrationRole::Destination);
+        assert_eq!(fence.restart_class, MigrationRestartClass::PreCutover);
+        // Authoritative Core durable state (not NodeCache) is what the
+        // oracle reads; cancellation marker queries work through the actor.
+        authority
+            .submit(submission(
+                cancel_migration_command("m-actor", &vm_id, MigrationRole::Destination, 3, 4),
+                "migration:m-actor:cancel:destination",
+                "cancel-m-actor",
+                vm_version,
+            ))
+            .await
+            .unwrap();
+        let cancel_id = OperationId::new("migration:m-actor:cancel:destination").unwrap();
+        assert_eq!(
+            authority
+                .migration_cancellation(cancel_id.clone())
+                .await
+                .unwrap()
+                .expect("cancel marker")
+                .target_operation_id,
+            operation_id
+        );
+        assert_eq!(
+            authority
+                .pending_migration_cancellation(operation_id.clone())
+                .await
+                .unwrap()
+                .expect("pending cancel")
+                .operation_id,
+            cancel_id
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 }
