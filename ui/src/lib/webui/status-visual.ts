@@ -1,3 +1,5 @@
+import { getTaskStatusMeta, normalizeTaskStatus, type TaskStatusKey } from './tasks.ts';
+
 export type StatusDomain = 'power' | 'health' | 'task';
 export type StatusIconName =
 	| 'play'
@@ -62,27 +64,38 @@ function healthVisual(value: string): StatusVisual {
 	return { domain: 'health', value, label: humanize(value), icon: 'help', tone: 'unknown' };
 }
 
+const TASK_ICONS: Record<TaskStatusKey, StatusIconName> = {
+	queued: 'pending',
+	pending: 'pending',
+	accepted: 'pending',
+	running: 'progress',
+	'retry-pending': 'pending',
+	succeeded: 'complete',
+	failed: 'alert',
+	rejected: 'alert',
+	cancelled: 'cancelled',
+	superseded: 'cancelled',
+	conflict: 'alert',
+	'awaiting-operator-input': 'pending',
+	unknown: 'help'
+};
+
 function taskVisual(value: string): StatusVisual {
 	const normalized = normalize(value);
-	if (['queued', 'pending', 'accepted', 'retry-pending', 'awaiting-operator-input'].includes(normalized)) {
-		return { domain: 'task', value, label: humanize(value), icon: 'pending', tone: 'warning' };
-	}
-	if (['running', 'in-progress'].includes(normalized)) {
-		return { domain: 'task', value, label: humanize(value), icon: 'progress', tone: 'degraded' };
-	}
-	if (['succeeded', 'completed', 'success'].includes(normalized)) {
-		return { domain: 'task', value, label: humanize(value), icon: 'complete', tone: 'healthy' };
-	}
 	if (['partially-failed', 'partial-failure'].includes(normalized)) {
 		return { domain: 'task', value, label: humanize(value), icon: 'alert', tone: 'warning' };
 	}
-	if (['failed', 'rejected', 'conflict'].includes(normalized)) {
-		return { domain: 'task', value, label: humanize(value), icon: 'alert', tone: 'failed' };
-	}
-	if (['cancelled', 'canceled', 'superseded'].includes(normalized)) {
-		return { domain: 'task', value, label: humanize(value), icon: 'cancelled', tone: 'unknown' };
-	}
-	return { domain: 'task', value, label: humanize(value), icon: 'help', tone: 'unknown' };
+	// Canonicalize aliases (for example `error` -> failed, `stale` ->
+	// superseded) through the same task metadata used by task surfaces so the
+	// icon and tone never contradict the displayed label.
+	const meta = getTaskStatusMeta(value);
+	return {
+		domain: 'task',
+		value,
+		label: humanize(value),
+		icon: TASK_ICONS[normalizeTaskStatus(value)],
+		tone: meta.tone
+	};
 }
 
 /** Resolve status presentation while keeping resource power, health, and tasks separate. */

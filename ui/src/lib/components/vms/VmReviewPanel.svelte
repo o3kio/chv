@@ -31,16 +31,30 @@
 	<section aria-labelledby="guest-access-review-heading">
 		<h4 id="guest-access-review-heading">Guest access</h4>
 		<dl class="review-grid review-grid--guest">
-			<div><dt>Login</dt><dd>{review.username} via cloud-init</dd><p>{review.accessMethod}</p></div>
+			<div>
+				<dt>Login</dt>
+				<dd>
+					{review.username} via cloud-init
+					<p>{review.accessMethod}</p>
+				</dd>
+			</div>
 			<div>
 				<dt>SSH keys</dt>
-				<dd>{review.sshKeyCount === 0 ? 'None configured' : `${review.sshKeyCount} public key${review.sshKeyCount === 1 ? '' : 's'}`}</dd>
-				{#if review.sshKeySummaries.length > 0}<ul>{#each review.sshKeySummaries as summary}<li>{summary}</li>{/each}</ul>{/if}
+				<dd>
+					{review.sshKeyCount === 0 ? 'None configured' : `${review.sshKeyCount} public key${review.sshKeyCount === 1 ? '' : 's'}`}
+					{#if review.sshKeySummaries.length > 0}
+						<ul>{#each review.sshKeySummaries as summary}<li>{summary}</li>{/each}</ul>
+					{/if}
+				</dd>
 			</div>
-			<div class="review-grid__wide"><dt>Cloud-init</dt><dd>{review.cloudInitSummary}</dd>
-				{#if review.cloudInitPreview}
-					<details class="review-code-disclosure"><summary><ChevronRight size={13} aria-hidden="true" /> View cloud-init content</summary><pre>{review.cloudInitPreview}</pre></details>
-				{/if}
+			<div class="review-grid__wide">
+				<dt>Cloud-init</dt>
+				<dd>
+					{review.cloudInitSummary}
+					{#if review.cloudInitPreview}
+						<details class="review-code-disclosure"><summary><ChevronRight size={13} aria-hidden="true" /> View cloud-init content</summary><pre>{review.cloudInitPreview}</pre></details>
+					{/if}
+				</dd>
 			</div>
 		</dl>
 	</section>
@@ -69,7 +83,7 @@
 	.review-grid > div { min-width: 0; padding-bottom: 0.35rem; border-bottom: 1px solid var(--content-border); }
 	.review-grid dt { color: var(--content-muted); font-size: var(--chv-text-xs); }
 	.review-grid dd { margin: 0.1rem 0 0; font-size: var(--chv-text-sm); font-weight: 550; overflow-wrap: anywhere; }
-	.review-grid p, .review-grid ul { margin: 0.2rem 0 0; color: var(--content-muted); font-size: var(--chv-text-xs); }
+	.review-grid p, .review-grid ul { margin: 0.2rem 0 0; color: var(--content-muted); font-size: var(--chv-text-xs); font-weight: 400; }
 	.review-grid ul { padding-left: 1rem; }
 	.review-grid__wide { grid-column: 1 / -1; }
 	.review-grid--single { grid-template-columns: 1fr; }
@@ -87,4 +101,5 @@
 	.review-overrides li span { display: block; }
 	.review-overrides li span + span { color: var(--content-muted); }
 	@media (max-width: 640px) { .review-grid { grid-template-columns: 1fr; } .review-grid__wide { grid-column: auto; } }
+	@media (pointer: coarse) { .review-code-disclosure summary { min-height: var(--control-height-comfortable, 2.5rem); } }
 </style>

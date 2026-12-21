@@ -619,6 +619,13 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 			await expect(page.getByTestId('task-tray-panel-update-status')).toContainText(
 				/Updated|Refreshing|Refresh unavailable/
 			);
+			await expect(page.getByTestId('task-tray-update-status-text')).toContainText(
+				/Updated|Refreshing|Refresh unavailable/
+			);
+			await expect(page.getByTestId('task-tray-update-status')).not.toHaveCSS(
+				'background-color',
+				'rgba(0, 0, 0, 0)'
+			);
 			const trayBox = await page.getByTestId('task-tray').boundingBox();
 			expect(trayBox).not.toBeNull();
 			expect(trayBox!.x).toBeGreaterThanOrEqual(0);

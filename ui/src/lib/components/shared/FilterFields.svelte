@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { FilterOption } from './filter-types.ts';
+	import { booleanFilterValue, type FilterOption } from './filter-types.ts';
 
 	interface Props {
 		filters: FilterOption[];
@@ -18,7 +18,7 @@
 				<label class="filter-checkbox">
 					<input
 						type="checkbox"
-						checked={activeFilters[filter.key] === true || activeFilters[filter.key] === 'true'}
+						checked={booleanFilterValue(activeFilters[filter.key])}
 						onchange={(event) => onFilterChange(filter.key, event)}
 					/>
 					<span>{filter.label}</span>

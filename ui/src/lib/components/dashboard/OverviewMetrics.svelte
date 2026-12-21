@@ -42,4 +42,5 @@
 	.overview-metric__unit { overflow: hidden; color: var(--shell-text-muted); font-size: var(--chv-text-xs); text-overflow: ellipsis; white-space: nowrap; }
 	@media (max-width: 1000px) { .cockpit-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .overview-metric:nth-child(odd) { border-left: 0; } .overview-metric:nth-child(n + 3) { border-top: 1px solid var(--shell-line); } }
 	@media (max-width: 520px) { .cockpit-metrics { grid-template-columns: 1fr; } .overview-metric + .overview-metric { border-top: 1px solid var(--shell-line); border-left: 0; } }
+	@media (pointer: coarse) { .overview-metric__help { min-width: var(--control-height-comfortable, 2.5rem); min-height: var(--control-height-comfortable, 2.5rem); } }
 </style>

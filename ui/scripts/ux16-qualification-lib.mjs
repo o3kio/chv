@@ -128,10 +128,96 @@ export function inspectScreenshotFile(absolutePath, shot) {
 }
 
 /**
+ * Verify the machine-readable density artifact produced by
+ * `ux16-density.spec.ts` on disk.
+ *
+ * @param {string} absolutePath
+ */
+export function inspectDensityFile(absolutePath) {
+	const expectedThemes = ['light', 'dark'];
+	const expectedViewports = ['1440x900', '1280x800'];
+	if (!fs.existsSync(absolutePath)) {
+		return {
+			status: 'missing',
+			exists: false,
+			errors: ['density.json is missing'],
+			generatedAt: null,
+			browser: null,
+			themes: [],
+			viewports: [],
+			measurementCount: 0,
+			expectedMeasurementCount: expectedThemes.length * expectedViewports.length
+		};
+	}
+	let parsed;
+	try {
+		parsed = JSON.parse(fs.readFileSync(absolutePath, 'utf8'));
+	} catch (error) {
+		return {
+			status: 'invalid',
+			exists: true,
+			errors: [`density.json could not be parsed: ${error instanceof Error ? error.message : String(error)}`],
+			generatedAt: null,
+			browser: null,
+			themes: [],
+			viewports: [],
+			measurementCount: 0,
+			expectedMeasurementCount: expectedThemes.length * expectedViewports.length
+		};
+	}
+	const errors = [];
+	if (parsed?.schema_version !== 2) errors.push('schema_version is not 2');
+	if (!Array.isArray(parsed?.themes)) errors.push('themes is not an array');
+	if (!Array.isArray(parsed?.viewports)) errors.push('viewports is not an array');
+	const measurements = Array.isArray(parsed?.measurements) ? parsed.measurements : [];
+	if (!Array.isArray(parsed?.measurements)) errors.push('measurements is not an array');
+	const seen = new Map();
+	for (const [index, entry] of measurements.entries()) {
+		if (!entry || typeof entry !== 'object') {
+			errors.push(`measurements[${index}] is not an object`);
+			continue;
+		}
+		if (typeof entry.viewport !== 'string') errors.push(`measurements[${index}].viewport is missing`);
+		if (typeof entry.theme !== 'string') errors.push(`measurements[${index}].theme is missing`);
+		if (!entry.inventory || typeof entry.inventory !== 'object') {
+			errors.push(`measurements[${index}].inventory is missing`);
+		}
+		if (!entry.instanceDetail || typeof entry.instanceDetail !== 'object') {
+			errors.push(`measurements[${index}].instanceDetail is missing`);
+		}
+		const key = `${entry.viewport}:${entry.theme}`;
+		if (seen.has(key)) errors.push(`duplicate measurement ${key}`);
+		seen.set(key, true);
+	}
+	for (const viewport of expectedViewports) {
+		for (const theme of expectedThemes) {
+			const key = `${viewport}:${theme}`;
+			if (!seen.has(key)) errors.push(`missing measurement ${key}`);
+		}
+	}
+	const expectedMeasurementCount = expectedThemes.length * expectedViewports.length;
+	if (measurements.length !== expectedMeasurementCount) {
+		errors.push(`expected ${expectedMeasurementCount} measurements, found ${measurements.length}`);
+	}
+	return {
+		status: errors.length === 0 ? 'valid' : 'invalid',
+		exists: true,
+		errors,
+		generatedAt: typeof parsed?.generatedAt === 'string' ? parsed.generatedAt : null,
+		browser: typeof parsed?.browser === 'string' ? parsed.browser : null,
+		themes: Array.isArray(parsed?.themes) ? parsed.themes : [],
+		viewports: Array.isArray(parsed?.viewports) ? parsed.viewports : [],
+		measurementCount: measurements.length,
+		expectedMeasurementCount
+	};
+}
+
+/**
  * @param {{
  *   failedTests?: number,
  *   playwrightExitCode?: number | null,
  *   screenshotInspection?: Record<string, any> | null,
+ *   densityInspection?: Record<string, any> | null,
  *   unmatchedMetricFiles?: string[],
  *   playwrightGlobalErrors?: string[]
  * }} input
@@ -140,6 +226,7 @@ export function qualificationHasBlockingFailure({
 	failedTests = 0,
 	playwrightExitCode = 0,
 	screenshotInspection = null,
+	densityInspection = null,
 	unmatchedMetricFiles = [],
 	playwrightGlobalErrors = []
 }) {
@@ -147,7 +234,8 @@ export function qualificationHasBlockingFailure({
 		failedTests > 0 ||
 		playwrightExitCode !== 0 ||
 		unmatchedMetricFiles.length > 0 ||
-		playwrightGlobalErrors.length > 0
+		playwrightGlobalErrors.length > 0 ||
+		densityInspection?.status !== 'verified'
 	) {
 		return true;
 	}

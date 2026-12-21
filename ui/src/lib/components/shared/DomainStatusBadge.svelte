@@ -18,7 +18,7 @@
 		pending: Clock, progress: Loader2, complete: Check, cancelled: Ban
 	};
 	const visual = $derived(resolveStatusVisual(domain, value, source));
-	const label = $derived(labelOverride ?? visual.label);
+	const label = $derived(labelOverride?.trim() ? labelOverride : visual.label);
 	const Icon = $derived(icons[visual.icon]);
 	const toneClass: Record<StatusTone, string> = {
 		healthy: 'status-healthy', warning: 'status-warning', degraded: 'status-degraded',
@@ -62,11 +62,16 @@
 	.status-degraded { color: var(--status-degraded-text); }
 	.status-failed { color: var(--status-failed-text); }
 	.status-unknown { color: var(--status-unknown-text); }
-	:global(.shell-sidebar) .status-healthy { color: var(--sidebar-success-text); }
-	:global(.shell-sidebar) .status-warning { color: var(--sidebar-warning-text); }
-	:global(.shell-sidebar) .status-degraded { color: var(--sidebar-info-text); }
-	:global(.shell-sidebar) .status-failed { color: var(--sidebar-danger-text); }
-	:global(.shell-sidebar) .status-unknown { color: var(--sidebar-text-muted); }
+	:global(.shell-sidebar) .status-healthy,
+	:global(.navigation-drawer) .status-healthy { color: var(--sidebar-success-text); }
+	:global(.shell-sidebar) .status-warning,
+	:global(.navigation-drawer) .status-warning { color: var(--sidebar-warning-text); }
+	:global(.shell-sidebar) .status-degraded,
+	:global(.navigation-drawer) .status-degraded { color: var(--sidebar-info-text); }
+	:global(.shell-sidebar) .status-failed,
+	:global(.navigation-drawer) .status-failed { color: var(--sidebar-danger-text); }
+	:global(.shell-sidebar) .status-unknown,
+	:global(.navigation-drawer) .status-unknown { color: var(--sidebar-text-muted); }
 	@media (prefers-reduced-motion: reduce) {
 		.domain-status__icon.animate-spin { animation: none; }
 	}

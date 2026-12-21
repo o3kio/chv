@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { loginAsAdmin, mockApiResponse } from './helpers';
+import { loginAsAdmin, mockApiResponse, waitForHydration } from './helpers';
 
 /**
  * Native alerting surface (query/alerts contract v1, #602 PR-6).
@@ -190,6 +190,7 @@ test('show resolved toggle refetches with resolved incidents included', async ({
 		});
 	});
 	await page.goto('/alerts');
+	await waitForHydration(page);
 
 	await page.getByLabel('Show resolved').click();
 	await expect(page.getByText('Resolved', { exact: true })).toBeVisible();
@@ -285,8 +286,8 @@ test('rule update conflict shows the reload notice', async ({ page }) => {
 	await page.goto('/alerts?tab=rules');
 
 	await page.getByRole('button', { name: 'Edit rule' }).click();
-	const dialog = page.locator('[role="dialog"]');
-	await expect(dialog.getByText('Edit alert rule')).toBeVisible();
+	const dialog = page.getByRole('dialog', { name: 'Edit alert rule' });
+	await expect(dialog).toBeVisible();
 
 	// The next update answers 409 — someone else changed the rule.
 	await page.route('**/v1/monitoring/alert-rules/update', async (route) => {

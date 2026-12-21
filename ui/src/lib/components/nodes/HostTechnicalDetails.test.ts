@@ -49,6 +49,31 @@ describe('HostTechnicalDetails', () => {
 		expect(badgeTone(failures, 'Rejected')).toBe('failed');
 	});
 
+
+	it('uses canonical task labels and tones for recorded failure badges', () => {
+		render(HostTechnicalDetails, {
+			props: {
+				summary,
+				tasks: [
+					{
+						task_id: 'task-running-error',
+						status: 'Running',
+						summary: 'Drain host',
+						operation: 'DrainNode',
+						started_unix_ms: 1,
+						error_code: 'DRAIN_RETRY'
+					}
+				],
+				nowMs: 1_000,
+				receivedAtMs: null
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		expect(within(failures).getByText('In progress', { exact: true })).toBeTruthy();
+		expect(within(failures).getByRole('img', { name: 'Task status: In progress' })).toBeTruthy();
+	});
+
 	it('sanitizes recorded failure diagnostics while preserving complete non-sensitive prose', () => {
 		render(HostTechnicalDetails, {
 			props: {

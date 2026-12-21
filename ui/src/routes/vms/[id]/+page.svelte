@@ -22,11 +22,7 @@
 	import VmDetailHeader from '#lib/components/vms/VmDetailHeader.svelte';
 	import VmDetailTabContent from '#lib/components/vms/VmDetailTabContent.svelte';
 	import GuestAgentEnrollDialog from '#lib/components/monitoring/GuestAgentEnrollDialog.svelte';
-	import {
-		actionPowerState,
-		reportedPowerLabel,
-		statusTone
-	} from '#lib/webui/vm-detail-power.ts';
+	import { actionPowerState, powerPresentation } from '#lib/webui/vm-detail-power.ts';
 	import { VmDetailDataController } from '#lib/webui/vm-detail-data.svelte.ts';
 
 	let { data }: { data: PageData } = $props();
@@ -56,6 +52,8 @@
 			migrateModalOpen = true;
 		}
 	});
+
+	const powerDisplay = $derived(powerPresentation(detail.summary));
 
 	const actions = $derived(
 		resolveInstanceActions({
@@ -174,10 +172,10 @@
 		<VmDetailHeader
 			title={detail.summary.name || 'Not available'}
 			eyebrow={`Instance ID ${detail.summary.vm_id}`}
-			statusLabel={reportedPowerLabel(detail.summary)}
-			statusValue={detail.summary.observed_power_state ?? detail.summary.power_state}
-			statusSource={detail.summary.power_state_source ?? 'unknown'}
-			tone={statusTone(detail.summary)}
+			statusLabel={powerDisplay.label}
+			statusValue={powerDisplay.value}
+			statusSource={powerDisplay.source}
+			tone={powerDisplay.tone}
 			parentLabel="Instances"
 			parentHref="/vms"
 			instanceActions={actions}

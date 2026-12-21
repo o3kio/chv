@@ -310,6 +310,13 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		const scope = page.getByTestId('drift-desired-observed');
 		await expect(scope).toContainText(/Desired \(applied\)/i);
 		await expect(scope).toContainText(/Observed \(runtime\)/i);
+		const guidanceDetails = page.getByTestId('drift-guidance').locator('details');
+		await expect(guidanceDetails).not.toHaveAttribute('open', '');
+		const guidanceSummary = guidanceDetails.locator('summary');
+		await guidanceSummary.focus();
+		await page.keyboard.press('Enter');
+		await expect(guidanceDetails).toHaveAttribute('open', '');
+		await expect(page.getByTestId('drift-manual-guidance')).toBeVisible();
 		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
 			/never auto-applies/i
 		);
@@ -371,6 +378,10 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		await expect(page.getByTestId('drift-guidance-title')).toContainText(
 			/never auto-applied/i
 		);
+		const guidanceDetails = page.getByTestId('drift-guidance').locator('details');
+		await guidanceDetails.locator('summary').click();
+		await expect(guidanceDetails).toHaveAttribute('open', '');
+		await expect(page.getByTestId('drift-manual-guidance')).toBeVisible();
 		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
 			/applied desired configuration/i
 		);
@@ -385,6 +396,17 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		await expect(page.getByTestId('drift-finding-observed-label').first()).toContainText(
 			/Observed \(runtime\)/i
 		);
+		const rows = page.getByTestId('drift-finding-row');
+		for (let index = 0; index < 2; index += 1) {
+			const row = rows.nth(index);
+			const details = row.locator('details');
+			await expect(details).not.toHaveAttribute('open', '');
+			const summary = details.locator('summary');
+			await summary.focus();
+			await page.keyboard.press('Enter');
+			await expect(details).toHaveAttribute('open', '');
+			await expect(row.getByTestId('drift-finding-action')).toBeVisible();
+		}
 		const actions = page.getByTestId('drift-finding-action');
 		await expect(actions).toHaveCount(2);
 		await expect(actions.nth(0)).toContainText(/reconcile manually/i);
@@ -419,6 +441,10 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		await expect(page.getByTestId('drift-finding-observed-label')).toContainText(
 			/Observed \(runtime\): missing/i
 		);
+		const refreshedRow = page.getByTestId('drift-finding-row');
+		await refreshedRow.locator('details > summary').click();
+		await expect(refreshedRow.locator('details')).toHaveAttribute('open', '');
+		await expect(page.getByTestId('drift-finding-action')).toBeVisible();
 		await expect(page.getByTestId('drift-finding-action')).toContainText(
 			/do not assume automatic recreation/i
 		);
@@ -465,6 +491,10 @@ test.describe('Architecture Designer — Phase 6 drift detection', () => {
 		await expect(page.getByTestId('drift-guidance-title')).toContainText(
 			/drift check could not complete/i
 		);
+		const failedGuidanceDetails = page.getByTestId('drift-guidance').locator('details');
+		await failedGuidanceDetails.locator('summary').click();
+		await expect(failedGuidanceDetails).toHaveAttribute('open', '');
+		await expect(page.getByTestId('drift-manual-guidance')).toBeVisible();
 		await expect(page.getByTestId('drift-manual-guidance')).toContainText(
 			/no reconciliation is attempted automatically/i
 		);

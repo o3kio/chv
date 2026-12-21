@@ -129,11 +129,14 @@ async function measureContrast(
 					.map(Number);
 				return [parts[0] * 255, parts[1] * 255, parts[2] * 255, parts[3] ?? 1];
 			}
-			const oklch = value.match(/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\s*\)$/i);
+			const oklch = value.match(
+				/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+(none|[\d.]+)(?:\s*\/\s*([\d.]+))?\s*\)$/i
+			);
 			if (oklch) {
 				const lightness = Number(oklch[1]);
 				const chroma = Number(oklch[2]);
-				const hue = (Number(oklch[3]) * Math.PI) / 180;
+				const hueToken = oklch[3].toLowerCase();
+				const hue = ((hueToken === 'none' ? 0 : Number(hueToken)) * Math.PI) / 180;
 				const alpha = Number(oklch[4] ?? 1);
 				const a = chroma * Math.cos(hue);
 				const b = chroma * Math.sin(hue);
@@ -462,6 +465,29 @@ test.describe('Computed navigation and content contrast', () => {
 			);
 
 			await captureEvidence(page, `${theme}-desktop-navigation.png`);
+
+			// Collapsed navigation opens the same sidebar on a dark drawer surface;
+			// status icons must use sidebar-safe roles rather than content tokens.
+			await page.getByRole('button', { name: 'Collapse navigation' }).click();
+			await expect(page.locator('.collapsed-nav-trigger')).toBeVisible();
+			await page.locator('.collapsed-nav-trigger').click();
+			const collapsedDrawer = page.locator('#collapsed-navigation-drawer');
+			await expect(collapsedDrawer).toBeVisible();
+			await settleThemeTransition(page);
+			await expectTextContrast(
+				collapsedDrawer.locator('.sidebar-nav-link:not([aria-current="page"])').first(),
+				4.5,
+				'collapsed drawer nav link'
+			);
+			await expectTextContrast(
+				collapsedDrawer.locator('.domain-status').first(),
+				4.5,
+				'collapsed drawer power status'
+			);
+			await page.getByRole('button', { name: 'Close navigation' }).click();
+			await expect(collapsedDrawer).toHaveCount(0);
+			await page.getByRole('button', { name: 'Expand navigation' }).click();
+			await expect(page.locator('aside.shell-sidebar')).toBeVisible();
 
 			// Mobile: open navigation drawer and measure the same sidebar roles.
 			await page.setViewportSize({ width: 390, height: 844 });

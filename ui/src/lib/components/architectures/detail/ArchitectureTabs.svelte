@@ -61,4 +61,10 @@
 		border-bottom-color: var(--color-primary);
 		font-weight: 600;
 	}
+
+	@media (pointer: coarse) {
+		.tab {
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

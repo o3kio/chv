@@ -1184,11 +1184,9 @@ test.describe('UX16 operator qualification journeys', () => {
 			page.locator('[data-testid="bulk-result-item"][data-phase="submitting"]')
 		).toHaveCount(3);
 		expect(fixture.state.mutateRequests).toHaveLength(3);
-		await expect(page.getByTestId('bulk-results-summary')).toContainText(
-			'No request was sent'
-		).catch(() => {
-			// message lives on each item; checked below
-		});
+		await expect(page.getByTestId('bulk-results-headline')).toContainText('Mixed outcomes');
+		await expect(page.getByTestId('bulk-results-detail')).toContainText('3 submitting');
+		await expect(page.getByTestId('bulk-results-detail')).toContainText('2 not submitted');
 		for (const item of await page
 			.locator('[data-testid="bulk-result-item"][data-phase="not-submitted"]')
 			.all()) {
@@ -1358,7 +1356,11 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(page.getByTestId('drift-guidance-title')).toHaveText(
 			'Reconcile drift manually — never auto-applied.'
 		);
+		const guidanceDetails = page.getByTestId('drift-guidance').locator('details');
+		await guidanceDetails.locator('summary').click();
+		await expect(guidanceDetails).toHaveAttribute('open', '');
 		const guidance = page.getByTestId('drift-manual-guidance');
+		await expect(guidance).toBeVisible();
 		await expect(guidance).toContainText(
 			'Drift compares the applied desired configuration (baseline) with observed runtime inventory.'
 		);
@@ -1381,12 +1383,18 @@ test.describe('UX16 operator qualification journeys', () => {
 		);
 		await expect(networkRow).toContainText('120');
 		await expect(networkRow).toContainText('121');
+		await networkRow.locator('details > summary').click();
+		await expect(networkRow.locator('details')).toHaveAttribute('open', '');
+		await expect(networkRow.getByTestId('drift-finding-action')).toBeVisible();
 		await expect(networkRow.getByTestId('drift-finding-action')).toContainText(
 			'Reconcile manually and review a new plan before applying.'
 		);
 		const capacityRow = rows.filter({ hasText: 'host:hv-02' });
 		await expect(capacityRow).toContainText('256');
 		await expect(capacityRow).toContainText('192');
+		await capacityRow.locator('details > summary').click();
+		await expect(capacityRow.locator('details')).toHaveAttribute('open', '');
+		await expect(capacityRow.getByTestId('drift-finding-action')).toBeVisible();
 		await expect(capacityRow.getByTestId('drift-finding-action')).toContainText(
 			'Reconcile manually and review a new plan before applying.'
 		);
@@ -1484,13 +1492,13 @@ test.describe('UX16 operator qualification journeys', () => {
 		await finishJourney(page, fixture, meta);
 	});
 
-	test('keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces', async ({
+	test('keyboard focus, Axe structural checks, and 1280x800 at 200% zoom reflow checks pass on key surfaces', async ({
 		page
 	}) => {
 		const fixture = createQualificationFixture();
 		const meta = await startJourney(page, fixture, {
 			journeyId: 'keyboard-axe-reflow',
-			title: 'Keyboard focus, Axe non-contrast checks, and 640px/2x DPR reflow',
+			title: 'Keyboard focus, Axe non-contrast checks, and 200% zoom reflow',
 			persona: 'cross-role',
 			role: 'admin',
 			theme: 'light',
@@ -1555,7 +1563,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		expect(fixture.state.mutateRequests).toHaveLength(0);
 		recordCheck(meta, 'bulk-dialog-keyboard', 'dialog opened with focus on Cancel; Escape closed; 0 mutations');
 
-		// 390px and 200% zoom-equivalent 640px reflow across key routes.
+		// 390px and 640px-wide reflow across key routes.
 		const paths = ['/', '/vms', '/vms/vm-047', '/tasks/task-failed-047'];
 		for (const viewport of [
 			{ width: 390, height: 844 },
@@ -1583,38 +1591,41 @@ test.describe('UX16 operator qualification journeys', () => {
 				await gotoQualificationPage(page, '/');
 				await page.setViewportSize({ width: 640, height: 800 });
 				await gotoQualificationPage(page, '/');
-				return expectNoAxeViolations(page, 'dashboard 640px 200% zoom-equivalent');
+				return expectNoAxeViolations(page, 'dashboard 640px reflow');
 			})()
 		);
 
 		const client = await page.context().newCDPSession(page);
+		// 1280x800 at 200% browser zoom is a 640x400 CSS px viewport at 2x DPR.
+		await page.setViewportSize({ width: 640, height: 400 });
 		await client.send('Emulation.setDeviceMetricsOverride', {
 			width: 640,
-			height: 800,
+			height: 400,
 			deviceScaleFactor: 2,
 			mobile: false,
 			screenWidth: 1280,
-			screenHeight: 1600
+			screenHeight: 800
 		});
 		const dprMetrics = await page.evaluate(() => ({
 			innerWidth: window.innerWidth,
+			innerHeight: window.innerHeight,
 			devicePixelRatio: window.devicePixelRatio
 		}));
-		expect(dprMetrics).toEqual({ innerWidth: 640, devicePixelRatio: 2 });
+		expect(dprMetrics).toEqual({ innerWidth: 640, innerHeight: 400, devicePixelRatio: 2 });
 		for (const path of ['/', '/vms', '/vms/vm-047']) {
 			await gotoQualificationPage(page, path);
 			await expect(page.locator('main#shell-main')).toBeVisible();
-			const metrics = await expectNoPageOverflow(page, `${path} at 640px/2x DPR`);
-			reflowResults.push({ path, viewport: '640x800@2x', ...metrics });
+			const metrics = await expectNoPageOverflow(page, `${path} at 640x400/2x DPR (200% zoom)`);
+			reflowResults.push({ path, viewport: '640x400@2x', ...metrics });
 		}
 		axeResults.push(
 			await (async () => {
 				await gotoQualificationPage(page, '/vms/vm-047');
-				return expectNoAxeViolations(page, 'instance detail 640px/2x DPR');
+				return expectNoAxeViolations(page, 'instance detail 640x400/2x DPR (200% zoom)');
 			})()
 		);
 		await client.send('Emulation.clearDeviceMetricsOverride');
-		recordCheck(meta, 'dpr-2x-reflow', 'CDP emulated 640 CSS px @ 2x DPR; 3 reflow checks and Axe passed');
+		recordCheck(meta, 'dpr-2x-reflow', 'CDP emulated 1280x800 at 200% zoom (640x400 CSS px @ 2x DPR); 3 reflow checks and Axe passed');
 
 		meta.extra = {
 			axe: axeResults,
@@ -1636,7 +1647,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		markChecklist(
 			meta,
 			'reflowAndZoomEquivalence',
-			'Key routes showed no page-level horizontal overflow at 390px, 640px (200% zoom-equivalent), and CDP 640 CSS px at 2x DPR.'
+			'Key routes showed no page-level horizontal overflow at 390px, 640px-wide, and 1280x800 at 200% browser zoom (CDP 640x400 CSS px @ 2x DPR).'
 		);
 		markChecklist(
 			meta,
@@ -1655,7 +1666,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		const fixture = createQualificationFixture();
 		const meta = await startJourney(page, fixture, {
 			journeyId: 'screenshot-matrix',
-			title: 'Actual light/dark screenshots at 1440/1280/1024/390 plus 200% zoom/reflow captures',
+			title: 'Actual light/dark screenshots at 1440/1280/1024/390 plus 1280x800 at 200% zoom captures',
 			persona: 'cross-role',
 			role: 'admin',
 			theme: 'light',
@@ -1818,19 +1829,19 @@ test.describe('UX16 operator qualification journeys', () => {
 			}
 		}
 
-		// 200% zoom-equivalent (640 CSS px at 2x DPR) captures in light theme.
+		// 1280x800 at 200% browser zoom is 640x400 CSS px at 2x DPR.
 		await page.evaluate(() => {
 			window.localStorage.setItem('chv-theme', 'light');
 		});
-		await page.setViewportSize({ width: 640, height: 800 });
+		await page.setViewportSize({ width: 640, height: 400 });
 		const zoomClient = await page.context().newCDPSession(page);
 		await zoomClient.send('Emulation.setDeviceMetricsOverride', {
 			width: 640,
-			height: 800,
+			height: 400,
 			deviceScaleFactor: 2,
 			mobile: false,
 			screenWidth: 1280,
-			screenHeight: 1600
+			screenHeight: 800
 		});
 		for (const surface of [
 			{ name: 'dashboard', path: '/' },
@@ -1841,14 +1852,15 @@ test.describe('UX16 operator qualification journeys', () => {
 				await expect(page.locator('main#shell-main')).toBeVisible();
 				const zoomMetrics = await page.evaluate(() => ({
 					innerWidth: window.innerWidth,
+					innerHeight: window.innerHeight,
 					devicePixelRatio: window.devicePixelRatio
 				}));
-				expect(zoomMetrics).toEqual({ innerWidth: 640, devicePixelRatio: 2 });
+				expect(zoomMetrics).toEqual({ innerWidth: 640, innerHeight: 400, devicePixelRatio: 2 });
 				await expectNoPageOverflow(page, `zoom capture ${surface.path}`);
 				const result = await captureScreenshot(
 					page,
 					`ux16-light-640-2x-${surface.name}`,
-					{ width: 640, height: 800 }
+					{ width: 640, height: 400 }
 				);
 				screenshots.push(result);
 				if (result.status === 'blocked') {
@@ -1894,7 +1906,7 @@ test.describe('UX16 operator qualification journeys', () => {
 			markChecklist(
 				meta,
 				'screenshotsBothThemesWidths',
-				`${capturedCount} actual PNG screenshots were produced and dimension-validated across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 0 capture blockers recorded.`
+				`${capturedCount} actual PNG screenshots were produced and dimension-validated across light/dark themes and 1440/1280/1024/390px viewports (plus 1280x800 at 200% zoom = 640x400 CSS px @ 2x DPR captures); 0 capture blockers recorded.`
 			);
 		} else {
 			markChecklist(

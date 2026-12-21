@@ -1,5 +1,13 @@
 import { test, expect } from '@playwright/test';
-import { loginAsAdmin, mockApiResponse, mockVms, mockImages, mockNetworks, mockNodes } from './helpers';
+import {
+	loginAsAdmin,
+	mockApiResponse,
+	mockVms,
+	mockImages,
+	mockNetworks,
+	mockNodes,
+	waitForHydration
+} from './helpers';
 
 test.describe('Instance Management', () => {
 	test.beforeEach(async ({ page }) => {
@@ -9,6 +17,7 @@ test.describe('Instance Management', () => {
 		await mockApiResponse(page, '**/v1/networks', mockNetworks);
 		await mockApiResponse(page, '**/v1/nodes', mockNodes);
 		await page.goto('/vms');
+		await waitForHydration(page);
 	});
 
 	test('renders instance list table with mocked instances', async ({ page }) => {
@@ -29,12 +38,16 @@ test.describe('Instance Management', () => {
 		await expect(page.getByRole('link', { name: 'web-server', exact: true })).toBeVisible();
 	});
 
-	test('clears instance filters', async ({ page }) => {
+	test('clears primary search without a redundant active-filter chip', async ({ page }) => {
 		await expect(page.getByRole('link', { name: 'web-server', exact: true })).toBeVisible();
 		const searchInput = page.getByPlaceholder(/name or host/i);
 		await searchInput.fill('web');
 		await page.waitForURL(/query=web/, { timeout: 10000 });
-		await page.getByRole('button', { name: /clear all/i }).click();
+		// The primary search box stays visible in the toolbar, so search-only
+		// input does not render a duplicate chip or Clear all control.
+		await expect(page.getByRole('button', { name: /clear all/i })).toHaveCount(0);
+		await expect(page.getByText('Name: web')).toHaveCount(0);
+		await searchInput.fill('');
 		await expect(page).not.toHaveURL(/query=web/);
 	});
 

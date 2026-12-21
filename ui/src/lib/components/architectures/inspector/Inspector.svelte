@@ -224,4 +224,10 @@
 	}
 
 	@media (max-width: 960px) { .inspector { width: 100%; min-width: 0; border-left: 0; border-top: 1px solid var(--shell-line); } }
+	@media (pointer: coarse) {
+		.close {
+			width: var(--control-height-comfortable, 2.5rem);
+			height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

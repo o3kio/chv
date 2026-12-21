@@ -23,7 +23,7 @@
 </script>
 
 <div class="collapsed-nav-rail">
-	<button bind:this={trigger} type="button" class="collapsed-nav-trigger" aria-label="Open navigation" aria-expanded={open} aria-controls="collapsed-navigation-drawer" onclick={() => (open = true)}>
+	<button bind:this={trigger} type="button" class="collapsed-nav-trigger" aria-label="Open navigation" aria-expanded={open} aria-controls={open ? 'collapsed-navigation-drawer' : undefined} onclick={() => (open = true)}>
 		<Menu size={16} aria-hidden="true" />
 	</button>
 </div>
@@ -49,4 +49,8 @@
 	.navigation-drawer { position: relative; z-index: 1; width: min(19rem, 90vw); height: 100%; padding: 2.75rem 0.75rem 0.75rem; border-right: 1px solid var(--sidebar-border); background: var(--sidebar-bg); color: var(--sidebar-text); box-shadow: var(--chv-shadow-lg); }
 	.navigation-drawer-close { position: absolute; z-index: 2; top: 0.35rem; right: 0.45rem; display: inline-flex; min-width: 2rem; min-height: 2rem; align-items: center; justify-content: center; border: 1px solid var(--sidebar-control-border); border-radius: var(--radius-xs); background: var(--sidebar-surface); color: var(--sidebar-text); cursor: pointer; }
 	.navigation-drawer-close:focus-visible { outline: 2px solid var(--sidebar-focus); outline-offset: 2px; }
+	@media (pointer: coarse) {
+		.collapsed-nav-trigger { width: var(--control-height-comfortable); height: var(--control-height-comfortable); }
+		.navigation-drawer-close { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+	}
 </style>

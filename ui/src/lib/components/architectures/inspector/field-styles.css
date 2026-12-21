@@ -49,3 +49,10 @@
 	outline: 2px solid var(--content-focus);
 	outline-offset: 1px;
 }
+
+@media (pointer: coarse) {
+	.chv-fields-grid input,
+	.chv-fields-grid select {
+		min-height: var(--control-height-comfortable, 2.5rem);
+	}
+}

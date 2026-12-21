@@ -37,9 +37,13 @@ describe('FilterBar.svelte', () => {
 		});
 		expect(screen.getByLabelText('Name')).toBeTruthy();
 		const panel = screen.getByTestId('filter-content');
-		expect(panel.classList.contains('expanded')).toBe(false);
 		const toggle = screen.getByRole('button', { name: /Filters/ });
+		expect(toggle.getAttribute('aria-expanded')).toBe('false');
+		expect(panel.hasAttribute('hidden')).toBe(true);
+		expect(panel.classList.contains('expanded')).toBe(false);
 		await fireEvent.click(toggle);
+		expect(toggle.getAttribute('aria-expanded')).toBe('true');
+		expect(panel.hasAttribute('hidden')).toBe(false);
 		expect(panel.classList.contains('expanded')).toBe(true);
 	});
 
@@ -113,6 +117,53 @@ describe('FilterBar.svelte', () => {
 
 		expect(screen.queryByText(/State:/)).toBeNull();
 		expect(screen.queryByRole('button', { name: /Filters/ })?.textContent).not.toContain('1');
+	});
+
+
+	it('renders no chips or Clear all for a primary search alone', () => {
+		render(FilterBar, {
+			props: {
+				filters,
+				activeFilters: { name: 'web' },
+				onFilterChange: vi.fn(),
+				onClearAll: vi.fn()
+			}
+		});
+
+		expect(screen.getByLabelText('Name')).toHaveProperty('value', 'web');
+		expect(screen.queryByText('Name: web')).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull();
+	});
+
+	it('treats only true boolean values as active chips and filter counts', () => {
+		const booleanFilters = [
+			...filters,
+			{ key: 'maintenance', label: 'Maintenance', type: 'boolean' as const }
+		];
+		render(FilterBar, {
+			props: {
+				filters: booleanFilters,
+				activeFilters: { maintenance: 'false' },
+				onFilterChange: vi.fn(),
+				onClearAll: vi.fn()
+			}
+		});
+
+		expect(screen.queryByText(/Maintenance:/)).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Clear all' })).toBeNull();
+		expect(screen.getByRole('button', { name: /Filters/ }).textContent).not.toContain('1');
+
+		cleanup();
+		render(FilterBar, {
+			props: {
+				filters: booleanFilters,
+				activeFilters: { maintenance: true },
+				onFilterChange: vi.fn(),
+				onClearAll: vi.fn()
+			}
+		});
+		expect(screen.getByText('Maintenance: Yes')).toBeTruthy();
+		expect(screen.getByRole('button', { name: /Filters/ }).textContent).toContain('1');
 	});
 
 	it('maps the generic All select option to the configured clear value', async () => {

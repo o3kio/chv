@@ -121,4 +121,16 @@
 		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
+
+	@media (pointer: coarse) {
+		.technical-details summary {
+			display: flex;
+			align-items: center;
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+		.field-link {
+			min-width: var(--control-height-comfortable, 2.5rem);
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

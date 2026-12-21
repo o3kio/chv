@@ -114,7 +114,7 @@
 			<div
 				class="h-1.5 w-full overflow-hidden rounded-full bg-(--shell-line)"
 				role="progressbar"
-				aria-label={`Task ${task.task_id} is in progress`}
+				aria-label={`Task ${task.task_id} progress`}
 				aria-valuetext={statusMeta.label}
 			>
 				<span class="detail-progress block h-full w-1/3 rounded-full bg-(--shell-accent)"></span>

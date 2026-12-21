@@ -25,7 +25,7 @@
 <div class="flex flex-col gap-1" data-testid="nav-design-group">
 	<button
 		type="button"
-		class="flex min-h-6 items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-(--sidebar-text-muted) bg-transparent border-none cursor-pointer rounded-xs px-2 py-1 hover:bg-(--sidebar-hover) hover:text-(--sidebar-text-strong)"
+		class="sidebar-group-toggle flex min-h-6 items-center gap-2 text-[10px] font-bold uppercase tracking-wider text-(--sidebar-text-muted) bg-transparent border-none cursor-pointer rounded-xs px-2 py-1 hover:bg-(--sidebar-hover) hover:text-(--sidebar-text-strong)"
 		aria-expanded={openGroups['design']}
 		aria-controls="group-design"
 		onclick={() => onToggleGroup('design')}

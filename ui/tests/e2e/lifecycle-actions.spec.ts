@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import {
 	loginAsAdmin,
 	mockApiResponse,
@@ -170,6 +170,246 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 		await expect.poll(() => deletes.length).toBe(1);
 		expect(deletes[0]).toMatchObject({ vm_id: 'vm-1', requested_by: 'webui' });
+	});
+
+	test('observed Running status badge is passive and not a tab stop', async ({ page }) => {
+		await baseMocks(page);
+		await page.goto('/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+
+		const badge = page.locator('header .domain-status').first();
+		await expect(badge).toHaveAttribute('role', 'img');
+		await expect(badge).toHaveAttribute('aria-label', /^Power state: running$/i);
+		await expect(badge).toHaveAttribute('data-status-icon', 'play');
+		const details = await badge.evaluate((element) => ({
+			tag: element.tagName,
+			tabindex: element.getAttribute('tabindex'),
+			interactiveDescendants: element.querySelectorAll(
+				'a, button, input, select, textarea, [tabindex]'
+			).length
+		}));
+		expect(details).toEqual({ tag: 'SPAN', tabindex: null, interactiveDescendants: 0 });
+		await badge.evaluate((element) => (element as HTMLElement).focus());
+		expect(await badge.evaluate((element) => element === document.activeElement)).toBe(false);
+
+		const mutationRequests: string[] = [];
+		page.on('request', (request) => {
+			if (
+				request.url().includes('/v1/') &&
+				!['GET', 'HEAD', 'OPTIONS'].includes(request.method())
+			) {
+				mutationRequests.push(`${request.method()} ${new URL(request.url()).pathname}`);
+			}
+		});
+		const dialog = page.getByRole('dialog');
+		const urlBefore = page.url();
+		await badge.click();
+		await badge.dispatchEvent('keydown', { key: 'Enter' });
+		await badge.dispatchEvent('keydown', { key: ' ' });
+		await expect(dialog).toHaveCount(0);
+		expect(page.url()).toBe(urlBefore);
+		expect(mutationRequests).toEqual([]);
+	});
+
+	test('Start remains an independently actionable control for a stopped observed instance', async ({
+		page
+	}) => {
+		await baseMocks(page, {
+			detail: vmDetail({
+				name: 'db-server',
+				power_state: 'stopped',
+				desired_power_state: 'stopped',
+				observed_power_state: 'stopped'
+			})
+		});
+		const mutations = await captureMutation(page, '**/v1/vms/mutate', {
+			accepted: true,
+			task_id: 'task-start-1',
+			vm_id: 'vm-1',
+			summary: 'Start accepted'
+		});
+		await page.goto('/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'db-server' })).toBeVisible();
+		const badge = page.locator('header .domain-status').first();
+		await expect(badge).toHaveAttribute('aria-label', /^Power state: stopped$/i);
+		await expect(badge).toHaveAttribute('role', 'img');
+		const start = page.locator(
+			'[role="group"][aria-label="Instance actions"] [data-action-id="start"]'
+		);
+		await expect(start).toBeEnabled();
+		await start.click();
+		await expect.poll(() => mutations.length).toBe(1);
+		expect(mutations[0]).toMatchObject({ vm_id: 'vm-1', action: 'start', force: false });
+	});
+
+
+	test('observed power source with no observation never renders as Running on list, detail, or host table', async ({
+		page
+	}) => {
+		const unobservedVm = {
+			...mockVms.items[0],
+			name: 'unobserved-source',
+			power_state: 'running',
+			desired_power_state: 'running',
+			observed_power_state: null,
+			power_state_source: 'observed',
+			health: 'unknown'
+		};
+		await baseMocks(page, {
+			vms: {
+				...mockVms,
+				items: [unobservedVm],
+				page: { page: 1, page_size: 50, total_items: 1 }
+			},
+			detail: vmDetail({
+				name: 'unobserved-source',
+				power_state: 'running',
+				desired_power_state: 'running',
+				observed_power_state: null,
+				power_state_source: 'observed',
+				health: 'unknown'
+			})
+		});
+		await page.route('**/v1/nodes/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					...mockNodeDetail,
+					hostedVms: [
+						{
+							vm_id: 'vm-1',
+							name: 'unobserved-source',
+							power_state: 'running',
+							desired_power_state: 'running',
+							observed_power_state: null,
+							power_state_source: 'observed',
+							health: 'unknown',
+							cpu: '2',
+							memory: '4 GB'
+						}
+					]
+				})
+			});
+		});
+
+		const expectUnobservedBadge = async (badge: Locator) => {
+			await expect(badge).toHaveAttribute('role', 'img');
+			await expect(badge).toHaveAttribute('aria-label', 'Power state: Not observed');
+			await expect(badge).toHaveAttribute('data-status-icon', 'help');
+			await expect(badge).toHaveClass(/status-unknown/);
+			await expect(badge).not.toHaveClass(/status-healthy/);
+		};
+
+		await page.goto('/vms');
+		await waitForHydration(page);
+		const listRow = page.getByRole('row').filter({ hasText: 'unobserved-source' });
+		await expect(listRow).toContainText('Not observed');
+		await expect(listRow).not.toContainText('Running');
+		await expectUnobservedBadge(
+			listRow.getByRole('img', { name: 'Power state: Not observed' })
+		);
+
+		await page.goto('/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'unobserved-source' })).toBeVisible();
+		const detailBadge = page.locator('.inventory-page > header .domain-status').first();
+		await expectUnobservedBadge(detailBadge);
+		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
+		await expect(actions.locator('[data-action-id="start"]')).toBeEnabled();
+		await expect(actions.locator('[data-action-id="shutdown"]')).toBeDisabled();
+		await expect(actions.locator('[data-action-id="console"]')).toBeDisabled();
+
+		await page.goto('/nodes/node-1');
+		await expect(page.getByRole('heading', { name: 'hv-01' })).toBeVisible();
+		const hostRow = page.getByRole('row').filter({ hasText: 'unobserved-source' });
+		await expect(hostRow).toContainText('Not observed');
+		await expect(hostRow).not.toContainText('Running');
+		await expectUnobservedBadge(
+			hostRow.getByRole('img', { name: 'Power state: Not observed' })
+		);
+	});
+
+	test('observed source uses the observation label and icon when desired-first power_state differs', async ({
+		page
+	}) => {
+		const observedMismatchVm = {
+			...mockVms.items[0],
+			name: 'observed-mismatch',
+			power_state: 'Stopped',
+			desired_power_state: 'Stopped',
+			observed_power_state: 'Running',
+			power_state_source: 'observed',
+			health: 'healthy'
+		};
+		await baseMocks(page, {
+			vms: {
+				...mockVms,
+				items: [observedMismatchVm],
+				page: { page: 1, page_size: 50, total_items: 1 }
+			},
+			detail: vmDetail({
+				name: 'observed-mismatch',
+				power_state: 'Stopped',
+				desired_power_state: 'Stopped',
+				observed_power_state: 'Running',
+				power_state_source: 'observed',
+				health: 'healthy'
+			})
+		});
+		await page.route('**/v1/nodes/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					...mockNodeDetail,
+					hostedVms: [
+						{
+							vm_id: 'vm-1',
+							name: 'observed-mismatch',
+							power_state: 'Stopped',
+							desired_power_state: 'Stopped',
+							observed_power_state: 'Running',
+							power_state_source: 'observed',
+							health: 'healthy',
+							cpu: '2',
+							memory: '4 GB'
+						}
+					]
+				})
+			});
+		});
+
+		const expectObservedRunningBadge = async (badge: Locator) => {
+			await expect(badge).toHaveAttribute('role', 'img');
+			await expect(badge).toHaveAttribute('aria-label', 'Power state: Running');
+			await expect(badge).toHaveAttribute('data-status-icon', 'play');
+			await expect(badge).toHaveAttribute('data-status-value', 'running');
+			await expect(badge).toHaveClass(/status-healthy/);
+		};
+
+		await page.goto('/vms');
+		await waitForHydration(page);
+		const listRow = page.getByRole('row').filter({ hasText: 'observed-mismatch' });
+		await expect(listRow).toContainText('Running');
+		await expect(listRow).not.toContainText('Stopped');
+		await expectObservedRunningBadge(
+			listRow.getByRole('img', { name: 'Power state: Running' })
+		);
+
+		await page.goto('/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'observed-mismatch' })).toBeVisible();
+		await expectObservedRunningBadge(
+			page.locator('.inventory-page > header .domain-status').first()
+		);
+
+		await page.goto('/nodes/node-1');
+		await expect(page.getByRole('heading', { name: 'hv-01' })).toBeVisible();
+		const hostRow = page.getByRole('row').filter({ hasText: 'observed-mismatch' });
+		await expect(hostRow).toContainText('Running');
+		await expect(hostRow).not.toContainText('Stopped');
+		await expectObservedRunningBadge(
+			hostRow.getByRole('img', { name: 'Power state: Running' })
+		);
 	});
 
 	test('graceful Shutdown and forced Power Off send distinct stop semantics', async ({ page }) => {

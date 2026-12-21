@@ -66,4 +66,11 @@
 	.details summary { width: fit-content; color: var(--shell-accent); cursor: pointer; }
 	.details summary:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 2px; }
 	.text { margin: 0.25rem 0 0; color: var(--shell-text-secondary); line-height: 1.4; }
+	@media (pointer: coarse) {
+		.details summary {
+			display: flex;
+			align-items: center;
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

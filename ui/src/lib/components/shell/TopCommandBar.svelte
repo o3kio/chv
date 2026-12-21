@@ -34,7 +34,7 @@
 		<UpdateStatus />
 		<button
 			type="button"
-			class="flex items-center gap-2.5 min-h-[36px] border border-(--content-control-border) rounded-sm bg-(--content-surface-muted) px-3 w-[min(24rem,100%)] cursor-pointer transition-all duration-150 ease-in-out hover:border-(--content-control-border-hover) hover:bg-(--content-hover) focus-visible:outline-hidden focus-visible:border-(--content-focus) focus-visible:shadow-[0_0_0_3px_var(--color-primary-glow)] max-[960px]:w-full"
+			class="command-search-trigger flex items-center gap-2.5 min-h-[36px] border border-(--content-control-border) rounded-sm bg-(--content-surface-muted) px-3 w-[min(24rem,100%)] cursor-pointer transition-all duration-150 ease-in-out hover:border-(--content-control-border-hover) hover:bg-(--content-hover) focus-visible:outline-hidden focus-visible:border-(--content-focus) focus-visible:shadow-[0_0_0_3px_var(--color-primary-glow)] max-[960px]:w-full"
 			style="font-family: inherit"
 			onclick={openCommandPalette}
 		>
@@ -51,4 +51,8 @@
 	.nav-toggle-button { display: inline-flex; width: 2rem; height: 2rem; flex: none; align-items: center; justify-content: center; border: 1px solid var(--content-control-border); border-radius: var(--radius-xs); background: var(--content-surface); color: var(--shell-text-secondary); cursor: pointer; }
 	.nav-toggle-button:hover { background: var(--content-hover); color: var(--shell-text); }
 	.nav-toggle-button:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 2px; }
+	@media (pointer: coarse) {
+		.nav-toggle-button { width: var(--control-height-comfortable); height: var(--control-height-comfortable); }
+		.command-search-trigger { min-height: var(--control-height-comfortable); }
+	}
 </style>

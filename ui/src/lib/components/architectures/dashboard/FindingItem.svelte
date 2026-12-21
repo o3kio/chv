@@ -197,4 +197,12 @@
 		outline-offset: 2px;
 	}
 
+	@media (pointer: coarse) {
+		.resource-pill {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable, 2.5rem);
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

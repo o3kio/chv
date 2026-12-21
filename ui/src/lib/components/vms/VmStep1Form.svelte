@@ -3,7 +3,6 @@
 	import Input from '#lib/components/primitives/TextInput.svelte';
 	import VmAdvancedOverrides from './VmAdvancedOverrides.svelte';
 	import VmPrerequisiteFields from './VmPrerequisiteFields.svelte';
-	import Tooltip from '#lib/components/shared/Tooltip.svelte';
 	import {
 		VM_PRESETS,
 		formatMemoryMb,
@@ -122,18 +121,16 @@
 		<p class="text-sm font-medium text-ink">Resource preset</p>
 		<div class="mt-1 flex flex-wrap gap-1.5" role="group" aria-label="Resource presets">
 			{#each VM_PRESETS as preset}
-				<Tooltip content={preset.description}>
-					{#snippet children(id)}<button
+				<button
 					type="button"
 					aria-pressed={matchingPreset === preset.id}
-					aria-describedby={id}
 					onclick={() => onSelectPreset(preset)}
 					disabled={submitting}
 					class="min-h-8 rounded-sm border px-2.5 py-1 text-left text-[13px] transition-colors {matchingPreset === preset.id ? 'border-primary bg-primary/10 text-ink' : 'border-line text-muted hover:bg-chrome'}"
 				>
 					<span class="block font-medium">{preset.label}</span>
-				</button>{/snippet}
-				</Tooltip>
+					<span class="block text-[11px]">{preset.description}</span>
+				</button>
 			{/each}
 		</div>
 		<p class="text-xs text-muted mt-1">
@@ -203,5 +200,5 @@
 </div>
 
 <style>
-	@media (pointer: coarse) { .min-h-8 { min-height: 2.5rem; } }
+	@media (pointer: coarse) { .min-h-8, .h-8 { min-height: 2.5rem; } }
 </style>

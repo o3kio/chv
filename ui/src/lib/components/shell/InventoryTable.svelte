@@ -113,18 +113,20 @@
 				<tr>
 					{#if selectable}
 						<th
-							class="w-8 bg-(--shell-surface-muted) px-2 py-1 border-b border-(--shell-line) text-center"
+							class="inventory-checkbox-cell w-8 bg-(--shell-surface-muted) px-2 py-1 border-b border-(--shell-line) text-center"
 							scope="col"
 						>
-							<input
-								bind:this={headerCheckbox}
-								type="checkbox"
-								class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-								checked={selection.isAllSelected}
-								onchange={() => selection.toggleAll()}
-								aria-label={`Select all ${selectionLabel}`}
-								title={`Select all ${selectionLabel}`}
-							/>
+							<label class="inventory-checkbox-hit">
+								<input
+									bind:this={headerCheckbox}
+									type="checkbox"
+									class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									checked={selection.isAllSelected}
+									onchange={() => selection.toggleAll()}
+									aria-label={`Select all ${selectionLabel}`}
+									title={`Select all ${selectionLabel}`}
+								/>
+							</label>
 						</th>
 					{/if}
 					{#each columns as col}
@@ -138,7 +140,7 @@
 							{#if isSortable}
 								<button
 									type="button"
-									class="inline-flex min-h-6 min-w-6 items-center gap-1 rounded-sm font-semibold text-inherit hover:text-(--shell-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									class="inventory-sort-button inline-flex min-h-6 min-w-6 items-center gap-1 rounded-sm font-semibold text-inherit hover:text-(--shell-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 									class:justify-end={col.align === 'right'}
 									class:justify-center={col.align === 'center'}
 									onclick={() => sorting.handleSort(field)}
@@ -160,14 +162,16 @@
 				{#each rows as row, rowIndex}
 					<tr class="inventory-row hover:bg-(--content-hover) {rowIndex === rows.length - 1 ? "[&_td]:border-b-0" : ""} {selectable && selection.isRowSelected(row) ? 'bg-(--content-selected)' : ''}" data-testid="inventory-row">
 						{#if selectable}
-							<td class="px-2 py-1 border-b border-(--shell-line) align-middle text-center">
-								<input
-									type="checkbox"
-									class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-									checked={selection.isRowSelected(row)}
-									onclick={(event) => selection.toggleRow(selectionId(row), event)}
-									aria-label={`Select ${selectionName(row)}`}
-								/>
+							<td class="inventory-checkbox-cell px-2 py-1 border-b border-(--shell-line) align-middle text-center">
+								<label class="inventory-checkbox-hit">
+									<input
+										type="checkbox"
+										class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+										checked={selection.isRowSelected(row)}
+										onclick={(event) => selection.toggleRow(selectionId(row), event)}
+										aria-label={`Select ${selectionName(row)}`}
+									/>
+								</label>
 							</td>
 						{/if}
 						{#each columns as col, i}
@@ -203,5 +207,12 @@
 <style>
 	.inventory-row { height: var(--inventory-row-height-compact); }
 	.inventory-row input[type='checkbox'] { min-width: 1rem; min-height: 1rem; }
-	@media (pointer: coarse) { .inventory-row { height: var(--inventory-row-height-comfortable); } }
+	.inventory-checkbox-hit { display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+	@media (pointer: coarse) {
+		.inventory-row { height: var(--inventory-row-height-comfortable); }
+		.inventory-row :global(a) { display: inline-flex; align-items: center; min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+		.inventory-checkbox-hit { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+		.inventory-checkbox-cell { min-width: var(--control-height-comfortable); }
+		.inventory-sort-button { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+	}
 </style>

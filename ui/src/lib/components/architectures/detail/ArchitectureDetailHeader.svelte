@@ -114,4 +114,20 @@
 	.header-help { display: inline-flex; min-width: 1.5rem; min-height: 1.5rem; align-items: center; justify-content: center; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--shell-text-muted); cursor: help; }
 	.header-help:hover { background: var(--content-hover); color: var(--shell-text); }
 	.header-help:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 1px; }
+	@media (pointer: coarse) {
+		.back-link,
+		.runs-link {
+			display: inline-flex;
+			align-items: center;
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+		.back-link,
+		.runs-link,
+		.header-help {
+			min-width: var(--control-height-comfortable, 2.5rem);
+		}
+		.header-help {
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

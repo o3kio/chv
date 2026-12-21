@@ -47,4 +47,17 @@ describe('InstanceStatusBadge', () => {
 		expect(shape).toBeTruthy();
 		expect(shape?.querySelector('svg')).toBeTruthy();
 	});
+
+	it('renders Running as a passive status mark with no tab stop or interactive descendants', () => {
+		const { container } = render(InstanceStatusBadge, { props: { status: 'running' } });
+		const badge = screen.getByLabelText('Power state: Running');
+		expect(badge.tagName).toBe('SPAN');
+		expect(badge.getAttribute('role')).toBe('img');
+		expect(badge.getAttribute('tabindex')).toBeNull();
+		expect(badge.matches('button, a, input, select, textarea, [role="button"], [role="link"]')).toBe(false);
+		expect(badge.querySelectorAll('a, button, input, select, textarea, [tabindex]')).toHaveLength(0);
+		(badge as HTMLElement).focus();
+		expect(document.activeElement).not.toBe(badge);
+		expect(container.querySelectorAll('[role="button"], [role="link"]')).toHaveLength(0);
+	});
 });

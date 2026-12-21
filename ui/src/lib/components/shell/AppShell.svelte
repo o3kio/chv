@@ -25,6 +25,10 @@
 	let isNavWide = $state(false);
 	let sidebarWidth = $state(DEFAULT_SIDEBAR_WIDTH);
 	let sidebarCollapsed = $state(false);
+	let resizingSidebar = $state(false);
+	let resizePointerId: number | null = null;
+	let resizeStartX = 0;
+	let resizeStartWidth = DEFAULT_SIDEBAR_WIDTH;
 	const sidebarWidthStorageKey = 'chv.shell.sidebarWidth';
 	const sidebarCollapsedStorageKey = 'chv.shell.sidebarCollapsed';
 	const showCollapsedNav = $derived(isNavWide && sidebarCollapsed);
@@ -76,6 +80,39 @@
 
 	function handleSidebarWidthInput(event: Event) {
 		sidebarWidth = clampSidebarWidth(Number((event.currentTarget as HTMLInputElement).value));
+		saveSidebarWidth();
+	}
+
+	function handleSidebarResizePointerDown(event: PointerEvent) {
+		if (event.button !== 0 || event.isPrimary === false) return;
+		// The native range control keeps keyboard resizing and the vertical
+		// thumb affordance, but its pointer axis is vertical while the sidebar
+		// resizes horizontally. Suppress the native range drag and track the
+		// pointer horizontally from the divider instead.
+		event.preventDefault();
+		const target = event.currentTarget as HTMLInputElement;
+		resizePointerId = event.pointerId;
+		resizeStartX = event.clientX;
+		resizeStartWidth = sidebarWidth;
+		resizingSidebar = true;
+		target.setPointerCapture?.(event.pointerId);
+		target.focus({ preventScroll: true });
+	}
+
+	function handleSidebarResizePointerMove(event: PointerEvent) {
+		if (!resizingSidebar || event.pointerId !== resizePointerId) return;
+		event.preventDefault();
+		sidebarWidth = clampSidebarWidth(resizeStartWidth + (event.clientX - resizeStartX));
+	}
+
+	function handleSidebarResizePointerEnd(event: PointerEvent) {
+		if (event.pointerId !== resizePointerId) return;
+		const target = event.currentTarget as HTMLInputElement;
+		if (target.hasPointerCapture?.(event.pointerId)) {
+			target.releasePointerCapture(event.pointerId);
+		}
+		resizePointerId = null;
+		resizingSidebar = false;
 		saveSidebarWidth();
 	}
 
@@ -142,31 +179,38 @@
 		<MobileNav nodes={liveState.nodes} />
 	</div>
 
-	<aside class="shell-sidebar sticky top-0 h-full min-h-0 p-3 border-r border-(--sidebar-border) bg-(--sidebar-bg) text-(--sidebar-text) z-10 max-[960px]:hidden" class:hidden={showCollapsedNav}>
-		<SidebarNav />
-	</aside>
-	{#if showCollapsedNav}<CollapsedNavigation />{/if}
-
-	<input
-		type="range"
-		class="sidebar-resize max-[960px]:hidden"
-		class:hidden={showCollapsedNav}
-		aria-orientation="vertical"
-		aria-label="Resize navigation"
-		aria-valuemin={MIN_SIDEBAR_WIDTH}
-		aria-valuemax={MAX_SIDEBAR_WIDTH}
-		aria-valuenow={sidebarWidth}
-		aria-valuetext={sidebarWidth + ' pixels'}
-		aria-describedby="sidebar-resize-help"
-		aria-keyshortcuts="ArrowUp ArrowDown PageUp PageDown Home End"
-		min={MIN_SIDEBAR_WIDTH}
-		max={MAX_SIDEBAR_WIDTH}
-		step="8"
-		value={sidebarWidth}
-		oninput={handleSidebarWidthInput}
-		data-testid="sidebar-resize"
-	/>
-	<span id="sidebar-resize-help" class="sr-only">Use the arrow keys to resize navigation. Page Up and Page Down move farther. Home and End set the minimum and maximum widths.</span>
+	{#if showCollapsedNav}
+		<CollapsedNavigation />
+	{:else}
+		<aside class="shell-sidebar sticky top-0 h-full min-h-0 p-3 border-r border-(--sidebar-border) bg-(--sidebar-bg) text-(--sidebar-text) z-10 max-[960px]:hidden">
+			<SidebarNav />
+		</aside>
+		<input
+			type="range"
+			class="sidebar-resize max-[960px]:hidden"
+			class:sidebar-resizing={resizingSidebar}
+			aria-orientation="vertical"
+			aria-label="Resize navigation"
+			aria-valuemin={MIN_SIDEBAR_WIDTH}
+			aria-valuemax={MAX_SIDEBAR_WIDTH}
+			aria-valuenow={sidebarWidth}
+			aria-valuetext={sidebarWidth + ' pixels'}
+			aria-describedby="sidebar-resize-help"
+			aria-keyshortcuts="ArrowUp ArrowDown PageUp PageDown Home End"
+			min={MIN_SIDEBAR_WIDTH}
+			max={MAX_SIDEBAR_WIDTH}
+			step="8"
+			value={sidebarWidth}
+			oninput={handleSidebarWidthInput}
+			onpointerdown={handleSidebarResizePointerDown}
+			onpointermove={handleSidebarResizePointerMove}
+			onpointerup={handleSidebarResizePointerEnd}
+			onpointercancel={handleSidebarResizePointerEnd}
+			onlostpointercapture={handleSidebarResizePointerEnd}
+			data-testid="sidebar-resize"
+		/>
+		<span id="sidebar-resize-help" class="sr-only">Drag the divider left or right to resize navigation. Use the arrow keys to resize. Page Up and Page Down move farther. Home and End set the minimum and maximum widths.</span>
+	{/if}
 
 	<div class="shell-column min-w-0 max-[960px]:pt-[56px]">
 		<TopCommandBar page={currentPage} navigationCollapsed={sidebarCollapsed} onToggleNavigation={toggleSidebar} />
@@ -216,7 +260,7 @@
 	.shell-layout > .sidebar-resize { grid-column: 2; grid-row: 1; }
 	.shell-column { display: flex; grid-column: 3; grid-row: 1; flex-direction: column; min-width: 0; min-height: 0; height: 100%; overflow: hidden; }
 	.shell-workspace { display: grid; flex: 1 1 auto; min-height: 0; }
-	.sidebar-resize { position: relative; z-index: 11; width: 24px; min-width: 0; height: 100%; margin-inline: -10px; padding: 0; border: 0; appearance: none; writing-mode: vertical-lr; direction: rtl; background: transparent; cursor: col-resize; touch-action: none; }
+	.sidebar-resize { position: relative; z-index: 11; width: 24px; min-width: 0; height: 100%; margin-inline: -10px; padding: 0; border: 0; appearance: none; writing-mode: vertical-lr; direction: rtl; background: transparent; cursor: col-resize; touch-action: none; user-select: none; }
 	.sidebar-resize::-webkit-slider-runnable-track { width: 1px; background: var(--sidebar-border); }
 	.sidebar-resize::-webkit-slider-thumb { width: 8px; height: 32px; appearance: none; border: 1px solid var(--sidebar-border); border-radius: 999px; background: var(--sidebar-surface); box-shadow: var(--chv-shadow-sm); }
 	.sidebar-resize::-moz-range-track { width: 1px; background: var(--sidebar-border); }

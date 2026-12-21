@@ -182,4 +182,17 @@
 		padding-left: 0.45rem;
 		border-left: 1px solid var(--sidebar-border);
 	}
+
+	@media (pointer: coarse) {
+		.app-nav__host-row {
+			grid-template-columns: var(--control-height-comfortable) minmax(0, 1fr);
+		}
+		.app-nav__host-toggle {
+			width: var(--control-height-comfortable);
+			height: var(--control-height-comfortable);
+		}
+		.app-nav__host-link {
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

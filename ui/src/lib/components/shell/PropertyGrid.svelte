@@ -77,4 +77,13 @@
 		outline-offset: 2px;
 		border-radius: var(--radius-xs);
 	}
+
+	@media (pointer: coarse) {
+		.property-link {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

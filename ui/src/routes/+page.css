@@ -80,6 +80,22 @@
 	outline-offset: 2px;
 }
 
+@media (pointer: coarse) {
+	.dashboard-customize summary {
+		min-height: var(--control-height-comfortable, 2.5rem);
+	}
+
+	.dashboard-panel-bar button {
+		min-width: var(--control-height-comfortable, 2.5rem);
+		min-height: var(--control-height-comfortable, 2.5rem);
+	}
+
+	.panel-icon-button {
+		width: var(--control-height-comfortable, 2.5rem);
+		height: var(--control-height-comfortable, 2.5rem);
+	}
+}
+
 .cockpit-triage {
 	display: flex;
 	flex-direction: column;

@@ -69,7 +69,7 @@
 				</div>
 				<a
 					href={taskDetailHref(task.task_id)}
-					class="text-(--shell-text-muted) transition-colors duration-150 ease-in-out flex min-h-6 min-w-6 items-center justify-center p-1 hover:text-(--shell-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					class="task-timeline-link text-(--shell-text-muted) transition-colors duration-150 ease-in-out flex min-h-6 min-w-6 items-center justify-center p-1 hover:text-(--shell-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 					title="View detail"
 					aria-label={`View task ${task.task_id}`}
 					data-testid="task-timeline-link"
@@ -80,3 +80,12 @@
 		{/each}
 	{/if}
 </div>
+
+<style>
+	@media (pointer: coarse) {
+		.task-timeline-link {
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
+</style>

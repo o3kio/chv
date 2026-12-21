@@ -160,4 +160,10 @@
 	:global(.svelte-flow__controls) { border: 1px solid var(--shell-line); border-radius: var(--radius-xs); box-shadow: var(--chv-shadow-sm); overflow: hidden; }
 	:global(.svelte-flow__controls-button) { width: 1.75rem; height: 1.75rem; background: var(--shell-surface); border-color: var(--shell-line); fill: var(--shell-text-secondary); }
 	:global(.svelte-flow__controls-button:hover) { background: var(--content-hover); }
+	@media (pointer: coarse) {
+		:global(.svelte-flow__controls-button) {
+			width: var(--control-height-comfortable, 2.5rem);
+			height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

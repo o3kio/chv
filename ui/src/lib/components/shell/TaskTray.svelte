@@ -70,7 +70,7 @@
 				</div>
 				<button
 					type="button"
-					class="inline-flex min-h-8 items-center gap-1 rounded-xs border border-(--shell-line) px-2 text-(length:--chv-text-xs) font-medium hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					class="task-tray-refresh inline-flex min-h-8 items-center gap-1 rounded-xs border border-(--shell-line) px-2 text-(length:--chv-text-xs) font-medium hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 					onclick={() => taskTray.refresh()}
 					disabled={taskTray.updateState === 'refreshing'}
 					data-testid="task-tray-refresh"
@@ -119,7 +119,7 @@
 									<div
 										class="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-(--shell-line)"
 										role="progressbar"
-										aria-label={`Task ${task.task_id} is in progress`}
+										aria-label={`Task ${task.task_id} progress`}
 										aria-valuetext={meta.label}
 										data-testid="task-tray-indeterminate"
 									>
@@ -229,7 +229,7 @@
 		<button
 			bind:this={toggleButton}
 			type="button"
-			class="inline-flex min-h-8 w-full items-center gap-1.5 px-2 text-(length:--chv-text-xs) font-medium hover:bg-(--shell-surface-muted) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+			class="task-tray-toggle inline-flex min-h-8 w-full items-center gap-1.5 px-2 text-(length:--chv-text-xs) font-medium hover:bg-(--shell-surface-muted) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 			aria-expanded={!taskTray.collapsed}
 			aria-controls="task-tray-panel"
 			title={updateStatus}
@@ -242,11 +242,12 @@
 					? 'bg-(--status-failed-text)'
 					: taskTray.updateState === 'refreshing'
 						? 'animate-pulse bg-(--shell-accent)'
-						: 'bg-(--status-succeeded-text)'}"
+						: 'bg-(--status-healthy-text)'}"
 				title={updateStatus}
 				aria-hidden="true"
 				data-testid="task-tray-update-status"
 			></span>
+			<span class="sr-only" data-testid="task-tray-update-status-text">{updateStatus}</span>
 			<span>Task tray</span>
 			{#if taskTray.activeCount > 0}
 				<span class="rounded-full bg-(--status-warning-bg) px-1.5 py-0.5 text-(length:--chv-text-xs) font-semibold text-(--status-warning-text)" data-testid="task-tray-active-count">
@@ -272,6 +273,9 @@
 	.task-tray-panel { max-height: min(28vh, 15rem); border-bottom: 1px solid var(--shell-line); }
 	.task-tray-toggle-row { min-height: 2rem; }
 	.task-tray-toggle-row button { color: var(--shell-text); }
+	@media (pointer: coarse) {
+		.task-tray-refresh, .task-tray-toggle { min-height: var(--control-height-comfortable); min-width: var(--control-height-comfortable); }
+	}
 	.task-tray-panel[hidden] { display: none; }
 
 	@keyframes tray-progress-slide {

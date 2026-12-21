@@ -4,7 +4,7 @@
 	const normalized = $derived(label.toLowerCase());
 	const tone = $derived.by(() => {
 		switch (normalized) {
-			case 'ready': case 'running': case 'active': case 'succeeded': return 'state-badge--healthy';
+			case 'ready': case 'running': case 'active': case 'succeeded': case 'applied': return 'state-badge--healthy';
 			case 'degraded': case 'warning': case 'starting': case 'stopping': case 'importing': case 'provisioning': case 'applying': case 'prepared': return 'state-badge--warning';
 			case 'drifted': case 'drift_detected': return 'state-badge--warning';
 			case 'error': case 'failed': case 'invalid': case 'missing_prerequisites': return 'state-badge--failed';

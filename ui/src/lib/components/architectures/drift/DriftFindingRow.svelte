@@ -203,4 +203,12 @@
 	.diff-actual {
 		color: var(--status-failed-text);
 	}
+
+	@media (pointer: coarse) {
+		.row-guidance summary {
+			display: flex;
+			align-items: center;
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

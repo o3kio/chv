@@ -78,4 +78,10 @@
 		color: var(--shell-text-muted);
 		line-height: 1.5;
 	}
+
+	@media (pointer: coarse) {
+		.expert-disclosure__summary {
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

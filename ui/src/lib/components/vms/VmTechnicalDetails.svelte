@@ -9,9 +9,9 @@
 		formatInterfaceAddresses,
 		recordedFailures,
 		sourceExplanation,
-		taskStatusTone,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
+	import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
 
 	interface Props {
 		vmId?: string;
@@ -119,9 +119,16 @@
 		<div class="expert-list" data-testid="recorded-failures">
 			<h4>Recorded failures</h4>
 			{#each failedTasks as task (task.task_id)}
+				{@const statusMeta = getTaskStatusMeta(task.status)}
 				<div class="expert-row expert-row--failure">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} domain="task" value={task.status} />
+					<StatusBadge
+						label={statusMeta.label}
+						tone={statusMeta.tone}
+						domain="task"
+						value={task.status}
+						domainLabelOverride={statusMeta.label}
+					/>
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>
@@ -165,5 +172,14 @@
 	.expert-row--failure {
 		padding-top: 0.35rem;
 		border-top: 1px solid var(--shell-line);
+	}
+
+	@media (pointer: coarse) {
+		.expert-row a {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
 	}
 </style>

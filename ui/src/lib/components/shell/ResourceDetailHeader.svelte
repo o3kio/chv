@@ -25,7 +25,7 @@
 	<div class="flex flex-col gap-0.5 flex-1">
 		{#if parentHref && parentLabel}
 			<nav class="flex items-center gap-1 text-(length:--chv-text-xs) text-(--shell-text-muted)">
-				<a href={parentHref} class="text-inherit no-underline hover:text-(--shell-text)">{parentLabel}</a>
+				<a href={parentHref} class="resource-detail-parent text-inherit no-underline hover:text-(--shell-text)">{parentLabel}</a>
 				<ChevronRight size={12} class="opacity-50" />
 			</nav>
 		{/if}
@@ -59,3 +59,14 @@
 		</div>
 	{/if}
 </header>
+
+<style>
+	@media (pointer: coarse) {
+		.resource-detail-parent {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
+</style>

@@ -70,7 +70,7 @@
 		{#each PALETTE as entry (entry.kind)}
 			{@const Icon = ICON_FOR_KIND[entry.kind]}
 			<li>
-			<Tooltip content={entry.description}>
+			<Tooltip content={entry.description} pinOnClick={false}>
 				{#snippet children(id)}<button
 					type="button"
 					class="palette-item"
@@ -167,5 +167,8 @@
 		.palette { width: 112px; padding: 0.35rem; }
 		.palette-item { gap: 0.25rem; padding: 0.2rem; font-size: var(--chv-text-xs); }
 		.icon { width: 16px; height: 16px; }
+	}
+	@media (pointer: coarse) {
+		.palette-item { min-height: var(--control-height-comfortable, 2.5rem); }
 	}
 </style>

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { X } from 'lucide-svelte';
 	import { slide } from 'svelte/transition';
-	import type { FilterOption } from './filter-types.ts';
+	import { booleanFilterValue, isFilterValueActive, type FilterOption } from './filter-types.ts';
 
 	interface Props {
 		filters: FilterOption[];
@@ -12,14 +12,21 @@
 	}
 
 	let { filters, activeFilters, primaryFilterKey, onFilterChange, onClearAll }: Props = $props();
-	const isActive = (key: string, value: unknown) => value !== undefined && value !== null && value !== '' && (value !== 'all' || filters.find((filter) => filter.key === key)?.allIsActive === true);
-	const entries = $derived(Object.entries(activeFilters).filter(([key, value]) => key !== primaryFilterKey && isActive(key, value)));
-	const hasAnyActive = $derived(Object.entries(activeFilters).some(([key, value]) => isActive(key, value)));
+	const entries = $derived(
+		Object.entries(activeFilters).filter(
+			([key, value]) =>
+				key !== primaryFilterKey &&
+				isFilterValueActive(filters.find((filter) => filter.key === key), value)
+		)
+	);
+	// The primary search input is always visible in the toolbar, so chips and
+	// Clear all are rendered only when at least one other filter is active.
+	const hasAnyActive = $derived(entries.length > 0);
 
 	function displayValue(key: string, value: unknown) {
 		const filter = filters.find((item) => item.key === key);
 		if (filter?.type === 'select') return filter.options?.find((option) => option.value === value)?.label ?? String(value);
-		if (filter?.type === 'boolean') return value ? 'Yes' : 'No';
+		if (filter?.type === 'boolean') return booleanFilterValue(value) ? 'Yes' : 'No';
 		return String(value);
 	}
 </script>

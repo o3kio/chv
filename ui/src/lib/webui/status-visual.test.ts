@@ -19,6 +19,12 @@ describe('resolveStatusVisual', () => {
 		expect(resolveStatusVisual('task', 'AwaitingOperatorInput')).toMatchObject({ label: 'Awaiting operator input', icon: 'pending', tone: 'warning' });
 	});
 
+	it('canonicalizes task aliases through shared task metadata', () => {
+		expect(resolveStatusVisual('task', 'error')).toMatchObject({ icon: 'alert', tone: 'failed' });
+		expect(resolveStatusVisual('task', 'stale')).toMatchObject({ icon: 'cancelled', tone: 'warning' });
+		expect(resolveStatusVisual('task', 'superseded')).toMatchObject({ icon: 'cancelled', tone: 'warning' });
+	});
+
 	it('uses a neutral question mark for missing or unrecognized evidence', () => {
 		expect(resolveStatusVisual('power', null, 'unknown')).toMatchObject({ icon: 'help', label: 'Not observed', tone: 'unknown' });
 		expect(resolveStatusVisual('health', 'new-health-state').icon).toBe('help');

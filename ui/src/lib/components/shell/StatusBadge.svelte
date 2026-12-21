@@ -24,7 +24,9 @@
 </script>
 
 {#if domain}
-	<DomainStatusBadge {domain} value={value ?? label} {source} labelOverride={domainLabelOverride} />
+	<!-- Preserve explicit null (for example an unobserved power state) so the
+	     domain visual is not derived from the display label. -->
+	<DomainStatusBadge {domain} value={value === undefined ? label : value} {source} labelOverride={domainLabelOverride} />
 {:else}
 	<span data-tone={tone} class="inline-flex items-center border rounded-sm px-1.5 py-0.5 text-(length:--chv-text-xs) font-medium normal-case whitespace-nowrap {toneClasses[tone]}">{label}</span>
 {/if}

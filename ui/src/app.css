@@ -539,6 +539,18 @@
   color: var(--sidebar-text-strong);
 }
 
+@media (pointer: coarse) {
+  .sidebar-nav-link,
+  .sidebar-group-toggle {
+    min-height: var(--control-height-comfortable);
+  }
+
+  .sidebar-icon-button {
+    width: var(--control-height-comfortable);
+    height: var(--control-height-comfortable);
+  }
+}
+
 /* ==========================================================================
    Base Styles
    ========================================================================== */

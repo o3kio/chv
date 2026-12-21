@@ -2,7 +2,7 @@
 	import { SlidersHorizontal, ChevronDown } from 'lucide-svelte';
 	import FilterFields from './FilterFields.svelte';
 	import ActiveFilterChips from './ActiveFilterChips.svelte';
-	import type { FilterOption } from './filter-types.ts';
+	import { isFilterValueActive, type FilterOption } from './filter-types.ts';
 
 	export type { FilterOption } from './filter-types.ts';
 
@@ -22,10 +22,9 @@
 	let isExpanded = $state(false);
 	const primaryFilter = $derived(filters.find((filter) => filter.type === 'text'));
 	const advancedFilters = $derived(filters.filter((filter) => filter.key !== primaryFilter?.key));
-	const advancedActiveCount = $derived(advancedFilters.filter((filter) => {
-		const value = activeFilters[filter.key];
-		return value !== undefined && value !== null && value !== '' && (value !== 'all' || filter.allIsActive === true);
-	}).length);
+	const advancedActiveCount = $derived(
+		advancedFilters.filter((filter) => isFilterValueActive(filter, activeFilters[filter.key])).length
+	);
 
 	function handleFilterChange(key: string, e: Event) {
 		const target = e.target as HTMLInputElement | HTMLSelectElement;
@@ -76,7 +75,7 @@
 		{/if}
 	</div>
 
-	<div id={filterContentId} data-testid="filter-content" class="filter-content" class:expanded={isExpanded}>
+	<div id={filterContentId} data-testid="filter-content" class="filter-content" class:expanded={isExpanded} hidden={!isExpanded}>
 		<FilterFields filters={advancedFilters} {activeFilters} filterInputId={filterInputId} onFilterChange={handleFilterChange} />
 	</div>
 </div>
@@ -87,7 +86,7 @@
 		background: var(--content-surface);
 	}
 
-	.filter-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; padding: 0.35rem; }
+	.filter-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem; padding: 0.2rem; }
 	.primary-filter { display: flex; flex: 1 1 14rem; min-width: min(12rem, 100%); }
 
 	.filter-toggle {

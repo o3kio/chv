@@ -246,6 +246,9 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 
 		await page.locator('#vm-name').fill('guided-01');
 		await page.locator('#vm-image').selectOption('img-2');
+		await expect(
+			step1.getByRole('button', { name: /Compute/ })
+		).toContainText('4 vCPU · 8 GB memory · 40 GB boot volume');
 		await step1.getByRole('button', { name: /Compute/ }).click();
 		await expect(page.locator('#vm-vcpu')).toHaveValue('4');
 		await expect(page.locator('#vm-memory')).toHaveValue('8192');
@@ -351,6 +354,11 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(review).toContainText('1 public key');
 		await expect(review).toContainText('ssh-ed25519 (deploy@laptop)');
 		await expect(review).toContainText('Cloud-init user deploy with SSH public key and custom cloud-init');
+		const cloudInitDetails = review.locator('.review-code-disclosure');
+		await expect(cloudInitDetails).not.toHaveAttribute('open', '');
+		await cloudInitDetails.locator('summary').click();
+		await expect(cloudInitDetails).toHaveAttribute('open', '');
+		await expect(review.locator('pre')).toBeVisible();
 		await expect(review.locator('pre')).toContainText('name: deploy');
 		await expect(review.locator('pre')).toContainText(sshKey);
 		await expect(review.locator('pre')).toContainText('nginx');
@@ -808,6 +816,10 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 
 		const review = page.getByRole('dialog', { name: 'Create instance — Step 3 of 3' });
 		await expect(review.getByRole('heading', { name: 'Review configuration' })).toBeVisible();
+		const cloudInitDetails = review.locator('.review-code-disclosure');
+		await cloudInitDetails.locator('summary').click();
+		await expect(cloudInitDetails).toHaveAttribute('open', '');
+		await expect(review.locator('pre')).toBeVisible();
 		await expect(review.locator('pre')).toContainText('packages:');
 		await expect(review.locator('pre')).toContainText('nginx');
 	});

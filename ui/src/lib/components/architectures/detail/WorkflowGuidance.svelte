@@ -265,4 +265,18 @@
 		outline-offset: 2px;
 	}
 
+	@media (pointer: coarse) {
+		.step-button,
+		.step-help,
+		.alt-link {
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+		.step-help {
+			min-width: var(--control-height-comfortable, 2.5rem);
+		}
+		.alt-link {
+			display: inline-flex;
+			align-items: center;
+		}
+	}
 </style>

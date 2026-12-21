@@ -18,6 +18,13 @@
 	};
 </script>
 
-<span data-testid="run-status-badge" data-status={status} aria-label={ariaLabel ?? 'Run status: ' + label[status]}>
-	<DomainStatusBadge domain="task" value={status} labelOverride={label[status]} />
+<span
+	role="status"
+	data-testid="run-status-badge"
+	data-status={status}
+	aria-label={ariaLabel ?? 'Run status: ' + label[status]}
+>
+	<span aria-hidden="true">
+		<DomainStatusBadge domain="task" value={status} labelOverride={label[status]} />
+	</span>
 </span>
