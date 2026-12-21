@@ -14518,16 +14518,20 @@ mod tests {
             target_volume_id: "vol-fence-core-dst".to_string(),
         };
 
+        // A stale/mixed-version control plane can still send the legacy
+        // replay marker. Core-managed handlers must route to Core authority
+        // before replay-fence admission, so the marker cannot reintroduce
+        // legacy single-flight/replay state.
         for _ in 0..2 {
             proto::lifecycle_service_server::LifecycleService::snapshot_volume(
                 &server,
-                Request::new(snapshot.clone()),
+                copy_request(snapshot.clone(), true),
             )
             .await
             .expect("core-managed snapshot is accepted");
             proto::lifecycle_service_server::LifecycleService::clone_volume(
                 &server,
-                Request::new(clone.clone()),
+                copy_request(clone.clone(), true),
             )
             .await
             .expect("core-managed clone is accepted");

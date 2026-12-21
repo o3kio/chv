@@ -14,7 +14,7 @@ use chv_controlplane_store::{
     SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput,
     VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput, VolumeLeaseRepository,
     VolumePlacementGuard, VolumeResizePatchInput, AUTHORITY_MODE_CORE_MANAGED,
-    AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO,
+    AUTHORITY_MODE_LEGACY, DESIRED_GENERATION_AUTO, VOLUME_COPY_AUTHORITY_PREFIX,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -611,6 +611,82 @@ struct CoreSnapshotDeleteReplay {
 enum RestoreVolumeAuthority {
     Legacy,
     CoreManaged,
+}
+
+/// Row 10: durable authority class selected for the SnapshotVolume/CloneVolume
+/// copy family. Exactly `legacy` retains the historical direct-stord copy
+/// acceptance; exactly `core-managed` journals a marked Core operation.
+/// Missing/NULL/`core-native`/unknown values fail closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VolumeCopyAuthority {
+    Legacy,
+    CoreManaged,
+}
+
+/// Row 10: validated durable replay record for a Core-managed SnapshotVolume
+/// or CloneVolume operation.
+#[derive(Debug, Clone)]
+struct CoreVolumeCopyReplay {
+    operation_id: OperationId,
+    idempotency_key: String,
+    status: OperationStatus,
+    operation_type: String,
+    resource_id: Option<String>,
+    desired_generation: Option<Generation>,
+    correlation_id: Option<String>,
+    dispatch_node_id: Option<String>,
+    error_code: Option<String>,
+}
+
+type VolumeCopyReplayRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+fn volume_copy_replay_from_row(
+    row: VolumeCopyReplayRow,
+) -> Result<CoreVolumeCopyReplay, ControlPlaneServiceError> {
+    let (
+        operation_id,
+        idempotency_key,
+        status,
+        operation_type,
+        resource_id,
+        desired_generation,
+        correlation_id,
+        dispatch_node_id,
+        error_code,
+    ) = row;
+    let operation_id = OperationId::new(operation_id.clone()).map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "invalid operation id {operation_id} in journal: {e}"
+        ))
+    })?;
+    let status = status.parse::<OperationStatus>().map_err(|e| {
+        ControlPlaneServiceError::Internal(format!(
+            "invalid status in journal for operation {operation_id}: {e}"
+        ))
+    })?;
+    Ok(CoreVolumeCopyReplay {
+        operation_id,
+        idempotency_key,
+        status,
+        operation_type,
+        resource_id,
+        desired_generation: desired_generation
+            .filter(|generation| *generation > 0)
+            .map(|generation| Generation::new(generation as u64)),
+        correlation_id,
+        dispatch_node_id,
+        error_code,
+    })
 }
 
 /// Row 3: durable provenance and caller-observed generation for a
@@ -3324,6 +3400,7 @@ impl LifecycleServiceImplementation {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -3358,6 +3435,7 @@ impl LifecycleServiceImplementation {
         expected_generation: Option<Generation>,
         idempotency_key_override: Option<String>,
         replay_generation: Option<Generation>,
+        idempotency_key_prefix: Option<&str>,
     ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
         // #1081: a cross-node shareable attach/detach dispatches to the VM's
         // node, so its admission and removed-node guard must be evaluated
@@ -3405,27 +3483,39 @@ impl LifecycleServiceImplementation {
         // the historical behavior (callers that already hold a number).
         let (receipt, desired_generation) = if meta.desired_state_version == DESIRED_GENERATION_AUTO
         {
+            let prefix_owned = idempotency_key_prefix.map(str::to_string);
+            let decorate_key = |key: String| match prefix_owned.as_deref() {
+                Some(prefix) => format!("{prefix}{key}"),
+                None => key,
+            };
             let key = if let Some(key) = idempotency_key_override {
                 // A pre-resolved replay must re-enter the store through the
                 // original key. In particular, an auto request without a
                 // caller operation id cannot reconstruct its generation-derived
-                // key after the fact.
+                // key after the fact. The override already carries any marker.
                 AutoOperationKey::Fixed(key)
             } else if meta.operation_id.trim().is_empty() {
                 let operation_type = operation_type.to_string();
                 let node = node_id.to_string();
                 let resource = resource_id_str;
                 AutoOperationKey::PerGeneration(Box::new(move |generation| {
-                    match idempotency_discriminator {
+                    let key = match idempotency_discriminator {
                         Some(discriminator) => format!(
                             "{}:{}:{}:{}:{}",
                             operation_type, node, resource, generation, discriminator
                         ),
                         None => format!("{}:{}:{}:{}", operation_type, node, resource, generation),
+                    };
+                    match prefix_owned.as_deref() {
+                        Some(prefix) => format!("{prefix}{key}"),
+                        None => key,
                     }
                 }))
             } else {
-                AutoOperationKey::Fixed(format!("request:{}", meta.operation_id.trim()))
+                AutoOperationKey::Fixed(decorate_key(format!(
+                    "request:{}",
+                    meta.operation_id.trim()
+                )))
             };
             let input = AutoOperationCreateInput {
                 operation_id,
@@ -3544,11 +3634,15 @@ impl LifecycleServiceImplementation {
             })?
         } else {
             let desired_generation = Self::desired_generation_from_meta(meta)?;
+            let decorate_key = |key: String| match idempotency_key_prefix {
+                Some(prefix) => format!("{prefix}{key}"),
+                None => key,
+            };
             let idempotency_key = if let Some(key) = idempotency_key_override {
                 key
             } else if meta.operation_id.trim().is_empty() {
                 let generation = desired_generation.to_string();
-                match idempotency_discriminator {
+                decorate_key(match idempotency_discriminator {
                     Some(discriminator) => format!(
                         "{}:{}:{}:{}:{}",
                         operation_type, node_id, resource_id_str, generation, discriminator
@@ -3557,9 +3651,9 @@ impl LifecycleServiceImplementation {
                         "{}:{}:{}:{}",
                         operation_type, node_id, resource_id_str, generation
                     ),
-                }
+                })
             } else {
-                format!("request:{}", meta.operation_id.trim())
+                decorate_key(format!("request:{}", meta.operation_id.trim()))
             };
             let create_input = OperationCreateInput {
                 operation_id,
@@ -5319,6 +5413,461 @@ impl LifecycleServiceImplementation {
             new_size_bytes: new_size,
         })
     }
+
+    /// Row 10: resolve copy authority from the durable volume-owning node.
+    /// Missing/NULL/`core-native`/unknown authority fails closed.
+    async fn resolve_volume_copy_authority(
+        &self,
+        action: &str,
+        volume_id: &ResourceId,
+        summary: &chv_controlplane_store::VolumeSummaryRow,
+    ) -> Result<(VolumeCopyAuthority, NodeId), ControlPlaneServiceError> {
+        let node_id = summary
+            .node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no owning node; {action} authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let authority = match mode.as_deref() {
+            Some(AUTHORITY_MODE_LEGACY) => VolumeCopyAuthority::Legacy,
+            Some(AUTHORITY_MODE_CORE_MANAGED) => VolumeCopyAuthority::CoreManaged,
+            other => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "{action} on node {node_id} requires an explicit 'legacy' or \
+                     'core-managed' authority, found {}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        };
+        Ok((authority, node_id))
+    }
+
+    fn core_volume_copy_key_prefix() -> String {
+        format!("{VOLUME_COPY_AUTHORITY_PREFIX}{AUTHORITY_MODE_CORE_MANAGED};")
+    }
+
+    /// SQL equivalent of [`snapshot_name_from_correlation`]: trim, then strip
+    /// exactly the lowercase `snapshot_name=` prefix (14 ASCII bytes), then
+    /// trim again. Deliberately not `LIKE`: SQLite `LIKE` is case-insensitive
+    /// and treats `_` as a wildcard, neither of which matches the Rust
+    /// canonicalisation.
+    fn canonical_snapshot_name_sql(column: &str) -> String {
+        let trimmed = format!("TRIM(COALESCE({column}, ''))");
+        format!(
+            "CASE WHEN SUBSTR({trimmed}, 1, 14) = 'snapshot_name=' \
+             THEN TRIM(SUBSTR({trimmed}, 15)) ELSE {trimmed} END"
+        )
+    }
+
+    /// Match `operations.correlation_id` against the caller's canonical copy
+    /// payload. SnapshotVolume accepts both the bare accepted name and the
+    /// documented `snapshot_name=<name>` legacy/hand-crafted form; other copy
+    /// types keep their raw payload (for example `source=<volume>`).
+    fn copy_correlation_match_sql(operation_type: &str) -> String {
+        match operation_type {
+            "SnapshotVolume" => format!(
+                "{} = ?",
+                Self::canonical_snapshot_name_sql("correlation_id")
+            ),
+            _ => "COALESCE(correlation_id, '') = ?".to_string(),
+        }
+    }
+
+    const VOLUME_COPY_REPLAY_SELECT: &'static str =
+        "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                desired_generation, correlation_id, dispatch_node_id, error_code \
+         FROM operations";
+
+    async fn find_volume_copy_replay_by_key(
+        &self,
+        key: &str,
+        operation_type: &str,
+        volume_id: &ResourceId,
+    ) -> Result<Option<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let sql = format!(
+            "{} WHERE idempotency_key = ?",
+            Self::VOLUME_COPY_REPLAY_SELECT
+        );
+        let row: Option<VolumeCopyReplayRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(key)
+            .fetch_optional(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read replayed {operation_type} operation: {e}"
+                ))
+            })?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let record = volume_copy_replay_from_row(row)?;
+        if record.operation_type != operation_type
+            || record.resource_id.as_deref() != Some(volume_id.as_str())
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this {} on volume {}",
+                record.operation_id,
+                record.operation_type,
+                record.resource_id.as_deref().unwrap_or("<none>"),
+                operation_type,
+                volume_id
+            )));
+        }
+        Ok(Some(record))
+    }
+
+    async fn find_core_volume_copy_replays_by_natural(
+        &self,
+        operation_type: &str,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+    ) -> Result<Vec<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let correlation_match = Self::copy_correlation_match_sql(operation_type);
+        let sql = format!(
+            "{} WHERE operation_type = ? AND resource_id = ? \
+                AND {correlation_match} AND idempotency_key LIKE ? \
+             ORDER BY requested_at ASC, operation_id ASC LIMIT 2",
+            Self::VOLUME_COPY_REPLAY_SELECT
+        );
+        let rows: Vec<VolumeCopyReplayRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(operation_type)
+            .bind(volume_id.as_str())
+            .bind(correlation_payload)
+            .bind(format!("{}%", Self::core_volume_copy_key_prefix()))
+            .fetch_all(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read natural {operation_type} replay rows for volume {volume_id}: {e}"
+                ))
+            })?;
+        rows.into_iter().map(volume_copy_replay_from_row).collect()
+    }
+
+    /// Row 10: natural replay candidates that still describe the current
+    /// durable incarnation. Active rows are always returned so an in-flight
+    /// retry still converges on its existing operation; every terminal status
+    /// (including `Failed`, `Rejected`, `Cancelled`, `Stale`, and `Conflict`,
+    /// not only `Succeeded`) is returned only while the artifact it describes
+    /// is still the live incarnation:
+    ///
+    /// * `SnapshotVolume`: the volume is still live (not `Deleting` and not
+    ///   removed by a succeeded `DeleteVolume`) and no later snapshot-family
+    ///   operation (`SnapshotVolume`/`DeleteVolumeSnapshot`) for the canonical
+    ///   snapshot name was accepted at a higher generation. A delete followed
+    ///   by a recreate therefore leaves only the newest create eligible;
+    ///   unrelated mutations such as attach/resize keep the still-existing
+    ///   snapshot replayable.
+    /// * `CloneVolume`: the target is still a live volume whose VDS row is
+    ///   still owned by this clone operation and is not a `Deleting`
+    ///   tombstone. Reclaiming or deleting the target removes or invalidates
+    ///   that durable ownership record; unrelated attach/resize preserves it.
+    ///
+    /// Stale terminal rows are excluded so a dead generation's `NODE_REMOVED`
+    /// refusal or retryable failure cannot be revived or create a `LIMIT 2`
+    /// ambiguity for a fresh incarnation. The authority-downgrade refusal
+    /// continues to use the unfiltered query: even a stale Core row must
+    /// prevent a legacy downgrade.
+    async fn find_current_core_volume_copy_replays_by_natural(
+        &self,
+        operation_type: &str,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+    ) -> Result<Vec<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let correlation_match = Self::copy_correlation_match_sql(operation_type);
+        let snapshot_name_operations =
+            Self::canonical_snapshot_name_sql("operations.correlation_id");
+        let snapshot_name_later = Self::canonical_snapshot_name_sql("later.correlation_id");
+        let current_incarnation = match operation_type {
+            "SnapshotVolume" => format!(
+                "EXISTS ( \
+                    SELECT 1 FROM live_volumes lv \
+                    JOIN volume_desired_state vds ON vds.volume_id = lv.volume_id \
+                    WHERE lv.volume_id = operations.resource_id \
+                      AND COALESCE(vds.desired_status, '') <> 'Deleting' \
+                 ) \
+                 AND NOT EXISTS ( \
+                    SELECT 1 FROM operations later \
+                    WHERE LOWER(later.resource_kind) = 'volume' \
+                      AND later.resource_id = operations.resource_id \
+                      AND ({snapshot_name_later}) = ({snapshot_name_operations}) \
+                      AND later.operation_id <> operations.operation_id \
+                      AND later.operation_type IN ('SnapshotVolume', 'DeleteVolumeSnapshot') \
+                      AND COALESCE(later.desired_generation, 0) > \
+                          COALESCE(operations.desired_generation, 0) \
+                 )"
+            ),
+            "CloneVolume" => "EXISTS ( \
+                    SELECT 1 FROM live_volumes lv \
+                    JOIN volume_desired_state vds ON vds.volume_id = lv.volume_id \
+                    WHERE lv.volume_id = operations.resource_id \
+                      AND vds.clone_operation_id = operations.operation_id \
+                      AND COALESCE(vds.desired_status, '') <> 'Deleting' \
+                 )"
+            .to_string(),
+            other => {
+                return Err(ControlPlaneServiceError::Internal(format!(
+                    "natural copy replay lookup does not support operation type {other}"
+                )));
+            }
+        };
+        let sql = format!(
+            "{} WHERE operation_type = ? AND resource_id = ? \
+                AND {correlation_match} AND idempotency_key LIKE ? \
+                AND ( \
+                    status IN ('Pending', 'Accepted', 'Running', 'RetryPending', \
+                               'AwaitingOperatorInput') \
+                    OR ({current_incarnation}) \
+                ) \
+             ORDER BY requested_at ASC, operation_id ASC LIMIT 2",
+            Self::VOLUME_COPY_REPLAY_SELECT
+        );
+        let rows: Vec<VolumeCopyReplayRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(operation_type)
+            .bind(volume_id.as_str())
+            .bind(correlation_payload)
+            .bind(format!("{}%", Self::core_volume_copy_key_prefix()))
+            .fetch_all(self.operation_repo.pool())
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::Internal(format!(
+                    "failed to read current natural {operation_type} replay rows for volume {volume_id}: {e}"
+                ))
+            })?;
+        rows.into_iter().map(volume_copy_replay_from_row).collect()
+    }
+
+    fn validate_core_volume_copy_replay(
+        &self,
+        record: CoreVolumeCopyReplay,
+        meta: &proto::RequestMeta,
+        operation_type: &str,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+        node_id: &NodeId,
+    ) -> Result<CoreVolumeCopyReplay, ControlPlaneServiceError> {
+        if record.operation_type != operation_type
+            || record.resource_id.as_deref() != Some(volume_id.as_str())
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this {} on volume {}",
+                record.operation_id,
+                record.operation_type,
+                record.resource_id.as_deref().unwrap_or("<none>"),
+                operation_type,
+                volume_id
+            )));
+        }
+        if chv_controlplane_store::volume_copy_authority_from_key(&record.idempotency_key)
+            != Some(AUTHORITY_MODE_CORE_MANAGED)
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} lacks the durable Core-managed copy authority marker; \
+                 refusing to replay it as a Core-managed {operation_type}",
+                record.operation_id
+            )));
+        }
+        let correlation_matches = match operation_type {
+            "SnapshotVolume" => {
+                snapshot_name_from_correlation(record.correlation_id.as_deref())
+                    == Some(correlation_payload)
+            }
+            _ => record.correlation_id.as_deref() == Some(correlation_payload),
+        };
+        if !correlation_matches {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled for payload '{}', not '{}'",
+                record.operation_id,
+                record.correlation_id.as_deref().unwrap_or("<missing>"),
+                correlation_payload
+            )));
+        }
+        let desired_generation = record.desired_generation.ok_or_else(|| {
+            ControlPlaneServiceError::FailedPrecondition(format!(
+                "Core copy operation {} has no positive durable desired_generation; replay authority cannot be proven",
+                record.operation_id
+            ))
+        })?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            let requested = Self::desired_generation_from_meta(meta)?;
+            if requested != desired_generation {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {}, not {}; a replay \
+                     must repeat the original dispatch generation",
+                    record.operation_id, desired_generation, requested
+                )));
+            }
+        }
+        if let Some(dispatch_node) = record.dispatch_node_id.as_deref() {
+            if !dispatch_node.trim().is_empty() && dispatch_node != node_id.as_str() {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled on node {dispatch_node}, not current volume node {node_id}",
+                    record.operation_id
+                )));
+            }
+        }
+        Ok(CoreVolumeCopyReplay {
+            desired_generation: Some(desired_generation),
+            ..record
+        })
+    }
+
+    async fn lookup_core_volume_copy_replay(
+        &self,
+        meta: &proto::RequestMeta,
+        operation_type: &str,
+        node_id: &NodeId,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+        discriminator: &str,
+    ) -> Result<Option<CoreVolumeCopyReplay>, ControlPlaneServiceError> {
+        let prefix = Self::core_volume_copy_key_prefix();
+        let record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("{prefix}request:{}", meta.operation_id.trim());
+            self.find_volume_copy_replay_by_key(&key, operation_type, volume_id)
+                .await?
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let mut matches = self
+                .find_current_core_volume_copy_replays_by_natural(
+                    operation_type,
+                    volume_id,
+                    correlation_payload,
+                )
+                .await?;
+            if matches.len() > 1 {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "multiple Core-managed {operation_type} operations for volume {volume_id} \
+                     and payload '{correlation_payload}' are journaled; refusing an ambiguous replay"
+                )));
+            }
+            matches.pop()
+        } else {
+            let generation = Self::desired_generation_from_meta(meta)?;
+            let key = format!(
+                "{prefix}{operation_type}:{node_id}:{volume_id}:{generation}:{discriminator}"
+            );
+            self.find_volume_copy_replay_by_key(&key, operation_type, volume_id)
+                .await?
+        };
+        record
+            .map(|record| {
+                self.validate_core_volume_copy_replay(
+                    record,
+                    meta,
+                    operation_type,
+                    volume_id,
+                    correlation_payload,
+                    node_id,
+                )
+            })
+            .transpose()
+    }
+
+    async fn refuse_core_volume_copy_replay_on_legacy(
+        &self,
+        meta: &proto::RequestMeta,
+        operation_type: &str,
+        node_id: &NodeId,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+        discriminator: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let prefix = Self::core_volume_copy_key_prefix();
+        let core_record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("{prefix}request:{}", meta.operation_id.trim());
+            self.find_volume_copy_replay_by_key(&key, operation_type, volume_id)
+                .await?
+                .is_some()
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            !self
+                .find_core_volume_copy_replays_by_natural(
+                    operation_type,
+                    volume_id,
+                    correlation_payload,
+                )
+                .await?
+                .is_empty()
+        } else {
+            let generation = Self::desired_generation_from_meta(meta)?;
+            let key = format!(
+                "{prefix}{operation_type}:{node_id}:{volume_id}:{generation}:{discriminator}"
+            );
+            self.find_volume_copy_replay_by_key(&key, operation_type, volume_id)
+                .await?
+                .is_some()
+        };
+        if core_record {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation for {operation_type} on volume {volume_id} was accepted as \
+                 Core-managed, but the volume node is now 'legacy'; refusing to replay or \
+                 downgrade that operation"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn refuse_legacy_volume_copy_replay_on_core(
+        &self,
+        meta: &proto::RequestMeta,
+        operation_type: &str,
+        node_id: &NodeId,
+        volume_id: &ResourceId,
+        correlation_payload: &str,
+        discriminator: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let legacy_replay = if !meta.operation_id.trim().is_empty() {
+            let key = format!("request:{}", meta.operation_id.trim());
+            self.find_volume_copy_replay_by_key(&key, operation_type, volume_id)
+                .await?
+                .is_some()
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let correlation_match = Self::copy_correlation_match_sql(operation_type);
+            let sql = format!(
+                "{} WHERE operation_type = ? AND resource_id = ? \
+                    AND {correlation_match} AND idempotency_key NOT LIKE ? \
+                 ORDER BY requested_at ASC, operation_id ASC LIMIT 1",
+                Self::VOLUME_COPY_REPLAY_SELECT
+            );
+            let rows: Vec<VolumeCopyReplayRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(operation_type)
+                .bind(volume_id.as_str())
+                .bind(correlation_payload)
+                .bind(format!("{}%", Self::core_volume_copy_key_prefix()))
+                .fetch_all(self.operation_repo.pool())
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to read legacy {operation_type} replay rows: {e}"
+                    ))
+                })?;
+            !rows.is_empty()
+        } else {
+            let generation = Self::desired_generation_from_meta(meta)?;
+            let key =
+                format!("{operation_type}:{node_id}:{volume_id}:{generation}:{discriminator}");
+            self.find_volume_copy_replay_by_key(&key, operation_type, volume_id)
+                .await?
+                .is_some()
+        };
+        if legacy_replay {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "legacy {operation_type} operation for volume {volume_id} is already journaled, \
+                 but the volume node is now 'core-managed'; refusing to replay or upgrade it"
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -5983,6 +6532,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 None,
                 None,
                 None,
+                None,
             )
             .await?;
 
@@ -6105,6 +6655,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("vm={}:force={}", attached_vm_id, request.force)),
                 dispatch_node_id.as_deref(),
                 placement_guard.as_ref(),
+                None,
                 None,
                 None,
                 None,
@@ -6277,6 +6828,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 expected_generation,
                 replay_idempotency_key,
                 replay_generation,
+                None,
             )
             .await?;
 
@@ -6361,33 +6913,110 @@ impl LifecycleService for LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
-        let node_id = Self::parse_node_id(request.node_id)?;
+        let _request_node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
         Self::validate_snapshot_name(&request.snapshot_name)?;
 
-        // E04: volume snapshot is a Core execution operation on core-managed
-        // nodes (the agent journals it and the Core executor runs it), so the
-        // accept-time mode refusal is gone here. The agent-side capability /
-        // backend enforcement remains the boundary. Restore and delete-snapshot
-        // still refuse on core-managed nodes below.
-
-        // E04 live-leg fix: the orchestrator dispatches the snapshot name
-        // from `operations.correlation_id`. Writing it only into the
-        // idempotency discriminator left the column NULL, so the agent
-        // received an empty `snapshot_name` and refused every accepted
-        // operation ("must not be empty") after three retries. The dispatch
-        // payload is derived from the same value as the discriminator
-        // (`snapshot_name=<name>` → `<name>`); the idempotency key is
-        // unchanged.
+        let summary = self
+            .desired_state_repo
+            .get_volume_summary(&volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "volume snapshot requires a durable volume record for {volume_id}"
+                ))
+            })?;
+        let (authority, volume_node_id) = self
+            .resolve_volume_copy_authority("volume snapshot", &volume_id, &summary)
+            .await?;
+        let core_managed = matches!(authority, VolumeCopyAuthority::CoreManaged);
+        let discriminator = format!("snapshot_name={}", request.snapshot_name);
+        let correlation_payload = request.snapshot_name.clone();
+        let mut replay_idempotency_key = None;
+        let mut replay_generation = None;
+        match authority {
+            VolumeCopyAuthority::Legacy => {
+                self.refuse_core_volume_copy_replay_on_legacy(
+                    &meta,
+                    "SnapshotVolume",
+                    &volume_node_id,
+                    &volume_id,
+                    &correlation_payload,
+                    &discriminator,
+                )
+                .await?;
+            }
+            VolumeCopyAuthority::CoreManaged => {
+                self.refuse_legacy_volume_copy_replay_on_core(
+                    &meta,
+                    "SnapshotVolume",
+                    &volume_node_id,
+                    &volume_id,
+                    &correlation_payload,
+                    &discriminator,
+                )
+                .await?;
+                if let Some(replay) = self
+                    .lookup_core_volume_copy_replay(
+                        &meta,
+                        "SnapshotVolume",
+                        &volume_node_id,
+                        &volume_id,
+                        &correlation_payload,
+                        &discriminator,
+                    )
+                    .await?
+                {
+                    match replay.status {
+                        OperationStatus::Succeeded => {
+                            return Ok(Self::ok_ack(
+                                &replay.operation_id,
+                                "snapshot volume accepted",
+                            ));
+                        }
+                        OperationStatus::Failed
+                            if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
+                        {
+                            return Err(Self::node_removed_during_admission());
+                        }
+                        OperationStatus::Pending
+                        | OperationStatus::Accepted
+                        | OperationStatus::Running
+                        | OperationStatus::RetryPending
+                        | OperationStatus::AwaitingOperatorInput
+                        | OperationStatus::Failed => {
+                            replay_idempotency_key = Some(replay.idempotency_key.clone());
+                            replay_generation = replay.desired_generation;
+                        }
+                        status => {
+                            return Err(ControlPlaneServiceError::Conflict(format!(
+                                "operation {} is already terminal with status {}; a new volume \
+                                 snapshot requires a new operation id and observation",
+                                replay.operation_id,
+                                status.as_str()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let key_prefix = core_managed.then(Self::core_volume_copy_key_prefix);
+        let pre_create_replay = replay_idempotency_key.is_some();
         let (operation_id, desired_generation, operation_created) = self
-            .create_operation_and_emit_with_correlation(
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "SnapshotVolume",
-                node_id.clone(),
+                volume_node_id,
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
-                Some(format!("snapshot_name={}", request.snapshot_name)),
-                Some(request.snapshot_name.clone()),
+                Some(discriminator),
+                Some(correlation_payload.clone()),
+                None,
+                None,
+                None,
+                replay_idempotency_key,
+                replay_generation,
+                key_prefix.as_deref(),
             )
             .await?;
         self.ensure_snapshot_replay_matches(
@@ -6395,11 +7024,15 @@ impl LifecycleService for LifecycleServiceImplementation {
             operation_created,
             "SnapshotVolume",
             &volume_id,
-            &request.snapshot_name,
+            &correlation_payload,
         )
         .await?;
-        self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
-            .await?;
+        self.backfill_dispatch_payload(
+            &operation_id,
+            operation_created || pre_create_replay,
+            &correlation_payload,
+        )
+        .await?;
 
         self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
@@ -6411,7 +7044,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
                         snapshot_op: Some("create".to_string()),
-                        snapshot_name: Some(request.snapshot_name),
+                        snapshot_name: Some(correlation_payload.clone()),
                         snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
@@ -6566,6 +7199,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 expected_generation,
                 replay_idempotency_key,
                 replay_generation,
+                None,
             )
             .await?;
 
@@ -6820,6 +7454,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 expected_generation,
                 replay_idempotency_key,
                 replay_generation,
+                None,
             )
             .await?;
 
@@ -6934,17 +7569,10 @@ impl LifecycleService for LifecycleServiceImplementation {
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
-        let node_id = Self::parse_node_id(request.node_id)?;
+        let _request_node_id = Self::parse_node_id(request.node_id)?;
         let source_volume_id = Self::parse_volume_id(request.source_volume_id)?;
         let target_volume_id = Self::parse_volume_id(request.target_volume_id)?;
 
-        // #380: the clone intent used to PATCH a `volume_desired_state`
-        // row for the target volume that nothing ever created — the FK
-        // violation surfaced as a bare `volume with id {target} not
-        // found`. Validate up front and materialize the target below in
-        // one store transaction (`volumes` row with the source's shape +
-        // the VDS intent row; #384 made that transaction strict and
-        // self-contained — see `materialize_clone_target`).
         let source = self
             .desired_state_repo
             .get_volume_summary(&source_volume_id)
@@ -6955,19 +7583,79 @@ impl LifecycleService for LifecycleServiceImplementation {
                     source_volume_id
                 ))
             })?;
-        // #384: the target-absence pre-check runs only for requests
-        // WITHOUT a caller-supplied `meta.operation_id` (the BFF and
-        // chvctl shape — every existing client). A caller-supplied
-        // operation_id opts into idempotent-replay semantics: on replay
-        // the target legitimately exists (this operation materialized
-        // it earlier), so the pre-check must not reject the request —
-        // the transactional core in the store decides (own earlier
-        // materialization → idempotent success; anything else on the
-        // target id → Conflict). The source pre-check always runs:
-        // materialized volume rows are never deleted (#979 discards only
-        // an unmaterialized clone target before any artifact exists), so
-        // a replay's source is as present as it was the first time.
-        let replay_eligible = !meta.operation_id.trim().is_empty();
+        let (authority, placement_node_id) = self
+            .resolve_volume_copy_authority("volume clone", &source_volume_id, &source)
+            .await?;
+        let core_managed = matches!(authority, VolumeCopyAuthority::CoreManaged);
+        let source_discriminator = format!("source={}", source_volume_id);
+        let correlation_payload = source_discriminator.clone();
+        let mut replay_idempotency_key = None;
+        let mut replay_generation = None;
+        match authority {
+            VolumeCopyAuthority::Legacy => {
+                self.refuse_core_volume_copy_replay_on_legacy(
+                    &meta,
+                    "CloneVolume",
+                    &placement_node_id,
+                    &target_volume_id,
+                    &correlation_payload,
+                    &source_discriminator,
+                )
+                .await?;
+            }
+            VolumeCopyAuthority::CoreManaged => {
+                self.refuse_legacy_volume_copy_replay_on_core(
+                    &meta,
+                    "CloneVolume",
+                    &placement_node_id,
+                    &target_volume_id,
+                    &correlation_payload,
+                    &source_discriminator,
+                )
+                .await?;
+                if let Some(replay) = self
+                    .lookup_core_volume_copy_replay(
+                        &meta,
+                        "CloneVolume",
+                        &placement_node_id,
+                        &target_volume_id,
+                        &correlation_payload,
+                        &source_discriminator,
+                    )
+                    .await?
+                {
+                    match replay.status {
+                        OperationStatus::Succeeded => {
+                            return Ok(Self::ok_ack(&replay.operation_id, "clone volume accepted"));
+                        }
+                        OperationStatus::Failed
+                            if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
+                        {
+                            return Err(Self::node_removed_during_admission());
+                        }
+                        OperationStatus::Pending
+                        | OperationStatus::Accepted
+                        | OperationStatus::Running
+                        | OperationStatus::RetryPending
+                        | OperationStatus::AwaitingOperatorInput
+                        | OperationStatus::Failed => {
+                            replay_idempotency_key = Some(replay.idempotency_key.clone());
+                            replay_generation = replay.desired_generation;
+                        }
+                        status => {
+                            return Err(ControlPlaneServiceError::Conflict(format!(
+                                "operation {} is already terminal with status {}; a new volume \
+                                 clone requires a new operation id and observation",
+                                replay.operation_id,
+                                status.as_str()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        let replay_eligible =
+            !meta.operation_id.trim().is_empty() || replay_idempotency_key.is_some();
         if !replay_eligible
             && self
                 .desired_state_repo
@@ -6981,34 +7669,10 @@ impl LifecycleService for LifecycleServiceImplementation {
             )));
         }
 
-        // #381 review: the clone target materializes on the SOURCE's node
-        // (coherent placement — the orchestrator resolves the dispatch node
-        // from the volumes row), so the operation record must journal that
-        // same node; journaling the raw request node left metadata that
-        // contradicted actual placement for non-BFF callers.
-        let placement_node_id = source
-            .node_id
-            .as_deref()
-            .map(NodeId::new)
-            .transpose()
-            .map_err(|e| {
-                ControlPlaneServiceError::InvalidArgument(format!("invalid source node id: {}", e))
-            })?
-            .unwrap_or_else(|| node_id.clone());
-
-        // E04: clone is a Core execution operation on core-managed nodes (the
-        // agent journals it; the executor holds both source and target volume
-        // locks for the copy window). The accept-time mode refusal is gone;
-        // the agent-side backend/capability enforcement remains the boundary.
-
-        // E04 live-leg fix: `CloneVolume` dispatches its source from
-        // `operations.correlation_id` (the orchestrator strips `source=`).
-        // Writing it only into the idempotency discriminator left the
-        // column NULL, so the agent received an empty source volume id and
-        // refused every accepted clone ("must not be empty").
-        let source_discriminator = format!("source={}", source_volume_id);
+        let key_prefix = core_managed.then(Self::core_volume_copy_key_prefix);
+        let pre_create_replay = replay_idempotency_key.is_some();
         let (operation_id, desired_generation, operation_created) = self
-            .create_operation_and_emit_with_correlation(
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "CloneVolume",
                 placement_node_id.clone(),
                 ResourceKind::Volume,
@@ -7016,37 +7680,21 @@ impl LifecycleService for LifecycleServiceImplementation {
                 &meta,
                 Some(source_discriminator.clone()),
                 Some(source_discriminator.clone()),
+                None,
+                None,
+                None,
+                replay_idempotency_key,
+                replay_generation,
+                key_prefix.as_deref(),
             )
             .await?;
-        self.backfill_dispatch_payload(&operation_id, operation_created, &source_discriminator)
-            .await?;
+        self.backfill_dispatch_payload(
+            &operation_id,
+            operation_created || pre_create_replay,
+            &source_discriminator,
+        )
+        .await?;
 
-        // #384: the target materialization is one BEGIN IMMEDIATE
-        // transaction in the store (strict insert + in-tx source read +
-        // the generation-guarded VDS intent row). Two things this fixes
-        // that the old pre-check-then-`upsert_volume` shape could not:
-        //
-        // - a racing clone onto the SAME caller-supplied target id used
-        //   to pass the pre-check above and then last-writer-wins
-        //   overwrite the winner's row (two live conflicting operations
-        //   on one target); the strict insert now fails the loser closed
-        //   with `Conflict` BEFORE its intent persists — the loser's
-        //   operation is journaled Failed, no second dispatch shape is
-        //   written, and the volumes row keeps exactly the winner's
-        //   shape;
-        // - a resize of the SOURCE committing between the pre-check read
-        //   above and the write used to shape the target from the stale
-        //   capacity; the source row is now re-read inside the same
-        //   transaction that inserts the target (under the RESERVED
-        //   lock), so the read and the write cannot split.
-        //
-        // `own_replay` distinguishes the two ways the strict insert can
-        // find the target row already present: a replayed
-        // `meta.operation_id` (the operation receipt came back
-        // not-created — this request ran before and already
-        // materialized the target) is an idempotent success when the
-        // existing row matches this operation's shape; anything else is
-        // a racing different request and fails closed with Conflict.
         let requested_by = Self::normalize_requested_by(&meta);
         let spec = chv_controlplane_store::CloneTargetSpec {
             target_volume_id: target_volume_id.clone(),
@@ -7058,8 +7706,6 @@ impl LifecycleService for LifecycleServiceImplementation {
             requested_unix_ms: Self::now_ms(),
         };
         if operation_created {
-            // A fresh clone materializes the target and enqueues the row in
-            // one transaction, so the evidence commits with the state.
             self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
                 self.desired_state_repo
                     .materialize_clone_target(
@@ -7073,14 +7719,6 @@ impl LifecycleService for LifecycleServiceImplementation {
             })
             .await?;
         } else {
-            // Idempotent replay: usually the target already exists, so this
-            // call writes no state and enqueues nothing. A replay can still
-            // materialize the target when an earlier attempt crashed between
-            // the operation journal INSERT and the target transaction; that
-            // write must be coupled like a fresh one, so pass the audit and
-            // mark the ticket committed only when the store reports it
-            // created the target. A pure no-op replay keeps the ticket
-            // uncommitted and the middleware records the request directly.
             self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
                 self.desired_state_repo
                     .materialize_clone_target(
@@ -8457,6 +9095,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 expected_generation,
                 replay_idempotency_key,
                 replay_generation,
+                None,
             )
             .await?;
 

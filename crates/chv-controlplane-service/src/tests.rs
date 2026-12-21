@@ -10359,6 +10359,13 @@ async fn clone_test_service() -> (
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ('node-clone-1', 'x86_64', 1, 1024, 'legacy')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let service = LifecycleServiceImplementation::new(
         NodeRepository::new(pool.clone()),
@@ -10643,6 +10650,13 @@ async fn clone_race_test_service() -> (
 
     sqlx::query(
         "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-clone-1', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ('node-clone-1', 'x86_64', 1, 1024, 'legacy')",
     )
     .execute(&pool)
     .await
@@ -13424,6 +13438,17 @@ async fn snapshot_volume_accepts_core_managed_node() {
     .await
     .unwrap();
     assert_eq!(intent.as_deref(), Some("create"));
+    let key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM operations WHERE operation_type = 'SnapshotVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        key,
+        "volume-copy-authority=core-managed;SnapshotVolume:node-cm:vol-cm-1:1:snapshot_name=snap-1",
+        "row 10: Core-managed copy keys carry the durable authority marker"
+    );
 }
 
 #[tokio::test]
@@ -16472,50 +16497,54 @@ async fn clone_volume_accepts_core_managed_placement_node() {
         target, 1,
         "an accepted clone must materialize the target volume row"
     );
-}
-
-#[tokio::test]
-async fn snapshot_family_fails_open_on_unknown_mode() {
-    // NULL column (reported, no mode) and no inventory row at all
-    // (never reported — pre-#378 agents) must BOTH keep accepting: the
-    // agent's fail-closed dispatch remains the enforcement, so the
-    // accept-time check only fires on a definite core-managed report.
-    let (service, pool) = snapshot_family_test_service().await;
-    seed_node_with_authority_mode(&pool, "node-null", None).await;
-    seed_node_without_inventory(&pool, "node-noreport").await;
-    seed_volume_on_node(&pool, "vol-null-1", "node-null").await;
-    seed_volume_on_node(&pool, "vol-noreport-1", "node-noreport").await;
-
-    for (node, volume) in [
-        ("node-null", "vol-null-1"),
-        ("node-noreport", "vol-noreport-1"),
-    ] {
-        let ack = service
-            .snapshot_volume(snapshot_request(node, volume), None)
-            .await
-            .unwrap_or_else(|e| panic!("unknown mode must fail open ({node}): {e:?}"));
-        assert_eq!(
-            ack.result.expect("ack result").status,
-            "OK",
-            "unknown mode must fail open ({node})"
-        );
-    }
-
-    // And the accepts journaled as before: operation Accepted + snapshot
-    // intent written.
-    let statuses: Vec<String> =
-        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'SnapshotVolume'")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(statuses, vec!["Accepted".to_string(); 2]);
-    let intent: Option<String> = sqlx::query_scalar(
-        "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-null-1'",
+    let key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM operations WHERE operation_type = 'CloneVolume'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(intent.as_deref(), Some("create"));
+    assert_eq!(
+        key,
+        "volume-copy-authority=core-managed;CloneVolume:node-cm:vol-dst-cm:1:source=vol-src-cm",
+        "row 10: Core-managed clone keys carry the durable authority marker"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_family_fails_closed_without_explicit_authority() {
+    // Row 10: copy authority is resolved fail-closed from the durable
+    // volume-owning node. NULL, missing inventory, core-native, and unknown
+    // modes must all refuse before journaling anything; only explicit
+    // `legacy` or `core-managed` is accepted.
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-null", None).await;
+    seed_node_without_inventory(&pool, "node-noreport").await;
+    seed_node_with_authority_mode(&pool, "node-native", Some("core-native")).await;
+    seed_node_with_authority_mode(&pool, "node-unknown", Some("future-mode")).await;
+    for (index, (node, volume)) in [
+        ("node-null", "vol-copy-auth-null"),
+        ("node-noreport", "vol-copy-auth-noreport"),
+        ("node-native", "vol-copy-auth-native"),
+        ("node-unknown", "vol-copy-auth-unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        seed_volume_on_node(&pool, volume, node).await;
+        let result = service
+            .snapshot_volume(snapshot_request(node, volume), None)
+            .await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::FailedPrecondition(_))),
+            "{node}: non-explicit authority must fail closed before journaling, got {result:?}"
+        );
+        assert_nothing_journaled(&pool, volume).await;
+        assert_eq!(
+            operation_count(&pool).await,
+            0,
+            "case {index}: no operation journaled"
+        );
+    }
 }
 
 #[tokio::test]
@@ -16595,6 +16624,16 @@ async fn snapshot_volume_accepts_legacy_node_unchanged() {
     .await
     .unwrap();
     assert_eq!(intent.as_deref(), Some("create"));
+    let key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM operations WHERE operation_type = 'SnapshotVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        key, "SnapshotVolume:node-leg:vol-leg-1:1:snapshot_name=snap-1",
+        "row 10: explicit legacy copy keys stay byte-identical and unmarked"
+    );
 }
 
 // ── #495: the check resolves the VOLUME's node (volumes.node_id — what
@@ -16725,34 +16764,23 @@ async fn snapshot_family_uses_volume_node_for_remaining_decisions() {
 }
 
 #[tokio::test]
-async fn snapshot_family_fails_open_when_volume_node_is_null() {
-    // The volume's owning node is unknown (NULL volumes.node_id): the
-    // mode check cannot resolve a node and must fail open — it never
-    // falls back to the request's node, which here names a core-managed
-    // node the old request-node check would have rejected on.
+async fn snapshot_family_fails_closed_when_volume_node_is_null() {
+    // Row 10: the volume's owning node is unknown (NULL volumes.node_id), so
+    // copy authority cannot be proven. Never fall back to the request's node
+    // (here a core-managed node the old request-node check would have used);
+    // refuse before journaling anything.
     let (service, pool) = snapshot_family_test_service().await;
     seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
     seed_volume_without_node(&pool, "vol-orphan").await;
 
-    let ack = service
+    let result = service
         .snapshot_volume(snapshot_request("node-cm", "vol-orphan"), None)
-        .await
-        .expect("NULL volume node must fail open (accept)");
-    assert_eq!(ack.result.expect("ack result").status, "OK");
-
-    let statuses: Vec<String> =
-        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'SnapshotVolume'")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    assert_eq!(statuses, vec!["Accepted".to_string()]);
-    let intent: Option<String> = sqlx::query_scalar(
-        "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-orphan'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(intent.as_deref(), Some("create"));
+        .await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::FailedPrecondition(_))),
+        "missing durable volume placement must fail closed, got {result:?}"
+    );
+    assert_nothing_journaled(&pool, "vol-orphan").await;
 }
 
 // ── #379 DP4: accept-time storage-class capability rejection ──────────
@@ -28276,4 +28304,1327 @@ async fn legacy_resize_remains_available_for_attached_and_non_local_volumes() {
     .await
     .unwrap();
     assert_eq!(attached.as_deref(), Some("vm-legacy-r"));
+}
+
+// ---------------------------------------------------------------------
+// #1050 row 10: Core-managed SnapshotVolume/CloneVolume authority,
+// replay/restart, refusal transitions, and explicit legacy compatibility
+// ---------------------------------------------------------------------
+
+async fn call_copy_accept_with_version(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    kind: &str,
+    node: &str,
+    source: &str,
+    target: &str,
+    operation_id: &str,
+    desired_state_version: &str,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    match kind {
+        "SnapshotVolume" => {
+            let mut request = snapshot_request(node, source);
+            let meta = request.meta.as_mut().expect("snapshot meta");
+            meta.operation_id = operation_id.into();
+            meta.desired_state_version = desired_state_version.into();
+            service.snapshot_volume(request, None).await
+        }
+        "CloneVolume" => {
+            let mut request = clone_request(node, source, target);
+            let meta = request.meta.as_mut().expect("clone meta");
+            meta.operation_id = operation_id.into();
+            meta.desired_state_version = desired_state_version.into();
+            service.clone_volume(request, None).await
+        }
+        other => panic!("unsupported copy kind {other}"),
+    }
+}
+
+async fn copy_operation_identity(
+    pool: &StorePool,
+    operation_id: &str,
+) -> (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+) {
+    sqlx::query_as(
+        "SELECT status, idempotency_key, correlation_id, resource_id, operation_type, \
+                desired_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .fetch_one(pool)
+    .await
+    .expect("read copy operation identity")
+}
+
+#[tokio::test]
+async fn core_managed_copy_keys_are_marked_and_legacy_keys_stay_unmarked() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-copy-core", "node-cm").await;
+    seed_volume_on_node(&pool, "vol-copy-leg", "node-leg").await;
+
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        let target = if kind == "CloneVolume" {
+            "vol-copy-core-dst"
+        } else {
+            ""
+        };
+        let ack = call_copy_accept_with_version(
+            &service,
+            kind,
+            "node-cm",
+            "vol-copy-core",
+            target,
+            &format!("op-core-copy-{kind}"),
+            "1",
+        )
+        .await
+        .expect("Core-managed copy accepts");
+        let op_id = ack.result.expect("ack result").operation_id;
+        let (_, key, correlation, _, _, _) = copy_operation_identity(&pool, &op_id).await;
+        assert_eq!(
+            key,
+            format!("volume-copy-authority=core-managed;request:op-core-copy-{kind}"),
+            "{kind}: Core-managed caller key is prefixed with its durable authority"
+        );
+        assert_eq!(
+            correlation.as_deref(),
+            Some(if kind == "SnapshotVolume" {
+                "snap-1"
+            } else {
+                "source=vol-copy-core"
+            }),
+            "{kind}: raw dispatch payload shape is preserved"
+        );
+
+        let target = if kind == "CloneVolume" {
+            "vol-copy-leg-dst"
+        } else {
+            ""
+        };
+        let ack = call_copy_accept_with_version(
+            &service,
+            kind,
+            "node-leg",
+            "vol-copy-leg",
+            target,
+            &format!("op-leg-copy-{kind}"),
+            "1",
+        )
+        .await
+        .expect("explicit legacy copy accepts unchanged");
+        let op_id = ack.result.expect("ack result").operation_id;
+        let (_, key, correlation, _, _, _) = copy_operation_identity(&pool, &op_id).await;
+        assert_eq!(
+            key,
+            format!("request:op-leg-copy-{kind}"),
+            "{kind}: explicit legacy caller key stays raw and unmarked"
+        );
+        assert_eq!(
+            correlation.as_deref(),
+            Some(if kind == "SnapshotVolume" {
+                "snap-1"
+            } else {
+                "source=vol-copy-leg"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn core_managed_copy_replay_is_idempotent_and_survives_service_restart() {
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-replay";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, "vol-core-replay", node).await;
+        let target = if kind == "CloneVolume" {
+            "vol-core-replay-dst"
+        } else {
+            ""
+        };
+        let operation_key = "op-core-copy-replay";
+
+        let first = call_copy_accept_with_version(
+            &service,
+            kind,
+            node,
+            "vol-core-replay",
+            target,
+            operation_key,
+            "1",
+        )
+        .await
+        .expect("first Core copy accept");
+        let operation_id = first.result.expect("ack result").operation_id;
+        let identity_before = copy_operation_identity(&pool, &operation_id).await;
+        assert!(
+            identity_before
+                .1
+                .starts_with("volume-copy-authority=core-managed;request:"),
+            "{kind}: journaled key is marked: {}",
+            identity_before.1
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        let events_before = operation_event_count(&pool, &operation_id).await;
+        let marker_before = snapshot_marker_columns(&pool, "vol-core-replay").await;
+
+        // Simulate a control-plane process restart: a fresh service over the
+        // same durable store must replay the same journaled operation.
+        let restarted = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let second = call_copy_accept_with_version(
+            &restarted,
+            kind,
+            node,
+            "vol-core-replay",
+            target,
+            operation_key,
+            "1",
+        )
+        .await
+        .expect("restart replay accepts idempotently");
+        assert_eq!(
+            second.result.expect("ack result").operation_id,
+            operation_id,
+            "{kind}: restart replay reuses the same operation"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before + 1,
+            "{kind}: accepted replay re-arms the operation and emits only the \
+             pre-existing OperationStarted event, with no second dispatch row"
+        );
+        let events_after_replay = operation_event_count(&pool, &operation_id).await;
+        assert_eq!(
+            copy_operation_identity(&pool, &operation_id).await,
+            identity_before,
+            "{kind}: replay preserves the durable row"
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-core-replay").await,
+            marker_before,
+            "{kind}: replay preserves the snapshot marker"
+        );
+
+        // A terminal-success replay returns the original operation without
+        // rewriting it or re-running side effects.
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded', \
+                    completed_at = '2026-01-01T00:00:05Z' \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let terminal_identity = copy_operation_identity(&pool, &operation_id).await;
+        let third = call_copy_accept_with_version(
+            &restarted,
+            kind,
+            node,
+            "vol-core-replay",
+            target,
+            operation_key,
+            "1",
+        )
+        .await
+        .expect("terminal success replay accepts");
+        assert_eq!(third.result.expect("ack result").operation_id, operation_id);
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_after_replay,
+            "{kind}: Succeeded replay appends no event"
+        );
+        assert_eq!(
+            copy_operation_identity(&pool, &operation_id).await,
+            terminal_identity,
+            "{kind}: Succeeded replay keeps the terminal state untouched"
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-core-replay").await,
+            marker_before,
+            "{kind}: Succeeded replay rewrites no marker"
+        );
+    }
+}
+
+#[tokio::test]
+async fn core_managed_copy_auto_replay_reuses_marked_journal_identity() {
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-auto";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, "vol-core-auto", node).await;
+        let target = if kind == "CloneVolume" {
+            "vol-core-auto-dst"
+        } else {
+            ""
+        };
+
+        let first = call_copy_accept_with_version(
+            &service,
+            kind,
+            node,
+            "vol-core-auto",
+            target,
+            "",
+            "auto",
+        )
+        .await
+        .expect("auto Core copy accept");
+        let operation_id = first.result.expect("ack result").operation_id;
+        let identity_before = copy_operation_identity(&pool, &operation_id).await;
+        assert!(
+            identity_before
+                .1
+                .starts_with("volume-copy-authority=core-managed;"),
+            "{kind}: auto key is marked: {}",
+            identity_before.1
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+
+        let replay = call_copy_accept_with_version(
+            &service,
+            kind,
+            node,
+            "vol-core-auto",
+            target,
+            "",
+            "auto",
+        )
+        .await
+        .expect("auto replay accepts");
+        assert_eq!(
+            replay.result.expect("ack result").operation_id,
+            operation_id
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            copy_operation_identity(&pool, &operation_id).await,
+            identity_before,
+            "{kind}: auto replay reuses the generation-derived marked operation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn core_managed_copy_explicit_replay_rejects_mismatched_dispatch_generation() {
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-gen";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, "vol-core-gen", node).await;
+        let target = if kind == "CloneVolume" {
+            "vol-core-gen-dst"
+        } else {
+            ""
+        };
+
+        let first = call_copy_accept_with_version(
+            &service,
+            kind,
+            node,
+            "vol-core-gen",
+            target,
+            "op-core-gen",
+            "1",
+        )
+        .await
+        .expect("explicit generation Core accept");
+        let operation_id = first.result.expect("ack result").operation_id;
+        let identity_before = copy_operation_identity(&pool, &operation_id).await;
+        let events_before = operation_event_count(&pool, &operation_id).await;
+        let marker_before = snapshot_marker_columns(&pool, "vol-core-gen").await;
+
+        let result = call_copy_accept_with_version(
+            &service,
+            kind,
+            node,
+            "vol-core-gen",
+            target,
+            "op-core-gen",
+            "2",
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                if message.contains("desired_generation")),
+            "{kind}: mismatched dispatch generation must conflict, got {result:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before
+        );
+        assert_eq!(
+            copy_operation_identity(&pool, &operation_id).await,
+            identity_before
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-core-gen").await,
+            marker_before
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_authority_transitions_refuse_replay_without_mutation() {
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        for core_to_legacy in [true, false] {
+            let (service, pool) = snapshot_family_test_service().await;
+            let node = if core_to_legacy {
+                "node-trans-core"
+            } else {
+                "node-trans-leg"
+            };
+            let initial_authority = if core_to_legacy {
+                "core-managed"
+            } else {
+                "legacy"
+            };
+            seed_node_with_authority_mode(&pool, node, Some(initial_authority)).await;
+            seed_volume_on_node(&pool, "vol-trans", node).await;
+            let target = if kind == "CloneVolume" {
+                "vol-trans-dst"
+            } else {
+                ""
+            };
+            let operation_key = "op-trans-replay";
+
+            let first = call_copy_accept_with_version(
+                &service,
+                kind,
+                node,
+                "vol-trans",
+                target,
+                operation_key,
+                "1",
+            )
+            .await
+            .expect("initial copy accept");
+            let operation_id = first.result.expect("ack result").operation_id;
+
+            sqlx::query("UPDATE node_inventory SET authority_mode = ? WHERE node_id = ?")
+                .bind(if core_to_legacy {
+                    "legacy"
+                } else {
+                    "core-managed"
+                })
+                .bind(node)
+                .execute(&pool)
+                .await
+                .unwrap();
+
+            let identity_before = copy_operation_identity(&pool, &operation_id).await;
+            let events_before = operation_event_count(&pool, &operation_id).await;
+            let marker_before = snapshot_marker_columns(&pool, "vol-trans").await;
+            let target_before = if kind == "CloneVolume" {
+                let volumes: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-trans-dst'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let vds: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-trans-dst'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                (volumes, vds)
+            } else {
+                (0, 0)
+            };
+
+            let result = call_copy_accept_with_version(
+                &service,
+                kind,
+                node,
+                "vol-trans",
+                target,
+                operation_key,
+                "1",
+            )
+            .await;
+            let (expected_from, expected_to) = if core_to_legacy {
+                ("Core-managed", "legacy")
+            } else {
+                ("legacy", "core-managed")
+            };
+            assert!(
+                matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                    if message.contains(expected_from) && message.contains(expected_to)),
+                "{kind} {initial_authority} replay must refuse without mutation, got {result:?}"
+            );
+            assert_eq!(operation_count(&pool).await, 1);
+            assert_eq!(
+                operation_event_count(&pool, &operation_id).await,
+                events_before
+            );
+            assert_eq!(
+                copy_operation_identity(&pool, &operation_id).await,
+                identity_before,
+                "{kind}: refused replay preserves the operation row"
+            );
+            assert_eq!(
+                snapshot_marker_columns(&pool, "vol-trans").await,
+                marker_before,
+                "{kind}: refused replay preserves the snapshot marker"
+            );
+            if kind == "CloneVolume" {
+                let volumes: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-trans-dst'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let vds: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-trans-dst'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(
+                    (volumes, vds),
+                    target_before,
+                    "{kind}: refused replay does not touch the clone target"
+                );
+            }
+        }
+    }
+}
+
+async fn volume_desired_generation(pool: &StorePool, volume_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?")
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("read volume desired generation")
+}
+
+async fn mark_core_copy_succeeded(
+    pool: &StorePool,
+    operation_id: &str,
+    clear_snapshot_marker_volume: Option<&str>,
+) {
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', error_code = NULL, \
+         error_message = NULL, completed_at = '2026-01-01T00:00:05Z' \
+         WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .expect("mark Core copy operation succeeded");
+    if let Some(volume_id) = clear_snapshot_marker_volume {
+        sqlx::query(
+            "UPDATE volume_desired_state SET snapshot_op = NULL, snapshot_name = NULL, \
+             snapshot_operation_id = NULL WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("clear snapshot marker after terminal success");
+    }
+}
+
+/// Finding 2: a Succeeded auto-replay row is not replayable once a later
+/// same-name snapshot delete supersedes it, and after a delete/recreate only
+/// the newest incarnation is returned.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_excludes_stale_success_after_delete_and_recreate() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe).await;
+    let node = "node-core-snap-current";
+    let volume = "vol-core-snap-current";
+    seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+    seed_core_snapshot_delete_volume(&pool, volume, node).await;
+
+    let first =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("first Core snapshot accept");
+    let first_op = first.result.expect("ack result").operation_id;
+    let (_, first_key, first_correlation, _, _, first_generation) =
+        copy_operation_identity(&pool, &first_op).await;
+    assert!(first_key.starts_with("volume-copy-authority=core-managed;"));
+    assert_eq!(first_correlation.as_deref(), Some("snap-1"));
+    let first_generation = first_generation.expect("first snapshot generation");
+    assert_eq!(
+        volume_desired_generation(&pool, volume).await,
+        first_generation
+    );
+    mark_core_copy_succeeded(&pool, &first_op, Some(volume)).await;
+
+    let replay =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("current Succeeded snapshot replays");
+    assert_eq!(replay.result.expect("ack result").operation_id, first_op);
+
+    // Delete the same snapshot name at the current observed generation.
+    let observed_generation = volume_desired_generation(&pool, volume).await;
+    let mut delete_request = delete_snapshot_request(node, volume);
+    delete_request.meta.as_mut().unwrap().operation_id = String::new();
+    delete_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    delete_request.expected_generation = observed_generation as u64;
+    let delete_ack = service
+        .delete_volume_snapshot(delete_request, None)
+        .await
+        .expect("Core snapshot delete accepted");
+    let delete_op = delete_ack.result.expect("ack result").operation_id;
+    let consumed = copy_operation_identity(&pool, &delete_op).await;
+    let delete_generation = consumed.5.expect("delete dispatch generation");
+    assert!(delete_generation > first_generation);
+    mark_core_snapshot_delete_succeeded(&pool, &delete_op, volume).await;
+
+    // The old Succeeded create must not be returned as a stale success; a
+    // fresh create journals a new operation.
+    let recreated =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("recreated snapshot accepts as a fresh operation");
+    let recreated_op = recreated.result.expect("ack result").operation_id;
+    assert_ne!(
+        recreated_op, first_op,
+        "a deleted snapshot's old success must not be replayed"
+    );
+    let (status, key, correlation, resource_id, operation_type, generation) =
+        copy_operation_identity(&pool, &recreated_op).await;
+    assert_eq!(status, "Accepted");
+    assert!(key.starts_with("volume-copy-authority=core-managed;"));
+    assert_eq!(correlation.as_deref(), Some("snap-1"));
+    assert_eq!(resource_id.as_deref(), Some(volume));
+    assert_eq!(operation_type, "SnapshotVolume");
+    assert!(
+        generation.is_some_and(|generation| generation > delete_generation),
+        "recreated snapshot has a later dispatch generation"
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+    assert_eq!(
+        snapshot_marker_columns(&pool, volume).await,
+        (
+            Some("create".to_string()),
+            Some("snap-1".to_string()),
+            Some(recreated_op.clone())
+        )
+    );
+
+    mark_core_copy_succeeded(&pool, &recreated_op, Some(volume)).await;
+    let events_before_replay = operation_event_count(&pool, &recreated_op).await;
+    let newest =
+        call_copy_accept_with_version(&service, "SnapshotVolume", node, volume, "", "", "auto")
+            .await
+            .expect("newest snapshot incarnation replays");
+    assert_eq!(
+        newest.result.expect("ack result").operation_id,
+        recreated_op,
+        "delete+recreate must return the newest create, not the stale first one"
+    );
+    assert_eq!(operation_count(&pool).await, 3);
+    assert_eq!(
+        operation_event_count(&pool, &recreated_op).await,
+        events_before_replay,
+        "terminal replay must not append an event"
+    );
+}
+
+/// Finding 2: a Succeeded auto-replay clone row is not replayable after its
+/// target is tombstoned (`Deleting`) or reclaimed; a reclaimed target may be
+/// freshly cloned and then only the newest incarnation replays.
+#[tokio::test]
+async fn core_managed_clone_auto_replay_excludes_stale_success_after_tombstone_and_reclaim() {
+    for mode in ["tombstone", "reclaim"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-clone-current";
+        let source = "vol-core-clone-current-src";
+        let target = "vol-core-clone-current-dst";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, source, node).await;
+
+        let first = call_copy_accept_with_version(
+            &service,
+            "CloneVolume",
+            node,
+            source,
+            target,
+            "",
+            "auto",
+        )
+        .await
+        .expect("first Core clone accept");
+        let first_op = first.result.expect("ack result").operation_id;
+        let (_, _, correlation, resource_id, operation_type, first_generation) =
+            copy_operation_identity(&pool, &first_op).await;
+        assert_eq!(
+            correlation.as_deref(),
+            Some("source=vol-core-clone-current-src")
+        );
+        assert_eq!(resource_id.as_deref(), Some(target));
+        assert_eq!(operation_type, "CloneVolume");
+        let first_generation = first_generation.expect("first clone generation");
+        let owner: Option<String> = sqlx::query_scalar(
+            "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(target)
+        .fetch_one(&pool)
+        .await
+        .expect("read clone target owner");
+        assert_eq!(owner.as_deref(), Some(first_op.as_str()));
+        mark_core_copy_succeeded(&pool, &first_op, None).await;
+
+        let replay = call_copy_accept_with_version(
+            &service,
+            "CloneVolume",
+            node,
+            source,
+            target,
+            "",
+            "auto",
+        )
+        .await
+        .expect("current Succeeded clone replays");
+        assert_eq!(replay.result.expect("ack result").operation_id, first_op);
+
+        if mode == "tombstone" {
+            sqlx::query(
+                "UPDATE volume_desired_state SET desired_status = 'Deleting', \
+                 desired_generation = desired_generation + 1 WHERE volume_id = ?",
+            )
+            .bind(target)
+            .execute(&pool)
+            .await
+            .expect("tombstone clone target");
+            sqlx::query(
+                "INSERT INTO operations \
+                 (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                  status, desired_generation, requested_at, updated_at) \
+                 VALUES ('op-delete-clone-current', 'idem-op-delete-clone-current', 'volume', ?, \
+                         'DeleteVolume', 'Succeeded', ?, \
+                         '2026-01-01T00:00:06Z', '2026-01-01T00:00:06Z')",
+            )
+            .bind(target)
+            .bind(first_generation + 1)
+            .execute(&pool)
+            .await
+            .expect("seed succeeded DeleteVolume tombstone");
+            let operations_before = operation_count(&pool).await;
+            let events_before = operation_event_count(&pool, &first_op).await;
+
+            let result = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await;
+            assert!(
+                matches!(
+                    result,
+                    Err(ControlPlaneServiceError::InvalidArgument(ref message))
+                        if message.contains("target volume id already exists")
+                ),
+                "{mode}: a tombstoned stale success must not replay, got {result:?}"
+            );
+            assert_eq!(
+                operation_count(&pool).await,
+                operations_before,
+                "{mode}: the refusal journals no fresh clone operation"
+            );
+            assert_eq!(
+                operation_event_count(&pool, &first_op).await,
+                events_before,
+                "{mode}: the refusal does not touch the stale operation"
+            );
+            let desired_status: Option<String> = sqlx::query_scalar(
+                "SELECT desired_status FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(target)
+            .fetch_one(&pool)
+            .await
+            .expect("read tombstoned target status");
+            assert_eq!(desired_status.as_deref(), Some("Deleting"));
+        } else {
+            sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = ?")
+                .bind(target)
+                .execute(&pool)
+                .await
+                .expect("reclaim target desired state");
+            sqlx::query("DELETE FROM volumes WHERE volume_id = ?")
+                .bind(target)
+                .execute(&pool)
+                .await
+                .expect("reclaim target volume row");
+
+            let fresh = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await
+            .expect("a reclaimed target accepts a fresh clone");
+            let fresh_op = fresh.result.expect("ack result").operation_id;
+            assert_ne!(fresh_op, first_op);
+            assert_eq!(operation_count(&pool).await, 2);
+            let fresh_identity = copy_operation_identity(&pool, &fresh_op).await;
+            assert_eq!(
+                fresh_identity.2.as_deref(),
+                Some("source=vol-core-clone-current-src")
+            );
+            assert_eq!(fresh_identity.3.as_deref(), Some(target));
+            assert_eq!(fresh_identity.4, "CloneVolume");
+            assert!(fresh_identity
+                .5
+                .is_some_and(|generation| generation > first_generation));
+            let owner: Option<String> = sqlx::query_scalar(
+                "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+            )
+            .bind(target)
+            .fetch_one(&pool)
+            .await
+            .expect("read fresh clone target owner");
+            assert_eq!(owner.as_deref(), Some(fresh_op.as_str()));
+            let target_count: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+                    .bind(target)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count recreated target");
+            assert_eq!(target_count, 1);
+
+            mark_core_copy_succeeded(&pool, &fresh_op, None).await;
+            let events_before = operation_event_count(&pool, &fresh_op).await;
+            let newest = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await
+            .expect("fresh clone incarnation replays");
+            assert_eq!(
+                newest.result.expect("ack result").operation_id,
+                fresh_op,
+                "{mode}: only the newest clone incarnation may replay"
+            );
+            assert_eq!(operation_count(&pool).await, 2);
+            assert_eq!(operation_event_count(&pool, &fresh_op).await, events_before);
+        }
+    }
+}
+
+/// Finding 2: unrelated generation advances on the copied artifact preserve
+/// idempotent auto replay of a still-current Succeeded copy.
+#[tokio::test]
+async fn core_managed_copy_auto_replay_preserves_terminal_success_across_unrelated_generation_bump()
+{
+    for kind in ["SnapshotVolume", "CloneVolume"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-bump";
+        let source = "vol-core-bump";
+        let target = if kind == "CloneVolume" {
+            "vol-core-bump-dst"
+        } else {
+            ""
+        };
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, source, node).await;
+
+        let first = call_copy_accept_with_version(&service, kind, node, source, target, "", "auto")
+            .await
+            .expect("auto Core copy accept");
+        let operation_id = first.result.expect("ack result").operation_id;
+        mark_core_copy_succeeded(
+            &pool,
+            &operation_id,
+            (kind == "SnapshotVolume").then_some(source),
+        )
+        .await;
+        let identity_before = copy_operation_identity(&pool, &operation_id).await;
+
+        let copied_volume = if kind == "SnapshotVolume" {
+            source
+        } else {
+            target
+        };
+        let generation_before = volume_desired_generation(&pool, copied_volume).await;
+        sqlx::query(
+            "UPDATE volume_desired_state SET desired_generation = desired_generation + 7 \
+             WHERE volume_id = ?",
+        )
+        .bind(copied_volume)
+        .execute(&pool)
+        .await
+        .expect("simulate unrelated generation advance");
+        let generation_after = volume_desired_generation(&pool, copied_volume).await;
+        assert_eq!(generation_after, generation_before + 7);
+
+        let replay =
+            call_copy_accept_with_version(&service, kind, node, source, target, "", "auto")
+                .await
+                .expect("current Succeeded copy still replays after unrelated generation advance");
+        assert_eq!(
+            replay.result.expect("ack result").operation_id,
+            operation_id,
+            "{kind}: unrelated attach/resize generation changes must not orphan a current copy"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            copy_operation_identity(&pool, &operation_id).await,
+            identity_before,
+            "{kind}: replay preserves the durable operation"
+        );
+        assert_eq!(
+            volume_desired_generation(&pool, copied_volume).await,
+            generation_after,
+            "{kind}: replay does not rewrite the unrelated generation"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_core_copy_operation_for_replay(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    resource_id: &str,
+    correlation_id: &str,
+    status: &str,
+    error_code: Option<&str>,
+    desired_generation: i64,
+    requested_at: &str,
+) {
+    let terminal = matches!(
+        status,
+        "Succeeded" | "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+    );
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, error_code, \
+          requested_at, updated_at, completed_at) \
+         VALUES (?, ?, 'volume', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(operation_id)
+    .bind(format!(
+        "{VOLUME_COPY_AUTHORITY_PREFIX}core-managed;idem-{operation_id}"
+    ))
+    .bind(resource_id)
+    .bind(operation_type)
+    .bind(status)
+    .bind(desired_generation)
+    .bind(correlation_id)
+    .bind(error_code)
+    .bind(requested_at)
+    .bind(requested_at)
+    .bind(terminal.then_some("2026-01-01T00:00:05Z"))
+    .execute(pool)
+    .await
+    .expect("insert Core copy operation row");
+}
+
+async fn accept_core_snapshot_auto(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    node: &str,
+    volume: &str,
+    snapshot_name: &str,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    let mut request = snapshot_request(node, volume);
+    request.snapshot_name = snapshot_name.into();
+    let meta = request.meta.as_mut().expect("snapshot meta");
+    meta.operation_id = String::new();
+    meta.desired_state_version = "auto".into();
+    service.snapshot_volume(request, None).await
+}
+
+/// Finding 1: natural auto replay excludes every stale terminal status, not
+/// only `Succeeded`. A dead generation's `Failed/NODE_REMOVED` refusal (or
+/// `Rejected`/`Cancelled`/`Stale`/`Conflict`) must not be revived once a later
+/// same-name snapshot operation describes the current incarnation.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_excludes_stale_terminal_statuses() {
+    for (status, error_code) in [
+        ("Failed", Some("NODE_REMOVED")),
+        ("Rejected", None),
+        ("Cancelled", None),
+        ("Stale", None),
+        ("Conflict", None),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-stale-terminal";
+        let volume = "vol-core-stale-terminal";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-stale-terminal",
+            "SnapshotVolume",
+            volume,
+            "snap-1",
+            status,
+            error_code,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-later-delete",
+            "DeleteVolumeSnapshot",
+            volume,
+            "snap-1",
+            "Succeeded",
+            None,
+            2,
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let ack = accept_core_snapshot_auto(&service, node, volume, "snap-1")
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{status} stale terminal row must not be replayed: {error:?}")
+            });
+        let operation_id = ack.result.expect("ack result").operation_id;
+        assert_ne!(
+            operation_id, "op-stale-terminal",
+            "{status}: a superseded terminal row must not be revived"
+        );
+        assert_eq!(operation_count(&pool).await, 3);
+        let (row_status, key, correlation, resource_id, operation_type, _) =
+            copy_operation_identity(&pool, &operation_id).await;
+        assert_eq!(row_status, "Accepted", "{status}");
+        assert!(key.starts_with("volume-copy-authority=core-managed;"));
+        assert_eq!(correlation.as_deref(), Some("snap-1"));
+        assert_eq!(resource_id.as_deref(), Some(volume));
+        assert_eq!(operation_type, "SnapshotVolume");
+    }
+}
+
+/// Finding 1: an old stale `Failed/NODE_REMOVED` row next to the current
+/// `Succeeded` incarnation must not fill both rows of `LIMIT 2` and trigger an
+/// ambiguous-replay refusal; only the current incarnation is replayed.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_ignores_stale_failed_beside_current_succeeded() {
+    let (service, pool) = snapshot_family_test_service().await;
+    let node = "node-core-stale-failed-current";
+    let volume = "vol-core-stale-failed-current";
+    seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+    seed_volume_on_node(&pool, volume, node).await;
+    seed_core_copy_operation_for_replay(
+        &pool,
+        "op-stale-failed",
+        "SnapshotVolume",
+        volume,
+        "snap-1",
+        "Failed",
+        Some("NODE_REMOVED"),
+        1,
+        "2026-01-01T00:00:00Z",
+    )
+    .await;
+    seed_core_copy_operation_for_replay(
+        &pool,
+        "op-current-succeeded",
+        "SnapshotVolume",
+        volume,
+        "snap-1",
+        "Succeeded",
+        None,
+        2,
+        "2026-01-01T00:00:01Z",
+    )
+    .await;
+
+    let ack = accept_core_snapshot_auto(&service, node, volume, "snap-1")
+        .await
+        .expect("current Succeeded incarnation replays without stale ambiguity");
+    assert_eq!(
+        ack.result.expect("ack result").operation_id,
+        "op-current-succeeded"
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+}
+
+/// Finding 1: stale terminal clone rows are excluded after the target is
+/// tombstoned or reclaimed, for every terminal status. Tombstone leaves the
+/// target existing and refuses a new clone; reclaim permits a fresh clone that
+/// then owns the new incarnation.
+#[tokio::test]
+async fn core_managed_clone_auto_replay_excludes_stale_terminal_statuses_after_tombstone_and_reclaim(
+) {
+    for (status, error_code) in [
+        ("Failed", Some("NODE_REMOVED")),
+        ("Rejected", None),
+        ("Cancelled", None),
+        ("Stale", None),
+        ("Conflict", None),
+    ] {
+        for mode in ["tombstone", "reclaim"] {
+            let (service, pool) = snapshot_family_test_service().await;
+            let node = "node-core-clone-stale-terminal";
+            let source = "vol-core-clone-stale-src";
+            let target = "vol-core-clone-stale-dst";
+            seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+            seed_volume_on_node(&pool, source, node).await;
+
+            let first = call_copy_accept_with_version(
+                &service,
+                "CloneVolume",
+                node,
+                source,
+                target,
+                "",
+                "auto",
+            )
+            .await
+            .expect("initial clone accept");
+            let first_op = first.result.expect("ack result").operation_id;
+            let (_, _, _, _, _, first_generation) = copy_operation_identity(&pool, &first_op).await;
+            let first_generation = first_generation.expect("first clone generation");
+            sqlx::query(
+                "UPDATE operations SET status = ?, error_code = ?, completed_at = ? \
+                 WHERE operation_id = ?",
+            )
+            .bind(status)
+            .bind(error_code)
+            .bind(terminal_completed_at(status))
+            .bind(&first_op)
+            .execute(&pool)
+            .await
+            .expect("mark first clone terminal");
+
+            if mode == "tombstone" {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET desired_status = 'Deleting', \
+                     desired_generation = desired_generation + 1 WHERE volume_id = ?",
+                )
+                .bind(target)
+                .execute(&pool)
+                .await
+                .expect("tombstone clone target");
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+                      status, desired_generation, requested_at, updated_at) \
+                     VALUES ('op-delete-stale-clone', 'idem-op-delete-stale-clone', 'volume', ?, \
+                             'DeleteVolume', 'Succeeded', ?, \
+                             '2026-01-01T00:00:06Z', '2026-01-01T00:00:06Z')",
+                )
+                .bind(target)
+                .bind(first_generation + 1)
+                .execute(&pool)
+                .await
+                .expect("seed succeeded DeleteVolume tombstone");
+                let operations_before = operation_count(&pool).await;
+                let result = call_copy_accept_with_version(
+                    &service,
+                    "CloneVolume",
+                    node,
+                    source,
+                    target,
+                    "",
+                    "auto",
+                )
+                .await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(ControlPlaneServiceError::InvalidArgument(ref message))
+                            if message.contains("target volume id already exists")
+                    ),
+                    "{status}/{mode}: tombstoned stale terminal row must not replay, got {result:?}"
+                );
+                assert_eq!(
+                    operation_count(&pool).await,
+                    operations_before,
+                    "{status}/{mode}: refusal journals no fresh clone"
+                );
+            } else {
+                sqlx::query("DELETE FROM volume_desired_state WHERE volume_id = ?")
+                    .bind(target)
+                    .execute(&pool)
+                    .await
+                    .expect("reclaim target desired state");
+                sqlx::query("DELETE FROM volumes WHERE volume_id = ?")
+                    .bind(target)
+                    .execute(&pool)
+                    .await
+                    .expect("reclaim target volume row");
+                let fresh = call_copy_accept_with_version(
+                    &service,
+                    "CloneVolume",
+                    node,
+                    source,
+                    target,
+                    "",
+                    "auto",
+                )
+                .await
+                .expect("reclaimed target accepts a fresh clone");
+                let fresh_op = fresh.result.expect("ack result").operation_id;
+                assert_ne!(
+                    fresh_op, first_op,
+                    "{status}/{mode}: reclaimed target must not revive stale terminal clone"
+                );
+                assert_eq!(operation_count(&pool).await, 2);
+                let owner: Option<String> = sqlx::query_scalar(
+                    "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = ?",
+                )
+                .bind(target)
+                .fetch_one(&pool)
+                .await
+                .expect("read fresh clone target owner");
+                assert_eq!(owner.as_deref(), Some(fresh_op.as_str()));
+            }
+        }
+    }
+}
+
+fn terminal_completed_at(status: &str) -> Option<&'static str> {
+    matches!(
+        status,
+        "Succeeded" | "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+    )
+    .then_some("2026-01-01T00:00:05Z")
+}
+
+/// Finding 4: SnapshotVolume natural replay canonicalises candidate
+/// correlations in SQL with the exact lowercase `snapshot_name=` prefix and
+/// exact case-sensitive equality. Names containing uppercase, `%`, or `_`
+/// replay from prefixed rows only when they match exactly.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_matches_prefixed_special_names_exactly() {
+    for (snapshot_name, mismatch_name) in [
+        ("Snap_Case", "snap_case"),
+        ("snap%one", "snapXone"),
+        ("snap_1", "snapX1"),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-prefixed-name";
+        let volume = "vol-core-prefixed-name";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-prefixed-name",
+            "SnapshotVolume",
+            volume,
+            &format!("snapshot_name={snapshot_name}"),
+            "Succeeded",
+            None,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let ack = accept_core_snapshot_auto(&service, node, volume, snapshot_name)
+            .await
+            .expect("exact prefixed row replays");
+        assert_eq!(
+            ack.result.expect("ack result").operation_id,
+            "op-prefixed-name",
+            "{snapshot_name}: canonical SQL and validation must accept the prefixed row"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-prefixed-name",
+            "SnapshotVolume",
+            volume,
+            &format!("snapshot_name={snapshot_name}"),
+            "Succeeded",
+            None,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let ack = accept_core_snapshot_auto(&service, node, volume, mismatch_name)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{snapshot_name} vs {mismatch_name}: fresh accept failed: {error:?}")
+            });
+        let operation_id = ack.result.expect("ack result").operation_id;
+        assert_ne!(
+            operation_id, "op-prefixed-name",
+            "{snapshot_name} vs {mismatch_name}: replay match must be exact"
+        );
+        assert_eq!(operation_count(&pool).await, 2);
+    }
+}
+
+/// Finding 4: only the exact lowercase `snapshot_name=` prefix is stripped.
+/// Snapshot names that merely look like the prefix (uppercase or an `_`
+/// wildcard position) remain distinct from the name `abc` in incarnation
+/// comparisons.
+#[tokio::test]
+async fn core_managed_snapshot_auto_replay_does_not_strip_lookalike_prefix_names() {
+    for snapshot_name in ["SNAPSHOT_NAME=abc", "snapshotXname=abc"] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node = "node-core-lookalike-name";
+        let volume = "vol-core-lookalike-name";
+        seed_node_with_authority_mode(&pool, node, Some("core-managed")).await;
+        seed_volume_on_node(&pool, volume, node).await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-lookalike-name",
+            "SnapshotVolume",
+            volume,
+            snapshot_name,
+            "Succeeded",
+            None,
+            1,
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_core_copy_operation_for_replay(
+            &pool,
+            "op-other-name",
+            "SnapshotVolume",
+            volume,
+            "abc",
+            "Succeeded",
+            None,
+            2,
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let ack = accept_core_snapshot_auto(&service, node, volume, snapshot_name)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{snapshot_name}: lookalike incarnation comparison failed: {error:?}")
+            });
+        assert_eq!(
+            ack.result.expect("ack result").operation_id,
+            "op-lookalike-name",
+            "{snapshot_name}: a different snapshot name must not supersede this incarnation"
+        );
+        assert_eq!(operation_count(&pool).await, 2);
+    }
 }

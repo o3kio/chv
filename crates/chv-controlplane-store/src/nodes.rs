@@ -27,7 +27,37 @@ pub const VOLUME_CREATE_AUTHORITY_PREFIX: &str = "volume-create-authority=";
 /// payload in `operations.correlation_id`, so the legacy `size=<bytes>`
 /// payload parser remains byte-compatible.
 pub const VOLUME_RESIZE_AUTHORITY_PREFIX: &str = "volume-resize-authority=";
+/// Row 10: durable authority marker for the snapshot/clone copy family.
+/// Encoded as a prefix on `operations.idempotency_key`
+/// (`volume-copy-authority=<authority>;<base key>`) so the historical
+/// `correlation_id` payload (`snapshot_name` / `source=...`) and the exact
+/// clone discard/reclaim guards remain byte-compatible. Only Core-managed
+/// SnapshotVolume/CloneVolume rows are marked; unmarked historical rows keep
+/// their implicit legacy semantics.
+pub const VOLUME_COPY_AUTHORITY_PREFIX: &str = "volume-copy-authority=";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
+
+/// Parse the copy authority marker from an operation idempotency key.
+/// Returns `None` when the key is unmarked or the marker is malformed.
+pub fn volume_copy_authority_from_key(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix(VOLUME_COPY_AUTHORITY_PREFIX)?;
+    let (authority, suffix) = rest.split_once(';')?;
+    if authority.is_empty() || suffix.is_empty() || authority.contains(';') {
+        return None;
+    }
+    Some(authority)
+}
+
+/// Decorate a generated SnapshotVolume/CloneVolume idempotency key with the
+/// durable authority marker. Explicit legacy rows keep their historical raw
+/// key shape.
+pub fn volume_copy_key_with_authority(key: String, authority: &str) -> String {
+    if authority == AUTHORITY_MODE_CORE_MANAGED {
+        format!("{VOLUME_COPY_AUTHORITY_PREFIX}{authority};{key}")
+    } else {
+        key
+    }
+}
 
 /// How long after a rotation a superseded (previous) client serial may prove
 /// possession of the node identity.

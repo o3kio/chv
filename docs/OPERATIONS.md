@@ -532,17 +532,31 @@ tick. Every other operation (including administrative RPCs) keeps the fixed
 
 ### Eligibility
 
-A claimed copy is offloaded only when its target node has
-`node_inventory.authority_mode = 'legacy'` **and** advertises
+A claimed legacy copy is offloaded only when its row is unmarked legacy
+compatibility work, its target node has
+`node_inventory.authority_mode = 'legacy'`, **and** that node advertises
 `legacy_copy_replay_v1`. The lookup is one batch query per claim; a lookup
-failure fails closed to the historical inline dispatch. Core-managed
-`SnapshotVolume`/`CloneVolume` keep the journal path, and Core-managed
-`RestoreVolume` rows (durable positive `expected_generation`) join the Core
-ack/observation/status path and are never offloaded to the legacy copy lane,
-even if the node later downgrades to `legacy`. Legacy `RestoreVolume` rows
+failure fails closed to the historical inline dispatch. Since row 10
+(#1050), the agent advertises `legacy_copy_replay_v1 = true` only for exact
+`legacy` authority; `core-managed` and `core-native` advertise `false`.
+
+Core-managed `SnapshotVolume`/`CloneVolume` resolve authority fail-closed
+from the durable volume-owning node at accept (missing/NULL/`core-native`/
+unknown refuses before journaling), carry the durable
+`volume-copy-authority=core-managed;` key marker on generated/fixed/request
+keys, dispatch directly to Core without the legacy replay metadata, and use
+the Core ack/observation/status path. They are never offloaded to this lane
+and never emit its metrics. Core-managed `RestoreVolume` rows (durable
+positive `expected_generation`) join the Core ack/observation/status path and
+are never offloaded even if the node later downgrades to `legacy`. The lane
+and its send seams also refuse Core-marked, malformed-marker, and
+authority-mismatched copy rows pre-send, including when a stale/mixed-version
+inventory row still advertises the capability. Legacy `RestoreVolume` rows
 (durable NULL `expected_generation`) remain eligible only on an explicit
-legacy node with the copy capability. `SnapshotVm`, `DeleteVolumeSnapshot`,
-`RestoreSnapshot`, and administrative RPCs are never offloaded.
+legacy node with the copy capability; legacy `SnapshotVolume`/`CloneVolume`
+rows keep their unmarked keys, lane, replay fence/marker, and direct-stord
+behavior. `SnapshotVm`, `DeleteVolumeSnapshot`, `RestoreSnapshot`, and
+administrative RPCs are never offloaded.
 
 ### Queue, concurrency, and deadlines
 
@@ -559,12 +573,15 @@ The lane is configured by `[orchestrator.legacy_copy]` (see
 | `timeout_seconds_per_gib` | 120 | Additional deadline per GiB of target capacity |
 | `timeout_max_seconds` | 604800 | Copy-deadline ceiling |
 
-A queued copy that times out, or a copy that arrives when the queue is full,
-is deferred to `RetryPending` without recording a dispatch attempt and its
-`retry_count` is unchanged. The deadline is
+The queue, concurrency, and admission budgets apply to the legacy lane only.
+A queued legacy copy that times out, or a copy that arrives when the queue is
+full, is deferred to `RetryPending` without recording a dispatch attempt and
+its `retry_count` is unchanged. The capacity-scaled deadline is
 `min(timeout_max_seconds, timeout_base_seconds + ceil(capacity / 1 GiB) *
 timeout_seconds_per_gib)`; unknown, zero, or negative capacity uses the
-ceiling, never the base.
+ceiling, never the base. That deadline formula is shared with direct
+Core-managed copy dispatch, but the legacy lane's queue/concurrency/admission
+budgets and metrics never govern a Core-managed copy row.
 
 ### Ambiguous outcomes and restore
 
@@ -573,33 +590,51 @@ the RPC was sent mean the copy may still be running. The operation stays
 non-terminal: the orchestrator schedules a replay-marked re-dispatch, keeps
 `retry_count` unchanged, and retains the snapshot marker. A legacy copy-lane
 `RestoreVolume` therefore never exhausts the dispatch retry budget through
-observation. The agent's `legacy_copy_replay_v1` fence answers the replay with
+observation. The agent's `legacy_copy_replay_v1` fence answers a legacy replay with
 `in_progress` or the cached terminal ack instead of starting a second copy.
-Core-managed restore uses the Core journal/observation path and never uses
-this legacy copy replay.
+Core-managed copy handlers route to Core authority before replay-fence
+admission, so even a stale control plane replay marker cannot make a
+Core-managed copy read or write `legacy_copy_replay`. Core-managed
+`SnapshotVolume`/`CloneVolume` and `RestoreVolume` use the Core
+journal/observation path; a post-send Core copy timeout stays a truthful
+non-terminal observation with no terminal write and no legacy retry-budget
+consumption.
 
-A pre-send failure (resolve, connect, or dispatch-attempt record) never
-started a copy and uses the ordinary bounded retry policy, which may end in
-`DISPATCH_FAILED`. Deterministic refusals (`UNIMPLEMENTED`, `INVALID_ARGUMENT`,
-stale generation) keep their existing terminal handling.
+A pre-send failure (authority resolution, endpoint resolution, connect, or
+dispatch-attempt record) on a Core-managed copy whose `dispatch_attempts` is
+still zero never started a copy, does not increment `dispatch_attempts`, and
+uses the ordinary bounded retry policy, which may end in `DISPATCH_FAILED`. If
+an earlier dispatch attempt was recorded, a failure before this re-dispatch's
+copy RPC still leaves that earlier execution state unknown and stays in the
+Core observation family instead of consuming the retry budget. Deterministic
+refusals (`UNIMPLEMENTED`, `INVALID_ARGUMENT`, stale generation) keep their
+existing terminal handling.
 
 ### Restart, orphan, and shutdown behaviour
 
-The supervision registry is in memory in one control-plane process. Live
-copies refresh their operation row's `updated_at` every 60 s and are excluded
-from the stuck-operation reaper while the registry owns them. After a control
-plane crash or restart the registry is empty, so the ordinary 600 s copy grace
-reclaims the orphaned `Running` row; the replay marker makes the re-dispatch
-an observation rather than a second copy. There is **no exactly-once outcome
-application across a restart**. No automatic control-plane failover or HA is
-claimed; active-passive replication with manual fenced promotion is design-only
-(ADR-051/E14).
+The supervision registry is in memory in one control-plane process and owns
+only legacy-lane copies. Live legacy copies refresh their operation row's
+`updated_at` every 60 s and are excluded from the stuck-operation reaper while
+the registry owns them. After a control plane crash or restart the registry is
+empty, so the ordinary 600 s copy grace reclaims the orphaned `Running` row;
+the replay marker makes the legacy re-dispatch an observation rather than a
+second copy. Core-managed marked copy rows are not owned by this registry and
+recover through the ordinary 600 s reaper to `Accepted` without losing their
+snapshot marker or retry budget. There is **no exactly-once outcome
+application across a restart** for the legacy lane; Core-managed copy replay
+is guarded by its Core operation identity/status path. No automatic
+control-plane failover or HA is claimed; active-passive replication with
+manual fenced promotion is design-only (ADR-051/E14).
 
-On graceful shutdown the lane stops admitting, drops queued copies without
-sending them, and aborts running tasks without writing lifecycle state. The
-affected rows recover through the same orphan grace.
+On graceful shutdown the legacy lane stops admitting, drops queued legacy
+copies without sending them, and aborts running legacy tasks without writing
+lifecycle state. The affected legacy rows recover through the same orphan
+grace. Core-managed copy rows do not use the legacy lane.
 
 ### Relevant metrics
+
+These metrics are emitted only for legacy supervised-lane copies. Core-managed
+copy rows never enter the lane and emit none of them.
 
 `orchestrator_legacy_copy_queue_depth`,
 `orchestrator_legacy_copy_running`,

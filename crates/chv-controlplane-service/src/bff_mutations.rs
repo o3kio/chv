@@ -4597,6 +4597,13 @@ mod tests {
     async fn clone_volume_commits_the_ticket_with_the_target_transaction() {
         let pool = chv_controlplane_store::test_util::create_test_pool().await;
         seed_volume(&pool, "node-clone", "vol-source").await;
+        sqlx::query(
+            "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES ('node-clone', 'x86_64', 1, 1024, 'legacy')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let service = power_service(&pool);
         let ticket = audit_ticket("volume.clone", "volume", "vol-clone-target");
 

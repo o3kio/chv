@@ -115,13 +115,14 @@ pub use node_agent_credentials::{
     PreparedNodeAgentCredential,
 };
 pub use nodes::{
-    IssuedNodeCertificateSerial, NodeBootstrapResultInput, NodeCertificateSerials,
-    NodeCredentialRotationOutcome, NodeDrainIntentInput, NodeIdentityRevocationState,
-    NodeInventoryInput, NodeLifecycleRow, NodeRemovalInput, NodeRemovalOutcome, NodeRepository,
-    NodeSchedulingPatchInput, NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput,
-    NodeVersionInput, NodeWorkloadRow, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE,
-    AUTHORITY_MODE_LEGACY, PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS, VOLUME_CREATE_AUTHORITY_PREFIX,
-    VOLUME_RESIZE_AUTHORITY_PREFIX,
+    volume_copy_authority_from_key, volume_copy_key_with_authority, IssuedNodeCertificateSerial,
+    NodeBootstrapResultInput, NodeCertificateSerials, NodeCredentialRotationOutcome,
+    NodeDrainIntentInput, NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow,
+    NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,
+    NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
+    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE, AUTHORITY_MODE_LEGACY,
+    PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS, VOLUME_COPY_AUTHORITY_PREFIX,
+    VOLUME_CREATE_AUTHORITY_PREFIX, VOLUME_RESIZE_AUTHORITY_PREFIX,
 };
 pub use notification_outbox::{
     enqueue_on_tx, NotificationEventInput, NotificationOutboxRepository, OutboxEventRow,

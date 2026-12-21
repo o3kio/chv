@@ -294,17 +294,17 @@ enabled = false
 # roles = ["tenant"]
 # mtu = 9000
 
-# Dispatch scheduling and the legacy-copy budget (#959). The orchestrator
-# keeps legacy-authority SnapshotVolume / RestoreVolume / CloneVolume
-# dispatches off its tick: those three verbs (and only those) run in a
-# bounded, supervised lane, while every administrative RPC keeps the fixed
-# 30 s bound.
+# Dispatch scheduling and the legacy-copy budget (#959, #1050 row 10). The
+# orchestrator keeps explicit legacy-authority SnapshotVolume / RestoreVolume /
+# CloneVolume dispatches off its tick: those three verbs (and only those) run
+# in a bounded, supervised lane, while every administrative RPC keeps the
+# fixed 30 s bound.
 #
-# The lane admits at most max_concurrent copies control-plane-wide and
-# max_concurrent_per_node per node, with up to max_queued waiting. A copy
-# that cannot be admitted within queue_timeout_seconds is handed back for a
-# later retry without consuming its dispatch retry budget. A supervised copy
-# gets a capacity-scaled deadline instead of the 30 s one:
+# The lane admits at most max_concurrent legacy copies control-plane-wide and
+# max_concurrent_per_node per node, with up to max_queued waiting. A legacy
+# copy that cannot be admitted within queue_timeout_seconds is handed back for
+# a later retry without consuming its dispatch retry budget. A supervised
+# legacy copy gets a capacity-scaled deadline instead of the 30 s one:
 #
 #   deadline = min(timeout_max_seconds,
 #                  timeout_base_seconds
@@ -313,18 +313,33 @@ enabled = false
 # Unknown, zero or negative capacity uses timeout_max_seconds (the
 # widest budget the operator allowed), never the base.
 #
-# Eligibility is per node: only a legacy-authority node that advertises the
-# `legacy_copy_replay_v1` capability is offloaded. Core-managed snapshot and
-# clone stay on the journal path, and a Core-managed restore row (positive
-# durable expected_generation) is excluded from this legacy copy lane and
-# dispatched through the Core journal path for qualified local detached raw
-# `data` volumes only; non-qualified core-managed restore requests are refused
-# before journaling/dispatch, while legacy rows keep the direct-stord contract.
+# Row 10: these lane queue/concurrency/admission budgets and the legacy-copy
+# metrics are legacy-lane only. Core-managed SnapshotVolume / CloneVolume rows
+# resolve authority fail-closed at accept, carry the durable
+# `volume-copy-authority=core-managed;` key marker, and dispatch directly
+# through Core without the legacy replay marker, lane slot, or legacy metrics;
+# they reuse only the capacity-scaled deadline formula above. The agent
+# advertises `legacy_copy_replay_v1` only for exact `legacy` nodes, and
+# mixed-version/stale capability rows cannot route Core-managed copies into
+# legacy replay. Core-marked, malformed, and authority-mismatched rows are
+# refused pre-send from the legacy lane/send seams.
 #
-# The supervision state is in memory in one control-plane process. It is not
-# an exactly-once guarantee across a restart: a row orphaned by a crash is
-# reclaimed by the existing 600 s stuck-operation grace and replayed under
-# the agent's replay fence.
+# Eligibility is per node: only an unmarked legacy row on a `legacy` node that
+# advertises `legacy_copy_replay_v1` is offloaded. Core-managed snapshot and
+# clone stay on the Core journal/observation path, and a Core-managed restore
+# row (positive durable expected_generation) is excluded from this legacy copy
+# lane and dispatched through the Core journal path for qualified local
+# detached raw `data` volumes only; non-qualified core-managed restore
+# requests are refused before journaling/dispatch, while explicit legacy rows
+# keep the direct-stord contract and unmarked keys. Existing sections parse
+# deterministically with the same defaults and validation.
+#
+# The supervision state is in memory in one control-plane process and owns
+# only legacy-lane copies. It is not an exactly-once guarantee across a
+# restart: a legacy row orphaned by a crash is reclaimed by the existing 600 s
+# stuck-operation grace and replayed under the agent's legacy replay fence.
+# Core-managed marked copy rows recover through the ordinary reaper without
+# the legacy lane registry.
 #
 # max_concurrent = 0, max_concurrent_per_node = 0 or > max_concurrent,
 # max_queued = 0, queue_timeout_seconds = 0, timeout_base_seconds = 0,

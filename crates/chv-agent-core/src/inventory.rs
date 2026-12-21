@@ -252,10 +252,13 @@ impl InventoryReporter {
                 .migration_advertise_addr
                 .map(|addr| addr.to_string())
                 .unwrap_or_default(),
-            // #959: this agent enforces the bounded legacy-copy replay fence
-            // and can replay a cached terminal ack, so a control plane may opt
-            // in with the `x-chv-legacy-copy-replay: 1` dispatch marker.
-            legacy_copy_replay_v1: true,
+            // #959 / #1050 row 10: the legacy-copy replay fence and
+            // supervised legacy-copy lane are compatibility-only for explicit
+            // `legacy` authority. Core-managed/core-native nodes execute copy
+            // operations through the Core journal and must not advertise the
+            // legacy lane capability, so a mixed-version control plane cannot
+            // route their copies through legacy replay.
+            legacy_copy_replay_v1: matches!(self.authority_mode, AgentAuthorityMode::Legacy),
         }
     }
 
@@ -363,15 +366,29 @@ mod tests {
 
     #[test]
     fn inventory_reports_legacy_copy_replay_capability() {
-        // #959: this agent version enforces the legacy-copy replay fence and
-        // can replay a cached terminal ack, so it advertises the capability on
-        // every inventory report. Pre-#959 agents omit the field (proto
-        // default false).
+        // #959 / #1050 row 10: only an explicit legacy-authority agent
+        // advertises the legacy-copy replay fence capability. Core-managed and
+        // core-native nodes execute copy operations through the Core journal
+        // and must never advertise the legacy lane, so a mixed-version control
+        // plane cannot route their copies through legacy replay.
         assert!(
             InventoryReporter::new("n", "h")
+                .with_authority_mode(AgentAuthorityMode::Legacy)
                 .build_inventory()
                 .legacy_copy_replay_v1
         );
+        for mode in [
+            AgentAuthorityMode::CoreManaged,
+            AgentAuthorityMode::CoreNative,
+        ] {
+            assert!(
+                !InventoryReporter::new("n", "h")
+                    .with_authority_mode(mode.clone())
+                    .build_inventory()
+                    .legacy_copy_replay_v1,
+                "{mode:?} must not advertise legacy_copy_replay_v1"
+            );
+        }
     }
 
     #[test]

@@ -38,8 +38,10 @@ symbol names are the contract.
   `AgentServer`, console, metrics, and supervisor, but uses
   `Reconciler::new_observe_only` and `CoreRuntimeOwner`.
 - `crates/chv-agent-core/src/inventory.rs` — reports `AuthorityMode::Legacy`
-  from config; always advertises `legacy_copy_replay_v1 = true` on every
-  authority mode.
+  from config; advertises `legacy_copy_replay_v1 = true` only for exact
+  `legacy` authority (row 10). `core-managed` and `core-native` advertise
+  `false`, so a stale or old control plane cannot route Core-managed copies
+  into the legacy replay lane.
 - `crates/chv-agent-runtime-ch/src/core_runtime.rs` — single Core executor
   dispatch; core-managed/core-native paths do not call the legacy reconciler.
 
@@ -118,17 +120,30 @@ is the inverse gate: available only in core-managed mode.
 ### Legacy copy replay and CP copy lane
 
 - `crates/chv-agent-core/src/legacy_copy_replay.rs` — per-agent single-flight
-  and terminal-ack replay fence used by legacy copy handlers; `AgentServer`
-  still holds the registry in every non-`core-native` composition.
+  and terminal-ack replay fence used only by legacy copy handlers; `AgentServer`
+  still holds the registry in every non-`core-native` composition, but row 10
+  routes `core-managed` `SnapshotVolume`/`CloneVolume`/`RestoreVolume`
+  handlers to Core authority before replay-fence admission, so they never
+  write or read legacy replay state even when a stale control plane sends the
+  replay marker.
 - `crates/chv-controlplane-service/src/orchestrator.rs` — the
   `SupervisedLegacyCopy` dispatch lane, `LegacyCopyRegistry`,
-  `[orchestrator.legacy_copy]` policy, copy-operation admission/reaping, and
-  capability lookup against `node_inventory.legacy_copy_replay_v1` (reported by
-  `crates/chv-controlplane-service/src/inventory.rs` and persisted by
+  `[orchestrator.legacy_copy]` policy, legacy copy admission/reaping, and
+  capability lookup against `node_inventory.legacy_copy_replay_v1` (reported
+  by `crates/chv-controlplane-service/src/inventory.rs` and persisted by
   `crates/chv-controlplane-store/src/nodes.rs` / migration `0057` adjacent
-  inventory fields). In `core-managed`, snapshot/clone RPCs submit to Core,
-  but this supervised-copy compatibility lane and capability handshake are
-  still active for copy operation types.
+  inventory fields). Row 10 fences this compatibility machinery to explicit
+  `legacy` authority: only unmarked legacy rows on a `legacy` node that
+  advertises the capability are eligible. Core-managed
+  `SnapshotVolume`/`CloneVolume` rows carry a durable
+  `volume-copy-authority=core-managed;` identity marker, resolve authority
+  fail-closed, dispatch directly through the Core RPC path without the legacy
+  replay marker, and use the Core ack/observation/status family. Core-marked
+  or malformed rows are refused pre-send even if the lane is bypassed or a
+  stale inventory row still advertises the capability; legacy timeout-policy
+  deadlines are reused but lane budgets and legacy metrics never govern Core
+  rows. The proto field `legacy_copy_replay_v1` and its schema remain reserved
+  for ADR-014 wire compatibility; the field is not repurposed.
 
 ### Legacy reconciler and drain divergence
 
@@ -169,8 +184,19 @@ is the inverse gate: available only in core-managed mode.
   resolves explicit authority the same way: exact `core-managed` routes
   standalone local-carrier `data` deletions through Core (#1103), while exact
   `legacy` keeps the historic direct-stord path (missing/unknown authority
-  fails closed). `clone_volume` and snapshot-create route to the Core path
-  without this check; the old `ensure_volume_snapshot_family_supported` /
+  fails closed). Row 10 applies explicit fail-closed authority resolution to
+  `snapshot_volume` and `clone_volume` from the durable volume-owning node:
+  exact `legacy` keeps the historical direct-stord accept and unmarked
+  idempotency key, exact `core-managed` journals a Core operation whose
+  generated/fixed/request idempotency key carries the durable
+  `volume-copy-authority=core-managed;` prefix while raw correlation/dispatch
+  payloads stay unchanged, and missing/NULL/`core-native`/unknown authority
+  fails closed before journaling. Core-row replay resolves marked natural and
+  explicit keys, returns terminal success without mutation, conflicts
+  mismatched generation/name/identity, and refuses replay after downgrade to
+  `legacy`; a legacy-row replay after upgrade to `core-managed` is refused
+  symmetrically without mutation. The old
+  `ensure_volume_snapshot_family_supported` /
   `ensure_node_not_core_managed` blanket restore refusal was removed with
   row 3. `restore_snapshot` resolves the durable VM placement/authority: exact
   `core-managed` routes the stopped-VM restore through the narrow Core path
@@ -212,7 +238,14 @@ is the inverse gate: available only in core-managed mode.
   caller `expected_generation`. The legacy arms preserve all classes, NFS
   resolution, and attached resize behavior. Only core-managed-marked
   `CreateVolume`/`ResizeVolume` rows participate in Core ack/observation;
-  legacy and pre-marker rows keep the bounded lifecycle retry path.
+  legacy and pre-marker rows keep the bounded lifecycle retry path. Row 10
+  copy dispatch validates the durable copy authority before send: marked
+  Core `SnapshotVolume`/`CloneVolume` rows dispatch direct Core RPCs (with the
+  capacity-scaled copy deadline reused from #959, no legacy replay metadata,
+  and Core ack/observation handling), while explicit legacy/unmarked rows keep
+  the legacy lane and bounded retry contract. Malformed markers and
+  core-to-legacy/legacy-to-core transitions refuse pre-send as bounded typed
+  `InvalidArgument` rather than silently changing authority.
 - `crates/chv-webui-bff/src/handlers/volumes.rs` (`mutate_volume`) — accepts
   the explicit `action = "resize"` payload and routes it to the control-plane's
   journaled `ResizeVolume` accept (`bff_mutations.rs`). The create and resize
@@ -248,7 +281,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2, direct `resize_vm`) | Implemented: Core `UpdateVm` is a compute-only desired-definition update; legacy desired-state generation ≥ 2 and direct `resize_vm` route to Core; stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge without a VMM side effect; running VMs needing a live compute change are refused typed (`Unsupported`) before any config write/VMM side effect and are never implicitly restarted. Native `PATCH` journals compute-only updates; CP observes `ResizeVm` through `GetOperationStatus` (`CORE_OPERATION_KIND_UPDATE_VM = 6`); NodeCache projection preserves attachment generations and never regresses generation. Live CPU/memory resize is not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`). Evidence: `update_vm_is_compute_only_and_rejects_every_immutable_field`, `update_vm_acceptance_cas_replay_and_topology_preservation`, `update_vm_compute_*`/`legacy_resize_persists_next_boot_compute`, `update_vm_*` runtime tests, `update_vm_projection_preserves_attachment_generations_and_monotonic_generation`, `resize_vm_in_progress_ack_polls_core_update_journal`, `native_update_vm_persists_compute_only_and_rejects_immutable_changes`, `resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance` | Retain evidence; stopped/next-boot compute updates are supported, while running live compute changes remain explicitly rejected typed until create-time hotplug reservation and guest qualification exist | **Closed** |
 | 8 | Network attach/detach and legacy network handlers (`AttachNetwork`/`DetachNetwork`, `add_net`, `remove_device`, `start_network`, `stop_network`, `restart_network`, `apply_network_desired_state`) | Executor returns `Unsupported` for AttachNetwork/DetachNetwork; AgentServer network handlers `unimplemented` in core-managed; legacy reconcile network mutation arms exist. P3-L1: CP lifecycle admission for `add_net`/`remove_device` fails closed before journaling on exact `core-managed` nodes with typed `Unsupported` (matching the agent's `unimplemented` message); legacy/absent mode fail-open behavior is preserved. `apply_network_policy` is an explicit core-managed carve-out accepted by #355 M2.2b (pinned by `apply_network_policy_accepted_in_core_managed_mode`). The executable disposition matrix below pins all Row 8 surfaces, their evidence tests, and the remaining caller/admission disposition gaps | Implement Core network attachment/operation model or explicitly retire/unsupported-document the affected call paths; confirm no supported network lifecycle depends on them. Retain `apply_network_policy` as shared/core-managed behavior and do not delete it blindly during removal | **Open** |
 | 9 | Other legacy-only AgentServer effectors: `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `resize_disk`, `coredump_vm`, `update_overlay`, `send_gratuitous_arp`, `cancel_migration`, `apply_node_desired_state`, `apply_volume_desired_state` | Guarded Pause/Resume Core-managed slice (migration `0014_pause_resume_operations.sql`, migration fixture pinned in `tests/fixtures/immutable-migrations.sha256`): `RequestedPowerState::Paused`, `OperationKind::{PauseVm,ResumeVm}`, adapter/executor arms, NodeCache projection (`Paused`/`Running`) and legacy-cache import acceptance for `Paused`; `resume_vm` retains the handler current-epoch authority check, persists an operation-scoped non-clearing resume authorization on the existing fence under the derived Core operation id before submission, and neither mints a start authorization nor lifts the lease fence; the executor consults the durable fence, admits only the matching resume authorization, and clears just that authorization after adapter resume success while retaining the fence; CP acks both through the execution-ack set with bounded dispatch-error retry (no Core observation/durable CP marker, no `CoreOperationKind`/`GetOperationStatus` mapping). P3-L1: CP lifecycle admission for `add_disk`/`resize_disk`/`send_gratuitous_arp` fails closed before journaling on exact `core-managed` nodes with typed `Unsupported` (matching the agent's `unimplemented` message); legacy/absent mode fail-open behavior is preserved. The remaining effectors still fail closed `unimplemented` in core-managed; legacy implementations remain. The executable disposition matrix below pins each Row 9 surface and its evidence test | For each remaining effector: replace with Core operation/API, or record intentional unsupported disposition and remove the handler/caller before deleting legacy code. Pause/Resume are not yet a legacy-removal closure claim: no KVM/lab/release qualification or retirement of their legacy implementations is recorded here | **Open — pause/resume Core-routed; remaining effectors disposition required** |
-| 10 | Legacy copy replay / supervised copy lane (`legacy_copy_replay.rs`, `legacy_copy_replay_v1`, CP `SupervisedLegacyCopy`, `[orchestrator.legacy_copy]`) | Still used for copy-operation admission/replay/observation; core-managed copy RPCs submit to Core but the legacy replay/capability lane remains | Move copy dispatch/replay/observation to Core-native operation projection/status; then remove legacy replay fence, capability advertisement, CP lane and metrics; keep wire/schema compatibility per ADR-014 | **Open** |
+| 10 | Legacy copy replay / supervised copy lane (`legacy_copy_replay.rs`, `legacy_copy_replay_v1`, CP `SupervisedLegacyCopy`, `[orchestrator.legacy_copy]`) | Row 10 route: core-managed `SnapshotVolume`/`CloneVolume` resolve authority fail-closed, carry a durable `volume-copy-authority=core-managed;` key marker, dispatch/replay/observe through Core without the legacy replay fence, lane, capability, replay metadata, or legacy lane metrics; the agent advertises `legacy_copy_replay_v1` only for exact `legacy`; legacy lane/eligibility/seams exclude core-managed rows and malformed markers and refuse mixed-version/mismatched-authority rows pre-send. Explicit `legacy` compatibility (unmarked keys, lane, replay fence/marker, `[orchestrator.legacy_copy]` parsing) is preserved; the replay fence, lane, capability field, and legacy metrics still exist for that compatibility mode | Keep explicit legacy compatibility until its migration gate closes; then remove legacy replay fence, capability advertisement/field (reserved per ADR-014), CP lane, legacy config behavior, and metrics. Row 10 is not closed by the Core-managed path alone; #1050 remains OPEN/NO-GO | **Open — Core-managed copy path fenced; legacy compatibility retained** |
 | 11 | Legacy `Reconciler` mutation surface (`new_legacy`, `LegacyMutation`, `reconcile_networks/volumes/vms`) | Structurally absent in core-managed (`new_observe_only`); legacy code retained only for opt-in mode | Delete after rows 5–9 no longer require legacy effectors and legacy removal gate passes | **Retained — removal after gate** |
 | 12 | Legacy NodeCache authority + `cellhv-nodecache-migration` import/cutover | Retained compatibility projection/import path; core-native refuses live cache; unsupported fields fail closed | Keep migration path through supported upgrade window; document final legacy-node migration and archive retention/rollback before removing legacy | **Retained — migration gate** |
 | 13 | Shared Controller-facing stack in core-managed (legacy gRPC `AgentServer`, enrollment/inventory, console server, metrics listener, stord/nwd supervisor, `apply_network_policy` carve-out) | Still composed in core-managed; some are not authority-specific. `apply_network_policy` is accepted by #355 M2.2b as a shared policy carrier, not a legacy mutation blocker | Decouple/keep product-required surfaces; retire only authority-specific legacy parts in the removal change; do not delete still-supported console/metrics/supervisor behavior or `apply_network_policy` blindly | **Retained — decouple at removal** |
@@ -615,6 +648,64 @@ qualification**):
   boot/guest-state qualification remain explicitly unsupported/unqualified
   and are refused where a gate applies or are not claimed; no KVM/lab/release
   qualification is claimed.
+
+Row 10 update (2026-12-20, core-managed copy authority; #1050 remains
+OPEN/NO-GO):
+
+- Core-managed `SnapshotVolume`/`CloneVolume` now dispatch, replay, and observe
+  through Core instead of the legacy copy replay lane. Lifecycle accept
+  resolves authority fail-closed from the durable volume-owning node (exact
+  `legacy` or `core-managed` only; missing/NULL/`core-native`/unknown refuses
+  before journaling). Core-managed keys carry the durable
+  `volume-copy-authority=core-managed;` prefix on generated/fixed request keys
+  while raw `correlation_id` payloads and explicit legacy keys remain
+  unchanged. Replay/restart lookups use marked keys and natural
+  type/volume/payload identity, return terminal success without mutation,
+  and refuse mismatched authority/generation/identity; Core-to-legacy and
+  legacy-to-Core replays conflict without rewriting operations, markers, or
+  clone targets.
+- CP copy dispatch validates durable authority before send. Only marked Core
+  rows join the Core ack/observation family and use direct Core snapshot/clone
+  RPCs without legacy replay metadata, reusing the #959 capacity-scaled
+  deadline helper while never entering the legacy lane or emitting legacy
+  lane metrics. Marked Core rows, malformed markers, and authority mismatches
+  are refused pre-send from the legacy lane and send seams; stale/mixed-version
+  nodes that still advertise `legacy_copy_replay_v1 = true` cannot route Core
+  rows into legacy replay. The agent now advertises
+  `legacy_copy_replay_v1 = true` only for exact `legacy` authority and routes
+  Core copy handlers before replay-fence admission, so even a stale CP replay
+  marker leaves `legacy_copy_replay` untouched.
+- Explicit `legacy` compatibility is preserved: unmarked legacy keys, the
+  bounded supervised lane, replay fence/marker, and deterministic
+  `[orchestrator.legacy_copy]` parsing/defaults remain for legacy nodes.
+  Config lane budget fields remain legacy-only; the timeout formula is shared
+  with direct Core copy dispatch. Proto field
+  (`legacy_copy_replay_v1 = 19`), migration
+  `0094_node_legacy_copy_replay.sql` hashes, and generated Rust remain
+  untouched; no retirement claim is made.
+- Evidence: lifecycle key/accept/replay/transition tests
+  `core_managed_copy_keys_are_marked_and_legacy_keys_stay_unmarked`,
+  `core_managed_copy_replay_is_idempotent_and_survives_service_restart`,
+  `core_managed_copy_auto_replay_reuses_marked_journal_identity`,
+  `core_managed_copy_explicit_replay_rejects_mismatched_dispatch_generation`,
+  `copy_authority_transitions_refuse_replay_without_mutation`,
+  `snapshot_family_fails_closed_without_explicit_authority`,
+  `snapshot_volume_accepts_core_managed_node`,
+  `clone_volume_accepts_core_managed_placement_node`, and
+  `snapshot_volume_accepts_legacy_node_unchanged`; CP tests
+  `core_managed_snapshot_dispatches_without_legacy_lane_or_metrics`,
+  `core_managed_clone_dispatches_directly_without_legacy_lane`,
+  `core_managed_copy_timeout_observes_without_terminal_write`,
+  `legacy_copy_lane_excludes_core_marked_rows_under_mixed_version_capability`,
+  `copy_dispatch_authority_mismatch_is_bounded_pre_send_refusal`,
+  `legacy_copy_seams_refuse_core_marked_snapshot_and_clone`,
+  `explicit_legacy_copy_still_uses_lane_and_replay_marker`, and
+  `core_managed_copy_orphan_is_reaped_after_grace_without_marker_loss`;
+  agent `core_managed_copies_bypass_the_legacy_replay_fence` and
+  `inventory_reports_legacy_copy_replay_capability`; config
+  `legacy_copy_config_parses_defaults_and_round_trips`,
+  `legacy_copy_config_defaults_and_validation`, and
+  `load_controlplane_config_rejects_invalid_legacy_copy_section`.
 
 Row 9 update (2026-12-18, pause/resume Core-managed slice; on `main` after the
 rc.23 cut, not in rc.22/rc.23):
