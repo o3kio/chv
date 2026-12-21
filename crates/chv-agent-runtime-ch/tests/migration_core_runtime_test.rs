@@ -1298,6 +1298,227 @@ async fn destination_pre_send_cancel_while_awaiting_receiver_rolls_back_safely()
 }
 
 #[tokio::test]
+async fn destination_cancel_between_receiver_ready_and_receive_start_parks_needs_attention_without_cleanup(
+) {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-cancel-ready").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-cancel-ready",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    h.adapter.park_next_migration_receive();
+    let (ready_reached, ready_release) = h.runtime.debug_park_after_migration_receiver_ready();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    let receive_started = h.adapter.migration_receive_started.notified();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        ready_reached.notified().await;
+        receive_started.await;
+    })
+    .await
+    .expect("destination should park after durable receiver_ready_at with receive task alive");
+
+    let record = h
+        .record("m-dst-cancel-ready", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Prepared);
+    assert!(record.receiver_ready_at.is_some());
+    assert!(record.receive_started_at.is_none());
+    assert!(record.receive_completed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-cancel-ready"));
+    assert_eq!(h.controller.standby_open_calls.lock().unwrap().len(), 1);
+
+    // Cancel in the exact durable receiver_ready_at -> receive_started_at
+    // window: readiness is already the ACK after which CP may dispatch source.
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-cancel-ready",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    ready_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("receiver-ready-window cancellation must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+
+    let record = h
+        .record("m-dst-cancel-ready", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.receiver_ready_at.is_some());
+    assert!(record.receive_started_at.is_none());
+    assert!(record.receive_completed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-cancel-ready"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "receiver-ready-window cancellation must not clean standby/release tickets: {calls:?}"
+    );
+    assert_eq!(h.controller.standby_open_calls.lock().unwrap().len(), 1);
+    let cancel_op = OperationId::new(
+        cellhv_core_types::migration_cancel_operation_id(
+            &MigrationId::new("m-dst-cancel-ready").unwrap(),
+            MigrationRole::Destination,
+        )
+        .unwrap()
+        .to_string(),
+    )
+    .unwrap();
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::NeedsAttention)
+    );
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .is_some());
+
+    let finished = h.adapter.migration_receive_finished.notified();
+    h.adapter.migration_receive_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("released receive task should finish");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_replay_after_receiver_ready_requires_attention_without_cleanup() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-ready-replay").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-ready-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let migration_id = MigrationId::new("m-dst-ready-replay").unwrap();
+    let op_id = destination_entry.operation.id.clone();
+    h.authority
+        .record_migration_standby_preparing(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    let ready = h
+        .authority
+        .record_migration_receiver_ready(migration_id, op_id, None)
+        .await
+        .unwrap();
+    assert!(ready.receiver_ready_at.is_some());
+    assert!(ready.receive_started_at.is_none());
+    h.adapter.seed_vm("vm-dst-ready-replay", "Created");
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-ready-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+
+    // Restart/replay with only durable receiver_ready_at committed is already
+    // past the pre-send boundary: fail closed without cleanup or a second
+    // receive, and burn a pending cancellation as NeedsAttention.
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h
+        .record("m-dst-ready-replay", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.receiver_ready_at.is_some());
+    assert!(record.receive_started_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-ready-replay"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "receiver-ready replay must not clean standby/release tickets: {calls:?}"
+    );
+    assert!(h.migration_calls().is_empty());
+    let cancel_op = OperationId::new(
+        cellhv_core_types::migration_cancel_operation_id(
+            &MigrationId::new("m-dst-ready-replay").unwrap(),
+            MigrationRole::Destination,
+        )
+        .unwrap()
+        .to_string(),
+    )
+    .unwrap();
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::NeedsAttention)
+    );
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .is_some());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn destination_post_receive_start_definitive_error_parks_needs_attention_without_cleanup() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_destination_vm("vm-dst-fail").await;

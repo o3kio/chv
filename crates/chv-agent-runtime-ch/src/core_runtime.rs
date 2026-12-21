@@ -372,6 +372,14 @@ struct VmSideEffects {
     networks: Vec<String>,
 }
 
+/// Test-only one-shot pause point after durable destination receiver
+/// readiness commits and before the post-boundary cancellation check /
+/// `receive_started_at` commit. Never armed in production.
+struct MigrationPostReceiverReadyGate {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 /// The production Cloud Hypervisor effector runtime.
 pub struct CloudHypervisorCoreRuntime {
     adapter: Arc<dyn CloudHypervisorAdapter>,
@@ -423,6 +431,10 @@ pub struct CloudHypervisorCoreRuntime {
     /// Bounded wait for the destination receiver listener after the receive
     /// task starts.
     migration_receiver_ready_timeout: Duration,
+    /// Doc-hidden integration-test gate for the exact durable
+    /// `receiver_ready_at` -> `receive_started_at` window. `None` in all
+    /// production paths.
+    migration_post_receiver_ready_gate: Mutex<Option<MigrationPostReceiverReadyGate>>,
     /// E04 M2: live-disk copy gate. Fail-closed by default; production wires
     /// the NodeCache-backed oracle.
     volume_in_use: Arc<dyn VolumeInUseOracle>,
@@ -476,6 +488,7 @@ impl CloudHypervisorCoreRuntime {
             migration_authority: Mutex::new(None),
             migration_activation_timeout: Duration::from_secs(60),
             migration_receiver_ready_timeout: Duration::from_secs(5),
+            migration_post_receiver_ready_gate: Mutex::new(None),
             volume_in_use: Arc::new(AssumeVolumeInUse),
             volume_generation: Arc::new(AssumeVolumeUnobserved),
         }
@@ -2166,6 +2179,28 @@ impl CloudHypervisorCoreRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             panic!("intentional side-effects mutex poison for test");
         }));
+    }
+
+    /// Arm a one-shot deterministic pause immediately after the destination's
+    /// durable `receiver_ready_at` commit and before its post-readiness
+    /// cancellation check / `receive_started_at` commit. Returns
+    /// `(reached, release)` notifications; calling `release.notify_one()`
+    /// resumes execution. Doc-hidden test support for integration tests only.
+    #[doc(hidden)]
+    pub fn debug_park_after_migration_receiver_ready(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut gate = self
+            .migration_post_receiver_ready_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *gate = Some(MigrationPostReceiverReadyGate {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        });
+        (reached, release)
     }
 }
 
@@ -4281,11 +4316,13 @@ impl CloudHypervisorCoreRuntime {
         self.remove_side_effects(vm_id);
     }
 
-    /// Pre-send destination cancellation rollback: clean standby resources
-    /// (including deleting a standby VMM, which interrupts an awaiting CH
-    /// receive request without aborting the spawned task), record the
-    /// destination rollback, and consume the cancellation marker. Only called
-    /// strictly before the durable `receive_started_at` boundary.
+    /// Pre-send destination cancellation rollback: commit the destination
+    /// rollback, then clean standby resources (including deleting a standby
+    /// VMM, which interrupts an awaiting CH receive request without aborting
+    /// the spawned task) and consume the cancellation marker. Only called
+    /// strictly before the durable `receiver_ready_at` boundary; committing
+    /// the store transition before destructive cleanup makes the store guard
+    /// authoritative if that boundary was crossed.
     #[allow(clippy::too_many_arguments)]
     async fn rollback_destination_pre_send(
         &self,
@@ -4301,8 +4338,6 @@ impl CloudHypervisorCoreRuntime {
         adapter_created: bool,
         reason: &str,
     ) -> Result<(), RuntimeFailure> {
-        self.cleanup_destination_standby(vm_id, vm_dir, nics, volumes, op_id, adapter_created)
-            .await;
         authority
             .record_migration_rolled_back(
                 migration_id.clone(),
@@ -4312,6 +4347,8 @@ impl CloudHypervisorCoreRuntime {
             )
             .await
             .map_err(Self::map_migration_authority_error)?;
+        self.cleanup_destination_standby(vm_id, vm_dir, nics, volumes, op_id, adapter_created)
+            .await;
         authority
             .consume_migration_cancellation(
                 cancel_operation_id,
@@ -4321,6 +4358,17 @@ impl CloudHypervisorCoreRuntime {
             .await
             .map_err(Self::map_migration_authority_error)?;
         Ok(())
+    }
+
+    async fn run_migration_post_receiver_ready_gate(&self) {
+        let gate = match self.migration_post_receiver_ready_gate.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
     }
 
     fn source_requested_failure(record: &MigrationRecord) -> RuntimeFailure {
@@ -4785,9 +4833,10 @@ impl CloudHypervisorCoreRuntime {
                     || record.activation_observed_at.is_some()
                 {
                     "destination receive/cutover already progressed before restart; forward completion requires explicit inspection, no cleanup performed"
-                } else if record.receiver_ready_at.is_some() || record.receive_started_at.is_some()
-                {
-                    "destination receiver task was already started before restart; outcome unknown, no cleanup performed"
+                } else if record.receive_started_at.is_some() {
+                    "destination receive was already started before restart; outcome unknown, no cleanup performed"
+                } else if record.receiver_ready_at.is_some() {
+                    "destination receiver was already ready before restart; source dispatch may have been authorized, no cleanup performed"
                 } else {
                     "destination standby preparation was already started before restart; inspection required, no cleanup performed"
                 };
@@ -5268,9 +5317,9 @@ impl CloudHypervisorCoreRuntime {
         cancel_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         // Poll durable cancellation while awaiting receiver readiness. A
-        // pre-send cancellation (before `receive_started_at` is durable)
-        // cleans the standby and interrupts the awaiting receive by deleting
-        // the standby VMM; the spawned CH task itself is never aborted.
+        // pre-send cancellation (before `receiver_ready_at` is durable) cleans
+        // the standby and interrupts the awaiting receive by deleting the
+        // standby VMM; the spawned CH task itself is never aborted.
         let ready_future = self
             .adapter
             .receive_migration_ready(&receiver_url, self.migration_receiver_ready_timeout);
@@ -5359,8 +5408,9 @@ impl CloudHypervisorCoreRuntime {
             return Err(mapped);
         }
 
-        // Re-check cancellation after readiness but before committing the
-        // durable readiness/receive-start markers: still pre-send.
+        // The receiver is ready locally, but the durable `receiver_ready_at`
+        // ACK that authorizes source dispatch is not committed yet: a pending
+        // cancel here is still provably pre-send rollback.
         match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
@@ -5436,28 +5486,42 @@ impl CloudHypervisorCoreRuntime {
             .await;
             return Err(RuntimeFailure::MigrationCutoverUnknown);
         }
-        // Still before the durable receive-start marker: a pending cancel
-        // rolls back pre-send.
+        self.run_migration_post_receiver_ready_gate().await;
+        // `receiver_ready_at` is now durable: the control plane may dispatch
+        // the source, so cancellation in the receiver-ready -> receive-start
+        // window is no longer provably pre-send. Burn it as NeedsAttention and
+        // leave the standby VMM, volumes, and prepared tickets untouched.
         match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
         {
             Ok(Some(cancel)) => {
-                self.rollback_destination_pre_send(
+                if let Err(error) = authority
+                    .consume_migration_cancellation(
+                        cancel.operation_id,
+                        operation_id.clone(),
+                        MigrationCancellationOutcome::NeedsAttention,
+                    )
+                    .await
+                {
+                    warn!(
+                        vm_id = vm_id.as_str(),
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        error = %error,
+                        "failed to consume post-receiver-ready cancellation as NeedsAttention"
+                    );
+                }
+                self.record_migration_attention(
                     &authority,
                     &migration_id,
+                    MigrationRole::Destination,
                     &operation_id,
-                    cancel.operation_id,
-                    vm_id.as_str(),
-                    &vm_dir,
-                    &attached_nic_ids,
-                    &opened_volumes,
-                    op_id,
-                    true,
-                    "cancelled_after_receiver_ready_before_receive_started",
+                    RuntimeFailure::MigrationCutoverUnknown.code(),
+                    "cancelled after destination receiver readiness (source dispatch may be authorized); no cleanup performed".to_string(),
                 )
-                .await?;
-                return Err(RuntimeFailure::MigrationPreconditionFailed);
+                .await;
+                return Err(RuntimeFailure::MigrationCutoverUnknown);
             }
             Ok(None) => {}
             Err(error) => {
@@ -5466,15 +5530,24 @@ impl CloudHypervisorCoreRuntime {
                     migration_id = migration_id.as_str(),
                     operation_id = op_id,
                     error = %error,
-                    "destination cancellation poll failed before receive start; parking in NeedsAttention without cleanup"
+                    "destination cancellation poll failed after durable receiver readiness; parking in NeedsAttention without cleanup"
                 );
+                let _ = self
+                    .consume_pending_cancellation(
+                        &authority,
+                        &operation_id,
+                        MigrationCancellationOutcome::NeedsAttention,
+                    )
+                    .await;
                 self.record_migration_attention(
                     &authority,
                     &migration_id,
                     MigrationRole::Destination,
                     &operation_id,
                     RuntimeFailure::MigrationCutoverUnknown.code(),
-                    format!("destination cancellation check failed before receive start: {error}"),
+                    format!(
+                        "destination cancellation check failed after durable receiver readiness: {error}"
+                    ),
                 )
                 .await;
                 return Err(RuntimeFailure::MigrationCutoverUnknown);
@@ -5510,10 +5583,11 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::MigrationCutoverUnknown);
         }
 
-        // `receive_started_at` is now durable: the source may already have
-        // sent. Every receive error/join/cancellation from here is post-send
-        // or ambiguous and converges through NeedsAttention/CutoverUnknown;
-        // never refuse, delete the standby, or release its prepared tickets.
+        // `receive_started_at` is now durable (the source may already have
+        // sent since `receiver_ready_at`). Every receive error/join/
+        // cancellation from here is post-send or ambiguous and converges
+        // through NeedsAttention/CutoverUnknown; never refuse, delete the
+        // standby, or release its prepared tickets.
         let receive_result = loop {
             tokio::select! {
                 result = &mut receive_handle => break result,

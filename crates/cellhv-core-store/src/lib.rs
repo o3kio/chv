@@ -1708,9 +1708,9 @@ impl CoreStore {
                 "cancellation target operation differs from the durable marker".to_owned(),
             ));
         }
-        if let Some(record) =
-            read_migration_record_by_key(&tx, &existing.migration_id, existing.target_role)?
-        {
+        let target_record =
+            read_migration_record_by_key(&tx, &existing.migration_id, existing.target_role)?;
+        if let Some(record) = &target_record {
             if record.operation_id != existing.target_operation_id
                 || record.vm_id != existing.vm_id
                 || record.placement_generation != existing.placement_generation
@@ -1719,6 +1719,16 @@ impl CoreStore {
                 return Err(StoreError::InvalidDomain(
                     "MIGRATION_PRECONDITION_FAILED: cancellation target identity or authority fence differs from the durable migration record".to_owned(),
                 ));
+            }
+            if outcome == MigrationCancellationOutcome::PreSendRollback
+                && migration_pre_send_boundary_reached(record)
+            {
+                return Err(StoreError::Conflict {
+                    kind: "migration cancellation",
+                    id: format!(
+                        "{operation_id} (pre-send rollback forbidden after send/receiver-ready boundary)"
+                    ),
+                });
             }
         }
         if let Some(stored_outcome) = existing.outcome {
@@ -1936,6 +1946,25 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         require_migration_operation_binding(&tx, &record, operation_id, attempt_token)?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || !matches!(
+                record.local_phase,
+                MigrationPhase::Accepted | MigrationPhase::Prepared
+            )
+            || record.receive_started_at.is_some()
+            || record.receive_completed_at.is_some()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (receiver readiness requires an active pre-transfer destination)"
+                ),
+            });
+        }
         if record.receiver_ready_at.is_none() {
             tx.execute(
                 "UPDATE migration_records SET receiver_ready_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='prepared',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND receiver_ready_at IS NULL AND active=1",
@@ -1962,6 +1991,22 @@ impl CoreStore {
             return Err(StoreError::Conflict {
                 kind: "migration",
                 id: format!("{migration_id} (receiver not ready)"),
+            });
+        }
+        if !record.active
+            || record.terminal_at.is_some()
+            || !matches!(
+                record.local_phase,
+                MigrationPhase::Prepared | MigrationPhase::Transferring
+            )
+            || record.receive_completed_at.is_some()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (receive start requires an active prepared receiver)"),
             });
         }
         if record.receive_started_at.is_none() {
@@ -2139,15 +2184,14 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, role)?;
         require_migration_operation_binding(&tx, &record, operation_id, None)?;
-        if (role == MigrationRole::Source && record.send_invoked_at.is_some())
-            || (role == MigrationRole::Destination
-                && (record.receive_started_at.is_some() || record.receive_completed_at.is_some()))
-        {
-            // Post-send / post-receive-start failures cannot roll back to
+        if migration_pre_send_boundary_reached(&record) {
+            // Post-send / post-receiver-ready failures cannot roll back to
             // Refused; they must converge through needs_attention.
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (post-send refusal must be needs_attention)"),
+                id: format!(
+                    "{migration_id} (post-send/post-receiver-ready refusal must be needs_attention)"
+                ),
             });
         }
         if record.terminal_at.is_none() {
@@ -2190,13 +2234,10 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, role)?;
         require_migration_operation_binding(&tx, &record, operation_id, None)?;
-        if (role == MigrationRole::Source && record.send_invoked_at.is_some())
-            || (role == MigrationRole::Destination
-                && (record.receive_started_at.is_some() || record.receive_completed_at.is_some()))
-        {
+        if migration_pre_send_boundary_reached(&record) {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (post-send rollback forbidden)"),
+                id: format!("{migration_id} (post-send/post-receiver-ready rollback forbidden)"),
             });
         }
         if record.terminal_at.is_none() {
@@ -5563,6 +5604,34 @@ type RawMigrationRow = (
     Option<String>,
     i64,
 );
+
+/// True once a migration role has crossed the durable boundary after which
+/// cancellation/refusal is no longer provably pre-send. For the source that is
+/// the send-invoked marker; for the destination it is the durable receiver
+/// readiness marker (the completion ACK after which the control plane may
+/// dispatch the source), plus every later receive/cutover/activation marker.
+fn migration_pre_send_boundary_reached(record: &MigrationRecord) -> bool {
+    let post_cutover_or_ambiguous = matches!(
+        record.local_phase,
+        MigrationPhase::Transferring
+            | MigrationPhase::CutoverObserved
+            | MigrationPhase::Activated
+            | MigrationPhase::Completed
+            | MigrationPhase::NeedsAttention
+    );
+    match record.role {
+        MigrationRole::Source => record.send_invoked_at.is_some() || post_cutover_or_ambiguous,
+        MigrationRole::Destination => {
+            record.receiver_ready_at.is_some()
+                || record.receive_started_at.is_some()
+                || record.receive_completed_at.is_some()
+                || record.cutover_observed_at.is_some()
+                || record.activation_observed_at.is_some()
+                || record.activated_at.is_some()
+                || post_cutover_or_ambiguous
+        }
+    }
+}
 
 const MIGRATION_RECORD_SELECT: &str = "SELECT r.migration_id,r.role,r.operation_id,r.vm_id,r.peer_node_id,r.mode,r.placement_generation,r.handoff_epoch,r.receiver_url,r.local_phase,r.intent_recorded_at,r.intent_cleared_at,r.intent_clear_reason,r.send_invoked_at,r.receiver_ready_at,r.receive_started_at,r.receive_completed_at,r.cutover_observed_at,r.activation_observed_at,r.activated_at,r.refusal_code,r.refusal_reason,r.resolution_note,r.resolution_completed,r.resolution_recorded_at,r.terminal_at,r.active FROM migration_records r";
 
@@ -13368,6 +13437,153 @@ mod tests {
             .migration_start_fence_for_vm(&vm_id)
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn migration_destination_receiver_ready_blocks_refusal_rollback_and_pre_send_cancel() {
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-ready-guard", 1)).unwrap();
+        let metadata = migration_metadata(None);
+        let request = serde_json::json!({"migration": "m-ready-guard"});
+        accept_destination_migration(
+            &mut store,
+            "m-ready-guard",
+            "vm-ready-guard",
+            "migration:m-ready-guard:destination",
+            "key-ready-guard",
+            &request,
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-ready-guard").unwrap();
+        let op_id = OperationId::new("migration:m-ready-guard:destination").unwrap();
+        store
+            .claim_operation(&op_id, "attempt-ready-guard")
+            .unwrap();
+        let cancel = accept_cancel_migration(
+            &mut store,
+            "m-ready-guard",
+            "vm-ready-guard",
+            MigrationRole::Destination,
+            "key-ready-guard-cancel",
+            &serde_json::json!({"cancel": "m-ready-guard"}),
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        assert_eq!(cancel.disposition, Acceptance::Accepted);
+        let cancel_op =
+            migration_cancel_operation_id(&migration_id, MigrationRole::Destination).unwrap();
+
+        store
+            .record_migration_standby_preparing(&migration_id, &op_id, None)
+            .unwrap();
+        let ready = store
+            .record_migration_receiver_ready(&migration_id, &op_id, None)
+            .unwrap();
+        assert_eq!(ready.local_phase, MigrationPhase::Prepared);
+        assert!(ready.receiver_ready_at.is_some());
+        assert!(ready.receive_started_at.is_none());
+        assert_eq!(ready.restart_class(), MigrationRestartClass::PreCutover);
+
+        // Durable receiver readiness already authorized source dispatch, so
+        // rollback/refusal and PreSendRollback consumption are forbidden even
+        // though receive_started_at is not durable yet.
+        assert!(matches!(
+            store.record_migration_refused(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "refusal after durable receiver readiness",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_rolled_back(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "rollback after durable receiver readiness",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.consume_migration_cancellation(
+                &cancel_op,
+                &op_id,
+                MigrationCancellationOutcome::PreSendRollback,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(store
+            .pending_migration_cancellation(&op_id)
+            .unwrap()
+            .is_some());
+
+        let attention = store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "cancelled after destination receiver readiness",
+            )
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(attention.receiver_ready_at.is_some());
+        assert!(attention.receive_started_at.is_none());
+        assert!(attention.active);
+        assert!(attention.terminal_at.is_none());
+
+        // Progressed transitions remain fenced and only NeedsAttention
+        // cancellation consumption is accepted.
+        assert!(matches!(
+            store.record_migration_receiver_ready(&migration_id, &op_id, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_receive_started(&migration_id, &op_id, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_refused(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                "needs_attention is not refused",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_rolled_back(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "needs_attention is not rolled back",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let consumed = store
+            .consume_migration_cancellation(
+                &cancel_op,
+                &op_id,
+                MigrationCancellationOutcome::NeedsAttention,
+            )
+            .unwrap();
+        assert_eq!(
+            consumed.outcome,
+            Some(MigrationCancellationOutcome::NeedsAttention)
+        );
+        assert!(store
+            .pending_migration_cancellation(&op_id)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
