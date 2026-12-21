@@ -1676,6 +1676,7 @@ test.describe('UX13 actionable fleet triage', () => {
 		await waitForHydration(page);
 		await expect(page.getByText('Instance memory pressure', { exact: true })).toBeVisible();
 
+		await page.getByText('Customize overview').click();
 		const panelBar = page.getByRole('group', { name: 'Dashboard panel visibility' });
 		const attentionToggle = panelBar.getByRole('button', { name: 'Needs attention' });
 		const pinned = page.getByTestId('pinned-criticals');
@@ -1699,6 +1700,7 @@ test.describe('UX13 actionable fleet triage', () => {
 
 		await page.reload();
 		await waitForHydration(page);
+		await page.getByText('Customize overview', { exact: true }).click();
 		await expect(attentionToggle).toHaveAttribute('aria-pressed', 'false');
 		const reloadedPinned = page.getByTestId('pinned-criticals');
 		await expect(reloadedPinned).toBeVisible();

@@ -1,15 +1,17 @@
 <script lang="ts">
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
-	import { Search } from 'lucide-svelte';
+	import { ChevronLeft, ChevronRight, Search } from 'lucide-svelte';
 	import UpdateStatus from './UpdateStatus.svelte';
 	import { openCommandPalette } from '#lib/stores/commandPalette.svelte.ts';
 	import { getCommandPaletteShortcutLabel } from '#lib/stores/keyboard.svelte.ts';
 
 	interface Props {
 		page: PageDefinition;
+		navigationCollapsed: boolean;
+		onToggleNavigation: () => void;
 	}
 
-	let { page }: Props = $props();
+	let { page, navigationCollapsed, onToggleNavigation }: Props = $props();
 </script>
 
 <div class="flex items-center justify-between gap-6 border border-(--content-border) rounded-sm bg-(--content-surface) px-4 py-2 min-h-[48px] max-[960px]:flex-col max-[960px]:items-stretch max-[960px]:gap-3">
@@ -19,6 +21,16 @@
 	</div>
 
 	<div class="flex min-w-0 flex-1 items-center justify-end gap-3 max-[960px]:w-full max-[960px]:flex-col max-[960px]:items-stretch">
+		<button
+			type="button"
+			class="nav-toggle-button max-[960px]:hidden"
+			aria-label={navigationCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+			title={navigationCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+			aria-expanded={!navigationCollapsed}
+			onclick={onToggleNavigation}
+		>
+			{#if navigationCollapsed}<ChevronRight size={15} aria-hidden="true" />{:else}<ChevronLeft size={15} aria-hidden="true" />{/if}
+		</button>
 		<UpdateStatus />
 		<button
 			type="button"
@@ -34,3 +46,9 @@
 		</button>
 	</div>
 </div>
+
+<style>
+	.nav-toggle-button { display: inline-flex; width: 2rem; height: 2rem; flex: none; align-items: center; justify-content: center; border: 1px solid var(--content-control-border); border-radius: var(--radius-xs); background: var(--content-surface); color: var(--shell-text-secondary); cursor: pointer; }
+	.nav-toggle-button:hover { background: var(--content-hover); color: var(--shell-text); }
+	.nav-toggle-button:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 2px; }
+</style>

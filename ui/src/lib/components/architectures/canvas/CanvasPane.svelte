@@ -19,9 +19,11 @@
 		type Node as FlowNode,
 		type Edge as FlowEdge
 	} from '@xyflow/svelte';
+	import { untrack } from 'svelte';
 
 	import { architectureCanvasStore } from '#lib/stores/architecture-canvas-store.svelte.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
+	import type { NodeKind } from './edge-rules.ts';
 	import { nextDefaultName, readDraggedKind } from './canvas-handlers';
 
 	interface Props {
@@ -29,9 +31,13 @@
 		nodes: ReadonlyArray<FlowNode>;
 		/** Mapping of NodeKind → per-kind Svelte Flow node component. */
 		nodeTypes: NodeTypes;
+		/** Accessible palette-add request, positioned relative to the visible canvas. */
+		addRequest: { kind: NodeKind; id: number } | null;
 	}
 
-	let { nodes, nodeTypes }: Props = $props();
+	let { nodes, nodeTypes, addRequest }: Props = $props();
+	let paneElement = $state<HTMLDivElement | null>(null);
+	let lastAddRequestId = 0;
 
 	const { screenToFlowPosition } = useSvelteFlow();
 
@@ -48,6 +54,30 @@
 	});
 	$effect(() => {
 		flowEdges = [...architectureCanvasStore.edges];
+	});
+	$effect(() => {
+		const request = addRequest;
+		if (!request || request.id === lastAddRequestId) return;
+		lastAddRequestId = request.id;
+		untrack(() => {
+			if (!paneElement) return;
+			const rect = paneElement.getBoundingClientRect();
+			const center = screenToFlowPosition({
+				x: rect.left + rect.width / 2,
+				y: rect.top + rect.height / 2
+			});
+			const position = { x: center.x - 78, y: center.y - 32 };
+			while (architectureCanvasStore.nodes.some((node) =>
+				Math.abs(node.position.x - position.x) < 165 && Math.abs(node.position.y - position.y) < 72
+			)) {
+				position.x += 190;
+			}
+			const name = nextDefaultName(request.kind, architectureCanvasStore.nodes);
+			architectureCanvasStore.addNode(request.kind, position, name);
+			architectureCanvasStore.selectedNodeId = architectureCanvasStore.nodes.find(
+				(node) => node.data.kind === request.kind && node.data.name === name
+			)?.id ?? null;
+		});
 	});
 
 	function onConnect(connection: Connection): void {
@@ -88,10 +118,14 @@
 		const position = screenToFlowPosition({ x: event.clientX, y: event.clientY });
 		const name = nextDefaultName(kind, architectureCanvasStore.nodes);
 		architectureCanvasStore.addNode(kind, position, name);
+		architectureCanvasStore.selectedNodeId = architectureCanvasStore.nodes.find(
+			(node) => node.data.kind === kind && node.data.name === name
+		)?.id ?? null;
 	}
 </script>
 
 <div
+	bind:this={paneElement}
 	class="pane"
 	role="application"
 	aria-label="Architecture canvas"
@@ -120,7 +154,10 @@
 	.pane {
 		width: 100%;
 		height: 100%;
-		min-height: 600px;
+		min-height: 520px;
 		position: relative;
 	}
+	:global(.svelte-flow__controls) { border: 1px solid var(--shell-line); border-radius: var(--radius-xs); box-shadow: var(--chv-shadow-sm); overflow: hidden; }
+	:global(.svelte-flow__controls-button) { width: 1.75rem; height: 1.75rem; background: var(--shell-surface); border-color: var(--shell-line); fill: var(--shell-text-secondary); }
+	:global(.svelte-flow__controls-button:hover) { background: var(--content-hover); }
 </style>

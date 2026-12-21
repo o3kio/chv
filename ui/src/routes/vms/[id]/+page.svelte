@@ -175,6 +175,8 @@
 			title={detail.summary.name || 'Not available'}
 			eyebrow={`Instance ID ${detail.summary.vm_id}`}
 			statusLabel={reportedPowerLabel(detail.summary)}
+			statusValue={detail.summary.observed_power_state ?? detail.summary.power_state}
+			statusSource={detail.summary.power_state_source ?? 'unknown'}
 			tone={statusTone(detail.summary)}
 			parentLabel="Instances"
 			parentHref="/vms"

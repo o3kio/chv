@@ -16,6 +16,8 @@
 	interface Props {
 		vmId?: string;
 		nodeId?: string;
+		name?: string;
+	powerState?: string;
 		powerStateSource?: string;
 		volumes?: AttachedVolume[];
 		nics?: AttachedNic[];
@@ -26,6 +28,8 @@
 	let {
 		vmId = '',
 		nodeId = '',
+		name = '',
+		powerState = '',
 		powerStateSource = '',
 		volumes = [],
 		nics = [],
@@ -45,6 +49,7 @@
 	);
 	const instanceId = $derived(valueOrNotAvailable(vmId, 'Instance ID was not supplied.'));
 	const expertProps = $derived([
+		{ label: 'Display name', value: name || 'Not available' },
 		{ label: 'Stable instance ID', ...instanceId, ...(vmId ? { copyLabel: 'Instance ID' } : {}) },
 		{
 			label: 'Stable host ID',
@@ -52,10 +57,16 @@
 			...(nodeId ? { href: `/nodes/${nodeId}`, copyLabel: 'Host ID' } : {})
 		},
 		{
+			label: 'Control-plane reported state',
+			value: powerState || 'Not available',
+			subtext: sourceExplanation(powerStateSource)
+		},
+		{
 			label: 'State source',
 			value: powerStateSource || 'Not available',
 			subtext: sourceExplanation(powerStateSource)
 		},
+		{ label: 'Observation freshness', value: 'Not available', subtext: 'Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time.' },
 		{ label: 'Snapshots recorded', value: String(snapshotCount) }
 	]);
 </script>
@@ -110,7 +121,7 @@
 			{#each failedTasks as task (task.task_id)}
 				<div class="expert-row expert-row--failure">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
+					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} domain="task" value={task.status} />
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>

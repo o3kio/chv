@@ -30,33 +30,34 @@
 <style>
 	.tablist {
 		display: flex;
-		gap: 0.25rem;
-		border-bottom: 1px solid var(--chv-color-neutral-200);
+		gap: 0.1rem;
+		border-bottom: 1px solid var(--shell-line);
 	}
 
 	.tab {
 		appearance: none;
 		background: none;
 		border: none;
-		padding: 0.5rem 0.85rem;
-		font-size: var(--chv-text-sm);
-		color: var(--chv-color-neutral-600);
+		min-height: 2rem;
+		padding: 0.35rem 0.65rem;
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 		cursor: pointer;
 		border-bottom: 2px solid transparent;
 		margin-bottom: -1px;
 	}
 
 	.tab:hover {
-		color: var(--chv-color-neutral-900);
+		color: var(--shell-text);
 	}
 
 	.tab:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
 
 	.tab-active {
-		color: var(--color-primary);
+		color: var(--shell-accent);
 		border-bottom-color: var(--color-primary);
 		font-weight: 600;
 	}

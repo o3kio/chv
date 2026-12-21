@@ -129,6 +129,31 @@ async function measureContrast(
 					.map(Number);
 				return [parts[0] * 255, parts[1] * 255, parts[2] * 255, parts[3] ?? 1];
 			}
+			const oklch = value.match(/^oklch\(\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\s*\)$/i);
+			if (oklch) {
+				const lightness = Number(oklch[1]);
+				const chroma = Number(oklch[2]);
+				const hue = (Number(oklch[3]) * Math.PI) / 180;
+				const alpha = Number(oklch[4] ?? 1);
+				const a = chroma * Math.cos(hue);
+				const b = chroma * Math.sin(hue);
+				const lRoot = lightness + 0.3963377774 * a + 0.2158037573 * b;
+				const mRoot = lightness - 0.1055613458 * a - 0.0638541728 * b;
+				const sRoot = lightness - 0.0894841775 * a - 1.291485548 * b;
+				const l = lRoot * lRoot * lRoot;
+				const m = mRoot * mRoot * mRoot;
+				const s = sRoot * sRoot * sRoot;
+				const toSrgb = (channel: number) => {
+					const linear = Math.max(0, Math.min(1, channel));
+					return (linear <= 0.0031308 ? linear * 12.92 : 1.055 * Math.pow(linear, 1 / 2.4) - 0.055) * 255;
+				};
+				return [
+					toSrgb(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s),
+					toSrgb(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s),
+					toSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s),
+					alpha
+				];
+			}
 			throw new Error(`Unsupported computed color: ${value}`);
 		}
 
@@ -279,6 +304,9 @@ async function captureEvidence(page: Page, filename: string) {
 }
 
 async function expectNoColorContrastAxeViolations(page: Page, context: string) {
+	// Wait for theme and control color transitions to settle before sampling
+	// computed colors. Intermediate animation frames are not the steady UI state.
+	await settleThemeTransition(page);
 	// This slice owns theme color contrast. Other axe rules (document titles,
 	// pointer-only topology labels, nested nav actions) are pre-existing shell
 	// issues outside the theme-token change and are tracked separately.
@@ -293,7 +321,11 @@ async function expectNoColorContrastAxeViolations(page: Page, context: string) {
 			id: violation.id,
 			impact: violation.impact,
 			help: violation.help,
-			targets: violation.nodes.map((node) => node.target.join(' '))
+			nodes: violation.nodes.map((node) => ({
+				target: node.target.join(' '),
+				html: node.html,
+				failureSummary: node.failureSummary
+			}))
 		})),
 		`${context}: ${blocking.length} serious/critical axe color-contrast violation(s)`
 	).toEqual([]);
@@ -424,9 +456,9 @@ test.describe('Computed navigation and content contrast', () => {
 				'filter input boundary'
 			);
 			await expectTextContrast(
-				page.locator('main#shell-main table tbody tr').first().locator('span.rounded-full').first(),
+				page.locator('main#shell-main table tbody tr').first().locator('span.domain-status').first(),
 				4.5,
-				'status badge'
+				'power status'
 			);
 
 			await captureEvidence(page, `${theme}-desktop-navigation.png`);

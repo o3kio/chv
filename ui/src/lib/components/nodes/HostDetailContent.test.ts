@@ -78,10 +78,10 @@ describe('HostDetailContent', () => {
 
 		const section = screen.getByText('Host tasks').closest('section')!;
 		expect(within(section).getByText('Rejected').getAttribute('data-tone')).toBe('failed');
-		expect(within(section).getByText('RetryPending').getAttribute('data-tone')).toBe('warning');
+		expect(within(section).getByText('Retry pending').getAttribute('data-tone')).toBe('warning');
 		expect(
-			within(section).getByText('AwaitingOperatorInput').getAttribute('data-tone')
+			within(section).getByText('Awaiting Input').getAttribute('data-tone')
 		).toBe('warning');
-		expect(within(section).getByText('Succeeded').getAttribute('data-tone')).toBe('healthy');
+		expect(within(section).getByText('Completed').getAttribute('data-tone')).toBe('healthy');
 	});
 });

@@ -20,7 +20,7 @@
 	}: Props = $props();
 </script>
 
-<div class="space-y-5">
+<div class="space-y-3">
 	<h3 class="text-sm font-semibold text-ink">Guest access</h3>
 	<p class="text-xs text-muted">
 		SSH public keys and cloud-init content stay in this browser tab's memory only. They are
@@ -31,6 +31,7 @@
 		<Input
 			id="vm-username"
 			bind:value={username}
+			density="compact"
 			placeholder="admin"
 			disabled={submitting}
 		/>
@@ -46,7 +47,7 @@
 			id="vm-ssh-key"
 			bind:value={sshKey}
 			placeholder="ssh-ed25519 AAAA... user@host"
-			class="w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 font-mono text-sm focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
+			class="w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 font-mono text-[13px] focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
 			rows={3}
 			disabled={submitting}
 			aria-invalid={Boolean(errors.sshKey)}
@@ -65,10 +66,14 @@
 			bind:value={userData}
 			placeholder="#cloud-config"
 			class="w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 font-mono text-sm focus:border-primary focus:outline-hidden focus:ring-2 focus:ring-primary/20"
-			rows={6}
+			rows={4}
 			disabled={submitting}
 			aria-invalid={Boolean(errors.userData)}
 			aria-describedby={errors.userData ? 'vm-userdata-error' : undefined}
 		></textarea>
 	</FormField>
 </div>
+
+<style>
+	@media (pointer: coarse) { textarea { min-height: 5rem; } }
+</style>

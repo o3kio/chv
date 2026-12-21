@@ -259,7 +259,7 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 			expect(trayFailureText).not.toContain(secret);
 		}
 		await page.keyboard.press('Escape');
-		await expect(page.getByTestId('task-tray-panel')).toHaveCount(0);
+		await expect(page.getByTestId('task-tray-panel')).toBeHidden();
 		expect(await trayToggle.evaluate((el) => el === document.activeElement)).toBe(true);
 
 		// The full message is selectable and copyable.
@@ -454,7 +454,7 @@ test.describe('Task tray and canonical task detail (#1126)', () => {
 		await toggle.focus();
 		await page.keyboard.press('Escape');
 		await expect(toggle).toHaveAttribute('aria-expanded', 'false');
-		await expect(panel).toHaveCount(0);
+		await expect(panel).toBeHidden();
 		expect(await toggle.evaluate((el) => el === document.activeElement)).toBe(true);
 		expect(await page.evaluate(() => localStorage.getItem('chv-task-tray-collapsed'))).toBe('1');
 

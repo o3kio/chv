@@ -31,6 +31,18 @@ describe('FilterBar.svelte', () => {
 		cleanup();
 	});
 
+	it('keeps the main text search in the toolbar and advanced filters collapsed', async () => {
+		render(FilterBar, {
+			props: { filters, activeFilters: {}, onFilterChange: vi.fn(), onClearAll: vi.fn() }
+		});
+		expect(screen.getByLabelText('Name')).toBeTruthy();
+		const panel = screen.getByTestId('filter-content');
+		expect(panel.classList.contains('expanded')).toBe(false);
+		const toggle = screen.getByRole('button', { name: /Filters/ });
+		await fireEvent.click(toggle);
+		expect(panel.classList.contains('expanded')).toBe(true);
+	});
+
 	it('generates unique control and input IDs per instance', () => {
 		const props = {
 			filters,
@@ -70,16 +82,17 @@ describe('FilterBar.svelte', () => {
 		render(FilterBar, {
 			props: {
 				filters,
-				activeFilters: { name: 'web', state: 'running', window: 'all' },
+			activeFilters: { name: 'web', state: 'running', window: 'all' },
 				onFilterChange,
 				onClearAll: vi.fn()
 			}
 		});
 
-		expect(screen.getByText('Name: web')).toBeTruthy();
+		expect((screen.getByLabelText('Name') as HTMLInputElement).value).toBe('web');
+		expect(screen.queryByText('Name: web')).toBeNull();
 		expect(screen.getByText('State: Running')).toBeTruthy();
 		expect(screen.getByText('Window: All time')).toBeTruthy();
-		expect(screen.getByRole('button', { name: /Filters/ }).textContent).toContain('3');
+		expect(screen.getByRole('button', { name: /Filters/ }).textContent).toContain('2');
 		const remove = screen.getByRole('button', { name: 'Remove State filter' });
 		await fireEvent.click(remove);
 		expect(onFilterChange).toHaveBeenCalledWith('state', '');
@@ -113,6 +126,7 @@ describe('FilterBar.svelte', () => {
 			}
 		});
 
+		await fireEvent.click(screen.getByRole('button', { name: /Filters/ }));
 		const select = screen.getByLabelText('Window') as HTMLSelectElement;
 		await fireEvent.change(select, { target: { value: '' } });
 		expect(onFilterChange).toHaveBeenCalledWith('window', 'all');

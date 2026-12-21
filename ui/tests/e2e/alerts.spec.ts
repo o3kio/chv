@@ -169,20 +169,23 @@ test('show resolved toggle refetches with resolved incidents included', async ({
 	let includeResolvedSeen: boolean | undefined;
 	await page.route('**/v1/monitoring/alerts', async (route) => {
 		const body = route.request().postDataJSON() as { include_resolved?: boolean };
-		includeResolvedSeen = body.include_resolved;
-		await route.fulfill({
-			status: 200,
-			contentType: 'application/json',
-			body: JSON.stringify({
-				incidents: [
+		includeResolvedSeen = includeResolvedSeen || body.include_resolved === true;
+		const incidents = body.include_resolved
+			? [
 					incidentRow({
 						alert_id: 'alert-2',
 						status: 'resolved',
 						severity: 'warning',
 						resolved_at: new Date(NOW - 600_000).toISOString()
 					})
-				],
-				total: 1
+				]
+			: [];
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				incidents,
+				total: incidents.length
 			})
 		});
 	});

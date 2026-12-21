@@ -51,8 +51,8 @@
 		</div>
 	{/snippet}
 
-	<div class="space-y-4">
-		<div class="flex items-start gap-3 rounded-lg border border-warning/20 bg-(--color-warning-light) p-3">
+	<div class="space-y-2.5">
+		<div class="flex items-start gap-2 rounded-sm border border-warning/20 bg-(--color-warning-light) p-2.5">
 			<AlertCircle class="h-5 w-5 shrink-0 mt-0.5 text-(--color-warning-dark)" aria-hidden="true" />
 			<div>
 				<p class="text-sm font-medium text-(--shell-text)">Forced hard stop</p>

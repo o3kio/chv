@@ -625,6 +625,7 @@ test.describe('Bounded bulk instance actions (#1129)', () => {
 
 		await rowCheckbox(page, 'vm-001', 'web-001').check();
 		await expect(page.getByTestId('bulk-action-bar')).toBeVisible();
+		await page.getByRole('button', { name: /Filters/ }).click();
 		await page.getByLabel('Power', { exact: true }).selectOption('running');
 		await expectUrlParams(page, {
 			powerState: 'running',

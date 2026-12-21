@@ -133,7 +133,7 @@
 			const statusMeta = getTaskStatusMeta(task.status);
 			return {
 				...task,
-				status: { label: statusMeta.label, tone: statusMeta.tone },
+				status: { label: statusMeta.label, tone: statusMeta.tone, domain: 'task' as const, value: task.status },
 				started: new Date(task.started_unix_ms).toLocaleString('en-US', {
 					month: 'short',
 					day: 'numeric',
@@ -222,7 +222,13 @@
 							{:else if column.key === 'duration'}
 								<DurationLine startedMs={row.started_unix_ms} finishedMs={row.finished_unix_ms} />
 							{:else if typeof (row as any)[column.key] === 'object' && (row as any)[column.key]?.tone}
-								<StatusBadge label={(row as any)[column.key].label} tone={(row as any)[column.key].tone} />
+								<StatusBadge
+									label={(row as any)[column.key].label}
+									tone={(row as any)[column.key].tone}
+									domain="task"
+									value={(row as any).status.value}
+									domainLabelOverride={(row as any)[column.key].label}
+								/>
 							{:else}
 								<span class="cell-text">{(row as any)[column.key]}</span>
 							{/if}

@@ -77,8 +77,8 @@
 	}
 </script>
 
-<div class="flex flex-col gap-4" data-testid="task-detail">
-	<header class="flex flex-col gap-2">
+<div class="flex flex-col gap-3" data-testid="task-detail">
+	<header class="flex flex-col gap-1.5">
 		<a
 			href="/tasks"
 			class="self-start text-(length:--chv-text-xs) font-medium text-(--shell-text-muted) no-underline hover:text-(--shell-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
@@ -100,14 +100,14 @@
 				{/if}
 			</div>
 			<span data-testid="task-detail-status" data-status={task.status}>
-				<StatusBadge label={statusMeta.label} tone={statusMeta.tone} />
+				<StatusBadge label={statusMeta.label} tone={statusMeta.tone} domain="task" value={task.status} domainLabelOverride={statusMeta.label} />
 			</span>
 		</div>
 	</header>
 
 	{#if active}
 		<section
-			class="rounded-sm border border-(--shell-line) bg-(--shell-surface) p-3"
+			class="rounded-xs border border-(--shell-line) bg-(--shell-surface) p-2.5"
 			aria-label="Task progress"
 			data-testid="task-detail-progress"
 		>
@@ -126,7 +126,7 @@
 	{/if}
 
 	<section
-		class="rounded-sm border border-(--shell-line) bg-(--shell-surface) p-3"
+		class="rounded-xs border border-(--shell-line) bg-(--shell-surface) p-2.5"
 		aria-labelledby="task-facts-heading"
 		data-testid="task-detail-facts"
 	>
@@ -189,7 +189,7 @@
 
 	{#if diagnosticCode || diagnosticMessage || summaryNote}
 		<section
-			class="rounded-sm border border-(--shell-line) bg-(--shell-surface) p-3"
+			class="rounded-xs border border-(--shell-line) bg-(--shell-surface) p-2.5"
 			aria-labelledby="task-diagnostic-heading"
 			data-testid="task-detail-diagnostic"
 		>

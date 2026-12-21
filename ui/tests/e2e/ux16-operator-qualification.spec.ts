@@ -413,13 +413,13 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(page.getByRole('link', { name: 'service-001', exact: true })).toBeVisible();
 		const tableRows = page.locator('tbody tr');
 		await expect(tableRows).toHaveCount(50);
-		await expect(
-			page.getByText(
-				new RegExp(
-					`${observedRunning} observed running and ${desiredRunning} desired running among 50 instances on this page\\s*\\(120 matching in total\\)\\s*\\(${observedUnknown} without an observation on this page\\)\\.`
-				)
-			)
-		).toBeVisible();
+		const metrics = page.getByTestId('inventory-metrics');
+		await expect(metrics.locator('[data-scope="matching instances"] strong')).toHaveText('120');
+		await expect(metrics.locator('[data-scope="observed running (page)"] strong')).toHaveText(String(observedRunning));
+		await expect(metrics.locator('[data-scope="desired running (page)"] strong')).toHaveText(String(desiredRunning));
+		const observationHelp = page.getByRole('button', { name: 'About Observed running (page)' });
+		await observationHelp.focus();
+		await expect(page.getByRole('tooltip')).toContainText(String(observedUnknown) + ' of 50 instances on this page have no observation');
 		recordCheck(
 			meta,
 			'page1-truthful-summary',
@@ -441,19 +441,21 @@ test.describe('UX16 operator qualification journeys', () => {
 		recordCheck(meta, 'pagination-pages', 'Page 1→2→3 navigated; first/last records and page-scoped state verified');
 
 		// A failed-state filter narrows the 120-record dataset to its true 10 rows.
+		await page.getByRole('button', { name: /Filters/ }).click();
 		await page.getByLabel('Power', { exact: true }).selectOption('failed');
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 1');
 		await expect(page.locator('tbody tr')).toHaveCount(10);
 		await expect(page.getByRole('link', { name: 'service-011', exact: true })).toBeVisible();
 		await expect(page.getByRole('link', { name: 'service-110', exact: true })).toBeVisible();
-		const filteredSummary = page.getByText(
-			/0 observed running and 10 desired running among 10 instances on this page\s*\(1 without an observation on this page\)\./
-		);
-		await expect(filteredSummary).toBeVisible();
+		const filteredMetrics = page.getByTestId('inventory-metrics');
+		await expect(filteredMetrics.locator('[data-scope="observed running (page)"] strong')).toHaveText('0');
+		await expect(filteredMetrics.locator('[data-scope="desired running (page)"] strong')).toHaveText('10');
+		await page.getByRole('button', { name: 'About Observed running (page)' }).focus();
+		await expect(page.getByRole('tooltip')).toContainText('1 of 10 instances on this page have no observation');
 		recordCheck(
 			meta,
 			'failed-filter-count',
-			`Power=failed returned 10 rows on one page; summary: ${(await filteredSummary.innerText()).replace(/\s+/g, ' ').trim()}`
+			'Power=failed returned 10 rows on one page; observed and desired counts remain separate, with the observation gap available from the observed-count help.'
 		);
 		const filterUrl = page.url();
 
@@ -521,10 +523,17 @@ test.describe('UX16 operator qualification journeys', () => {
 		const vmRow = page.getByRole('row').filter({ hasText: 'ledger-worker-063' });
 		await expect(vmRow).toContainText('Running (desired)');
 		await expect(vmRow).toContainText('pending-observation');
-		const vmsSummary = page.getByText(/observed running and \d+ desired running among 50 instances/);
-		await expect(vmsSummary).toBeVisible();
-		const vmsSummaryText = (await vmsSummary.innerText()).replace(/\s+/g, ' ').trim();
-		recordCheck(meta, 'vms-unobserved-summary', vmsSummaryText);
+		const vmsMetrics = page.getByTestId('inventory-metrics');
+		await expect(vmsMetrics.locator('[data-scope="observed running (page)"] strong')).toBeVisible();
+		await expect(vmsMetrics.locator('[data-scope="desired running (page)"] strong')).toBeVisible();
+		await page.getByRole('button', { name: 'About Observed running (page)' }).focus();
+		const observationTooltip = page.getByRole('tooltip');
+		await expect(observationTooltip).toContainText('of 50 instances on this page have no observation');
+		recordCheck(
+			meta,
+			'vms-unobserved-summary',
+			'Observed and desired power counts are separate; the observed-count help explains the missing observation.'
+		);
 
 		await vmRow.getByRole('link', { name: 'ledger-worker-063' }).click();
 		await expect(page).toHaveURL(/\/vms\/vm-063$/);
@@ -532,17 +541,15 @@ test.describe('UX16 operator qualification journeys', () => {
 		const summaryCard = page
 			.getByRole('heading', { name: 'Instance summary' })
 			.locator('xpath=ancestor::section[1]');
-		await expect(summaryCard).toContainText('Reported power state');
+		await expect(summaryCard.getByText('Reported power state')).toHaveCount(0);
 		await expect(summaryCard).toContainText('Desired power state');
 		await expect(summaryCard).toContainText('Observed power state');
 		await expect(summaryCard).toContainText(
 			'No agent observation of runtime power state was recorded.'
 		);
 		await expect(summaryCard).toContainText(
-			'Control-plane desired projection; not an observation.'
+			'Control-plane desired state; not an observation.'
 		);
-		await expect(summaryCard).toContainText('State source');
-		await expect(summaryCard).toContainText('desired');
 		recordCheck(
 			meta,
 			'vm-063-unknown-explanation',
@@ -1003,7 +1010,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(review).toContainText('ubuntu-24.04');
 		await expect(review).toContainText('default-net');
 		await expect(review).toContainText('Pinned to hv-01');
-		await expect(review).toContainText('4 vCPUs, 8 GB (8192 MB) allocated memory');
+		await expect(review).toContainText('4 vCPUs · 8 GB (8192 MB) allocated memory');
 		await expect(review).toContainText('40 GB · storage class: ceph');
 		await expect(review).toContainText('qual-deploy via cloud-init');
 		recordCheck(meta, 'review-content', 'Review showed name, ubuntu-24.04, default-net, pinned hv-01, 4 vCPU/8192 MB/40 GB ceph, cloud-init user');
@@ -1502,7 +1509,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(page.getByTestId('task-tray-panel')).toBeVisible();
 		await expect(trayToggle).toHaveAttribute('aria-expanded', 'true');
 		await page.keyboard.press('Escape');
-		await expect(page.getByTestId('task-tray-panel')).toHaveCount(0);
+		await expect(page.getByTestId('task-tray-panel')).toBeHidden();
 		await expect(trayToggle).toHaveAttribute('aria-expanded', 'false');
 		expect(await trayToggle.evaluate((element) => element === document.activeElement)).toBe(true);
 		recordCheck(meta, 'tray-keyboard-focus', 'Enter opened tray; Escape closed and restored focus to toggle');

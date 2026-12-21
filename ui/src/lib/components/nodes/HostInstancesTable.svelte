@@ -20,8 +20,14 @@
 			const health = healthPresentation(v.health, 'No instance health signal was supplied.');
 			return {
 				...v,
-				power_state: { label: label || 'Not observed', tone },
-				health: { label: health.value, tone: health.tone }
+				power_state: {
+					label: label || 'Not observed',
+					tone,
+					domain: 'power' as const,
+					value: v.observed_power_state ?? v.power_state,
+					source: source ?? (v.observed_power_state ? 'observed' : 'unknown')
+				},
+				health: { label: health.value, tone: health.tone, domain: 'health' as const, value: health.value }
 			};
 		})
 	);
@@ -43,7 +49,14 @@
 					<span class="cell-text">{row.name || 'Not available'}</span>
 				{/if}
 			{:else if column.key === 'power_state' || column.key === 'health'}
-				<StatusBadge label={row[column.key].label} tone={row[column.key].tone} />
+				<StatusBadge
+					label={row[column.key].label}
+					tone={row[column.key].tone}
+					domain={row[column.key].domain}
+					value={row[column.key].value}
+					source={row[column.key].source}
+					domainLabelOverride={row[column.key].domain ? row[column.key].label : undefined}
+				/>
 			{:else}
 				<span class="cell-text">{row[column.key] || 'Not available'}</span>
 			{/if}

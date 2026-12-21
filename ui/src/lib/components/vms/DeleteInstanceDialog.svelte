@@ -69,13 +69,13 @@
 		</div>
 	{/snippet}
 
-	<div class="space-y-4">
+	<div class="space-y-2.5">
 		<p class="text-sm text-(--shell-text-secondary)">
 			This removes the instance from active inventory and detaches its disks. Deleting an instance does
 			not delete its volumes or their data.
 		</p>
 
-		<div class="rounded-lg border border-(--shell-line) bg-(--shell-surface-muted) p-3">
+		<div class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) p-2.5">
 			<p class="mb-1 text-xs font-medium uppercase tracking-wider text-(--shell-text-muted)">
 				Target
 			</p>
@@ -85,7 +85,7 @@
 			</p>
 		</div>
 
-		<div class="rounded-lg border border-(--shell-line) bg-(--shell-surface-muted) p-3">
+		<div class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) p-2.5">
 			<p class="mb-2 text-xs font-medium uppercase tracking-wider text-(--shell-text-muted)">
 				Removed from service
 			</p>
@@ -101,7 +101,7 @@
 			</ul>
 		</div>
 
-		<div class="rounded-lg border border-(--shell-line) bg-(--shell-surface-muted) p-3">
+		<div class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) p-2.5">
 			<p class="mb-2 text-xs font-medium uppercase tracking-wider text-(--shell-text-muted)">
 				Retained after delete
 			</p>
@@ -122,7 +122,7 @@
 			</p>
 		</div>
 
-		<div class="space-y-2 border-t border-(--shell-line) pt-2">
+		<div class="space-y-1.5 border-t border-(--shell-line) pt-2">
 			<p class="text-sm text-(--shell-text-secondary)">
 				To confirm, type
 				<code class="rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) px-1.5 py-0.5 font-mono text-xs">{instanceName}</code>
@@ -133,7 +133,7 @@
 				bind:value={confirmText}
 				disabled={isDeleting}
 				placeholder={`Type "${instanceName}" to confirm`}
-				class="w-full rounded-sm border border-(--shell-line) bg-(--shell-surface) px-3 py-2 text-sm text-(--shell-text) placeholder:text-(--shell-text-muted) focus:border-primary focus:ring-2 focus:ring-primary/30 focus:outline-hidden"
+				class="w-full rounded-sm border border-(--shell-line) bg-(--shell-surface) px-2 py-1.5 text-sm text-(--shell-text) placeholder:text-(--shell-text-muted) focus:border-primary focus:ring-2 focus:ring-primary/30 focus:outline-hidden"
 				aria-label="Type instance name to confirm deletion"
 			/>
 			{#if confirmHint}

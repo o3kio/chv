@@ -1,127 +1,90 @@
 <script lang="ts">
+	import { ChevronRight } from 'lucide-svelte';
 	import type { ProvisioningReview } from '#lib/webui/vm-provisioning.ts';
 
-	interface Props {
-		review: ProvisioningReview;
-	}
-
+	interface Props { review: ProvisioningReview; }
 	let { review }: Props = $props();
 </script>
 
-<div class="space-y-5">
-	<div>
-		<h3 class="text-base font-semibold text-ink">Review configuration</h3>
-		<p class="text-xs text-muted mt-1">
-			These are the exact values that will be sent to the control plane. Back returns to edit
-			Guest access or Basics; no request has been submitted yet.
-		</p>
-	</div>
+<div class="review-panel">
+	<header class="review-header">
+		<h3>Review configuration</h3>
+		<p>Confirm the exact placement, resources, network exposure, and guest access before creating the instance.</p>
+	</header>
 
-	<section class="space-y-2 text-sm" aria-label="Instance and placement review">
-		<div class="flex justify-between gap-4 border-b border-line pb-2">
-			<span class="text-muted">Name</span>
-			<span class="font-medium text-ink text-right">{review.name}</span>
+	<section aria-label="Instance and placement review">
+		<dl class="review-grid">
+			<div><dt>Name</dt><dd>{review.name}</dd></div>
+			<div><dt>Image</dt><dd>{review.imageDetails || review.imageName}</dd></div>
+			<div><dt>Network</dt><dd>{review.networkName}</dd></div>
+			<div><dt>Placement</dt><dd>{review.placementSummary}</dd></div>
+			<div><dt>Resources</dt><dd>{review.vcpu} vCPUs · {review.memoryLabel} ({review.memoryMb} MB) allocated memory</dd></div>
+			<div><dt>Boot volume</dt><dd>{review.volumeSizeGb} GB · storage class: {review.storageClassLabel}</dd></div>
+		</dl>
+		<div class:review-warning={Boolean(review.networkWarning)} class="review-context">
+			<span><strong>Network exposure and context:</strong> {review.networkDescription}</span>
+			{#if review.networkWarning}<span class="review-warning__text" role="status">{review.networkWarning}</span>{/if}
 		</div>
-		<div class="flex justify-between gap-4 border-b border-line pb-2">
-			<span class="text-muted">Image</span>
-			<span class="font-medium text-ink text-right">{review.imageDetails || review.imageName}</span>
-		</div>
-		<div class="flex justify-between gap-4 border-b border-line pb-2">
-			<span class="text-muted">Network</span>
-			<span class="font-medium text-ink text-right">{review.networkName}</span>
-		</div>
-		<div class="border-b border-line pb-2 text-xs text-muted">
-			Network exposure and context: {review.networkDescription}
-			{#if review.networkWarning}
-				<span class="block text-warning mt-1">{review.networkWarning}</span>
-			{/if}
-		</div>
-		<div class="border-b border-line pb-2">
-			<div class="flex justify-between gap-4">
-				<span class="text-muted">Placement</span>
-				<span class="font-medium text-ink text-right">{review.placementSummary}</span>
-			</div>
-			<p class="text-xs text-muted mt-1">{review.placementDetail}</p>
-		</div>
-		<div class="flex justify-between gap-4 border-b border-line pb-2">
-			<span class="text-muted">Resources</span>
-			<span class="font-medium text-ink text-right">
-				{review.vcpu} vCPUs, {review.memoryLabel} ({review.memoryMb} MB) allocated memory
-			</span>
-		</div>
-		<div class="flex justify-between gap-4 border-b border-line pb-2">
-			<span class="text-muted">Boot volume</span>
-			<span class="font-medium text-ink text-right">
-				{review.volumeSizeGb} GB · storage class: {review.storageClassLabel}
-			</span>
-		</div>
+		<p class="review-placement-detail">{review.placementDetail}</p>
 	</section>
 
-	<section class="space-y-2 text-sm" aria-label="Guest access review">
-		<h4 class="text-xs font-semibold uppercase tracking-wide text-muted">Guest access</h4>
-		<div class="border-b border-line pb-2">
-			<div class="flex justify-between gap-4">
-				<span class="text-muted">Access method</span>
-				<span class="font-medium text-ink text-right">{review.username} via cloud-init</span>
+	<section aria-labelledby="guest-access-review-heading">
+		<h4 id="guest-access-review-heading">Guest access</h4>
+		<dl class="review-grid review-grid--guest">
+			<div><dt>Login</dt><dd>{review.username} via cloud-init</dd><p>{review.accessMethod}</p></div>
+			<div>
+				<dt>SSH keys</dt>
+				<dd>{review.sshKeyCount === 0 ? 'None configured' : `${review.sshKeyCount} public key${review.sshKeyCount === 1 ? '' : 's'}`}</dd>
+				{#if review.sshKeySummaries.length > 0}<ul>{#each review.sshKeySummaries as summary}<li>{summary}</li>{/each}</ul>{/if}
 			</div>
-			<p class="text-xs text-muted mt-1">{review.accessMethod}</p>
-		</div>
-		<div class="border-b border-line pb-2">
-			<div class="flex justify-between gap-4">
-				<span class="text-muted">SSH keys</span>
-				<span class="font-medium text-ink text-right">
-					{review.sshKeyCount === 0 ? 'None configured' : `${review.sshKeyCount} public key${review.sshKeyCount === 1 ? '' : 's'}`}
-				</span>
+			<div class="review-grid__wide"><dt>Cloud-init</dt><dd>{review.cloudInitSummary}</dd>
+				{#if review.cloudInitPreview}
+					<details class="review-code-disclosure"><summary><ChevronRight size={13} aria-hidden="true" /> View cloud-init content</summary><pre>{review.cloudInitPreview}</pre></details>
+				{/if}
 			</div>
-			{#if review.sshKeySummaries.length > 0}
-				<ul class="mt-1 list-disc pl-4 text-xs text-muted space-y-0.5">
-					{#each review.sshKeySummaries as summary}
-						<li>{summary}</li>
-					{/each}
-				</ul>
-			{/if}
-		</div>
-		<div class="border-b border-line pb-2">
-			<p class="text-muted">Cloud-init</p>
-			<p class="mt-1 text-xs text-ink">{review.cloudInitSummary}</p>
-			{#if review.cloudInitPreview}
-				<pre class="mt-2 max-h-48 overflow-auto rounded-sm bg-(--sidebar-bg) p-3 font-mono text-xs whitespace-pre-wrap text-(--sidebar-text)">{review.cloudInitPreview}</pre>
-			{/if}
-		</div>
+		</dl>
 	</section>
 
-	<section class="space-y-2 text-sm" aria-label="Advanced options review">
-		<h4 class="text-xs font-semibold uppercase tracking-wide text-muted">Advanced options</h4>
-		<p class="text-xs text-ink">{review.overrideSummary}</p>
+	<section aria-labelledby="advanced-review-heading">
+		<h4 id="advanced-review-heading">Advanced options</h4>
+		<p class="review-override-summary">{review.overrideSummary}</p>
 		{#if review.overrides.length > 0}
-			<ul class="space-y-1 text-xs">
+			<ul class="review-overrides">
 				{#each review.overrides as row}
-					<li class="border-b border-line pb-1">
-						<span class="font-medium text-ink">{row.label}: {row.value}</span>
-						<span class="text-muted"> ({row.source === 'instance' ? 'instance override' : row.inherited})</span>
-						{#if row.source === 'instance'}
-							<span class="text-muted"> · {row.inherited}</span>
-						{/if}
-						<span class="block text-muted">{row.consequence}</span>
-					</li>
+					<li><span><strong>{row.label}: {row.value}</strong> · {row.source === 'instance' ? 'instance override' : row.inherited}{row.source === 'instance' ? ` · ${row.inherited}` : ''}</span><span>{row.consequence}</span></li>
 				{/each}
 			</ul>
 		{/if}
-		<div class="flex justify-between gap-4 border-b border-line pb-2">
-			<span class="text-muted">Vsock monitoring</span>
-			<span class="font-medium text-ink text-right">
-				{review.vsockEnabled ? 'Enabled' : 'Off'}
-			</span>
-		</div>
+		<dl class="review-grid review-grid--single"><div><dt>Vsock monitoring</dt><dd>{review.vsockEnabled ? 'Enabled' : 'Off'}</dd></div></dl>
 	</section>
-
-	<div class="rounded-sm bg-chrome p-4 text-xs text-muted">
-		<p class="font-medium mb-2">This will create:</p>
-		<ul class="ml-4 list-disc space-y-1">
-			<li>Instance {review.name} with {review.vcpu} vCPUs and {review.memoryLabel} allocated memory</li>
-			<li>{review.volumeSizeGb} GB boot volume using {review.storageClassLabel}</li>
-			<li>Network interface on {review.networkName}</li>
-			<li>Placement: {review.placementSummary}</li>
-		</ul>
-	</div>
 </div>
+
+<style>
+	.review-panel { display: flex; flex-direction: column; gap: 0.7rem; min-width: 0; color: var(--content-text); font-size: var(--chv-text-sm); }
+	.review-header h3 { margin: 0; font-size: var(--chv-text-base); font-weight: 600; }
+	.review-header p { margin: 0.2rem 0 0; color: var(--content-muted); font-size: var(--chv-text-xs); }
+	.review-panel section { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
+	.review-panel h4 { margin: 0; color: var(--content-muted); font-size: var(--chv-text-xs); font-weight: 600; }
+	.review-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.4rem 1rem; margin: 0; }
+	.review-grid > div { min-width: 0; padding-bottom: 0.35rem; border-bottom: 1px solid var(--content-border); }
+	.review-grid dt { color: var(--content-muted); font-size: var(--chv-text-xs); }
+	.review-grid dd { margin: 0.1rem 0 0; font-size: var(--chv-text-sm); font-weight: 550; overflow-wrap: anywhere; }
+	.review-grid p, .review-grid ul { margin: 0.2rem 0 0; color: var(--content-muted); font-size: var(--chv-text-xs); }
+	.review-grid ul { padding-left: 1rem; }
+	.review-grid__wide { grid-column: 1 / -1; }
+	.review-grid--single { grid-template-columns: 1fr; }
+	.review-context, .review-placement-detail { margin: 0; color: var(--content-muted); font-size: var(--chv-text-xs); line-height: 1.4; }
+	.review-context { display: flex; flex-direction: column; gap: 0.25rem; margin-top: 0.35rem; padding: 0.45rem 0.55rem; border: 1px solid var(--content-border); border-radius: var(--radius-xs); background: var(--content-surface-muted); }
+	.review-context.review-warning { border-color: var(--status-warning-border); background: var(--status-warning-bg); color: var(--status-warning-text); }
+	.review-warning__text { font-weight: 600; }
+	.review-placement-detail { margin-top: 0.25rem; }
+	.review-code-disclosure summary { display: inline-flex; align-items: center; gap: 0.25rem; margin-top: 0.25rem; color: var(--shell-accent); cursor: pointer; font-size: var(--chv-text-xs); list-style: none; }
+	.review-code-disclosure summary::-webkit-details-marker { display: none; }
+	.review-code-disclosure[open] summary :global(svg) { transform: rotate(90deg); }
+	.review-code-disclosure pre { max-height: 10rem; overflow: auto; margin: 0.35rem 0 0; padding: 0.5rem; border: 1px solid var(--content-border); border-radius: var(--radius-xs); background: var(--content-surface-muted); color: var(--content-text); font-size: var(--chv-text-xs); white-space: pre-wrap; overflow-wrap: anywhere; }
+	.review-override-summary { margin: 0; color: var(--content-text); font-size: var(--chv-text-xs); }
+	.review-overrides { display: flex; flex-direction: column; gap: 0.35rem; margin: 0; padding-left: 1rem; font-size: var(--chv-text-xs); }
+	.review-overrides li span { display: block; }
+	.review-overrides li span + span { color: var(--content-muted); }
+	@media (max-width: 640px) { .review-grid { grid-template-columns: 1fr; } .review-grid__wide { grid-column: auto; } }
+</style>

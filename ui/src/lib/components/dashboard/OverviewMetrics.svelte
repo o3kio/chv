@@ -1,100 +1,45 @@
 <script lang="ts">
+	import { CircleHelp } from 'lucide-svelte';
+	import Tooltip from '#lib/components/shared/Tooltip.svelte';
 	import { buildOverviewMetrics, type OverviewModel } from '#lib/helpers/dashboard.ts';
 
-	interface Props {
-		overview: OverviewModel;
-	}
-
+	interface Props { overview: OverviewModel; }
 	let { overview }: Props = $props();
-
 	const metrics = $derived(buildOverviewMetrics(overview));
 </script>
 
-<div class="cockpit-metrics" aria-label="Global fleet overview metrics">
+<div class="cockpit-metrics" role="list" aria-label="Global fleet overview metrics">
 	{#each metrics as metric (metric.id)}
-		<article class="overview-metric" data-scope={metric.scope} data-testid={`overview-metric-${metric.id}`}>
-			<div class="overview-metric__top">
-				<span class="overview-metric__label">{metric.label}</span>
-				<span class="overview-metric__scope">{metric.scope}</span>
+		<article class="overview-metric" role="listitem" data-scope={metric.scope} data-testid={`overview-metric-${metric.id}`}>
+			<div class="overview-metric__label">
+				<span>{metric.label}</span>
+				<Tooltip content={`${metric.scope}. ${metric.note}. Source: overview API.`}>
+					{#snippet children(id)}
+						<button type="button" class="overview-metric__help" aria-label={`About ${metric.label}`} aria-describedby={id}>
+							<CircleHelp size={13} aria-hidden="true" />
+						</button>
+					{/snippet}
+				</Tooltip>
 			</div>
 			<div class="overview-metric__value-row">
-				<span class="overview-metric__value" style:color={metric.color === 'neutral' ? 'var(--shell-text-muted)' : `var(--color-${metric.color})`}>
-					{metric.value}
-				</span>
-				{#if metric.unit}
-					<span class="overview-metric__unit">{metric.unit}</span>
-				{/if}
+				<span class="overview-metric__value" style:color={metric.color === 'neutral' ? 'var(--shell-text-muted)' : `var(--color-${metric.color})`}>{metric.value}</span>
+				{#if metric.unit}<span class="overview-metric__unit">{metric.unit}</span>{/if}
 			</div>
-			<p class="overview-metric__note">{metric.note}</p>
 		</article>
 	{/each}
 </div>
 
 <style>
-	.cockpit-metrics {
-		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-		gap: 0.75rem;
-	}
-
-	.overview-metric {
-		min-width: 0;
-		display: flex;
-		flex-direction: column;
-		gap: 0.25rem;
-		padding: 0.55rem 0.75rem;
-		background: var(--content-surface);
-		border: 1px solid var(--content-border);
-		border-radius: var(--radius-xs);
-	}
-
-	.overview-metric__top {
-		display: flex;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: 0.4rem;
-		flex-wrap: wrap;
-	}
-
-	.overview-metric__label {
-		font-size: 10px;
-		font-weight: 700;
-		text-transform: uppercase;
-		letter-spacing: 0.05em;
-		color: var(--content-muted);
-	}
-
-	.overview-metric__scope {
-		font-size: 9px;
-		font-weight: 600;
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
-		color: var(--shell-text-muted);
-	}
-
-	.overview-metric__value-row {
-		display: flex;
-		align-items: baseline;
-		gap: 0.3rem;
-		flex-wrap: wrap;
-	}
-
-	.overview-metric__value {
-		font-size: var(--chv-text-lg);
-		font-weight: 700;
-		line-height: 1;
-	}
-
-	.overview-metric__unit {
-		font-size: 10px;
-		font-weight: 500;
-		color: var(--content-subtle);
-	}
-
-	.overview-metric__note {
-		margin: 0;
-		font-size: 10px;
-		line-height: 1.4;
-		color: var(--shell-text-secondary);
-	}
+	.cockpit-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--shell-line); border-radius: var(--radius-xs); background: var(--shell-surface); }
+	.overview-metric { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.25rem 0.5rem; padding: 0.45rem 0.65rem; }
+	.overview-metric + .overview-metric { border-left: 1px solid var(--shell-line); }
+	.overview-metric__label { display: flex; min-width: 0; align-items: center; gap: 0.25rem; color: var(--shell-text-secondary); font-size: var(--chv-text-xs); line-height: 1.25; }
+	.overview-metric__help { display: inline-flex; min-width: 1.5rem; min-height: 1.5rem; flex: none; align-items: center; justify-content: center; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--shell-text-muted); cursor: help; }
+	.overview-metric__help:hover { color: var(--shell-text); background: var(--content-hover); }
+	.overview-metric__help:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 1px; }
+	.overview-metric__value-row { display: flex; min-width: 0; grid-column: 1 / -1; align-items: baseline; gap: 0.35rem; }
+	.overview-metric__value { font-size: var(--chv-text-lg); font-variant-numeric: tabular-nums; font-weight: 650; line-height: 1.1; }
+	.overview-metric__unit { overflow: hidden; color: var(--shell-text-muted); font-size: var(--chv-text-xs); text-overflow: ellipsis; white-space: nowrap; }
+	@media (max-width: 1000px) { .cockpit-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .overview-metric:nth-child(odd) { border-left: 0; } .overview-metric:nth-child(n + 3) { border-top: 1px solid var(--shell-line); } }
+	@media (max-width: 520px) { .cockpit-metrics { grid-template-columns: 1fr; } .overview-metric + .overview-metric { border-top: 1px solid var(--shell-line); border-left: 0; } }
 </style>

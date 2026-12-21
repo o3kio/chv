@@ -635,7 +635,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');
 		await expect(page.getByRole('button', { name: 'Previous page' })).toBeDisabled();
 		await expect(
-			page.locator('.compact-metric-card').filter({ hasText: 'Matching instances' })
+			page.locator('.inventory-metric').filter({ hasText: 'Matching instances' })
 		).toContainText('120');
 		await expect(page.getByText('Observed running (page)')).toBeVisible();
 
@@ -678,6 +678,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 			sort: { field: 'cpu', direction: 'desc' }
 		});
 
+		await page.getByRole('button', { name: /Filters/ }).click();
 		await page.getByLabel('Power', { exact: true }).selectOption('running');
 		await expectUrlParams(page, {
 			page: null,
@@ -708,7 +709,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expect(page.getByRole('link', { name: 'web-105', exact: true })).toBeVisible();
 		await expect(page.getByText('Showing 101–105 of 105')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
-		await expect(page.getByText('Search: web')).toBeVisible();
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('web');
 		await expect(page.getByText('Power: Running')).toBeVisible();
 		await expect(page.getByText('Health: Healthy')).toBeVisible();
 		await expect(
@@ -724,12 +725,12 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await waitForHydration(page);
 		await expect(page.getByRole('link', { name: 'web-101', exact: true })).toBeVisible();
 		await expect(page.getByText('Showing 101–105 of 105')).toBeVisible();
-		await expect(page.getByText('Search: web')).toBeVisible();
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('web');
 		await expect(
 			page.getByRole('columnheader', { name: 'Instance', exact: true })
 		).toHaveAttribute('aria-sort', 'ascending');
 
-		await page.getByRole('button', { name: 'Remove Search filter' }).click();
+		await page.getByRole('textbox', { name: 'Search' }).fill('');
 		await expectUrlParams(page, {
 			query: null,
 			page: null,
@@ -738,7 +739,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 			sort: 'name',
 			dir: 'asc'
 		});
-		await expect(page.getByText('Search: web')).toHaveCount(0);
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('');
 		await expect(page.getByText('Power: Running')).toBeVisible();
 		await expect(page.getByText('Showing 1–50 of 105')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');
@@ -756,12 +757,12 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 			health: 'healthy'
 		});
 		await expect(page.getByRole('link', { name: 'web-101', exact: true })).toBeVisible();
-		await expect(page.getByText('Search: web')).toBeVisible();
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('web');
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
 
 		await page.goForward();
 		await expectUrlParams(page, { query: null, page: null, powerState: 'running' });
-		await expect(page.getByText('Search: web')).toHaveCount(0);
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('');
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 3');
 
 		await page.getByRole('button', { name: 'Clear all' }).click();
@@ -891,16 +892,17 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 			sort: { field: 'cpu', direction: 'asc' }
 		});
 
+		await page.getByRole('button', { name: /Filters/ }).click();
 		await page.getByLabel('Maintenance', { exact: true }).selectOption('false');
 		await expectUrlParams(page, { maintenance: 'false', page: null, sort: 'cpu', dir: 'asc' });
 		await expect(page.getByText('Maintenance: Not in maintenance')).toBeVisible();
 		await expect(page.getByText('Showing 1–50 of 96')).toBeVisible();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 2');
 		await expect(
-			page.locator('.compact-metric-card').filter({ hasText: 'Matching hosts' })
+			page.locator('.inventory-metric').filter({ hasText: 'Matching hosts' })
 		).toContainText('96');
 		await expect(
-			page.locator('.compact-metric-card').filter({ hasText: 'On this page' })
+			page.locator('.inventory-metric').filter({ hasText: 'On this page' })
 		).toContainText('50');
 		expect(listRequests(fixture.requests.nodes).at(-1)).toMatchObject({
 			page: 1,
@@ -931,6 +933,7 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 
 		await page.goto('/tasks?page=3');
 		await waitForHydration(page);
+		await page.getByRole('button', { name: /Filters/ }).click();
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 3 of 3');
 		await expect(page.getByText('Showing 101–120 of 120')).toBeVisible();
 		await expect(page.getByText('task-101', { exact: true })).toBeVisible();
@@ -1727,11 +1730,12 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expectUrlParams(page, { page: '2', sort: 'started_unix_ms', dir: 'desc' });
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 3');
 
-		const removeSearch = page.getByRole('button', { name: 'Remove Search filter' });
-		await removeSearch.focus();
-		await page.keyboard.press('Enter');
+		const searchInput = page.getByRole('textbox', { name: 'Search' });
+		await searchInput.focus();
+		await page.keyboard.press('ControlOrMeta+a');
+		await page.keyboard.press('Backspace');
 		await expectUrlParams(page, { query: null, page: null, window: '7d' });
-		await expect(page.getByText('Search: task')).toHaveCount(0);
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('');
 
 		await page.setViewportSize({ width: 390, height: 844 });
 		await expectNoHorizontalOverflow(page, 'task inventory at 390px');
@@ -1767,11 +1771,12 @@ test.describe('Inventory pagination, filtering, sorting, and URL state (#1125)',
 		await expectUrlParams(page, { page: '2', sort: 'health', dir: 'asc' });
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 2 of 3');
 
-		const removeSearch = page.getByRole('button', { name: 'Remove Search filter' });
-		await removeSearch.focus();
-		await page.keyboard.press('Enter');
+		const searchInput = page.getByRole('textbox', { name: 'Search' });
+		await searchInput.focus();
+		await page.keyboard.press('ControlOrMeta+a');
+		await page.keyboard.press('Backspace');
 		await expectUrlParams(page, { query: null, page: null, powerState: 'running' });
-		await expect(page.getByText('Search: web')).toHaveCount(0);
+		await expect(page.getByRole('textbox', { name: 'Search' })).toHaveValue('');
 
 		await page.setViewportSize({ width: 390, height: 844 });
 		await expectNoHorizontalOverflow(page, 'instance inventory at 390px');

@@ -77,21 +77,21 @@
 		display: flex;
 		justify-content: space-between;
 		align-items: center;
-		gap: 0.6rem;
+		gap: 0.45rem;
 		flex-wrap: wrap;
-		padding: 0.55rem 0.75rem;
-		background: rgba(59, 130, 246, 0.06);
-		border: 1px solid rgba(59, 130, 246, 0.35);
+		padding: 0.4rem 0.55rem;
+		background: var(--status-degraded-bg);
+		border: 1px solid var(--status-degraded-border);
 		border-radius: var(--radius-xs);
-		font-size: 12px;
-		color: var(--chv-color-neutral-700);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text);
 	}
 
 	.copy {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.35rem 0.75rem;
+		gap: 0.25rem 0.55rem;
 	}
 
 	.copy code {
@@ -100,10 +100,10 @@
 
 	.schema {
 		padding: 0.05rem 0.35rem;
-		border: 1px solid var(--chv-color-neutral-200);
+		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
-		background: var(--bg-surface);
-		font-size: 11px;
+		background: var(--shell-surface);
+		font-size: var(--chv-text-xs);
 	}
 
 	.actions {
@@ -114,21 +114,22 @@
 
 	.action {
 		appearance: none;
-		border: 1px solid var(--chv-color-neutral-300);
+		border: 1px solid var(--shell-line-strong);
 		border-radius: var(--radius-xs);
-		background: var(--bg-surface);
-		color: var(--color-primary);
-		font-size: 11px;
-		padding: 0.15rem 0.45rem;
+		background: var(--shell-surface);
+		color: var(--shell-accent);
+		font-size: var(--chv-text-xs);
+		min-height: 1.75rem;
+		padding: 0.15rem 0.4rem;
 		cursor: pointer;
 	}
 
 	.action:hover {
-		background: var(--chv-color-neutral-100);
+		background: var(--content-hover);
 	}
 
 	.action:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
 </style>

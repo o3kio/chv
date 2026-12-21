@@ -6,14 +6,14 @@
 	import FilterBar from '#lib/components/shared/FilterBar.svelte';
 	import ErrorState from './ErrorState.svelte';
 	import EmptyInfrastructureState from './EmptyInfrastructureState.svelte';
-	import SectionCard from './SectionCard.svelte';
-	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import type { ListPageMeta } from '#lib/webui/list-query.ts';
 	import { createPageCanonicalizer } from '#lib/webui/page-canonicalization.ts';
 	import { afterNavigate, beforeNavigate } from '$app/navigation';
 	import { page as appPage } from '$app/state';
+	import { ChevronDown, CircleHelp } from 'lucide-svelte';
+	import Tooltip from '#lib/components/shared/Tooltip.svelte';
 
 	interface FilterDef {
 		key: string;
@@ -34,7 +34,7 @@
 	interface Props {
 		page: PageDefinition;
 		headerActions?: Snippet;
-		metrics: { label: string; value: number; trend?: number; color?: string }[];
+		metrics: { label: string; value: number; trend?: number; color?: string; description?: string }[];
 		filters: FilterDef[];
 		activeFilters: Record<string, string>;
 		onFilterChange: (key: string, value: unknown) => void;
@@ -59,7 +59,7 @@
 		onSelectionChange?: (ids: string[]) => void;
 		selectionLabel?: string;
 		selectionRowLabel?: (row: T) => string;
-		sidebar: Snippet;
+		sidebar?: Snippet;
 	}
 
 	let {
@@ -109,7 +109,7 @@
 	});
 </script>
 
-<div class="flex flex-col gap-3">
+<div class="inventory-page" data-testid="inventory-list-page">
 	<PageHeaderWithAction {page}>
 		{#snippet actions()}
 			{#if headerActions}
@@ -118,20 +118,27 @@
 		{/snippet}
 	</PageHeaderWithAction>
 
-	<div class="grid gap-3" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));">
+	<div class="inventory-metrics" role="group" aria-label="Inventory counts" data-testid="inventory-metrics">
 		{#each metrics as m}
-			<CompactMetricCard
-				label={m.label}
-				value={m.value}
-				trend={m.trend ?? 0}
-				color={m.color as 'primary' | 'accent' | 'success' | 'danger' | 'neutral' | 'warning' | undefined}
-			/>
+			<span class="inventory-metric" data-scope={m.label.toLowerCase()}>
+				<strong>{m.value}</strong>
+				<span>{m.label}</span>
+				{#if m.description}
+					<Tooltip content={m.description}>
+						{#snippet children(id)}
+							<button type="button" class="inventory-metric-help" aria-label={`About ${m.label}`} aria-describedby={id}>
+								<CircleHelp size={12} aria-hidden="true" />
+							</button>
+						{/snippet}
+					</Tooltip>
+				{/if}
+			</span>
 		{/each}
 	</div>
 
 	{#if stale}
 		<div
-			class="flex items-center gap-2 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-3 py-2 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
+			class="flex items-center gap-1.5 rounded-xs border border-(--color-warning, #b45309) bg-(--content-surface-muted) px-2 py-1 text-(length:--chv-text-xs) text-(--color-warning, #b45309)"
 			role="status"
 			data-testid="inventory-stale-notice"
 		>
@@ -139,7 +146,7 @@
 		</div>
 	{/if}
 
-	<div class="bg-(--bg-surface) border border-(--border-subtle) rounded-xs overflow-hidden">
+	<div class="inventory-filter-surface">
 		<FilterBar
 			{filters}
 			{activeFilters}
@@ -148,11 +155,12 @@
 		/>
 	</div>
 
-	<main class="grid gap-4 items-start grid-cols-[1fr_300px] max-[1100px]:grid-cols-1!">
-		<section class="min-w-0">
-			{#if tableToolbar}
-				<div class="mb-2">{@render tableToolbar()}</div>
-			{/if}
+	{#if tableToolbar}
+		<div class="inventory-actions">{@render tableToolbar()}</div>
+	{/if}
+
+	<section class="inventory-main" aria-label={page.title + ' results'}>
+		<div class="inventory-table-area">
 			{#if state === 'error'}
 				<ErrorState />
 			{:else if state === 'empty'}
@@ -178,23 +186,44 @@
 				/>
 			{/if}
 			{#if state !== 'error' && pagination && onPageChange}
-				<div class="mt-2 rounded-[0.35rem] border border-(--shell-line) bg-(--shell-surface)">
-					<InventoryPager {pagination} {onPageChange} />
-				</div>
+				<div class="inventory-pager"><InventoryPager {pagination} {onPageChange} /></div>
 			{/if}
-		</section>
+		</div>
+	</section>
 
-		<aside class="support-area">
-			{@render sidebar()}
-		</aside>
-	</main>
+	{#if sidebar}
+		<details class="inventory-context">
+			<summary>Additional inventory context <ChevronDown size={14} aria-hidden="true" /></summary>
+			<div class="inventory-context__body">{@render sidebar()}</div>
+		</details>
+	{/if}
 </div>
 
 <style>
-	.support-area {
-		display: flex;
-		flex-direction: column;
-		gap: 1rem;
-		min-width: 0;
+	.inventory-page { display: flex; flex-direction: column; gap: 0.45rem; min-width: 0; }
+	.inventory-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 0; min-height: 1.75rem; color: var(--shell-text-muted); }
+	.inventory-metric { display: inline-flex; align-items: baseline; gap: 0.3rem; padding: 0.15rem 0.65rem; border-right: 1px solid var(--shell-line); font-size: var(--chv-text-xs); }
+	.inventory-metric:first-child { padding-left: 0; }
+	.inventory-metric:last-child { border-right: 0; }
+	.inventory-metric strong { color: var(--shell-text); font-size: var(--chv-text-sm); font-variant-numeric: tabular-nums; }
+	.inventory-metric-help { display: inline-flex; width: 1.25rem; height: 1.25rem; align-items: center; justify-content: center; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--shell-text-muted); cursor: help; }
+	.inventory-metric-help:hover { background: var(--content-hover); color: var(--shell-text); }
+	.inventory-metric-help:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 1px; }
+	@media (pointer: coarse) { .inventory-metric-help { width: var(--control-height-comfortable); height: var(--control-height-comfortable); } }
+	.inventory-filter-surface { overflow: visible; border: 1px solid var(--shell-line); border-radius: var(--radius-xs); background: var(--shell-surface); }
+	.inventory-actions { display: flex; justify-content: flex-end; min-width: 0; }
+	.inventory-main, .inventory-table-area { min-width: 0; }
+	.inventory-pager { margin-top: 0.35rem; border-top: 1px solid var(--shell-line); }
+	.inventory-context { border-top: 1px solid var(--shell-line); }
+	.inventory-context summary { display: flex; width: fit-content; align-items: center; gap: 0.35rem; min-height: 2rem; color: var(--shell-text-muted); cursor: pointer; font-size: var(--chv-text-xs); }
+	.inventory-context summary::-webkit-details-marker { display: none; }
+	.inventory-context[open] summary :global(svg) { transform: rotate(180deg); }
+	.inventory-context__body { padding: 0.5rem 0 0.75rem; }
+	.inventory-context__body :global(.support-area) { display: flex; flex-wrap: wrap; gap: 0.75rem; }
+	.inventory-context__body :global(.support-area > *) { flex: 1 1 18rem; min-width: 0; }
+
+	@media (max-width: 640px) {
+		.inventory-metric { padding-inline: 0.4rem; }
+		.inventory-actions { justify-content: flex-start; }
 	}
 </style>

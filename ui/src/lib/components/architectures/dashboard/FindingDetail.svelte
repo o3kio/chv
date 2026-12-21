@@ -34,23 +34,26 @@
 			<span class="label">Safe next step: </span>{diagnosis.safeStep}
 		</p>
 	{/if}
-	<div class="evidence">
-		<code data-testid="finding-diagnostic">{diagnosis.diagnostic}</code>
-		<span class="schema" data-testid="finding-schema-evidence">
-			{formatSchemaEvidence(diagnosis.schemaEvidence)}
-		</span>
-		{#if finding.path}
-			<button
-				type="button"
-				class="field-link"
-				onclick={handleFieldSelect}
-				aria-label={`Locate field ${finding.path}`}
-				data-testid="finding-field-link"
-			>
-				Locate field
-			</button>
-		{/if}
-	</div>
+	<details class="technical-details">
+		<summary>Technical details</summary>
+		<div class="evidence">
+			<code data-testid="finding-diagnostic">{diagnosis.diagnostic}</code>
+			<span class="schema" data-testid="finding-schema-evidence">
+				{formatSchemaEvidence(diagnosis.schemaEvidence)}
+			</span>
+			{#if finding.path}
+				<button
+					type="button"
+					class="field-link"
+					onclick={handleFieldSelect}
+					aria-label={`Locate field ${finding.path}`}
+					data-testid="finding-field-link"
+				>
+					Locate field
+				</button>
+			{/if}
+		</div>
+	</details>
 </div>
 
 <style>
@@ -59,28 +62,31 @@
 		flex-direction: column;
 		gap: 0.25rem;
 		padding-top: 0.25rem;
-		border-top: 1px dashed var(--chv-color-neutral-200);
+		border-top: 1px dashed var(--shell-line);
 	}
 
 	.line {
 		margin: 0;
 		font-size: 12px;
-		color: var(--chv-color-neutral-600);
+		color: var(--shell-text-secondary);
 		line-height: 1.4;
 	}
 
 	.label {
 		font-weight: 600;
-		color: var(--chv-color-neutral-800);
+		color: var(--shell-text);
 	}
 
+	.technical-details { color: var(--shell-text-secondary); font-size: var(--chv-text-xs); }
+	.technical-details summary { width: fit-content; color: var(--shell-accent); cursor: pointer; }
+	.technical-details summary:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 2px; }
 	.evidence {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.4rem;
 		font-size: 11px;
-		color: var(--chv-color-neutral-500);
+		color: var(--shell-text-muted);
 	}
 
 	.evidence code {
@@ -90,28 +96,29 @@
 
 	.schema {
 		padding: 0.05rem 0.35rem;
-		border: 1px solid var(--chv-color-neutral-200);
+		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
-		background: var(--chv-color-neutral-50, #f8fafc);
+		background: var(--shell-surface-muted);
 	}
 
 	.field-link {
 		appearance: none;
-		border: 1px solid var(--chv-color-neutral-300);
+		border: 1px solid var(--shell-line-strong);
 		border-radius: var(--radius-xs);
-		background: var(--bg-surface);
-		color: var(--color-primary);
-		font-size: 11px;
-		padding: 0.1rem 0.4rem;
+		background: var(--shell-surface);
+		color: var(--shell-accent);
+		font-size: var(--chv-text-xs);
+		min-height: 1.75rem;
+		padding: 0.15rem 0.4rem;
 		cursor: pointer;
 	}
 
 	.field-link:hover {
-		background: var(--chv-color-neutral-100);
+		background: var(--content-hover);
 	}
 
 	.field-link:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
 </style>

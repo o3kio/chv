@@ -36,7 +36,7 @@
 		<div class="flex items-center gap-1">
 			<button
 				type="button"
-				class="inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) px-2 py-1 font-medium text-(--shell-text-secondary) hover:text-(--shell-text) disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+				class="pager-button inline-flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-xs border border-(--shell-line) bg-(--shell-surface-muted) px-1.5 py-0.5 text-(length:--chv-text-xs) font-medium text-(--shell-text-secondary) hover:text-(--shell-text) disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 				disabled={!canPrevious}
 				aria-label="Previous page"
 				onclick={() => go(-1)}
@@ -46,7 +46,7 @@
 			</button>
 			<button
 				type="button"
-				class="inline-flex min-h-8 min-w-8 items-center justify-center gap-1 rounded-sm border border-(--shell-line) bg-(--shell-surface-muted) px-2 py-1 font-medium text-(--shell-text-secondary) hover:text-(--shell-text) disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+				class="pager-button inline-flex min-h-7 min-w-7 items-center justify-center gap-1 rounded-xs border border-(--shell-line) bg-(--shell-surface-muted) px-1.5 py-0.5 text-(length:--chv-text-xs) font-medium text-(--shell-text-secondary) hover:text-(--shell-text) disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 				disabled={!canNext}
 				aria-label="Next page"
 				onclick={() => go(1)}
@@ -57,3 +57,7 @@
 		</div>
 	</nav>
 </div>
+
+<style>
+	@media (pointer: coarse) { .pager-button { min-height: 2.5rem; min-width: 2.5rem; } }
+</style>

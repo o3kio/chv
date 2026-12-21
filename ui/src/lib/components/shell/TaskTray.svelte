@@ -46,19 +46,19 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <aside
-	class="pointer-events-none fixed bottom-3 right-3 z-30 flex max-w-[calc(100vw-1.5rem)] flex-col items-end gap-2 text-(--shell-text) max-[640px]:right-2 max-[640px]:bottom-2"
+	class="task-tray text-(--shell-text)"
 	aria-label="Task tray"
 	data-testid="task-tray"
 	onkeydown={handleKeydown}
 >
-	{#if !taskTray.collapsed}
-		<section
-			id="task-tray-panel"
-			class="pointer-events-auto w-[min(22rem,calc(100vw-1.5rem))] max-h-[min(60vh,32rem)] overflow-y-auto rounded-sm border border-(--shell-line) bg-(--shell-surface) shadow-lg"
-			aria-label="Task tray details"
-			data-testid="task-tray-panel"
-		>
-			<header class="flex items-center justify-between gap-2 border-b border-(--shell-line) bg-(--shell-surface-muted) px-3 py-2">
+	<section
+		id="task-tray-panel"
+		hidden={taskTray.collapsed}
+		class="task-tray-panel w-full overflow-y-auto bg-(--shell-surface)"
+		aria-label="Task tray details"
+		data-testid="task-tray-panel"
+	>
+		<header class="flex items-center justify-between gap-2 border-b border-(--shell-line) bg-(--shell-surface-muted) px-2 py-1">
 				<div class="flex items-center gap-2 min-w-0">
 					<Activity size={14} aria-hidden="true" class="shrink-0 text-(--shell-text-muted)" />
 					<div class="min-w-0">
@@ -70,7 +70,7 @@
 				</div>
 				<button
 					type="button"
-					class="inline-flex min-h-9 items-center gap-1 rounded-xs border border-(--shell-line) px-2 text-(length:--chv-text-xs) font-medium hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					class="inline-flex min-h-8 items-center gap-1 rounded-xs border border-(--shell-line) px-2 text-(length:--chv-text-xs) font-medium hover:border-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 					onclick={() => taskTray.refresh()}
 					disabled={taskTray.updateState === 'refreshing'}
 					data-testid="task-tray-refresh"
@@ -80,10 +80,10 @@
 				</button>
 			</header>
 
-			<div class="flex flex-col gap-3 p-3">
+			<div class="flex flex-col gap-2 p-2">
 				<section aria-labelledby="task-tray-active-heading">
 					<div class="mb-1.5 flex items-center justify-between gap-2">
-						<h3 id="task-tray-active-heading" class="m-0 text-(length:--chv-text-xs) font-semibold uppercase tracking-[0.08em] text-(--shell-text-muted)">
+						<h3 id="task-tray-active-heading" class="m-0 text-(length:--chv-text-xs) font-semibold text-(--shell-text-muted)">
 							Active tasks
 						</h3>
 						<span class="text-(length:--chv-text-xs) text-(--shell-text-muted)" data-testid="task-tray-active-total">
@@ -99,7 +99,7 @@
 							{#each activeTasks as task (task.task_id)}
 								{@const meta = getTaskStatusMeta(task.status)}
 								<li
-									class="rounded-xs border border-(--shell-line) bg-(--shell-surface-muted) p-2"
+									class="rounded-xs border border-(--shell-line) bg-(--shell-surface-muted) p-1.5"
 									data-testid="task-tray-active-item"
 									data-task-id={task.task_id}
 								>
@@ -114,7 +114,7 @@
 											</span>
 											<code class="block truncate text-(length:--chv-text-xs) text-(--shell-text-muted)">{task.task_id}</code>
 										</a>
-										<StatusBadge label={meta.label} tone={meta.tone} />
+							<StatusBadge label={meta.label} tone={meta.tone} domain="task" value={task.status} domainLabelOverride={meta.label} />
 									</div>
 									<div
 										class="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-(--shell-line)"
@@ -149,7 +149,7 @@
 
 				<section aria-labelledby="task-tray-failures-heading">
 					<div class="mb-1.5 flex items-center justify-between gap-2">
-						<h3 id="task-tray-failures-heading" class="m-0 flex items-center gap-1 text-(length:--chv-text-xs) font-semibold uppercase tracking-[0.08em] text-(--shell-text-muted)">
+						<h3 id="task-tray-failures-heading" class="m-0 flex items-center gap-1 text-(length:--chv-text-xs) font-semibold text-(--shell-text-muted)">
 							<AlertTriangle size={12} aria-hidden="true" />
 							Recent failures
 						</h3>
@@ -167,7 +167,7 @@
 								{@const failure = getTaskFailureCause(task)}
 								{@const meta = getTaskStatusMeta(task.status)}
 								<li
-									class="rounded-xs border border-(--shell-line) bg-(--shell-surface-muted) p-2"
+									class="rounded-xs border border-(--shell-line) bg-(--shell-surface-muted) p-1.5"
 									data-testid="task-tray-failure-item"
 									data-task-id={task.task_id}
 								>
@@ -182,7 +182,7 @@
 											</span>
 											<code class="block truncate text-(length:--chv-text-xs) text-(--shell-text-muted)">{task.task_id}</code>
 										</a>
-										<StatusBadge label={meta.label} tone={meta.tone} />
+							<StatusBadge label={meta.label} tone={meta.tone} domain="task" value={task.status} domainLabelOverride={meta.label} />
 									</div>
 									{#if failure?.code || failure?.message}
 										<div class="mt-1.5 flex flex-col gap-1" data-testid="task-tray-failure-cause">
@@ -223,14 +223,13 @@
 					View all tasks
 				</a>
 			</div>
-		</section>
-	{/if}
+	</section>
 
-	<div class="pointer-events-auto flex max-w-full items-center gap-2 rounded-sm border border-(--shell-line) bg-(--shell-surface) px-2 py-1 shadow-md">
+	<div class="task-tray-toggle-row flex max-w-full items-center">
 		<button
 			bind:this={toggleButton}
 			type="button"
-			class="inline-flex min-h-9 items-center gap-1.5 rounded-xs px-2 text-(length:--chv-text-sm) font-medium hover:bg-(--shell-surface-muted) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+			class="inline-flex min-h-8 w-full items-center gap-1.5 px-2 text-(length:--chv-text-xs) font-medium hover:bg-(--shell-surface-muted) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 			aria-expanded={!taskTray.collapsed}
 			aria-controls="task-tray-panel"
 			title={updateStatus}
@@ -269,6 +268,12 @@
 </aside>
 
 <style>
+	.task-tray { flex: none; min-width: 0; border-top: 1px solid var(--shell-line); background: var(--shell-surface); }
+	.task-tray-panel { max-height: min(28vh, 15rem); border-bottom: 1px solid var(--shell-line); }
+	.task-tray-toggle-row { min-height: 2rem; }
+	.task-tray-toggle-row button { color: var(--shell-text); }
+	.task-tray-panel[hidden] { display: none; }
+
 	@keyframes tray-progress-slide {
 		0% {
 			transform: translateX(-120%);

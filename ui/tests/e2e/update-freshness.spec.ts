@@ -653,8 +653,11 @@ test.describe('Observation freshness and degraded live updates (#1124)', () => {
 		const vmRow = page.getByRole('row').filter({ hasText: 'pending-vm' });
 		await expect(vmRow).toContainText('Not observed');
 		await expect(vmRow).not.toContainText('Running');
-		await expect(page.getByText(/0 observed running and 1 desired running/)).toBeVisible();
-		await expect(page.getByText(/1 without an observation/)).toBeVisible();
+		const metrics = page.getByTestId('inventory-metrics');
+		await expect(metrics.locator('[data-scope="observed running (page)"] strong')).toHaveText('0');
+		await expect(metrics.locator('[data-scope="desired running (page)"] strong')).toHaveText('1');
+		await page.getByRole('button', { name: 'About Observed running (page)' }).focus();
+		await expect(page.getByRole('tooltip')).toContainText('1 of 1 instances on this page have no observation');
 	});
 
 	test('active route failure stays stale through inventory success and clears off-route or on recovery', async ({ page }) => {

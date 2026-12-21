@@ -34,12 +34,11 @@
 		align-items: center;
 		gap: 0.35rem;
 		min-height: 2rem;
-		padding: 0.45rem 0.7rem;
+		padding: 0.35rem 0.6rem;
 		cursor: pointer;
 		font-size: var(--chv-text-xs);
-		font-weight: 700;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
+		font-weight: 600;
+		letter-spacing: 0;
 		color: var(--shell-text-muted);
 		list-style: none;
 	}
@@ -66,10 +65,10 @@
 	.expert-disclosure__body {
 		display: flex;
 		flex-direction: column;
-		gap: 0.75rem;
-		padding: 0 0.7rem 0.75rem;
+		gap: 0.5rem;
+		padding: 0 0.6rem 0.6rem;
 		border-top: 1px solid var(--shell-line);
-		padding-top: 0.75rem;
+		padding-top: 0.6rem;
 		min-width: 0;
 	}
 

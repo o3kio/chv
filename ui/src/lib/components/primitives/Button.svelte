@@ -26,7 +26,7 @@
 
 	const variantClasses = {
 		primary:
-			'bg-(--action-primary-bg) text-(--action-primary-text) border border-transparent shadow-[0_2px_8px_var(--color-primary-glow)] hover:bg-(--action-primary-bg-hover) hover:shadow-[0_4px_12px_rgba(var(--color-primary-rgb),0.35)] hover:-translate-y-px active:translate-y-0 active:bg-(--action-primary-bg-active)',
+			'bg-(--action-primary-bg) text-(--action-primary-text) border border-transparent hover:bg-(--action-primary-bg-hover) active:bg-(--action-primary-bg-active)',
 		secondary:
 			'bg-(--action-secondary-bg) text-(--action-secondary-text) border border-(--action-secondary-border) hover:bg-(--action-secondary-bg-hover) hover:border-(--action-secondary-border-hover)',
 		ghost:
@@ -36,9 +36,9 @@
 	};
 
 	const sizeClasses = {
-		sm: 'h-8 px-3 text-sm',
-		md: 'h-10 px-4 text-sm',
-		lg: 'h-12 px-5 text-base'
+		sm: 'h-7 px-2 text-xs',
+		md: 'h-8 px-3 text-xs',
+		lg: 'h-10 px-4 text-sm'
 	};
 
 	let buttonRef = $state<HTMLButtonElement | null>(null);
@@ -53,10 +53,10 @@
 	const iconOnlyClasses = $derived(
 		isIconOnly
 			? size === 'sm'
-				? 'w-8 h-8 p-0'
+				? 'w-7 h-7 p-0'
 				: size === 'lg'
-					? 'w-12 h-12 p-0'
-					: 'w-10 h-10 p-0'
+					? 'w-10 h-10 p-0'
+					: 'w-8 h-8 p-0'
 			: ''
 	);
 </script>
@@ -64,8 +64,10 @@
 <button
 	bind:this={buttonRef}
 	type="button"
-	class="btn inline-flex items-center justify-center gap-2 rounded-xs font-medium text-sm cursor-pointer transition-all duration-150 ease-in-out focus-visible:outline-2 focus-visible:outline-(--content-focus) focus-visible:outline-offset-2 disabled:bg-(--content-disabled-bg) disabled:text-(--content-disabled-text) disabled:border-(--content-border) disabled:cursor-not-allowed disabled:shadow-none {variantClasses[variant]} {sizeClasses[size]} {iconOnlyClasses}"
+	class="btn inline-flex items-center justify-center gap-1.5 rounded-xs font-medium cursor-pointer transition-colors duration-150 ease-in-out focus-visible:outline-2 focus-visible:outline-(--content-focus) focus-visible:outline-offset-2 disabled:bg-(--content-disabled-bg) disabled:text-(--content-disabled-text) disabled:border-(--content-border) disabled:cursor-not-allowed {variantClasses[variant]} {sizeClasses[size]} {iconOnlyClasses}"
 	disabled={isDisabled}
+	data-size={size}
+	data-icon-only={isIconOnly ? 'true' : undefined}
 	aria-disabled={isDisabled}
 	aria-busy={loading}
 	aria-label={ariaLabel}
@@ -97,6 +99,11 @@
 			outline: 3px solid currentColor;
 			outline-offset: 2px;
 		}
+	}
+
+	@media (pointer: coarse) {
+		.btn { min-height: 2.5rem; }
+		.btn[data-icon-only='true'] { min-width: 2.5rem; }
 	}
 
 	@media (prefers-reduced-motion: reduce) {

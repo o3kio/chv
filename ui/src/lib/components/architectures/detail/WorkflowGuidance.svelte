@@ -1,5 +1,7 @@
 <script lang="ts">
 	import Button from '#lib/components/primitives/Button.svelte';
+	import Tooltip from '#lib/components/shared/Tooltip.svelte';
+	import { CircleHelp } from 'lucide-svelte';
 	import type { ArchitectureTab } from './tabs.ts';
 	import type {
 		WorkflowGuidance,
@@ -50,23 +52,29 @@
 				data-step={step.id}
 				data-state={step.state}
 			>
-				<button
-					type="button"
-					class="step-button"
-					class:active={activeTab === step.tab}
-					aria-current={activeTab === step.tab ? 'true' : undefined}
-					onclick={() => onOpenTab(step.tab)}
-					data-testid={`workflow-step-${step.id}`}
-					data-step={step.id}
-					data-state={step.state}
-				>
-					<span class="step-index" aria-hidden="true">{index + 1}</span>
-					<span class="step-copy">
-						<span class="step-label">{step.label}</span>
-						<span class="step-state">{stateLabel[step.state]}</span>
-					</span>
-					<span class="step-summary">{step.summary}</span>
-				</button>
+				<div class="step-row">
+					<button
+						type="button"
+						class="step-button"
+						class:active={activeTab === step.tab}
+						aria-current={activeTab === step.tab ? 'true' : undefined}
+						onclick={() => onOpenTab(step.tab)}
+						data-testid={`workflow-step-${step.id}`}
+						data-step={step.id}
+						data-state={step.state}
+					>
+						<span class="step-index" aria-hidden="true">{index + 1}</span>
+						<span class="step-copy">
+							<span class="step-label">{step.label}</span>
+							<span class="step-state">{stateLabel[step.state]}</span>
+						</span>
+					</button>
+					<Tooltip content={step.summary}>
+						{#snippet children(id)}
+							<button type="button" class="step-help" aria-label={`Details for ${step.label}`} aria-describedby={id}><CircleHelp size={14} aria-hidden="true" /></button>
+						{/snippet}
+					</Tooltip>
+				</div>
 			</li>
 		{/each}
 	</ol>
@@ -84,9 +92,9 @@
 		<a class="alt-link" href={`/architectures/${architectureId}/runs`} data-testid="workflow-open-runs">
 			Run history
 		</a>
-		<span class="alt-hint">
-			Use the Overview canvas with the inspector, or skip the canvas entirely via YAML.
-		</span>
+		<Tooltip content="Use the Overview canvas with the inspector, or skip the canvas entirely and edit YAML directly.">
+			{#snippet children(id)}<button type="button" class="step-help" aria-label="More workflow options" aria-describedby={id}><CircleHelp size={14} aria-hidden="true" /></button>{/snippet}
+		</Tooltip>
 	</footer>
 </section>
 
@@ -94,12 +102,12 @@
 	.guidance {
 		display: flex;
 		flex-direction: column;
-		gap: 0.65rem;
-		padding: 0.85rem 1rem;
-		background: var(--bg-surface);
-		border: 1px solid var(--chv-color-neutral-200);
-		border-left: 3px solid var(--color-primary);
-		border-radius: var(--radius-sm);
+		gap: 0.4rem;
+		padding: 0.5rem 0.65rem;
+		background: var(--shell-surface);
+		border: 1px solid var(--shell-line);
+		border-left: 3px solid var(--shell-accent);
+		border-radius: var(--radius-xs);
 	}
 
 	.header {
@@ -113,14 +121,14 @@
 	.title {
 		margin: 0;
 		font-size: var(--chv-text-sm);
-		font-weight: 700;
-		color: var(--chv-color-neutral-800);
+		font-weight: 600;
+		color: var(--shell-text);
 	}
 
 	.summary {
 		margin: 0.15rem 0 0;
-		font-size: 12px;
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 	}
 
 	.steps {
@@ -128,27 +136,27 @@
 		margin: 0;
 		padding: 0;
 		display: grid;
-		grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-		gap: 0.4rem;
+		grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+		gap: 0.3rem;
 	}
 
-	.step {
-		min-width: 0;
-	}
+	.step { min-width: 0; }
+	.step-row { display: flex; align-items: center; gap: 0.25rem; height: 100%; }
 
 	.step-button {
 		appearance: none;
 		width: 100%;
-		height: 100%;
+		min-height: 2rem;
+		flex: 1;
 		display: grid;
 		grid-template-columns: auto minmax(0, 1fr);
-		gap: 0.35rem 0.45rem;
+		gap: 0.35rem;
 		text-align: left;
-		padding: 0.45rem 0.55rem;
-		border: 1px solid var(--chv-color-neutral-200);
+		padding: 0.3rem 0.4rem;
+		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
-		background: var(--chv-color-neutral-50, #f8fafc);
-		color: inherit;
+		background: var(--shell-surface-muted);
+		color: var(--shell-text);
 		cursor: pointer;
 	}
 
@@ -157,45 +165,50 @@
 	}
 
 	.step-button:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
 
 	.step-button.active {
-		box-shadow: inset 0 0 0 1px var(--color-primary);
+		box-shadow: inset 0 0 0 1px var(--shell-accent);
 	}
 
 	.step-index {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 18px;
-		height: 18px;
+		width: 16px;
+		height: 16px;
 		border-radius: 50%;
 		font-size: 11px;
 		font-weight: 700;
-		background: var(--chv-color-neutral-200);
-		color: var(--chv-color-neutral-700);
+		border: 1px solid var(--shell-line);
+		background: var(--shell-surface);
+		color: var(--shell-text-secondary);
 	}
 
 	.step-complete .step-index {
-		background: #15803d;
-		color: white;
+		border-color: var(--status-healthy-border);
+		background: var(--status-healthy-bg);
+		color: var(--status-healthy-text);
 	}
 
 	.step-current .step-index {
-		background: #1d4ed8;
-		color: white;
+		border-color: var(--content-focus);
+		background: var(--color-primary-light);
+		color: var(--shell-accent);
 	}
 
 	.step-blocked .step-index {
-		background: #b91c1c;
-		color: white;
+		border-color: var(--status-failed-border);
+		background: var(--status-failed-bg);
+		color: var(--status-failed-text);
 	}
 
 	.step-attention .step-index {
-		background: #b45309;
-		color: white;
+		border-color: var(--status-warning-border);
+		background: var(--status-warning-bg);
+		color: var(--status-warning-text);
 	}
 
 	.step-copy {
@@ -209,35 +222,31 @@
 	.step-label {
 		font-size: 12px;
 		font-weight: 700;
-		color: var(--chv-color-neutral-800);
+		color: var(--shell-text);
 	}
 
 	.step-state {
-		font-size: 10px;
+		font-size: var(--chv-text-xs);
 		text-transform: uppercase;
 		letter-spacing: 0.03em;
-		color: var(--chv-color-neutral-500);
+		color: var(--shell-text-muted);
 	}
-
-	.step-summary {
-		grid-column: 2;
-		font-size: 11px;
-		line-height: 1.35;
-		color: var(--chv-color-neutral-600);
-	}
+	.step-help { display: inline-flex; width: 1.5rem; height: 1.5rem; align-items: center; justify-content: center; border: 1px solid transparent; border-radius: var(--radius-xs); background: transparent; color: var(--shell-text-muted); cursor: help; }
+	.step-help:hover { background: var(--content-hover); color: var(--shell-text); }
+	.step-help:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 1px; }
 
 	.alternatives {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.4rem 0.65rem;
-		font-size: 12px;
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 	}
 
 	.alt-label {
 		font-weight: 600;
-		color: var(--chv-color-neutral-700);
+		color: var(--shell-text);
 	}
 
 	.alt-link {
@@ -246,17 +255,14 @@
 		border: none;
 		padding: 0;
 		font: inherit;
-		color: var(--color-primary);
+		color: var(--shell-accent);
 		text-decoration: underline;
 		cursor: pointer;
 	}
 
 	.alt-link:focus-visible {
-		outline: 2px solid var(--color-primary);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
 
-	.alt-hint {
-		color: var(--chv-color-neutral-500);
-	}
 </style>

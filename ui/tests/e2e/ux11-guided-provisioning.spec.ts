@@ -345,7 +345,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(review).toContainText('default-net');
 		await expect(review).toContainText('Exposure: private');
 		await expect(review).toContainText('Pinned to hv-01');
-		await expect(review).toContainText('4 vCPUs, 6 GB (6144 MB) allocated memory');
+		await expect(review).toContainText('4 vCPUs · 6 GB (6144 MB) allocated memory');
 		await expect(review).toContainText('40 GB · storage class: ceph');
 		await expect(review).toContainText('deploy via cloud-init');
 		await expect(review).toContainText('1 public key');
@@ -356,7 +356,7 @@ test.describe('UX11 guided and recoverable instance provisioning', () => {
 		await expect(review.locator('pre')).toContainText('nginx');
 		await expect(review).toContainText('4 instance overrides');
 		await expect(review).toContainText('Nested virtualization: Off');
-		await expect(review).toContainText('(instance override)');
+		await expect(review).toContainText('· instance override · Inherited: On');
 		await expect(review).toContainText('Inherited: On');
 		await expect(review).toContainText('Vsock monitoring');
 		await expect(review).toContainText('Enabled');

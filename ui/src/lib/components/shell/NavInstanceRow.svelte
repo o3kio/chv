@@ -2,6 +2,8 @@
 	import { page } from '$app/state';
 	import { MoreVertical } from 'lucide-svelte';
 	import InstanceStatusBadge from './InstanceStatusBadge.svelte';
+	import Tooltip from '#lib/components/shared/Tooltip.svelte';
+	import { resolveStatusVisual } from '#lib/webui/status-visual.ts';
 	import type { InstanceTreeItem } from '#lib/api/types.ts';
 
 	interface Props {
@@ -41,15 +43,20 @@
 	aria-label={instance.name}
 	oncontextmenu={(event) => onContextMenu(event, instance)}
 >
-	<a
-		href="/vms/{instance.id}"
-		class="app-nav__instance-link"
-		aria-current={active ? 'page' : undefined}
-		onclick={handleLinkClick}
-	>
-		<InstanceStatusBadge status={instance.status} showText={false} />
-		<span class="truncate">{instance.name}</span>
-	</a>
+	<Tooltip content={'Power state: ' + resolveStatusVisual('power', instance.status).label}>
+		{#snippet children(tooltipId)}
+			<a
+				href="/vms/{instance.id}"
+				class="app-nav__instance-link"
+				aria-describedby={tooltipId}
+				aria-current={active ? 'page' : undefined}
+				onclick={handleLinkClick}
+			>
+				<InstanceStatusBadge status={instance.status} showText={false} />
+				<span class="truncate">{instance.name}</span>
+			</a>
+		{/snippet}
+	</Tooltip>
 	<button
 		type="button"
 		class="app-nav__instance-action"

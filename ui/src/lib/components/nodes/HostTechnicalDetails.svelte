@@ -141,7 +141,7 @@
 			{#each failedTasks as task (task.task_id)}
 				<div class="failure-row">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
+					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} domain="task" value={task.status} />
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>

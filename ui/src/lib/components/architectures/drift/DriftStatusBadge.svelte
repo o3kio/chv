@@ -37,35 +37,35 @@
 <style>
 	.badge {
 		display: inline-block;
-		padding: 0.15rem 0.5rem;
-		font-size: 11px;
+		padding: 0.12rem 0.4rem;
+		font-size: var(--chv-text-xs);
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 		border-radius: var(--radius-xs);
-		color: white;
+		border: 1px solid transparent;
 		white-space: nowrap;
 	}
 
 	.badge.compact {
-		font-size: 10px;
-		padding: 0.1rem 0.4rem;
+		font-size: var(--chv-text-xs);
+		padding: 0.08rem 0.35rem;
 	}
 
 	.status-unknown {
-		background: var(--chv-color-neutral-500, #6b7280);
+		background: var(--status-unknown-bg); border-color: var(--status-unknown-border); color: var(--status-unknown-text);
 	}
 
 	.status-no_drift {
-		background: #15803d;
+		background: var(--status-healthy-bg); border-color: var(--status-healthy-border); color: var(--status-healthy-text);
 	}
 
 	.status-drifted {
-		background: #b45309;
+		background: var(--status-warning-bg); border-color: var(--status-warning-border); color: var(--status-warning-text);
 	}
 
 	.status-check_failed {
-		background: #b91c1c;
+		background: var(--status-failed-bg); border-color: var(--status-failed-border); color: var(--status-failed-text);
 	}
 
 	@media (prefers-contrast: more) {

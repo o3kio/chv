@@ -158,8 +158,14 @@
 
 	const tableRows = $derived(items.map(item => ({
 		...item,
-		power_state: { label: stateLabel(item), tone: stateTone(item) },
-		health: { label: item.health, tone: mapHealthTone(item.health) }
+		power_state: {
+			label: stateLabel(item),
+			tone: stateTone(item),
+			domain: 'power' as const,
+			value: item.observed_power_state ?? item.power_state,
+			source: item.power_state_source ?? (item.observed_power_state ? 'observed' : 'unknown')
+		},
+		health: { label: item.health, tone: mapHealthTone(item.health), domain: 'health' as const, value: item.health }
 	})));
 
 	const attentionVms = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).slice(0, 3));
@@ -167,8 +173,18 @@
 
 	const metrics = $derived([
 		{ label: 'Matching instances', value: model.page.totalItems, color: 'neutral' as const },
-		{ label: 'Observed running (page)', value: observedRunning, color: 'primary' as const },
-		{ label: 'Desired running (page)', value: desiredRunning, color: 'accent' as const },
+		{
+			label: 'Observed running (page)',
+			value: observedRunning,
+			color: 'primary' as const,
+			description: 'Agent-reported power state. ' + observedUnknown + ' of ' + items.length + ' instances on this page have no observation; desired state is counted separately.'
+		},
+		{
+			label: 'Desired running (page)',
+			value: desiredRunning,
+			color: 'accent' as const,
+			description: 'Control-plane desired projection; it does not confirm observed runtime state.'
+		},
 		{ label: 'Attention (page)', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>

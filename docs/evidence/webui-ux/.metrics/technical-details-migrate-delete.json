@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "journeyId": "technical-details-migrate-delete",
+  "testTitle": "technical details disclosure inspects attachments/placement; migrate warns downtime and delete cancel is safe",
+  "title": "One technical-details disclosure exposes attachments/placement; migrate shows downtime; delete confirm cancel is safe",
+  "persona": "expert-operator",
+  "role": "operator",
+  "theme": "light",
+  "viewport": "default",
+  "status": "passed",
+  "durationMs": 11106,
+  "startedAt": "2026-12-21T16:12:08.362Z",
+  "finishedAt": "2026-12-21T16:12:19.468Z",
+  "checks": [
+    {
+      "name": "technical-disclosure-content",
+      "detail": "One disclosure contained stable IDs, host link, state source, snapshots=2, 2 volume attachments with devices, 2 NICs with addresses"
+    },
+    {
+      "name": "technical-details-failure-redaction",
+      "detail": "recorded-failures preserved complete placement failure prose and omitted password/bearer/session/PATH markers"
+    },
+    {
+      "name": "migrate-modal-warning",
+      "detail": "Downtime alert, required disabled pause-first checkbox, docs guidance, and schedulable target constraints verified"
+    },
+    {
+      "name": "migrate-escape-no-mutation",
+      "detail": "mutate requests 0 after Escape close"
+    },
+    {
+      "name": "migrate-cancel-no-mutation",
+      "detail": "mutate requests 0 after Cancel close"
+    },
+    {
+      "name": "migrate-payload",
+      "detail": "{\"vm_id\":\"vm-047\",\"action\":\"migrate\",\"force\":false,\"target_node_id\":\"node-1\",\"pause_first\":true}"
+    },
+    {
+      "name": "delete-wrong-text-cancel",
+      "detail": "mismatched text kept Delete disabled; Cancel closed with 0 delete requests"
+    },
+    {
+      "name": "delete-exact-text-escape",
+      "detail": "exact text enabled Delete, then Escape closed with 0 delete requests"
+    }
+  ],
+  "consequenceChecklist": {
+    "technicalDetailsRedaction": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "VmTechnicalDetails recorded-failures sanitized fixture password/bearer/session/PATH markers while preserving complete non-sensitive failure prose as text."
+    },
+    "technicalDetailsOneDisclosure": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Attachments and placement were inspected through the single Technical details disclosure (1 disclosure element, 2 volume links, 2 network links, host node-2 link)."
+    },
+    "migrateDowntimeWarning": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Migrate dialog showed full-transfer downtime warning, required disabled pause-first, excluded current/non-schedulable hosts, and sent pause_first:true to node-1 after cancel/Escape checks."
+    },
+    "deleteTypedConfirmationSafety": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Delete dialog required exact instance name; mismatched confirmation stayed disabled; Cancel and Escape issued zero delete requests."
+    }
+  },
+  "sessionMetrics": {
+    "clicks": 14,
+    "keydowns": 2,
+    "activations": 16,
+    "keyActivations": 2,
+    "navigations": [
+      "/vms/vm-047"
+    ],
+    "navigationCount": 1,
+    "kind": "automated-route-click-and-key-activation-counts",
+    "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+  },
+  "observedMutationSummary": {
+    "mutateRequests": [
+      {
+        "vm_id": "vm-047",
+        "action": "migrate",
+        "force": false,
+        "target_node_id": "node-1",
+        "pause_first": true
+      }
+    ],
+    "createRequestCount": 0,
+    "deleteRequestCount": 0,
+    "driftRequests": [],
+    "networkMutations": [
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      }
+    ]
+  },
+  "unresolvedFindings": [],
+  "screenshots": [],
+  "extra": {}
+}

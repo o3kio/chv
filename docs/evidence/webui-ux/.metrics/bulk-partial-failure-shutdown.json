@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "journeyId": "bulk-partial-failure-shutdown",
+  "testTitle": "bulk partial failure retries only rejected item and graceful shutdown never forces power-off",
+  "title": "Bulk partial failure is truthful and retryable; graceful shutdown maps to stop force:false",
+  "persona": "expert-operator",
+  "role": "admin",
+  "theme": "light",
+  "viewport": "default",
+  "status": "passed",
+  "durationMs": 10981,
+  "startedAt": "2026-12-21T16:12:25.776Z",
+  "finishedAt": "2026-12-21T16:12:36.757Z",
+  "checks": [
+    {
+      "name": "partial-failure-results",
+      "detail": "2 accepted pending / 1 rejected VM_BUSY; canonical investigate link and single retry offered"
+    },
+    {
+      "name": "retry-only-rejected",
+      "detail": "Retry sent exactly one additional request for vm-015; other accepted items were not resubmitted"
+    },
+    {
+      "name": "graceful-shutdown",
+      "detail": "2 stop requests both sent force:false; dialog warned not a force power-off"
+    }
+  ],
+  "consequenceChecklist": {
+    "bulkUnsavedRetryAndGracefulShutdown": {
+      "status": "passed",
+      "source": "assertion",
+      "detail": "Partial failure reported 2 accepted / 1 rejected truthfully with canonical investigate link; retry resent only the rejected instance; graceful shutdown sent stop force:false for both eligible running instances."
+    }
+  },
+  "sessionMetrics": {
+    "clicks": 12,
+    "keydowns": 0,
+    "activations": 12,
+    "keyActivations": 0,
+    "navigations": [
+      "/vms"
+    ],
+    "navigationCount": 1,
+    "kind": "automated-route-click-and-key-activation-counts",
+    "note": "Counts are derived from browser event instrumentation during the automated run. They are not human usability, effort, or time-on-task measurements."
+  },
+  "observedMutationSummary": {
+    "mutateRequests": [
+      {
+        "vm_id": "vm-005",
+        "action": "start",
+        "force": false,
+        "target_node_id": null,
+        "pause_first": null
+      },
+      {
+        "vm_id": "vm-015",
+        "action": "start",
+        "force": false,
+        "target_node_id": null,
+        "pause_first": null
+      },
+      {
+        "vm_id": "vm-035",
+        "action": "start",
+        "force": false,
+        "target_node_id": null,
+        "pause_first": null
+      },
+      {
+        "vm_id": "vm-015",
+        "action": "start",
+        "force": false,
+        "target_node_id": null,
+        "pause_first": null
+      },
+      {
+        "vm_id": "vm-001",
+        "action": "stop",
+        "force": false,
+        "target_node_id": null,
+        "pause_first": null
+      },
+      {
+        "vm_id": "vm-002",
+        "action": "stop",
+        "force": false,
+        "target_node_id": null,
+        "pause_first": null
+      }
+    ],
+    "createRequestCount": 0,
+    "deleteRequestCount": 0,
+    "driftRequests": [],
+    "networkMutations": [
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      },
+      {
+        "method": "POST",
+        "path": "/v1/vms/mutate"
+      }
+    ]
+  },
+  "unresolvedFindings": [],
+  "screenshots": [],
+  "extra": {}
+}
