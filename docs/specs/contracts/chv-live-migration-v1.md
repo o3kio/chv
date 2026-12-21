@@ -2,6 +2,7 @@
 **Status:** Proposed — 2026-12-08
 **Consumers:** `chv-webui-bff`, `chvctl`, `chv-controlplane-service` (orchestrator, migration, reaper), `chv-agent-core` (migration), `chv-nwd-core` (tap pre-create + GARP), qualification harness
 **Authority:** ADR-033 (live migration over shared storage), extending ADR-012 (disk pre-copy, which remains the pause-first path), with ADR-029 owning dispatch transport and ADR-031 owning the storage substrate
+**Core-managed design:** [`core-managed-live-migration-design.md`](../cluster/core-managed-live-migration-design.md) (Proposed design, Phase 7 P7-2; contract codes and invariants in this document are unchanged, and no runtime behavior is claimed).
 
 ## 1. Purpose and scope
 
