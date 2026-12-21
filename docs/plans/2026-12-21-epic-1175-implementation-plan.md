@@ -190,7 +190,7 @@ Coordinate with #1123/#1133 and run actual sessions when participants are availa
 | npm run check | Passed. Svelte size guard passed (309 components, 23 ratcheting legacy entries); Svelte diagnostics reported 0 errors and 0 warnings. |
 | npm test | Passed: 160 test files and 1,393 tests. |
 | npm run build | Passed with the static adapter. The build emitted a non-blocking INEFFECTIVE_DYNAMIC_IMPORT warning for mixed static/dynamic imports of src/lib/api/client.ts. |
-| Full Playwright suite | Passed: 261 passed, 3 skipped, 0 failed out of 264 Chromium cases against the local mock BFF at http://127.0.0.1:8888. |
+| Full Playwright suite | Passed: 261 passed, 3 skipped, 0 failed out of 264 Chromium cases against the local mock BFF at http://127.0.0.1:8888. The three skipped cases are the real-Rust-BFF journeys gated on REAL_BFF_BASE_URL and REAL_BFF_E2E_PASSWORD; run them through the dedicated real-BFF CI job. |
 | UX16 screenshot matrix | Passed: 42 captures across both themes and 1440/1280/1024/390 widths, including extra detail, dialog, and zoom states; no blocked captures. See docs/evidence/webui-ux/.metrics/screenshot-matrix.json. |
 | Human qualification | Pending. No manual screen-reader session or operator usability study was run. Do not report task completion, time-on-task, or the proposed 90%/zero-accidental-action target. |
 
@@ -198,7 +198,7 @@ Coordinate with #1123/#1133 and run actual sessions when participants are availa
 
 Continue from branch codex/1175-enterprise-webui, based on 7306dc64fd6c255dc7336016b374c7eec4292344. Inspect the branch head and worktree before editing, preserve the implemented UI and evidence, and do not repeat broad repository discovery. Read this plan, DESIGN.md, and the campaign evidence, then refresh GitHub state for #1175 and #1176–#1187 before making issue-status claims.
 
-The next phase is integrated qualification: record actual before/after density measurements at 1440×900 and 1280×800, manually test keyboard and screen-reader operation, and arrange real operator sessions coordinated with #1123/#1133. Record participants/roles, build SHA, task outcomes, assistance, errors, state interpretation, and accidental actions. Re-run UI checks after any follow-up changes. The mock BFF journeys and screenshot matrix prove automated rendering and interaction only; they do not prove behavior against the real control plane or intuitive use with operators. Keep the state-source, lifecycle, authorization, mutation, redaction and confirmation invariants above. Do not close #1187 or #1175 from automated output alone.
+The next phase is integrated qualification: record actual before/after density measurements at 1440×900 and 1280×800, manually test keyboard and screen-reader operation, and arrange real operator sessions coordinated with #1123/#1133. Record participants/roles, build SHA, task outcomes, assistance, errors, state interpretation, and accidental actions. Run the three real-BFF journeys in their dedicated CI job when available, and re-run UI checks after any follow-up changes. The mock BFF journeys and screenshot matrix prove automated rendering and interaction only; they do not prove behavior against the real control plane or intuitive use with operators. Keep the state-source, lifecycle, authorization, mutation, redaction and confirmation invariants above. Do not close #1187 or #1175 from automated output alone.
 
 ## Completion criteria
 
