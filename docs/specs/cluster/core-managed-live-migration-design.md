@@ -221,7 +221,7 @@ follows (this mapping is normative for P7-3/P7-5):
 
 | CP phase | CP durable action | Destination Core `MigrateVm` | Source Core `MigrateVm` | Required evidence before leaving |
 |---|---|---|---|---|
-| `Pending` / `PreflightPassed` | Read-only preflight across both nodes, generation/mode/network checks before journaling; admission transaction creates the one-active row and selected plan. | Not yet dispatched (accepted only after CP commits tickets, or accepted as pre-ticket preparation if the implementation orders it that way without side effects). | Not yet dispatched. | Preflight clean; no ticket/standby/send side effect on refusal. |
+| `Pending` / `PreflightPassed` | Read-only preflight across both nodes, generation/mode/network checks before journaling; admission transaction creates the one-active row and selected plan. | Not yet dispatched; destination acceptance and dispatch occur only after the CP commits `handoff_prepared(E+1)` for every attached volume. | Not yet dispatched. | Preflight clean; no ticket/standby/send side effect on refusal. |
 | `Prepared` | Commit `handoff_prepared(E+1)` for every volume atomically; destination dispatch. | `Accepted`/`Running`: create standby definition/tap, verify ticket, open volumes `standby=true` no grant, bind receiver at validated address. | Not yet dispatched; no intent/send marker. | Destination standby exists and receiver URL ack validates against the approved migration endpoint. |
 | `Transferring` | Persist CP `send_invoked_at`; dispatch source; CP/local markers prove no second send. | `Running`: receiver waiting for final state. | `Running`: durable local `migration_intent` committed, local send marker committed, then `send_migration` invoked once on the running VM. | Source intent and send-invoked markers exist; progress is truthful; no pre-pause. |
 | `Cutover` | Record `cutover_at` from proven successful send/destination completion evidence (not a source-only ambiguous error). | `Running`: receive complete, destination VMM running (guest resumed by CH), activation not assumed yet. | `Succeeded` at cutover proof (or non-terminal until send outcome proven); source quiesced/stopped, intent retained. | Successful send proof; source has stopped writing; destination is the only running writer; source never resumed. |
@@ -262,7 +262,7 @@ must have one authoritative enforcement point plus defense-in-depth checks:
 | **`handoff_prepared(E+1)` / activation** | CP-only transaction in `volume_lease`; activation is CP-internal, no agent-facing activation RPC; destination observes activation via write acquire and promotes once to `held@E+1`; CP does not mark `Completed` before activation. | Core destination operation waits/observes activation/promotion; it must not write `E+1`, start the guest, or self-promote before CP activation. CP notification/observation uses existing Core status surface, not a new activation RPC. | Activation missing within 60 s → `MIGRATION_ACTIVATION_FAILED` (`NeedsAttention`), no rollback/resume. |
 | **Source write authority until cutover** | Source retains `E`; destination standby has no boot and no write grant; CP refuses a second prepared handoff. | Source Core operation leaves source the writer until successful `send_migration`; no pre-pause; no destination start effect before activation. | Pre-send failure rolls back while source still `Running` and authoritative. |
 | **Durable send-invoked marker** | CP persists `send_invoked_at` before dispatching source; an already-set marker refuses a second dispatch. | Core source persists its local durable marker/intent and commits before invoking `send_migration`. If marker write fails, no send. Replay/restart sees already-set marker and refuses a second send. | Already set → `MIGRATION_CUTOVER_UNKNOWN`, `NeedsAttention`, never resend. |
-| **Never resume source after `send_migration`** | Contract §4 rule 7/ADR-033 §5; CP never dispatches source resume after marker; reaper excludes rows with `send_invoked_at`. | Core durable source intent must survive restart and block automatic create/start/reboot/resume/recovery; attach start-family executor path must fail closed when intent is unresolved after send. Explicit operator recovery must follow the runbook and lease authority; no automatic path may clear intent after a send/unknown outcome. | Ambiguous/post-send failure → `NeedsAttention`/`InspectRequired`; source stays stopped; operator inspect. |
+| **Never resume source after `send_migration`** | Contract §4 rule 7/ADR-033 §5; CP never dispatches source resume after marker; reaper excludes rows with `send_invoked_at`. | Core durable source intent must survive restart and block automatic create/start/reboot/resume/recovery; attach start-family executor path must fail closed when intent is unresolved after send. Explicit operator recovery is limited to forward completion, deletion, backup/restore, or other actions that preserve no-source-resume and obey the lease authority; no automatic or explicit path may start/resume the source after a send/unknown outcome. Any source-resume exception would require an ADR-033/contract change, not an implementation override. | Ambiguous/post-send failure → `NeedsAttention`/`InspectRequired`; source stays stopped; operator inspect. |
 | **No second writer** | CP one-active-migration index; `volume_lease` handoff transaction; stord lease witness; destination standby no-write; source quiesced at cutover; single-writer Core executor per VM. | Core executor's per-VM lock serializes migration with other VM effects; all Core create/start/reboot/resume paths consult migration intent/prepared-ticket fence in addition to the existing durable lease fence; destination conflict check refuses a live same-id VM. | Refuse/conflict before side effect; split-VM incident detection remains CP/reaper/operator path, never auto-resume. |
 | **`NeedsAttention` / blocked resume** | CP terminal `NeedsAttention`; `reaper_resume_state=blocked` (existing shared path); no auto rollback/retry/resume; operator runbook. | Core outcome `InspectRequired`/`Ambiguous` quarantines the VM's subject and blocks further Core effects until operator resolution with evidence. Resolving an inspection never authorizes source resume after send. | Alert on post-cutover `NeedsAttention`; destination running unactivated is an incident. |
 | **Cancel before/after send** | CP cancel tombstone/cancel request scoped to dispatch; before send rollback deletes destination/releases tickets; after send cancel only requests safe stop/forward completion, never rollback/resume; in-flight CH task is not force-dropped. | Core cancel is idempotent; `null`/unknown task counts as already absent; cancellation marker is consumed at safe points; executor/task cancellation must not clear intent or make post-send source startable. Bounded stop confirmation mirrors existing agent behavior. | Pre-send → `RolledBack`; post-send → `NeedsAttention`/forward only. |
@@ -328,7 +328,10 @@ became terminal, because an agent restarted, or because an operator typed
 `StartVm`; it is cleared only under the ADR-033 §5 rule 3 conditions (send
 definitively failed with the typed source-resumed signal, this node is
 explicitly chosen as destination for the VM, or VM deletion) or by an explicit
-evidence-backed recovery that obeys the same no-second-writer/lease rules.
+evidence-backed recovery that preserves no-source-resume and obeys the same
+no-second-writer/lease rules. No explicit operator lifecycle action may
+start/resume the source after a send or unknown outcome; any such exception
+would require an ADR-033/contract change.
 
 ## 6. CP-driven drain and re-homing (issue #1050 row 6)
 
@@ -359,10 +362,11 @@ P7-6 implements an **explicit, bounded, CP-driven re-home plan** on the
 approved migration path; it is not HA, auto-failover, or automatic evacuation
 on health failure.
 
-1. **Explicit trigger only.** Only an operator-requested node control (the
-   existing `DrainNode` request on a core-managed node, or an explicit additive
-   re-home request if maintainers require separating evacuation from
-   cordon) starts a plan. Node health degradation, heartbeat loss, partition,
+1. **Explicit trigger only.** Only an operator-requested `DrainNode` request
+   on a core-managed node starts a re-home plan (matching
+   `chv-cluster-api-v1` §6.2). No separate evacuation endpoint is required for
+   P7-6; a future additive API may separate cordon and evacuation without
+   changing this rule. Node health degradation, heartbeat loss, partition,
    `Degraded`, scheduling pause, or maintenance entry MUST NOT auto-start
    migration/failover.
 2. **Per-VM preflight first.** For each VM that may run on the node, the plan
@@ -392,13 +396,14 @@ on health failure.
    stays completed at its destination; a pre-send failed/cancelled VM stays on
    the source (`RolledBack`); a post-send failure/unknown enters
    `NeedsAttention` and blocks the plan's node-empty goal while preserving
-   no-source-resume. The plan may continue other independent VMs within the
-   configured bounded concurrency/blast radius, or stop scheduling new VMs on a
-   node once a post-send incident occurs (implementation choice recorded in
-   P7-6); it never converges a failed post-send migration by rollback.
-   Bounded timeouts, reaper, and cancel rules from the migration path apply to
-   each attempt; the plan itself has explicit terminal states and no infinite
-   retry loop.
+   no-source-resume. Once any VM on that node enters post-send
+   `NeedsAttention`, the plan stops scheduling new VMs on that node; already
+   in-flight independent migrations follow their own safe completion/cancel/
+   `NeedsAttention` rules, and only an explicit operator action after
+   inspection may resume scheduling. The plan never converges a failed
+   post-send migration by rollback. Bounded timeouts, reaper, and cancel rules
+   from the migration path apply to each attempt; the plan itself has explicit
+   terminal states and no infinite retry loop.
 5. **Drain/maintenance interaction.** On a core-managed node with running
    workloads:
    - `DrainNode` (explicit operator drain) requests a re-home plan for
@@ -408,12 +413,13 @@ on health failure.
      truthful per-VM reason, not a legacy request. Non-migratable or
      preflight-refused VMs remain blocked entries; the node does not enter
      `Maintenance` automatically.
-   - `allow_workload_stop=true` retains its explicit stop semantics (`StopVm`);
-     it is never silently converted into migration, and migration never
-     silently stops a VM. If both are desired, the operator requests each
-     explicitly or lets evacuation report blocked VMs and then explicitly
-     stops them. (If maintainers choose to reject combined semantics or add an
-     explicit evacuation flag, that is an additive API decision in §9.)
+   - `allow_workload_stop=true` retains its existing explicit stop semantics
+     (`StopVm`); it is never silently converted into migration, and migration
+     never silently stops a VM. The re-home plan considers only migratable,
+     preflight-clean VMs; non-migratable/preflight-blocked VMs remain reported
+     blocked entries even when the stop flag is set, and the operator may stop
+     them explicitly as a separate action. No additive evacuation flag is
+     required for P7-6.
    - `EnterMaintenance` with running/preflight-blocked workloads remains
      refused `DRAIN_BLOCKED` unless `force=true` with a non-empty reason;
      force records the audited reason but performs no migration/stop and must
@@ -635,20 +641,20 @@ readiness, or legacy deletion.
   fields; additive `CoreOperationKind` numbers and any proto fields for progress
   or capability negotiation; how Core/`chv-errors` preserves contract codes
   through the closed-alloy failure surface (without changing existing
-  `RuntimeFailure` meanings or inventing contract codes); whether explicit
-  operator lifecycle recovery after post-send `NeedsAttention` is refused
-  closed or uses the legacy lease-bounded override nuance.
+  `RuntimeFailure` meanings or inventing contract codes). Explicit operator
+  lifecycle recovery after post-send `NeedsAttention` is **not** an open
+  override: it is limited to forward completion, deletion, backup/restore, or
+  other actions preserving no-source-resume; any source-resume exception
+  requires an ADR-033/contract change.
 - **Runtime/qualification dependencies:** destination capacity and
   CPU-baseline preflight fields/checks (currently listed as `E09-qual` gaps),
   runtime capability negotiation and mixed-version support window, E03 VLAN
   isolation environment for E09-qual, destination `direct=true`/tap
   pre-creation/seed-model gaps, and blackout/scale measurement harness.
-- **Re-home product/API shape:** whether `DrainNode` itself starts evacuation
-  on core-managed nodes (matching cluster spec §6.2) or requires an additive
-  explicit evacuation field/endpoint; how `allow_workload_stop` combines with
-  evacuation; whether a post-send failure stops scheduling further VMs in the
-  same plan; exact BFF/CLI/UI status and operator runbook wording. P7-6 must
-  record the chosen bounded behavior and tests before claiming row 6 progress.
+- **Re-home operator-surface details:** exact BFF/CLI/UI status and operator
+  runbook wording, and audit-event presentation. P7-6 must record the chosen
+  bounded behavior and tests before claiming row 6 progress; the trigger,
+  stop-flag, and post-send scheduling decisions are recorded in §6.2.
 - **Operator/human evidence:** no UI/CLI/operator usability or manual evidence
   is claimed; #1117/#1123/#1133 remain pending actual evidence.
 
