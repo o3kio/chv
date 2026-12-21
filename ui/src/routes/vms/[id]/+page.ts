@@ -4,6 +4,7 @@ import { getVm, getVmConsoleUrl } from '#lib/bff/vms.ts';
 import { cachedFetch, DETAIL_TTL } from '#lib/stores/api-cache.svelte.ts';
 import type { VmSummary } from '#lib/bff/types.ts';
 import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
+import { powerPresentation } from '#lib/webui/vm-detail-power.ts';
 import {
 	resolveDetailTab,
 	valueOrNotAvailable,
@@ -34,12 +35,10 @@ function buildSections(summary: VmSummary | null): { id: string; label: string; 
 
 /// #799: qualify the reported power state so the CP projection is never
 /// presented as an observation, matching the header/metrics/summary labels.
-function qualifyPowerState(summary: VmSummary): string {
-	const source = summary.power_state_source;
-	if (source && source !== 'observed') {
-		return `${summary.power_state} (${source})`;
-	}
-	return summary.power_state;
+function qualifyPowerState(summary: VmSummary): string | undefined {
+	const power = powerPresentation(summary);
+	if (power.source === 'unknown' || power.value === null) return undefined;
+	return power.label;
 }
 
 function buildConfiguration(

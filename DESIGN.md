@@ -50,18 +50,17 @@ Visual hierarchy comes from:
 
 ## Typography
 
-**Interface/body:** `--chv-font-sans` — IBM Plex Sans when installed locally,
-otherwise an OS-native sans fallback (`-apple-system`, `Segoe UI`, Roboto,
-`Helvetica Neue`, Arial, `Noto Sans`, sans-serif). No external CDN.
+**Interface/body:** `--chv-font-sans` — bundled IBM Plex Sans Variable with a
+generic sans-serif fallback. The WebUI renders consistently across operator
+machines without an external CDN or an incidental host font installation.
 
-**Data/tables/IDs:** `--chv-font-mono` — IBM Plex Mono local-first fallback
-(`SFMono-Regular`, Menlo, Monaco, Consolas, Liberation Mono, Courier New).
+**Data/tables/IDs:** `--chv-font-mono` — bundled IBM Plex Mono with a generic
+monospace fallback, shared with Tailwind's `font-mono` utility.
 
-**Tailwind `@theme` aliases:** `ui/src/app.css` also declares
-`--font-sans: Roboto, system-ui, sans-serif` and
-`--font-mono: Roboto Mono, ui-monospace, SFMono-Regular, monospace` for Tailwind
-font utilities. `body` and components explicitly consume `--chv-font-sans` /
-`--chv-font-mono`; the `--chv-*` tokens are the design-system typography.
+**Tailwind `@theme` aliases:** `ui/src/app.css` maps `--font-sans` and
+`--font-mono` to the same bundled families as `--chv-font-sans` and
+`--chv-font-mono`. Utility classes and explicit design-system utilities
+therefore render through one typography contract.
 
 **Scale (from `ui/src/app.css`):**
 
@@ -72,8 +71,8 @@ font utilities. `body` and components explicitly consume `--chv-font-sans` /
 | `--chv-text-base` | 0.875rem | 14px | Primary body text |
 | `--chv-text-lg` | 1rem | 16px | Section subheadings |
 | `--chv-text-xl` | 1.125rem | 18px | Card titles |
-| `--chv-text-2xl` | 1.5rem | 24px | Section headers |
-| `--chv-text-3xl` | 1.75rem | 28px | Page titles (h1) |
+| `--chv-text-2xl` | 1.25rem | 20px | Page titles (h1) |
+| `--chv-text-3xl` | 1.375rem | 22px | Large section titles |
 
 **Weight usage:** 400 regular, 500 medium, 600 semibold, 700 bold (headings use
 600). Small uppercase labels are supporting metadata; primary labels use normal
@@ -322,8 +321,9 @@ host filter parameters, rather than non-existent host-scoped tree nodes.
 - **Primary:** `--shell-accent` background, white text, `--radius-sm`
 - **Secondary:** `--shell-surface` background, `--shell-text`, `--shell-line` border
 - **Danger:** `--color-danger` for destructive actions
-- **Sizes:** default ~0.4rem 0.75rem padding with `--chv-text-sm`; small ~0.25rem
-  0.5rem with `--chv-text-xs`
+- **Sizes:** compact toolbar controls are 28–32px high; comfortable/coarse-pointer
+  controls are at least 40px. Keep content padding compact, with visible focus and
+  sufficient spacing between adjacent targets.
 - **Transition:** `--duration-fast` with `--ease-default`
 - Use familiar verbs from `ACTION_LABELS` in
   `ui/src/lib/shell/operator-vocabulary.ts`: Create instance, Migrate instance,
@@ -363,11 +363,12 @@ host filter parameters, rather than non-existent host-scoped tree nodes.
 
 | State | Visual | Color | Guidance |
 |-------|--------|-------|----------|
-| Healthy / Running | ● / badge + text | `--color-success` (`#3f6b45`) | Observed healthy/running |
+| Observed Running | Filled Play triangle + accessible name | `--color-success` | Power observation only; distinct from the Start action and independent of health |
+| Healthy | Health icon/badge + text | `--color-success` | Health signal only; never inferred from power |
 | Warning | ▲ / badge + text | `--color-warning` (`#9a6a1f`) | Needs attention; not necessarily failed |
 | Degraded | ● / badge + text | `--color-info` / degraded tokens | Partial/reduced operation |
 | Failed / Error | ◼ / badge + text | `--color-danger` (`#9b4338`) | Reported failure |
-| Stopped / Offline | ● + text | neutral `--chv-color-neutral-400/500` | Stopped/offline as reported |
+| Stopped | Square + accessible name | neutral `--chv-color-neutral-400/500` | Observed power state |
 | Unknown | ? / badge + text | unknown status tokens | Not observed / unavailable; never guess |
 
 Severity vocabulary in copy: Healthy, Warning, Degraded, Failed, Unknown,

@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import StarterCloneButton from '#lib/components/architectures/dashboard/StarterCloneButton.svelte';
+	import Tooltip from '#lib/components/shared/Tooltip.svelte';
+	import { CircleHelp } from 'lucide-svelte';
 
 	interface Props {
 		heading: string;
@@ -25,7 +27,12 @@
 		</button>
 		<h1 class="page-title" data-testid="architecture-name">{heading}</h1>
 		<p class="page-subtitle">
-			Design the topology, validate it, and check it against current inventory before planning or applying.
+			Design, validate, plan, and apply topology changes.
+			<Tooltip content="Run a fleet check against current inventory before generating or applying a plan. Review the exact diff and warnings before confirming.">
+				{#snippet children(id)}
+					<button type="button" class="header-help" aria-label="Architecture workflow guidance" aria-describedby={id}><CircleHelp size={13} aria-hidden="true" /></button>
+				{/snippet}
+			</Tooltip>
 		</p>
 	</div>
 	<div class="page-header-actions">
@@ -49,7 +56,7 @@
 		flex-direction: row;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: 1rem;
+		gap: 0.65rem;
 		flex-wrap: wrap;
 	}
 
@@ -60,8 +67,8 @@
 	}
 
 	.runs-link {
-		font-size: var(--chv-text-sm);
-		color: var(--color-primary);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-accent);
 		text-decoration: none;
 		padding: 0.25rem 0.5rem;
 		border-radius: var(--radius-xs);
@@ -91,14 +98,36 @@
 	}
 
 	.page-title {
-		font-size: var(--chv-text-lg);
-		font-weight: 700;
+		font-size: var(--chv-text-2xl);
+		font-weight: 600;
 		margin: 0;
 	}
 
 	.page-subtitle {
 		margin: 0;
-		font-size: var(--chv-text-sm);
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
+		display: flex;
+		align-items: center;
+		gap: 0.35rem;
+	}
+	.header-help { display: inline-flex; min-width: 1.5rem; min-height: 1.5rem; align-items: center; justify-content: center; border: 0; border-radius: var(--radius-xs); background: transparent; color: var(--shell-text-muted); cursor: help; }
+	.header-help:hover { background: var(--content-hover); color: var(--shell-text); }
+	.header-help:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 1px; }
+	@media (pointer: coarse) {
+		.back-link,
+		.runs-link {
+			display: inline-flex;
+			align-items: center;
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+		.back-link,
+		.runs-link,
+		.header-help {
+			min-width: var(--control-height-comfortable, 2.5rem);
+		}
+		.header-help {
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
 	}
 </style>

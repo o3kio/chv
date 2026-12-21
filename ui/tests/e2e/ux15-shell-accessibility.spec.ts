@@ -321,6 +321,48 @@ test.describe('UX15 shell and dialogs', () => {
 		await expectNoAxeViolations(page, 'dashboard shell at 1280px');
 	});
 
+	test('sidebar divider resizes horizontally by pointer drag and keeps range-keyboard bounds', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await gotoReady(page, '/');
+
+		const sidebar = page.locator('aside.shell-sidebar');
+		const handle = page.getByTestId('sidebar-resize');
+		await expect(handle).toBeVisible();
+		const initialBox = await sidebar.boundingBox();
+		const handleBox = await handle.boundingBox();
+		expect(initialBox).not.toBeNull();
+		expect(handleBox).not.toBeNull();
+		if (!initialBox || !handleBox) return;
+
+		const startX = handleBox.x + handleBox.width / 2;
+		const startY = handleBox.y + Math.min(120, handleBox.height / 2);
+		await page.mouse.move(startX, startY);
+		await page.mouse.down();
+		await page.mouse.move(startX + 64, startY + 24, { steps: 4 });
+		await page.mouse.up();
+
+		await expect(handle).toHaveAttribute('aria-valuenow', '312');
+		const draggedBox = await sidebar.boundingBox();
+		expect(draggedBox!.width).toBeGreaterThan(initialBox.width + 55);
+
+		// A horizontal drag past the divider clamps to the supported bounds.
+		await page.mouse.move(startX + 64, startY);
+		await page.mouse.down();
+		await page.mouse.move(startX - 260, startY, { steps: 4 });
+		await page.mouse.up();
+		await expect(handle).toHaveAttribute('aria-valuenow', '200');
+		expect((await sidebar.boundingBox())!.width).toBeCloseTo(200, 0);
+
+		// Keyboard resizing remains available via the range input.
+		await handle.focus();
+		await page.keyboard.press('End');
+		await expect(handle).toHaveAttribute('aria-valuenow', '360');
+		await page.keyboard.press('Home');
+		await expect(handle).toHaveAttribute('aria-valuenow', '200');
+	});
+
 	test('command palette owns focus and Escape, traps Tab, suppresses editable-field shortcuts, and passes axe', async ({
 		page
 	}) => {
@@ -537,6 +579,41 @@ test.describe('UX15 shell and dialogs', () => {
 		await expectNoAxeViolations(page, 'task view at 390px');
 	});
 
+	test('metric help tooltip opens on focus and stays inside a narrow viewport', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await page.setViewportSize({ width: 390, height: 844 });
+		await gotoReady(page, '/vms');
+
+		const help = page.getByRole('button', { name: /About Observed running \(page\)/ });
+		await help.focus();
+		const descriptionId = await help.getAttribute('aria-describedby');
+		expect(descriptionId).toBeTruthy();
+		const tooltip = page.locator(`#${descriptionId}`);
+		await expect(tooltip).toBeVisible();
+		await expect(tooltip).toContainText(/no observation/i);
+		const box = await tooltip.boundingBox();
+		expect(box).not.toBeNull();
+		expect(box!.x).toBeGreaterThanOrEqual(0);
+		expect(box!.y).toBeGreaterThanOrEqual(0);
+		expect(box!.x + box!.width).toBeLessThanOrEqual(391);
+		expect(box!.y + box!.height).toBeLessThanOrEqual(845);
+
+		await page.keyboard.press('Escape');
+		await expect(tooltip).not.toHaveClass(/tooltip-open/);
+
+		// Click/tap pins the description so touch users can read it after
+		// lifting their finger; an outside pointerdown dismisses it.
+		await help.click();
+		await expect(tooltip).toHaveClass(/tooltip-open/);
+		await page.mouse.move(2, 2);
+		await expect(tooltip).toHaveClass(/tooltip-open/);
+		await page.getByRole('heading', { level: 1 }).click();
+		await expect(tooltip).not.toHaveClass(/tooltip-open/);
+		await expectNoPageOverflow(page, '/vms metric help tooltip at 390px');
+	});
+
 	test('incident detail is a keyboard-operable modal with owned focus, Escape restore, inert background, and clean axe', async ({
 		page
 	}) => {
@@ -712,6 +789,7 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 		// Reopen and follow a native semantic link with real keyboard activation.
 		await page.keyboard.press('Enter');
 		await expect(drawer).toBeVisible();
+		await expect(firstLink).toBeFocused();
 		const networksLink = drawer.getByRole('link', { name: 'Networks' });
 		await networksLink.focus();
 		await page.keyboard.press('Enter');
@@ -940,6 +1018,26 @@ test.describe('UX15 responsive navigation, drawers, and reflow', () => {
 			await waitForHydration(page);
 			await expect(page.locator('main#shell-main')).toBeVisible();
 			await expectNoPageOverflow(page, `${path} at 200% zoom-equivalent 640px`);
+			if (path === '/vms') {
+				const description = page.getByTestId('page-header-description');
+				await expect(description).toBeVisible();
+				const metrics = await description.evaluate((element) => ({
+					textLength: element.textContent?.trim().length ?? 0,
+					title: element.getAttribute('title'),
+					overflowX: element.scrollWidth > element.clientWidth + 1,
+					overflowY: element.scrollHeight > element.clientHeight + 1,
+					whiteSpace: getComputedStyle(element).whiteSpace,
+					textOverflow: getComputedStyle(element).textOverflow,
+					width: element.getBoundingClientRect().width
+				}));
+				expect(metrics.title).toBeNull();
+				expect(metrics.textLength).toBeGreaterThan(20);
+				expect(metrics.overflowX).toBe(false);
+				expect(metrics.overflowY).toBe(false);
+				expect(metrics.whiteSpace).not.toBe('nowrap');
+				expect(metrics.textOverflow).not.toBe('ellipsis');
+				expect(metrics.width).toBeGreaterThan(0);
+			}
 		}
 
 		await page.goto('/');

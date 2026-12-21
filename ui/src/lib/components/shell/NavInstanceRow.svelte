@@ -2,6 +2,8 @@
 	import { page } from '$app/state';
 	import { MoreVertical } from 'lucide-svelte';
 	import InstanceStatusBadge from './InstanceStatusBadge.svelte';
+	import Tooltip from '#lib/components/shared/Tooltip.svelte';
+	import { resolveStatusVisual } from '#lib/webui/status-visual.ts';
 	import type { InstanceTreeItem } from '#lib/api/types.ts';
 
 	interface Props {
@@ -41,15 +43,20 @@
 	aria-label={instance.name}
 	oncontextmenu={(event) => onContextMenu(event, instance)}
 >
-	<a
-		href="/vms/{instance.id}"
-		class="app-nav__instance-link"
-		aria-current={active ? 'page' : undefined}
-		onclick={handleLinkClick}
-	>
-		<InstanceStatusBadge status={instance.status} showText={false} />
-		<span class="truncate">{instance.name}</span>
-	</a>
+	<Tooltip content={'Power state: ' + resolveStatusVisual('power', instance.status).label} pinOnClick={false}>
+		{#snippet children(tooltipId)}
+			<a
+				href="/vms/{instance.id}"
+				class="app-nav__instance-link"
+				aria-describedby={tooltipId}
+				aria-current={active ? 'page' : undefined}
+				onclick={handleLinkClick}
+			>
+				<InstanceStatusBadge status={instance.status} showText={false} />
+				<span class="truncate">{instance.name}</span>
+			</a>
+		{/snippet}
+	</Tooltip>
 	<button
 		type="button"
 		class="app-nav__instance-action"
@@ -86,11 +93,18 @@
 		color: var(--sidebar-text-strong);
 	}
 
+	.app-nav__instance-row :global(.tooltip-root) {
+		display: flex;
+		width: 100%;
+		min-width: 0;
+	}
+
 	.app-nav__instance-link {
 		display: grid;
 		grid-template-columns: 0.875rem minmax(0, 1fr);
 		align-items: center;
 		gap: 0.35rem;
+		width: 100%;
 		min-width: 0;
 		min-height: 1.5rem;
 		color: inherit;
@@ -136,5 +150,22 @@
 		color: var(--sidebar-selected-text) !important;
 		box-shadow: inset 2px 0 0 var(--sidebar-selected-indicator);
 		font-weight: 600;
+	}
+
+	@media (pointer: coarse) {
+		.app-nav__instance-row {
+			grid-template-columns: minmax(0, 1fr) var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+			padding-block: 0;
+		}
+		.app-nav__instance-link,
+		.app-nav__instance-action {
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+		.app-nav__instance-action {
+			width: var(--control-height-comfortable);
+			height: var(--control-height-comfortable);
+		}
 	}
 </style>

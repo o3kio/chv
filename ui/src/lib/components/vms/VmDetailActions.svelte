@@ -218,9 +218,7 @@
 		background: var(--color-primary-active);
 		color: var(--color-sidebar-text-active, #ffffff);
 	}
-	.more-wrap {
-		position: relative;
-	}
+	.more-wrap { position: relative; }
 	.more-button[aria-expanded='true'] {
 		border-color: var(--shell-accent);
 		background: var(--shell-accent-soft);
@@ -292,8 +290,10 @@
 		color: var(--shell-text-muted);
 	}
 	@media (max-width: 720px) {
-		.action-hints {
-			justify-content: flex-start;
-		}
+		.action-hints { justify-content: flex-start; }
+	}
+	@media (pointer: coarse) {
+		.action-button { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+		.menu-item { min-height: var(--control-height-comfortable); }
 	}
 </style>

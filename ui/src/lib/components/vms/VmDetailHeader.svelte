@@ -8,6 +8,8 @@
 		title: string;
 		eyebrow: string;
 		statusLabel: string;
+		statusValue: string | null;
+		statusSource: string;
 		tone: ShellTone;
 		parentLabel: string;
 		parentHref: string;
@@ -19,6 +21,8 @@
 		title,
 		eyebrow,
 		statusLabel,
+		statusValue,
+		statusSource,
 		tone,
 		parentLabel,
 		parentHref,
@@ -31,6 +35,9 @@
 	{title}
 	{eyebrow}
 	{statusLabel}
+	statusDomain="power"
+	{statusValue}
+	{statusSource}
 	{tone}
 	{parentLabel}
 	{parentHref}

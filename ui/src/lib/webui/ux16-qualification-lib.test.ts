@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
 	PNG_SIGNATURE_HEX,
+	inspectDensityFile,
 	inspectScreenshotFile,
 	parsePngDimensions,
 	qualificationHasBlockingFailure
@@ -113,11 +114,62 @@ describe('UX16 qualification verification helpers', () => {
 		expect(mismatch.dimensionMatchesExpected).toBe(false);
 	});
 
+	it('verifies the density artifact covers both themes and viewports', () => {
+		const dir = makeTempDir();
+		const validFile = path.join(dir, 'density.json');
+		const measurements = ['1440x900', '1280x800'].flatMap((viewport) =>
+			['light', 'dark'].map((theme) => ({
+				viewport,
+				theme,
+				inventory: {},
+				instanceDetail: {}
+			}))
+		);
+		fs.writeFileSync(
+			validFile,
+			JSON.stringify({
+				schema_version: 2,
+				generatedAt: '2026-12-21T00:00:00.000Z',
+				browser: 'Chromium test',
+				themes: ['light', 'dark'],
+				viewports: ['1440x900', '1280x800'],
+				measurements
+			})
+		);
+		expect(inspectDensityFile(validFile)).toMatchObject({
+			status: 'valid',
+			exists: true,
+			errors: [],
+			measurementCount: 4,
+			expectedMeasurementCount: 4
+		});
+
+		const missing = inspectDensityFile(path.join(dir, 'missing.json'));
+		expect(missing.status).toBe('missing');
+		expect(missing.errors[0]).toContain('missing');
+
+		const incompleteFile = path.join(dir, 'incomplete.json');
+		fs.writeFileSync(
+			incompleteFile,
+			JSON.stringify({
+				schema_version: 2,
+				themes: ['light', 'dark'],
+				viewports: ['1440x900', '1280x800'],
+				measurements: measurements.slice(0, 3)
+			})
+		);
+		const incomplete = inspectDensityFile(incompleteFile);
+		expect(incomplete.status).toBe('invalid');
+		expect(incomplete.errors).toContain('missing measurement 1280x800:dark');
+	});
+
 	it('treats blocked or missing required captures as a blocking failure even if tests had no failures', () => {
+		const verifiedDensity = { status: 'verified' };
 		expect(
 			qualificationHasBlockingFailure({
 				failedTests: 0,
 				playwrightExitCode: 0,
+				densityInspection: verifiedDensity,
 				screenshotInspection: {
 					expectedCount: 42,
 					verifiedCapturedCount: 42,
@@ -132,6 +184,7 @@ describe('UX16 qualification verification helpers', () => {
 			qualificationHasBlockingFailure({
 				failedTests: 0,
 				playwrightExitCode: 0,
+				densityInspection: verifiedDensity,
 				screenshotInspection: {
 					expectedCount: 42,
 					verifiedCapturedCount: 6,
@@ -146,6 +199,7 @@ describe('UX16 qualification verification helpers', () => {
 			qualificationHasBlockingFailure({
 				failedTests: 0,
 				playwrightExitCode: 0,
+				densityInspection: verifiedDensity,
 				screenshotInspection: {
 					expectedCount: 42,
 					verifiedCapturedCount: 41,
@@ -153,6 +207,36 @@ describe('UX16 qualification verification helpers', () => {
 					invalidCount: 0,
 					dimensionMismatchCount: 1,
 					unreportedFiles: []
+				}
+			})
+		).toBe(true);
+		expect(
+			qualificationHasBlockingFailure({
+				failedTests: 0,
+				playwrightExitCode: 0,
+				densityInspection: { status: 'failed' },
+				screenshotInspection: {
+					expectedCount: 42,
+					verifiedCapturedCount: 42,
+					blocked: [],
+					invalidCount: 0,
+					dimensionMismatchCount: 0,
+					unreportedFiles: []
+				}
+			})
+		).toBe(true);
+		expect(
+			qualificationHasBlockingFailure({
+				failedTests: 0,
+				playwrightExitCode: 0,
+				densityInspection: verifiedDensity,
+				screenshotInspection: {
+					expectedCount: 42,
+					verifiedCapturedCount: 42,
+					blocked: [],
+					invalidCount: 0,
+					dimensionMismatchCount: 0,
+					unreportedFiles: ['stale-extra.png']
 				}
 			})
 		).toBe(true);

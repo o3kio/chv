@@ -3,10 +3,11 @@
  * P4-UX16 / #1133 reproducible operator qualification runner.
  *
  * Builds the UI, starts an isolated preview server, runs the deterministic
- * UX16 Playwright journeys, and writes machine-derived qualification results
- * to docs/evidence/webui-ux/results.json (plus per-journey metrics and actual
- * screenshots). It does not claim production proof or human usability; those
- * remain explicit limitations/pending items in the evidence report.
+ * UX16 Playwright journeys and density measurements, and writes machine-derived
+ * qualification results to docs/evidence/webui-ux/results.json (plus per-journey
+ * metrics, density.json, and actual screenshots). It does not claim production
+ * proof or human usability; those remain explicit limitations/pending items in
+ * the evidence report.
  *
  * Usage (from anywhere; Node 22+ with ui/node_modules installed):
  *   node ui/scripts/ux16-qualification.mjs
@@ -19,6 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+	inspectDensityFile,
 	inspectScreenshotFile,
 	qualificationHasBlockingFailure
 } from './ux16-qualification-lib.mjs';
@@ -261,7 +263,10 @@ async function main() {
 	const screenshotsDir = path.join(args.out, 'screenshots');
 	const playwrightJsonPath = path.join(tempDir, 'playwright-report.json');
 	const playwrightStderrPath = path.join(tempDir, 'playwright-stderr.log');
+	const densityJsonPath = path.join(tempDir, 'density-report.json');
+	const densityStderrPath = path.join(tempDir, 'density-stderr.log');
 	const previewLogPath = path.join(tempDir, 'preview.log');
+	const densityArtifactPath = path.join(args.out, 'density.json');
 
 	const startedAt = new Date().toISOString();
 	const startedMs = Date.now();
@@ -297,6 +302,7 @@ async function main() {
 	fs.mkdirSync(journeysDir, { recursive: true });
 	if (!args.skipBuild) fs.rmSync(screenshotsDir, { recursive: true, force: true });
 	fs.mkdirSync(screenshotsDir, { recursive: true });
+	fs.rmSync(densityArtifactPath, { force: true });
 
 	const playwrightBin = path.join(
 		uiDir,
@@ -358,6 +364,7 @@ async function main() {
 
 	let previewReadyMs = null;
 	let playwrightResult = null;
+	let densityPlaywrightResult = null;
 	try {
 		try {
 			previewReadyMs = await waitForPreview(previewUrl, previewChild);
@@ -383,14 +390,15 @@ async function main() {
 			'--workers=1',
 			`--output=${path.join(tempDir, 'test-results')}`
 		];
+		const qualificationEnv = {
+			PLAYWRIGHT_BASE_URL: previewUrl,
+			PLAYWRIGHT_PORT: String(args.port),
+			UX16_METRICS_DIR: journeysDir,
+			UX16_SCREENSHOT_DIR: screenshotsDir
+		};
 		playwrightResult = runCommand(playwrightBin, playwrightArgs, {
 			cwd: uiDir,
-			env: {
-				PLAYWRIGHT_BASE_URL: previewUrl,
-				PLAYWRIGHT_PORT: String(args.port),
-				UX16_METRICS_DIR: journeysDir,
-				UX16_SCREENSHOT_DIR: screenshotsDir
-			},
+			env: qualificationEnv,
 			timeout: 15 * 60 * 1000
 		});
 		fs.writeFileSync(playwrightJsonPath, playwrightResult.stdout);
@@ -401,14 +409,41 @@ async function main() {
 			cwd: uiDir,
 			exitCode: playwrightResult.exitCode,
 			durationMs: playwrightResult.durationMs,
-			env: {
-				PLAYWRIGHT_BASE_URL: previewUrl,
-				PLAYWRIGHT_PORT: String(args.port),
-				UX16_METRICS_DIR: journeysDir,
-				UX16_SCREENSHOT_DIR: screenshotsDir
-			},
+			env: qualificationEnv,
 			error: playwrightResult.error,
 			stderrTail: playwrightResult.exitCode === 0 ? null : tail(playwrightResult.stderr)
+		});
+
+		const densityArgs = [
+			'test',
+			'tests/e2e/ux16-density.spec.ts',
+			...(args.config ? [`--config=${args.config}`] : []),
+			'--reporter=json',
+			'--workers=1',
+			`--output=${path.join(tempDir, 'density-test-results')}`
+		];
+		const densityEnv = {
+			PLAYWRIGHT_BASE_URL: previewUrl,
+			PLAYWRIGHT_PORT: String(args.port),
+			UX16_DENSITY_OUT: args.out,
+			UX16_DENSITY_FILENAME: 'density.json'
+		};
+		densityPlaywrightResult = runCommand(playwrightBin, densityArgs, {
+			cwd: uiDir,
+			env: densityEnv,
+			timeout: 15 * 60 * 1000
+		});
+		fs.writeFileSync(densityJsonPath, densityPlaywrightResult.stdout);
+		fs.writeFileSync(densityStderrPath, densityPlaywrightResult.stderr);
+		commands.push({
+			label: 'density-playwright',
+			command: `${playwrightBin} ${densityArgs.join(' ')}`,
+			cwd: uiDir,
+			exitCode: densityPlaywrightResult.exitCode,
+			durationMs: densityPlaywrightResult.durationMs,
+			env: densityEnv,
+			error: densityPlaywrightResult.error,
+			stderrTail: densityPlaywrightResult.exitCode === 0 ? null : tail(densityPlaywrightResult.stderr)
 		});
 	} finally {
 		if (previewChild.exitCode === null) {
@@ -438,6 +473,39 @@ async function main() {
 
 	const playwrightTests = collectSpecs(report.suites).map(normalizePlaywrightSpec);
 	const playwrightGlobalErrors = collectPlaywrightErrors(report.errors);
+
+	let densityReport = null;
+	let densityReportError = null;
+	if (densityPlaywrightResult) {
+		try {
+			densityReport = JSON.parse(densityPlaywrightResult.stdout);
+		} catch (error) {
+			densityReportError = `Could not parse density Playwright JSON reporter output: ${error instanceof Error ? error.message : String(error)}`;
+		}
+	}
+	const densityTests = densityReport
+		? collectSpecs(densityReport.suites).map(normalizePlaywrightSpec)
+		: [];
+	const densityGlobalErrors = densityReport ? collectPlaywrightErrors(densityReport.errors) : [];
+	const densityArtifact = inspectDensityFile(densityArtifactPath);
+	const densityVerified =
+		Boolean(densityPlaywrightResult) &&
+		densityPlaywrightResult.exitCode === 0 &&
+		!densityReportError &&
+		densityGlobalErrors.length === 0 &&
+		densityTests.length > 0 &&
+		densityTests.every((testResult) => testResult.status === 'passed') &&
+		densityArtifact.status === 'valid';
+	const densityInspection = {
+		artifact: path.relative(repoRoot, densityArtifactPath),
+		...densityArtifact,
+		artifactStatus: densityArtifact.status,
+		status: densityVerified ? 'verified' : 'failed',
+		playwrightExitCode: densityPlaywrightResult?.exitCode ?? null,
+		playwrightTests: densityTests,
+		playwrightGlobalErrors: densityGlobalErrors,
+		reportError: densityReportError
+	};
 	const metricFiles = readJourneyMetrics(journeysDir);
 	const metricsByTestTitle = new Map();
 	for (const metric of metricFiles) {
@@ -520,6 +588,12 @@ async function main() {
 			detail: `Screenshot verification found ${screenshotInspection.missingCount} missing, ${screenshotInspection.invalidCount} invalid PNG, ${screenshotInspection.dimensionMismatchCount} dimension mismatch, and ${screenshotInspection.reportedBlockedCount ?? 0} reported blocked capture(s).`
 		});
 	}
+	if (screenshotInspection.unreportedFiles.length > 0) {
+		failures.push({
+			kind: 'screenshot-unreported-files',
+			detail: `Screenshot directory contains ${screenshotInspection.unreportedFiles.length} unreported PNG file(s): ${screenshotInspection.unreportedFiles.join(', ')}`
+		});
+	}
 	if (unmatchedMetricFiles.length > 0) {
 		failures.push({
 			kind: 'unmatched-metric-files',
@@ -533,6 +607,20 @@ async function main() {
 		failures.push({
 			kind: 'playwright-nonzero-exit',
 			detail: `Playwright exited with code ${playwrightResult.exitCode}`
+		});
+	}
+	if (!densityVerified) {
+		const densityErrors = [
+			...(densityReportError ? [densityReportError] : []),
+			...densityArtifact.errors,
+			...densityGlobalErrors,
+			...densityTests
+				.filter((testResult) => testResult.status !== 'passed')
+				.flatMap((testResult) => testResult.errors)
+		];
+		failures.push({
+			kind: 'density-verification-failed',
+			detail: `Density measurement did not verify (exit ${densityPlaywrightResult?.exitCode ?? 'not-run'}, artifact ${densityArtifact.status}).${densityErrors.length ? ` ${densityErrors.join('; ')}` : ''}`
 		});
 	}
 
@@ -609,7 +697,8 @@ async function main() {
 		fixture: {
 			files: [
 				'ui/tests/e2e/ux16-qualification-fixtures.ts',
-				'ui/tests/e2e/ux16-operator-qualification.spec.ts'
+				'ui/tests/e2e/ux16-operator-qualification.spec.ts',
+				'ui/tests/e2e/ux16-density.spec.ts'
 			],
 			dataset: {
 				instances: 120,
@@ -641,6 +730,9 @@ async function main() {
 			screenshotExpectedCount: screenshotInspection.expectedCount,
 			screenshotVerifiedCapturedCount: screenshotInspection.verifiedCapturedCount,
 			screenshotBlockedCount: screenshotInspection.blocked.length,
+			densityStatus: densityInspection.status,
+			densityMeasurementCount: densityInspection.measurementCount,
+			densityExpectedMeasurementCount: densityInspection.expectedMeasurementCount,
 			unresolvedFindingCount: journeys.reduce(
 				(total, journey) => total + (journey.unresolvedFindings?.length ?? 0),
 				0
@@ -656,12 +748,14 @@ async function main() {
 			entries: consequenceChecklist.entries
 		},
 		screenshots: screenshotInspection,
+		density: densityInspection,
 		failuresAndUnresolvedFindings: failures,
 		baselineRun,
 		humanUsability: humanStudy,
 		limitations: [
 			'Mocked browser tests and route assertions are not production proof and do not verify real control-plane/agent/Cloud Hypervisor behavior.',
 			'Automated click/key-activation counts are not human usability metrics; timings are wall-clock test runtimes, not human task times.',
+			'Automated density measurements are rendered browser geometry at 1440x900 and 1280x800; they do not substitute for operator or assistive-technology validation.',
 			'Axe accessibility checks exclude color-contrast (owned by UX02 #1119) and do not replace manual keyboard/screen-reader verification.',
 			'Human usability study participants, completion rates, timings, and feedback are PENDING/NOT RUN.',
 			'Role authorization evidence exercises client-side UI gating via the chv_role cookie only; mocked BFF responses are identical across roles and server-side authorization enforcement is not verified.',
@@ -680,6 +774,7 @@ async function main() {
 				passed: results.summary.passedTests,
 				failed: results.summary.failedTests,
 				screenshots: `${results.summary.screenshotVerifiedCapturedCount}/${results.summary.screenshotExpectedCount}`,
+				density: `${densityInspection.status} (${densityInspection.measurementCount}/${densityInspection.expectedMeasurementCount})`,
 				consequences: results.summary.consequenceChecklist,
 				unresolvedFindings: results.summary.unresolvedFindingCount,
 				baselineStatus: baselineRun.status
@@ -694,6 +789,7 @@ async function main() {
 			failedTests: results.summary.failedTests,
 			playwrightExitCode: playwrightResult.exitCode,
 			screenshotInspection,
+			densityInspection,
 			unmatchedMetricFiles,
 			playwrightGlobalErrors
 		})

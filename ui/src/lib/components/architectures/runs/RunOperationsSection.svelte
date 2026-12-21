@@ -75,12 +75,12 @@
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		color: var(--chv-color-neutral-700);
+		color: var(--shell-text-secondary);
 	}
 	.ops-summary {
 		margin: 0;
-		font-size: 12px;
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 	}
 	.ops-list {
 		list-style: none;
@@ -88,13 +88,13 @@
 		padding: 0;
 		display: flex;
 		flex-direction: column;
-		gap: 0.4rem;
+		gap: 0.25rem;
 	}
 	.ops-fallback {
 		margin: 0;
 		font-size: var(--chv-text-sm);
-		color: var(--chv-color-neutral-600);
+		color: var(--shell-text-secondary);
 	}
-	.link { color: var(--color-primary); text-decoration: none; }
+	.link { color: var(--shell-accent); text-decoration: none; }
 	.link:hover, .link:focus-visible { text-decoration: underline; }
 </style>

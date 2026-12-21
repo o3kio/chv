@@ -3,7 +3,7 @@
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 	import { getTaskFailureCause } from '#lib/webui/task-failure.ts';
 	import { sanitizeDiagnosticText } from '#lib/webui/task-detail.ts';
-	import { taskDetailHref } from '#lib/webui/tasks.ts';
+	import { getTaskStatusMeta, taskDetailHref } from '#lib/webui/tasks.ts';
 	import { ExternalLink } from 'lucide-svelte';
 
 	interface Task {
@@ -31,6 +31,7 @@
 		<p class="text-(length:--chv-text-xs) text-(--shell-text-muted) py-2 text-center">{emptyText ?? 'No recent tasks recorded for this resource.'}</p>
 	{:else}
 		{#each tasks as task (task.task_id)}
+			{@const statusMeta = getTaskStatusMeta(task.status)}
 			{@const rawFailure = getTaskFailureCause(task)}
 			{@const failure = rawFailure
 				? {
@@ -42,7 +43,7 @@
 				<div class="flex flex-col gap-[0.15rem] min-w-0 flex-1">
 					<div class="flex items-center gap-2 justify-between">
 						<span class="font-semibold text-(length:--chv-text-sm) text-(--shell-text) whitespace-nowrap overflow-hidden text-ellipsis">{task.summary}</span>
-						<StatusBadge label={task.status} tone={task.tone} />
+						<StatusBadge label={statusMeta.label} tone={statusMeta.tone} domain="task" value={task.status} domainLabelOverride={statusMeta.label} />
 					</div>
 					<div class="flex items-center gap-[0.35rem] text-(length:--chv-text-xs) text-(--shell-text-muted)">
 						<span>{task.operation}</span>
@@ -68,7 +69,7 @@
 				</div>
 				<a
 					href={taskDetailHref(task.task_id)}
-					class="text-(--shell-text-muted) transition-colors duration-150 ease-in-out flex min-h-6 min-w-6 items-center justify-center p-1 hover:text-(--shell-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+					class="task-timeline-link text-(--shell-text-muted) transition-colors duration-150 ease-in-out flex min-h-6 min-w-6 items-center justify-center p-1 hover:text-(--shell-accent) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 					title="View detail"
 					aria-label={`View task ${task.task_id}`}
 					data-testid="task-timeline-link"
@@ -79,3 +80,12 @@
 		{/each}
 	{/if}
 </div>
+
+<style>
+	@media (pointer: coarse) {
+		.task-timeline-link {
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
+</style>

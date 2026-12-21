@@ -5,11 +5,13 @@
 	interface Props extends HTMLInputAttributes {
 		value?: string | number;
 		error?: string;
+		density?: 'compact' | 'comfortable';
 	}
 
 	let {
 		value = $bindable(''),
 		error,
+		density = 'comfortable',
 		type = 'text',
 		placeholder,
 		disabled,
@@ -33,8 +35,11 @@
 
 	// Foreground/background live in the state branches below so disabled controls
 	// never emit enabled surface/text utilities with the same specificity.
-	const baseClasses =
-		'h-9 w-full rounded-sm border px-3 py-2 text-sm font-sans transition-colors duration-150';
+	const baseClasses = $derived(
+		density === 'compact'
+			? 'h-8 w-full rounded-sm border px-2 py-1 text-[13px] font-sans transition-colors duration-150'
+			: 'h-9 w-full rounded-sm border px-3 py-2 text-sm font-sans transition-colors duration-150'
+	);
 
 	const stateClasses = $derived(() => {
 		if (disabled) {
@@ -60,7 +65,12 @@
 	aria-describedby={ariaDescribedBy ?? fieldA11y?.describedBy}
 	aria-invalid={ariaInvalid ?? (fieldA11y?.invalid ? 'true' : undefined)}
 	class="{baseClasses} {stateClasses()} {className}"
+	data-density={density}
 	onfocus={() => (isFocused = true)}
 	onblur={() => (isFocused = false)}
 	{...rest}
 />
+
+<style>
+	@media (pointer: coarse) { input { min-height: 2.5rem; } }
+</style>

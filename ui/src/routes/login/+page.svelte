@@ -343,7 +343,8 @@
   }
 
   .btn-login:disabled {
-    opacity: 0.6;
+    background: var(--content-disabled-bg);
+    color: var(--content-disabled-text);
     cursor: not-allowed;
   }
 

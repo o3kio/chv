@@ -11,45 +11,49 @@
 > here; it is owned by UX02 / #1119.
 
 This page curates selected captures for documentation and review. The complete
-machine-derived record and all 42 verified captures are in
-[`evidence.md`](evidence.md), [`results.json`](results.json),
+machine-derived record, density measurements, and all 42 verified captures are
+in [`evidence.md`](evidence.md), [`results.json`](results.json),
+[`density.json`](density.json), [`density-baseline.json`](density-baseline.json),
 [`journeys/`](journeys/), and [`screenshots/`](screenshots/).
 
 ## Tested commit, tools, and reproduction
 
 | Field | Value |
 |---|---|
-| Tested commit | `21905dc72b57abb266b09f48c15a499d6c2343f4` — `Merge pull request #1163 from o3kio/fix/p5-l1-node-control-truth` |
+| Tested commit | `a0213ef05eeb1569b35625ad463e239b7fc00b2e` — `fix(ui): finish epic 1175 review and qualification pipeline` |
 | Worktree state at runner start | Clean (`worktreeCleanAtStart: true`, no dirty entries) |
-| Run timestamp (UTC) | 2026-12-20T17:16:02.916Z to 2026-12-20T17:17:11.166Z |
+| Run timestamp (UTC) | 2026-12-21T20:07:12.639Z to 2026-12-21T20:08:35.626Z |
 | Node.js / npm | `v22.24.0` / `10.9.9` (Linux x64) |
 | Playwright / Chromium | Playwright `1.66.0` / Chrome for Testing `160.0.8195.19` |
-| Automated journeys | **12/12 passed**; Playwright 49.54 s, full runner 68.25 s |
+| Automated journeys | **12/12 passed**; Playwright 58.68 s, full runner 82.99 s |
 | Consequence checklist | 22 passed, 0 observed-unresolved, 0 blocked, 1 pending |
-| Screenshot verification | **42/42 expected actual PNGs verified** by PNG signature and IHDR dimensions; 0 missing, 0 invalid, 0 dimension mismatches, 0 blocked |
+| Screenshot verification | **42/42 expected actual PNGs verified** by PNG signature and IHDR dimensions; 0 missing, 0 invalid, 0 dimension mismatches, 0 unreported, 0 blocked |
+| Density verification | **4/4 measurements verified** at 1440×900 and 1280×800 in light/dark; table header 173.38 px with 20 complete rows at 1440×900, 17 at 1280×800 |
 
 Commands run from the clean worktree:
 
 ```bash
 export PATH=/tmp/opencode/node22/bin:$PATH
 # ui/node_modules is a local, gitignored dependency install (npm ci/install)
-node ui/scripts/ux16-qualification.mjs
+node ui/scripts/ux16-qualification.mjs --port=4650 --out=docs/evidence/webui-ux
 ```
 
 The runner builds the UI (`npm --prefix ui run build`), starts an isolated
-preview server on port 4650, runs only
-`ui/tests/e2e/ux16-operator-qualification.spec.ts` with `--workers=1`, and
+preview server on port 4650, runs `tests/e2e/ux16-operator-qualification.spec.ts`
+and then `tests/e2e/ux16-density.spec.ts` separately with `--workers=1`, and
 verifies every reported screenshot on disk by decoding the PNG signature and
-IHDR width/height against the expected viewport and recorded metadata. It
-regenerates `results.json`, `journeys/*.json`, and `screenshots/*.png`.
+IHDR width/height against the expected viewport and recorded metadata, plus the
+density JSON measurement count/content. It regenerates `results.json`,
+`journeys/*.json`, `screenshots/*.png`, and `density.json`.
 
 Recorded command steps for this run:
 
 | Step | Command | Result | Duration |
 |---|---|---|---|
-| Build | `npm --prefix ui run build` | exit 0 | 17,292 ms |
-| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 836 ms |
-| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 50,056 ms |
+| Build | `npm --prefix ui run build` | exit 0 | 13,953 ms |
+| Preview | `npm --prefix ui run preview -- --port 4650 --host localhost` | ready HTTP 200 | 824 ms |
+| Qualification | `ui/node_modules/.bin/playwright test tests/e2e/ux16-operator-qualification.spec.ts --reporter=json --workers=1` | exit 0, 12/12 passed | 59,113 ms |
+| Density | `ui/node_modules/.bin/playwright test tests/e2e/ux16-density.spec.ts --reporter=json --workers=1` | exit 0, 2/2 passed | 9,032 ms |
 
 ## Fixture and mocked BFF scope
 
@@ -71,10 +75,10 @@ All journeys and screenshots share one deterministic fixture in
   by UI gating for `admin`, `operator`, and `viewer`. Mocked BFF responses are
   identical across roles; server-side authorization is **not** tested.
 - **Capture settings:** viewports 1440×900, 1280×800, 1024×768, and 390×844 in
-  light and dark themes, plus 640×800 at 2× device pixel ratio as a 200%
-  zoom-equivalent capture. Screenshots use `animations: 'disabled'`. Runs are
-  deterministic on the same host/fonts; PNG bytes can vary across environments
-  or when UI code changes.
+  light and dark themes, plus two 640×400 CSS px captures at 2× device pixel
+  ratio with CDP screen 1280×800, emulating 1280×800 at 200% browser zoom.
+  Screenshots use `animations: 'disabled'`. Runs are deterministic on the same
+  host/fonts; PNG bytes can vary across environments or when UI code changes.
 
 ## Gallery
 
@@ -105,7 +109,8 @@ rows.
 ![Light instance inventory at 1440x900 showing 120 matching instances and truthful page summary](screenshots/ux16-light-1440-instances.png)
 
 *Light theme, 1440×900: page 1 of 3 with 120 matching instances, page-scoped
-observed/desired counts, attention rail, and task tray.*
+observed/desired counts, attention rail, and task tray. The table header starts
+at 173.38 px with 20 complete unexpanded rows visible.*
 
 ![Dark instance inventory at 1440x900 showing the same inventory and page summary](screenshots/ux16-dark-1440-instances.png)
 
@@ -197,15 +202,16 @@ findings; the finding rows continue below the fold.*
 *Light theme, 390×844: narrow dashboard with the mobile header, stacked fleet
 counters, wrapped panel tabs, and the task tray.*
 
-![Light dashboard at 640x800 with 2x device pixel ratio as a 200% zoom-equivalent](screenshots/ux16-light-640-2x-dashboard.png)
+![Light dashboard at 640x400 CSS px with 2x device pixel ratio emulating 1280x800 at 200% browser zoom](screenshots/ux16-light-640-2x-dashboard.png)
 
-*Light theme, 640×800 at 2× device pixel ratio: 200% zoom-equivalent dashboard
-capture with no page-level horizontal overflow asserted.*
+*Light theme, 640×400 CSS px at 2× DPR with CDP screen 1280×800 (emulated
+200% zoom of a 1280×800 viewport): dashboard capture with no page-level
+horizontal overflow asserted.*
 
-![Light instance detail at 640x800 with 2x device pixel ratio as a 200% zoom-equivalent](screenshots/ux16-light-640-2x-instance-detail.png)
+![Light instance detail at 640x400 CSS px with 2x device pixel ratio emulating 1280x800 at 200% browser zoom](screenshots/ux16-light-640-2x-instance-detail.png)
 
-*Light theme, 640×800 at 2× device pixel ratio: 200% zoom-equivalent instance
-detail capture.*
+*Light theme, 640×400 CSS px at 2× DPR with CDP screen 1280×800 (emulated
+200% zoom of a 1280×800 viewport): instance detail capture.*
 
 ## Non-claims and pending evidence
 
@@ -219,18 +225,19 @@ detail capture.*
   screen-reader verification (for example NVDA/JAWS/VoiceOver/Orca) has not
   been run manually. Automated keyboard/focus checks do not replace it.
 - **No WCAG conformance claim:** Axe checks exclude `color-contrast`, which is
-  owned by UX02 / #1119 and is not qualified by UX16. Three Axe `incomplete`
-  items on dashboard 1440, task detail 1440, and dashboard 640px zoom-equivalent
-  still require manual review.
+  owned by UX02 / #1119 and is not qualified by UX16. One Axe `incomplete` item
+  on task detail 1440 still requires manual review.
 - **Reflow scope:** 11 checks asserted no page-level overflow: 390×844 and
   640×800 for `/`, `/vms`, `/vms/vm-047`, and `/tasks/task-failed-047`, plus
-  640×800 at 2× DPR for `/`, `/vms`, and `/vms/vm-047` only (task detail was
-  not part of the 2× DPR loop). The Architecture Designer surface at 390px is
-  not a reflow-qualified surface; its narrow capture remains part of the raw
+  three checks at 640×400 CSS px @ 2× DPR (CDP screen 1280×800, emulated 200%
+  zoom) for `/`, `/vms`, and `/vms/vm-047` only (task detail was not part of
+  the 2× DPR loop). The plain 640×800 checks are width/reflow checks, distinct
+  from 200% zoom emulation. The Architecture Designer surface at 390px is not a
+  reflow-qualified surface; its narrow capture remains part of the raw
   screenshot set only.
 - **Issue status unchanged:** this gallery is documentation of existing
   automated evidence. It does not close or qualify #1117, #1123, or #1133.
 
 See [`evidence.md`](evidence.md) for journey assertions, consequence checklist
-entries, Axe/reflow details, baseline attempt results, and the human usability
-protocol.
+entries, Axe/reflow details, density before/after measurements, baseline
+attempt results, and the human usability protocol.

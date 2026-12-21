@@ -189,8 +189,8 @@
 		flex-direction: column;
 		gap: 0.4rem;
 		padding: 0.6rem 0.85rem;
-		background: rgba(245, 158, 11, 0.08);
-		border: 1px solid rgba(245, 158, 11, 0.4);
+		background: var(--status-warning-bg);
+		border: 1px solid var(--status-warning-border);
 		border-radius: var(--radius-xs);
 	}
 	.wht {
@@ -199,13 +199,13 @@
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		color: var(--chv-color-neutral-700);
+		color: var(--status-warning-text);
 	}
 	.wl {
 		margin: 0;
 		padding-left: 1.1rem;
 		font-size: 12px;
-		color: var(--chv-color-neutral-700);
+		color: var(--status-warning-text);
 	}
 	.ack {
 		display: flex;

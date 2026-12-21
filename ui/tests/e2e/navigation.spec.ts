@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { loginAsAdmin, mockApiResponse } from './helpers';
+import { loginAsAdmin, mockApiResponse, waitForHydration } from './helpers';
 
 test.describe('Navigation & Auth', () => {
 	test.beforeEach(async ({ page }) => {
@@ -9,6 +9,7 @@ test.describe('Navigation & Auth', () => {
 		});
 		await mockApiResponse(page, '**/v1/monitoring/alerts', { incidents: [], total: 0 });
 		await page.goto('/');
+		await waitForHydration(page);
 	});
 
 	test('command palette opens with Ctrl+K keyboard shortcut', async ({ page }) => {
@@ -21,6 +22,7 @@ test.describe('Navigation & Auth', () => {
 	});
 
 	test('command palette opens via top bar click', async ({ page }) => {
+		await waitForHydration(page);
 		await page.getByRole('button', { name: /search commands or jump to a resource/i }).click();
 		await expect(page.locator('.fixed.inset-0')).toBeVisible();
 	});

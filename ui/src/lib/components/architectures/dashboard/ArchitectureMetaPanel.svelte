@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import Button from '#lib/components/primitives/Button.svelte';
+	import StateBadge from '#lib/components/shared/StateBadge.svelte';
 	import { architectureStore, StaleVersionError } from '#lib/stores/architecture-store.svelte.ts';
 	import {
 		KNOWN_ARCHITECTURE_ENVIRONMENTS,
@@ -203,7 +204,7 @@
 			</div>
 			<div class="meta-row">
 				<dt>Status</dt>
-				<dd data-testid="meta-status">{architecture.status}</dd>
+				<dd data-testid="meta-status"><StateBadge label={architecture.status} /></dd>
 			</div>
 			<div class="meta-row">
 				<dt>Version</dt>
@@ -225,11 +226,11 @@
 	.panel {
 		display: flex;
 		flex-direction: column;
-		gap: 0.75rem;
-		padding: 1rem;
-		background: var(--bg-surface);
-		border: 1px solid var(--chv-color-neutral-200);
-		border-radius: var(--radius-sm);
+		gap: 0.45rem;
+		padding: 0.55rem 0.65rem;
+		background: var(--shell-surface);
+		border: 1px solid var(--shell-line);
+		border-radius: var(--radius-xs);
 	}
 
 	.panel-header {
@@ -241,35 +242,34 @@
 
 	.panel-title {
 		font-size: var(--chv-text-sm);
-		font-weight: 700;
+		font-weight: 600;
 		margin: 0;
-		color: var(--chv-color-neutral-700);
-		text-transform: uppercase;
-		letter-spacing: 0.04em;
+		color: var(--shell-text);
 	}
 
 	.meta-grid {
 		display: grid;
-		grid-template-columns: 1fr;
-		gap: 0.5rem;
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+		gap: 0.3rem 0.75rem;
 		margin: 0;
 	}
 
 	.meta-row {
 		display: grid;
-		grid-template-columns: 140px 1fr;
-		gap: 0.75rem;
-		font-size: var(--chv-text-sm);
+		display: flex;
+		flex-direction: column;
+		gap: 0.1rem;
+		font-size: var(--chv-text-xs);
 	}
 
 	.meta-row dt {
-		color: var(--chv-color-neutral-500);
-		font-weight: 600;
+		color: var(--shell-text-muted);
+		font-weight: 500;
 	}
 
 	.meta-row dd {
 		margin: 0;
-		color: var(--chv-color-neutral-900);
+		color: var(--shell-text);
 		word-break: break-word;
 	}
 

@@ -9,13 +9,15 @@
 		formatInterfaceAddresses,
 		recordedFailures,
 		sourceExplanation,
-		taskStatusTone,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
+	import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
 
 	interface Props {
 		vmId?: string;
 		nodeId?: string;
+		name?: string;
+	powerState?: string;
 		powerStateSource?: string;
 		volumes?: AttachedVolume[];
 		nics?: AttachedNic[];
@@ -26,6 +28,8 @@
 	let {
 		vmId = '',
 		nodeId = '',
+		name = '',
+		powerState = '',
 		powerStateSource = '',
 		volumes = [],
 		nics = [],
@@ -45,6 +49,7 @@
 	);
 	const instanceId = $derived(valueOrNotAvailable(vmId, 'Instance ID was not supplied.'));
 	const expertProps = $derived([
+		{ label: 'Display name', value: name || 'Not available' },
 		{ label: 'Stable instance ID', ...instanceId, ...(vmId ? { copyLabel: 'Instance ID' } : {}) },
 		{
 			label: 'Stable host ID',
@@ -52,10 +57,16 @@
 			...(nodeId ? { href: `/nodes/${nodeId}`, copyLabel: 'Host ID' } : {})
 		},
 		{
+			label: 'Control-plane reported state',
+			value: powerState || 'Not available',
+			subtext: sourceExplanation(powerStateSource)
+		},
+		{
 			label: 'State source',
 			value: powerStateSource || 'Not available',
 			subtext: sourceExplanation(powerStateSource)
 		},
+		{ label: 'Observation freshness', value: 'Not available', subtext: 'Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time.' },
 		{ label: 'Snapshots recorded', value: String(snapshotCount) }
 	]);
 </script>
@@ -108,9 +119,16 @@
 		<div class="expert-list" data-testid="recorded-failures">
 			<h4>Recorded failures</h4>
 			{#each failedTasks as task (task.task_id)}
+				{@const statusMeta = getTaskStatusMeta(task.status)}
 				<div class="expert-row expert-row--failure">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
+					<StatusBadge
+						label={statusMeta.label}
+						tone={statusMeta.tone}
+						domain="task"
+						value={task.status}
+						domainLabelOverride={statusMeta.label}
+					/>
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>
@@ -154,5 +172,14 @@
 	.expert-row--failure {
 		padding-top: 0.35rem;
 		border-top: 1px solid var(--shell-line);
+	}
+
+	@media (pointer: coarse) {
+		.expert-row a {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
 	}
 </style>

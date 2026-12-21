@@ -413,13 +413,13 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(page.getByRole('link', { name: 'service-001', exact: true })).toBeVisible();
 		const tableRows = page.locator('tbody tr');
 		await expect(tableRows).toHaveCount(50);
-		await expect(
-			page.getByText(
-				new RegExp(
-					`${observedRunning} observed running and ${desiredRunning} desired running among 50 instances on this page\\s*\\(120 matching in total\\)\\s*\\(${observedUnknown} without an observation on this page\\)\\.`
-				)
-			)
-		).toBeVisible();
+		const metrics = page.getByTestId('inventory-metrics');
+		await expect(metrics.locator('[data-scope="matching instances"] strong')).toHaveText('120');
+		await expect(metrics.locator('[data-scope="observed running (page)"] strong')).toHaveText(String(observedRunning));
+		await expect(metrics.locator('[data-scope="desired running (page)"] strong')).toHaveText(String(desiredRunning));
+		const observationHelp = page.getByRole('button', { name: 'About Observed running (page)' });
+		await observationHelp.focus();
+		await expect(page.getByRole('tooltip')).toContainText(String(observedUnknown) + ' of 50 instances on this page have no observation');
 		recordCheck(
 			meta,
 			'page1-truthful-summary',
@@ -441,19 +441,21 @@ test.describe('UX16 operator qualification journeys', () => {
 		recordCheck(meta, 'pagination-pages', 'Page 1→2→3 navigated; first/last records and page-scoped state verified');
 
 		// A failed-state filter narrows the 120-record dataset to its true 10 rows.
+		await page.getByRole('button', { name: /Filters/ }).click();
 		await page.getByLabel('Power', { exact: true }).selectOption('failed');
 		await expect(page.getByTestId('pager-page-label')).toHaveText('Page 1 of 1');
 		await expect(page.locator('tbody tr')).toHaveCount(10);
 		await expect(page.getByRole('link', { name: 'service-011', exact: true })).toBeVisible();
 		await expect(page.getByRole('link', { name: 'service-110', exact: true })).toBeVisible();
-		const filteredSummary = page.getByText(
-			/0 observed running and 10 desired running among 10 instances on this page\s*\(1 without an observation on this page\)\./
-		);
-		await expect(filteredSummary).toBeVisible();
+		const filteredMetrics = page.getByTestId('inventory-metrics');
+		await expect(filteredMetrics.locator('[data-scope="observed running (page)"] strong')).toHaveText('0');
+		await expect(filteredMetrics.locator('[data-scope="desired running (page)"] strong')).toHaveText('10');
+		await page.getByRole('button', { name: 'About Observed running (page)' }).focus();
+		await expect(page.getByRole('tooltip')).toContainText('1 of 10 instances on this page have no observation');
 		recordCheck(
 			meta,
 			'failed-filter-count',
-			`Power=failed returned 10 rows on one page; summary: ${(await filteredSummary.innerText()).replace(/\s+/g, ' ').trim()}`
+			'Power=failed returned 10 rows on one page; observed and desired counts remain separate, with the observation gap available from the observed-count help.'
 		);
 		const filterUrl = page.url();
 
@@ -521,10 +523,17 @@ test.describe('UX16 operator qualification journeys', () => {
 		const vmRow = page.getByRole('row').filter({ hasText: 'ledger-worker-063' });
 		await expect(vmRow).toContainText('Running (desired)');
 		await expect(vmRow).toContainText('pending-observation');
-		const vmsSummary = page.getByText(/observed running and \d+ desired running among 50 instances/);
-		await expect(vmsSummary).toBeVisible();
-		const vmsSummaryText = (await vmsSummary.innerText()).replace(/\s+/g, ' ').trim();
-		recordCheck(meta, 'vms-unobserved-summary', vmsSummaryText);
+		const vmsMetrics = page.getByTestId('inventory-metrics');
+		await expect(vmsMetrics.locator('[data-scope="observed running (page)"] strong')).toBeVisible();
+		await expect(vmsMetrics.locator('[data-scope="desired running (page)"] strong')).toBeVisible();
+		await page.getByRole('button', { name: 'About Observed running (page)' }).focus();
+		const observationTooltip = page.getByRole('tooltip');
+		await expect(observationTooltip).toContainText('of 50 instances on this page have no observation');
+		recordCheck(
+			meta,
+			'vms-unobserved-summary',
+			'Observed and desired power counts are separate; the observed-count help explains the missing observation.'
+		);
 
 		await vmRow.getByRole('link', { name: 'ledger-worker-063' }).click();
 		await expect(page).toHaveURL(/\/vms\/vm-063$/);
@@ -532,17 +541,15 @@ test.describe('UX16 operator qualification journeys', () => {
 		const summaryCard = page
 			.getByRole('heading', { name: 'Instance summary' })
 			.locator('xpath=ancestor::section[1]');
-		await expect(summaryCard).toContainText('Reported power state');
+		await expect(summaryCard.getByText('Reported power state')).toHaveCount(0);
 		await expect(summaryCard).toContainText('Desired power state');
 		await expect(summaryCard).toContainText('Observed power state');
 		await expect(summaryCard).toContainText(
 			'No agent observation of runtime power state was recorded.'
 		);
 		await expect(summaryCard).toContainText(
-			'Control-plane desired projection; not an observation.'
+			'Control-plane desired state; not an observation.'
 		);
-		await expect(summaryCard).toContainText('State source');
-		await expect(summaryCard).toContainText('desired');
 		recordCheck(
 			meta,
 			'vm-063-unknown-explanation',
@@ -1003,7 +1010,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(review).toContainText('ubuntu-24.04');
 		await expect(review).toContainText('default-net');
 		await expect(review).toContainText('Pinned to hv-01');
-		await expect(review).toContainText('4 vCPUs, 8 GB (8192 MB) allocated memory');
+		await expect(review).toContainText('4 vCPUs · 8 GB (8192 MB) allocated memory');
 		await expect(review).toContainText('40 GB · storage class: ceph');
 		await expect(review).toContainText('qual-deploy via cloud-init');
 		recordCheck(meta, 'review-content', 'Review showed name, ubuntu-24.04, default-net, pinned hv-01, 4 vCPU/8192 MB/40 GB ceph, cloud-init user');
@@ -1177,11 +1184,9 @@ test.describe('UX16 operator qualification journeys', () => {
 			page.locator('[data-testid="bulk-result-item"][data-phase="submitting"]')
 		).toHaveCount(3);
 		expect(fixture.state.mutateRequests).toHaveLength(3);
-		await expect(page.getByTestId('bulk-results-summary')).toContainText(
-			'No request was sent'
-		).catch(() => {
-			// message lives on each item; checked below
-		});
+		await expect(page.getByTestId('bulk-results-headline')).toContainText('Mixed outcomes');
+		await expect(page.getByTestId('bulk-results-detail')).toContainText('3 submitting');
+		await expect(page.getByTestId('bulk-results-detail')).toContainText('2 not submitted');
 		for (const item of await page
 			.locator('[data-testid="bulk-result-item"][data-phase="not-submitted"]')
 			.all()) {
@@ -1351,7 +1356,11 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(page.getByTestId('drift-guidance-title')).toHaveText(
 			'Reconcile drift manually — never auto-applied.'
 		);
+		const guidanceDetails = page.getByTestId('drift-guidance').locator('details');
+		await guidanceDetails.locator('summary').click();
+		await expect(guidanceDetails).toHaveAttribute('open', '');
 		const guidance = page.getByTestId('drift-manual-guidance');
+		await expect(guidance).toBeVisible();
 		await expect(guidance).toContainText(
 			'Drift compares the applied desired configuration (baseline) with observed runtime inventory.'
 		);
@@ -1374,12 +1383,18 @@ test.describe('UX16 operator qualification journeys', () => {
 		);
 		await expect(networkRow).toContainText('120');
 		await expect(networkRow).toContainText('121');
+		await networkRow.locator('details > summary').click();
+		await expect(networkRow.locator('details')).toHaveAttribute('open', '');
+		await expect(networkRow.getByTestId('drift-finding-action')).toBeVisible();
 		await expect(networkRow.getByTestId('drift-finding-action')).toContainText(
 			'Reconcile manually and review a new plan before applying.'
 		);
 		const capacityRow = rows.filter({ hasText: 'host:hv-02' });
 		await expect(capacityRow).toContainText('256');
 		await expect(capacityRow).toContainText('192');
+		await capacityRow.locator('details > summary').click();
+		await expect(capacityRow.locator('details')).toHaveAttribute('open', '');
+		await expect(capacityRow.getByTestId('drift-finding-action')).toBeVisible();
 		await expect(capacityRow.getByTestId('drift-finding-action')).toContainText(
 			'Reconcile manually and review a new plan before applying.'
 		);
@@ -1477,13 +1492,13 @@ test.describe('UX16 operator qualification journeys', () => {
 		await finishJourney(page, fixture, meta);
 	});
 
-	test('keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces', async ({
+	test('keyboard focus, Axe structural checks, and 1280x800 at 200% zoom reflow checks pass on key surfaces', async ({
 		page
 	}) => {
 		const fixture = createQualificationFixture();
 		const meta = await startJourney(page, fixture, {
 			journeyId: 'keyboard-axe-reflow',
-			title: 'Keyboard focus, Axe non-contrast checks, and 640px/2x DPR reflow',
+			title: 'Keyboard focus, Axe non-contrast checks, and 200% zoom reflow',
 			persona: 'cross-role',
 			role: 'admin',
 			theme: 'light',
@@ -1502,7 +1517,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		await expect(page.getByTestId('task-tray-panel')).toBeVisible();
 		await expect(trayToggle).toHaveAttribute('aria-expanded', 'true');
 		await page.keyboard.press('Escape');
-		await expect(page.getByTestId('task-tray-panel')).toHaveCount(0);
+		await expect(page.getByTestId('task-tray-panel')).toBeHidden();
 		await expect(trayToggle).toHaveAttribute('aria-expanded', 'false');
 		expect(await trayToggle.evaluate((element) => element === document.activeElement)).toBe(true);
 		recordCheck(meta, 'tray-keyboard-focus', 'Enter opened tray; Escape closed and restored focus to toggle');
@@ -1548,7 +1563,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		expect(fixture.state.mutateRequests).toHaveLength(0);
 		recordCheck(meta, 'bulk-dialog-keyboard', 'dialog opened with focus on Cancel; Escape closed; 0 mutations');
 
-		// 390px and 200% zoom-equivalent 640px reflow across key routes.
+		// 390px and 640px-wide reflow across key routes.
 		const paths = ['/', '/vms', '/vms/vm-047', '/tasks/task-failed-047'];
 		for (const viewport of [
 			{ width: 390, height: 844 },
@@ -1576,38 +1591,41 @@ test.describe('UX16 operator qualification journeys', () => {
 				await gotoQualificationPage(page, '/');
 				await page.setViewportSize({ width: 640, height: 800 });
 				await gotoQualificationPage(page, '/');
-				return expectNoAxeViolations(page, 'dashboard 640px 200% zoom-equivalent');
+				return expectNoAxeViolations(page, 'dashboard 640px reflow');
 			})()
 		);
 
 		const client = await page.context().newCDPSession(page);
+		// 1280x800 at 200% browser zoom is a 640x400 CSS px viewport at 2x DPR.
+		await page.setViewportSize({ width: 640, height: 400 });
 		await client.send('Emulation.setDeviceMetricsOverride', {
 			width: 640,
-			height: 800,
+			height: 400,
 			deviceScaleFactor: 2,
 			mobile: false,
 			screenWidth: 1280,
-			screenHeight: 1600
+			screenHeight: 800
 		});
 		const dprMetrics = await page.evaluate(() => ({
 			innerWidth: window.innerWidth,
+			innerHeight: window.innerHeight,
 			devicePixelRatio: window.devicePixelRatio
 		}));
-		expect(dprMetrics).toEqual({ innerWidth: 640, devicePixelRatio: 2 });
+		expect(dprMetrics).toEqual({ innerWidth: 640, innerHeight: 400, devicePixelRatio: 2 });
 		for (const path of ['/', '/vms', '/vms/vm-047']) {
 			await gotoQualificationPage(page, path);
 			await expect(page.locator('main#shell-main')).toBeVisible();
-			const metrics = await expectNoPageOverflow(page, `${path} at 640px/2x DPR`);
-			reflowResults.push({ path, viewport: '640x800@2x', ...metrics });
+			const metrics = await expectNoPageOverflow(page, `${path} at 640x400/2x DPR (200% zoom)`);
+			reflowResults.push({ path, viewport: '640x400@2x', ...metrics });
 		}
 		axeResults.push(
 			await (async () => {
 				await gotoQualificationPage(page, '/vms/vm-047');
-				return expectNoAxeViolations(page, 'instance detail 640px/2x DPR');
+				return expectNoAxeViolations(page, 'instance detail 640x400/2x DPR (200% zoom)');
 			})()
 		);
 		await client.send('Emulation.clearDeviceMetricsOverride');
-		recordCheck(meta, 'dpr-2x-reflow', 'CDP emulated 640 CSS px @ 2x DPR; 3 reflow checks and Axe passed');
+		recordCheck(meta, 'dpr-2x-reflow', 'CDP emulated 1280x800 at 200% zoom (640x400 CSS px @ 2x DPR); 3 reflow checks and Axe passed');
 
 		meta.extra = {
 			axe: axeResults,
@@ -1629,7 +1647,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		markChecklist(
 			meta,
 			'reflowAndZoomEquivalence',
-			'Key routes showed no page-level horizontal overflow at 390px, 640px (200% zoom-equivalent), and CDP 640 CSS px at 2x DPR.'
+			'Key routes showed no page-level horizontal overflow at 390px, 640px-wide, and 1280x800 at 200% browser zoom (CDP 640x400 CSS px @ 2x DPR).'
 		);
 		markChecklist(
 			meta,
@@ -1648,7 +1666,7 @@ test.describe('UX16 operator qualification journeys', () => {
 		const fixture = createQualificationFixture();
 		const meta = await startJourney(page, fixture, {
 			journeyId: 'screenshot-matrix',
-			title: 'Actual light/dark screenshots at 1440/1280/1024/390 plus 200% zoom/reflow captures',
+			title: 'Actual light/dark screenshots at 1440/1280/1024/390 plus 1280x800 at 200% zoom captures',
 			persona: 'cross-role',
 			role: 'admin',
 			theme: 'light',
@@ -1811,19 +1829,19 @@ test.describe('UX16 operator qualification journeys', () => {
 			}
 		}
 
-		// 200% zoom-equivalent (640 CSS px at 2x DPR) captures in light theme.
+		// 1280x800 at 200% browser zoom is 640x400 CSS px at 2x DPR.
 		await page.evaluate(() => {
 			window.localStorage.setItem('chv-theme', 'light');
 		});
-		await page.setViewportSize({ width: 640, height: 800 });
+		await page.setViewportSize({ width: 640, height: 400 });
 		const zoomClient = await page.context().newCDPSession(page);
 		await zoomClient.send('Emulation.setDeviceMetricsOverride', {
 			width: 640,
-			height: 800,
+			height: 400,
 			deviceScaleFactor: 2,
 			mobile: false,
 			screenWidth: 1280,
-			screenHeight: 1600
+			screenHeight: 800
 		});
 		for (const surface of [
 			{ name: 'dashboard', path: '/' },
@@ -1834,14 +1852,15 @@ test.describe('UX16 operator qualification journeys', () => {
 				await expect(page.locator('main#shell-main')).toBeVisible();
 				const zoomMetrics = await page.evaluate(() => ({
 					innerWidth: window.innerWidth,
+					innerHeight: window.innerHeight,
 					devicePixelRatio: window.devicePixelRatio
 				}));
-				expect(zoomMetrics).toEqual({ innerWidth: 640, devicePixelRatio: 2 });
+				expect(zoomMetrics).toEqual({ innerWidth: 640, innerHeight: 400, devicePixelRatio: 2 });
 				await expectNoPageOverflow(page, `zoom capture ${surface.path}`);
 				const result = await captureScreenshot(
 					page,
 					`ux16-light-640-2x-${surface.name}`,
-					{ width: 640, height: 800 }
+					{ width: 640, height: 400 }
 				);
 				screenshots.push(result);
 				if (result.status === 'blocked') {
@@ -1887,7 +1906,7 @@ test.describe('UX16 operator qualification journeys', () => {
 			markChecklist(
 				meta,
 				'screenshotsBothThemesWidths',
-				`${capturedCount} actual PNG screenshots were produced and dimension-validated across light/dark themes and 1440/1280/1024/390px viewports (plus 640px 2x DPR zoom captures); 0 capture blockers recorded.`
+				`${capturedCount} actual PNG screenshots were produced and dimension-validated across light/dark themes and 1440/1280/1024/390px viewports (plus 1280x800 at 200% zoom = 640x400 CSS px @ 2x DPR captures); 0 capture blockers recorded.`
 			);
 		} else {
 			markChecklist(

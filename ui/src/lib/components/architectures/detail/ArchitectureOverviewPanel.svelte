@@ -121,9 +121,9 @@
 		flex-direction: column;
 		gap: 0.5rem;
 		padding: 2rem;
-		background: var(--chv-color-neutral-50, #f8fafc);
-		border: 1px dashed var(--chv-color-neutral-300);
-		border-radius: var(--radius-sm);
+		background: var(--shell-surface-muted);
+		border: 1px dashed var(--shell-line-strong);
+		border-radius: var(--radius-xs);
 		text-align: center;
 	}
 
@@ -139,9 +139,9 @@
 		align-items: center;
 		gap: 0.5rem;
 		padding: 0.5rem 0.75rem;
-		background: var(--chv-color-neutral-50, #f8fafc);
-		border: 1px solid var(--chv-color-neutral-200);
-		border-radius: var(--radius-sm);
+		background: var(--shell-surface-muted);
+		border: 1px solid var(--shell-line);
+		border-radius: var(--radius-xs);
 	}
 
 	.toolbar-status {
@@ -149,12 +149,12 @@
 		align-items: center;
 		gap: 0.5rem;
 		font-size: var(--chv-text-xs);
-		color: var(--chv-color-neutral-600);
+		color: var(--shell-text-secondary);
 	}
 
 	.mode-hint {
 		font-weight: 600;
-		color: var(--chv-color-neutral-700);
+		color: var(--shell-text);
 	}
 
 	.toolbar-actions {
@@ -172,22 +172,26 @@
 
 	.canvas-grid {
 		display: grid;
-		grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
-		gap: 0.75rem;
+		grid-template-columns: minmax(0, 1fr) minmax(260px, 300px);
+		gap: 0.5rem;
 		min-height: 520px;
 	}
 
 	.placeholder-title {
 		font-size: var(--chv-text-sm);
 		font-weight: 600;
-		color: var(--chv-color-neutral-700);
+		color: var(--shell-text);
 	}
 
 	.placeholder-text {
 		margin: 0 auto;
 		max-width: 520px;
 		font-size: 12px;
-		color: var(--chv-color-neutral-500);
+		color: var(--shell-text-muted);
 		line-height: 1.5;
+	}
+
+	@media (max-width: 960px) {
+		.canvas-grid { grid-template-columns: minmax(0, 1fr); }
 	}
 </style>

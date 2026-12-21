@@ -100,40 +100,40 @@
 
 <style>
 	.chv-node {
-		width: 180px;
-		min-height: 80px;
-		padding: 0.625rem 0.75rem;
-		border-radius: var(--radius-md, 0.5rem);
-		background: var(--chv-color-neutral-50, #f7f3ec);
-		border: 1px solid var(--chv-color-neutral-300, #c7bcac);
-		box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+		width: 156px;
+		min-height: 62px;
+		padding: 0.4rem 0.5rem;
+		border-radius: var(--radius-xs);
+		background: var(--shell-surface);
+		border: 1px solid var(--shell-line-strong);
+		box-shadow: var(--chv-shadow-sm);
 		display: flex;
 		flex-direction: column;
 		justify-content: center;
 		font-family: var(--chv-font-sans, 'IBM Plex Sans', system-ui, sans-serif);
-		color: var(--chv-color-neutral-800, #29241f);
+		color: var(--shell-text);
 	}
 
 	.chv-node.selected {
-		outline: 2px solid var(--color-primary, #8f5a2a);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 1px;
 	}
 
 	.row {
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
+		gap: 0.35rem;
 	}
 
 	.icon {
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
-		width: 28px;
-		height: 28px;
-		border-radius: var(--radius-sm, 0.25rem);
-		background: var(--color-primary-light, #f5eadc);
-		color: var(--color-primary-dark, #5e3513);
+		width: 22px;
+		height: 22px;
+		border-radius: var(--radius-xs);
+		background: var(--shell-accent-soft);
+		color: var(--shell-accent);
 		flex: 0 0 auto;
 	}
 
@@ -155,7 +155,7 @@
 
 	.kind {
 		font-size: var(--chv-text-xs, 0.6875rem);
-		color: var(--chv-color-neutral-500, #75695b);
+		color: var(--shell-text-muted);
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 	}
@@ -164,8 +164,8 @@
 		display: inline-flex;
 		align-items: center;
 		padding: 0.1rem 0.4rem;
-		border-radius: var(--radius-full, 9999px);
-		font-size: 10px;
+		border-radius: var(--radius-xs);
+		font-size: var(--chv-text-xs);
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
@@ -173,14 +173,14 @@
 	}
 
 	.badge-error {
-		background: var(--color-danger-light, #faece8);
-		color: var(--color-danger, #9b4338);
-		border: 1px solid var(--color-danger, #9b4338);
+		background: var(--status-failed-bg);
+		color: var(--status-failed-text);
+		border: 1px solid var(--status-failed-border);
 	}
 
 	.badge-warning {
-		background: var(--color-warning-light, #f8efd9);
-		color: var(--color-warning, #9a6a1f);
-		border: 1px solid var(--color-warning, #9a6a1f);
+		background: var(--status-warning-bg);
+		color: var(--status-warning-text);
+		border: 1px solid var(--status-warning-border);
 	}
 </style>

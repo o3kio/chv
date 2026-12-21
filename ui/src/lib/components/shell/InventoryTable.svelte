@@ -16,6 +16,9 @@
 	interface BadgeData {
 		label: string;
 		tone: ShellTone;
+		domain?: import('#lib/webui/status-visual.ts').StatusDomain;
+		value?: string | null;
+		source?: string;
 	}
 
 	interface Props {
@@ -93,7 +96,7 @@
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
-	class="w-full overflow-x-auto border border-(--shell-line) rounded-[0.35rem] bg-(--shell-surface) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+	class="w-full overflow-x-auto border border-(--shell-line) rounded-xs bg-(--shell-surface) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 	role="region"
 	aria-label="Inventory table"
 	tabindex="0"
@@ -110,32 +113,34 @@
 				<tr>
 					{#if selectable}
 						<th
-							class="w-10 bg-(--shell-surface-muted) px-3 py-[0.45rem] border-b border-(--shell-line) text-center"
+							class="inventory-checkbox-cell w-8 bg-(--shell-surface-muted) px-2 py-1 border-b border-(--shell-line) text-center"
 							scope="col"
 						>
-							<input
-								bind:this={headerCheckbox}
-								type="checkbox"
-								class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-								checked={selection.isAllSelected}
-								onchange={() => selection.toggleAll()}
-								aria-label={`Select all ${selectionLabel}`}
-								title={`Select all ${selectionLabel}`}
-							/>
+							<label class="inventory-checkbox-hit">
+								<input
+									bind:this={headerCheckbox}
+									type="checkbox"
+									class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									checked={selection.isAllSelected}
+									onchange={() => selection.toggleAll()}
+									aria-label={`Select all ${selectionLabel}`}
+									title={`Select all ${selectionLabel}`}
+								/>
+							</label>
 						</th>
 					{/if}
 					{#each columns as col}
 						{@const field = col.sortKey ?? col.key}
 						{@const isSortable = col.sortable === true && !!onSortChange}
 						<th
-							class="bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}"
+						class="bg-(--shell-surface-muted) px-2 py-1 text-(length:--chv-text-xs) font-semibold text-(--shell-text-secondary) border-b border-(--shell-line) whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}"
 							scope="col"
 							aria-sort={isSortable ? sorting.getAriaSort(field) : undefined}
 						>
 							{#if isSortable}
 								<button
 									type="button"
-									class="inline-flex min-h-6 min-w-6 items-center gap-1 rounded-sm font-semibold uppercase tracking-wider text-inherit hover:text-(--shell-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+									class="inventory-sort-button inline-flex min-h-6 min-w-6 items-center gap-1 rounded-sm font-semibold text-inherit hover:text-(--shell-text) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
 									class:justify-end={col.align === 'right'}
 									class:justify-center={col.align === 'center'}
 									onclick={() => sorting.handleSort(field)}
@@ -155,21 +160,23 @@
 			</thead>
 			<tbody>
 				{#each rows as row, rowIndex}
-					<tr class="hover:bg-[rgba(143,90,42,0.02)] {rowIndex === rows.length - 1 ? "[&_td]:border-b-0" : ""} {selectable && selection.isRowSelected(row) ? 'bg-[rgba(143,90,42,0.05)]' : ''}">
+					<tr class="inventory-row hover:bg-(--content-hover) {rowIndex === rows.length - 1 ? "[&_td]:border-b-0" : ""} {selectable && selection.isRowSelected(row) ? 'bg-(--content-selected)' : ''}" data-testid="inventory-row">
 						{#if selectable}
-							<td class="px-3 py-[0.4rem] border-b border-(--shell-line) align-middle text-center">
-								<input
-									type="checkbox"
-									class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-									checked={selection.isRowSelected(row)}
-									onclick={(event) => selection.toggleRow(selectionId(row), event)}
-									aria-label={`Select ${selectionName(row)}`}
-								/>
+							<td class="inventory-checkbox-cell px-2 py-1 border-b border-(--shell-line) align-middle text-center">
+								<label class="inventory-checkbox-hit">
+									<input
+										type="checkbox"
+										class="h-4 w-4 cursor-pointer align-middle accent-(--color-primary) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+										checked={selection.isRowSelected(row)}
+										onclick={(event) => selection.toggleRow(selectionId(row), event)}
+										aria-label={`Select ${selectionName(row)}`}
+									/>
+								</label>
 							</td>
 						{/if}
 						{#each columns as col, i}
 							{@const val = (row as Record<string, unknown>)[col.key]}
-							<td class="px-3 py-[0.4rem] border-b border-(--shell-line) text-(length:--chv-text-sm) text-(--shell-text-secondary) align-middle whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}">
+							<td class="px-2 py-1 border-b border-(--shell-line) text-(length:--chv-text-sm) text-(--shell-text-secondary) align-middle whitespace-nowrap {col.align === 'right' ? 'text-right' : col.align === 'center' ? 'text-center' : 'text-left'}">
 								{#if cell}
 									{@render cell({ column: col, row })}
 								{:else if i === 0 && rowHref?.(row)}
@@ -177,7 +184,14 @@
 										{val}
 									</a>
 								{:else if isBadge(val)}
-									<StatusBadge label={val.label} tone={val.tone} />
+						<StatusBadge
+							label={val.label}
+							tone={val.tone}
+							domain={val.domain}
+							value={val.value}
+							source={val.source}
+							domainLabelOverride={val.domain ? val.label : undefined}
+						/>
 								{:else}
 									<span class="tabular-nums">{val}</span>
 								{/if}
@@ -189,3 +203,16 @@
 		</table>
 	{/if}
 </div>
+
+<style>
+	.inventory-row { height: var(--inventory-row-height-compact); }
+	.inventory-row input[type='checkbox'] { min-width: 1rem; min-height: 1rem; }
+	.inventory-checkbox-hit { display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+	@media (pointer: coarse) {
+		.inventory-row { height: var(--inventory-row-height-comfortable); }
+		.inventory-row :global(a) { display: inline-flex; align-items: center; min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+		.inventory-checkbox-hit { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+		.inventory-checkbox-cell { min-width: var(--control-height-comfortable); }
+		.inventory-sort-button { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+	}
+</style>

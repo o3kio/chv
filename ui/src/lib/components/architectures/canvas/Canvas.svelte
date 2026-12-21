@@ -24,6 +24,7 @@
 	import { architectureCanvasStore } from '#lib/stores/architecture-canvas-store.svelte.ts';
 	import { toast } from '#lib/stores/toast.svelte.ts';
 	import type { Finding } from '#lib/bff/architectures.ts';
+	import type { NodeKind } from './edge-rules.ts';
 
 	import HostNode from '../nodes/HostNode.svelte';
 	import NetworkNode from '../nodes/NetworkNode.svelte';
@@ -45,6 +46,12 @@
 	}
 
 	let { findings = [], onChange }: Props = $props();
+	let addRequestId = 0;
+	let addRequest = $state<{ kind: NodeKind; id: number } | null>(null);
+
+	function requestAdd(kind: NodeKind): void {
+		addRequest = { kind, id: ++addRequestId };
+	}
 
 	// SvelteFlow's `NodeTypes` is widened (`data: any`) at the framework
 	// boundary to accommodate arbitrary node-data shapes. Our per-kind
@@ -109,22 +116,26 @@
 </script>
 
 <div class="canvas-grid" data-testid="architecture-canvas-root">
-	<CanvasPalette />
 	<SvelteFlowProvider>
-		<CanvasPane nodes={decoratedNodes} {nodeTypes} />
+		<CanvasPalette onAdd={requestAdd} />
+		<CanvasPane nodes={decoratedNodes} {nodeTypes} {addRequest} />
 	</SvelteFlowProvider>
 </div>
 
 <style>
 	.canvas-grid {
 		display: grid;
-		grid-template-columns: 180px 1fr;
-		min-height: 600px;
+		grid-template-columns: 152px minmax(0, 1fr);
+		min-height: 520px;
 		height: 100%;
 		width: 100%;
-		background: var(--bg-surface, #fff);
-		border: 1px solid var(--chv-color-neutral-200, #ddd5c8);
-		border-radius: var(--radius-md, 0.5rem);
+		background: var(--shell-surface);
+		border: 1px solid var(--shell-line);
+		border-radius: var(--radius-xs);
 		overflow: hidden;
+	}
+
+	@media (max-width: 720px) {
+		.canvas-grid { grid-template-columns: 112px minmax(0, 1fr); min-height: 420px; }
 	}
 </style>

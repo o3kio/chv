@@ -8,7 +8,8 @@
 	import { createVmBulkWorkbench } from '#lib/webui/vm-bulk-workbench.svelte.ts';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import RouteIntentHandler from '#lib/components/shell/RouteIntentHandler.svelte';
-	import { mapPowerTone } from '#lib/shell/power-tone.ts';
+	import { powerPresentation } from '#lib/webui/vm-detail-power.ts';
+	import { healthPresentation } from '#lib/webui/detail-presentation.ts';
 	import type { VmListItem } from '#lib/bff/types.ts';
 	import type { TableSortState } from '#lib/components/shared/datatable/useTableSorting.ts';
 	import {
@@ -98,50 +99,12 @@
 		{ key: 'last_task', label: 'Last task', sortable: true }
 	];
 
-	function mapHealthTone(health: string): string {
-		switch (health.trim().toLowerCase()) {
-			case 'healthy': return 'healthy';
-			case 'warning': return 'warning';
-			case 'critical': return 'failed';
-			default: return 'neutral';
-		}
-	}
-
 	// #799: an `Unknown`/empty health is "not observed", not an unhealthy
 	// signal. Compare case-insensitively because legacy agents report
 	// `Healthy` while core-managed agents report `Unknown`.
 	function isUnhealthy(health: string | undefined): boolean {
 		const h = (health ?? '').trim().toLowerCase();
 		return h !== '' && h !== 'healthy' && h !== 'unknown';
-	}
-
-	// `power_state` is the CP projection unless `power_state_source` says the
-	// value was actually observed. Only observed states get a real tone; a
-	// `Failed` authority signal keeps its failure tone.
-	function stateTone(item: VmListItem): string {
-		if (item.power_state_source === 'unknown' || !item.power_state?.trim()) return 'neutral';
-		if (item.power_state_source === 'observed' && !item.observed_power_state) return 'neutral';
-		if (item.power_state_source && item.power_state_source !== 'observed') {
-			return item.power_state_source === 'authority' ? mapPowerTone(item.power_state) : 'neutral';
-		}
-		return mapPowerTone(item.power_state);
-	}
-
-	// #799: `power_state` is the CP projection unless the source says the
-	// value was actually observed. Qualify non-observed states so the UI
-	// never presents the projection as an observation.
-	function stateLabel(item: VmListItem): string {
-		const source = item.power_state_source;
-		if (source === 'unknown' || !item.power_state?.trim()) {
-			return 'Not observed';
-		}
-		if (source === 'observed' && !item.observed_power_state) {
-			return 'Not observed';
-		}
-		if (source && source !== 'observed') {
-			return `${item.power_state} (${source})`;
-		}
-		return item.power_state;
 	}
 
 	function observedState(item: VmListItem): string {
@@ -156,19 +119,39 @@
 	const desiredRunning = $derived(items.filter(v => desiredState(v) === 'running').length);
 	const observedUnknown = $derived(items.filter(v => !v.observed_power_state).length);
 
-	const tableRows = $derived(items.map(item => ({
-		...item,
-		power_state: { label: stateLabel(item), tone: stateTone(item) },
-		health: { label: item.health, tone: mapHealthTone(item.health) }
-	})));
+	const tableRows = $derived(items.map(item => {
+		const power = powerPresentation(item);
+		const health = healthPresentation(item.health, 'No instance health signal was supplied.');
+		return {
+			...item,
+			power_state: {
+				label: power.label,
+				tone: power.tone,
+				domain: 'power' as const,
+				value: power.value,
+				source: power.source
+			},
+			health: { label: health.value, tone: health.tone, domain: 'health' as const, value: item.health }
+		};
+	}));
 
 	const attentionVms = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).slice(0, 3));
 	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).length);
 
 	const metrics = $derived([
 		{ label: 'Matching instances', value: model.page.totalItems, color: 'neutral' as const },
-		{ label: 'Observed running (page)', value: observedRunning, color: 'primary' as const },
-		{ label: 'Desired running (page)', value: desiredRunning, color: 'accent' as const },
+		{
+			label: 'Observed running (page)',
+			value: observedRunning,
+			color: 'primary' as const,
+			description: 'Agent-reported power state. ' + observedUnknown + ' of ' + items.length + ' instances on this page have no observation; desired state is counted separately.'
+		},
+		{
+			label: 'Desired running (page)',
+			value: desiredRunning,
+			color: 'accent' as const,
+			description: 'Control-plane desired projection; it does not confirm observed runtime state.'
+		},
 		{ label: 'Attention (page)', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>

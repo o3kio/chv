@@ -62,6 +62,43 @@ describe('vm detail page load generation exposure', () => {
 		});
 	});
 
+	it('reports missing observed power as not observed instead of the projected value', async () => {
+		const response = vmResponse(7);
+		response.summary.observed_power_state = null as unknown as string;
+		response.summary.power_state = 'Running';
+		vi.mocked(getVm).mockResolvedValue(response as any);
+
+		const result = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('summary')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.configuration).toContainEqual({
+			label: 'Power state',
+			value: 'Not observed',
+			subtext: 'No agent observation of runtime power state was recorded.'
+		});
+	});
+
+	it('reports an explicit unknown power source as not observed regardless of projection', async () => {
+		const response = vmResponse(7);
+		response.summary.observed_power_state = 'Running';
+		response.summary.power_state = 'Running';
+		response.summary.power_state_source = 'unknown';
+		vi.mocked(getVm).mockResolvedValue(response as any);
+
+		const result = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('summary')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.configuration).toContainEqual({
+			label: 'Power state',
+			value: 'Not observed',
+			subtext: 'No agent observation of runtime power state was recorded.'
+		});
+	});
+
 	it('reports missing generation as unavailable rather than fabricating a value', async () => {
 		vi.mocked(getVm).mockResolvedValue(vmResponse(undefined) as any);
 

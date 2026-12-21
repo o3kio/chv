@@ -232,4 +232,11 @@
 		outline: 2px solid var(--content-focus);
 		outline-offset: 2px;
 	}
+	@media (pointer: coarse) {
+		.update-refresh,
+		.update-relogin {
+			min-height: var(--control-height-comfortable);
+			min-width: var(--control-height-comfortable);
+		}
+	}
 </style>

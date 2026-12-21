@@ -55,6 +55,31 @@ describe('VmTechnicalDetails recorded failures', () => {
 		}
 	});
 
+	it('uses canonical task vocabulary for recorded failure badges', () => {
+		render(VmTechnicalDetails, {
+			props: {
+				vmId: 'vm-047',
+				nodeId: 'node-2',
+				recentTasks: [
+					{
+						task_id: 'task-running-error',
+						status: 'Running',
+						summary: 'Start instance checkout-api-047',
+						operation: 'StartVM',
+						started_unix_ms: 1,
+						error_code: 'PLACEMENT_FAILED'
+					}
+				]
+			}
+		});
+
+		const failures = screen.getByTestId('recorded-failures');
+		expect(within(failures).getByText('In progress', { exact: true })).toBeTruthy();
+		expect(
+			within(failures).getByRole('img', { name: 'Task status: In progress' })
+		).toBeTruthy();
+	});
+
 	it('preserves arbitrary non-sensitive command-like diagnostics as selectable text', () => {
 		const command = 'helper --verbose --host example.test failed: retry after freeing capacity';
 		render(VmTechnicalDetails, {

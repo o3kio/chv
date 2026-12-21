@@ -14,6 +14,7 @@
 		options: SelectOption[];
 		placeholder?: string;
 		error?: string;
+		density?: 'compact' | 'comfortable';
 	}
 
 	let {
@@ -21,6 +22,7 @@
 		options,
 		placeholder,
 		error,
+		density = 'comfortable',
 		disabled,
 		id,
 		class: className = '',
@@ -40,8 +42,11 @@
 
 	// Foreground/background live in the state branches below so disabled controls
 	// never emit enabled surface/text utilities with the same specificity.
-	const baseClasses =
-		'h-9 w-full appearance-none rounded-sm border px-3 py-2 pr-10 text-sm font-sans transition-colors duration-150';
+	const baseClasses = $derived(
+		density === 'compact'
+			? 'h-8 w-full appearance-none rounded-sm border px-2 py-1 pr-8 text-[13px] font-sans transition-colors duration-150'
+			: 'h-9 w-full appearance-none rounded-sm border px-3 py-2 pr-10 text-sm font-sans transition-colors duration-150'
+	);
 
 	const stateClasses = $derived(() => {
 		if (disabled) {
@@ -66,6 +71,7 @@
 		aria-describedby={ariaDescribedBy ?? fieldA11y?.describedBy}
 		aria-invalid={ariaInvalid ?? (fieldA11y?.invalid ? 'true' : undefined)}
 		class="{baseClasses} {stateClasses()} {className}"
+		data-density={density}
 		onfocus={() => (isFocused = true)}
 		onblur={() => (isFocused = false)}
 		{...rest}
@@ -100,3 +106,7 @@
 		</svg>
 	</div>
 </div>
+
+<style>
+	@media (pointer: coarse) { select { min-height: 2.5rem; } }
+</style>

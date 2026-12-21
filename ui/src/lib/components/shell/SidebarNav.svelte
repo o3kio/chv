@@ -238,7 +238,7 @@
 	</div>
 
 	<!-- Search -->
-	<div class="mx-1 flex min-h-8 items-center gap-2 rounded-xs border border-(--sidebar-control-border) bg-(--sidebar-surface) px-2.5 text-(--sidebar-text-muted) transition-colors duration-120 ease-in-out focus-within:border-(--sidebar-focus) focus-within:shadow-[0_0_0_1px_var(--sidebar-focus)] focus-within:text-(--sidebar-text-strong)">
+	<div class="app-nav__search mx-1 flex min-h-8 items-center gap-2 rounded-xs border border-(--sidebar-control-border) bg-(--sidebar-surface) px-2.5 text-(--sidebar-text-muted) transition-colors duration-120 ease-in-out focus-within:border-(--sidebar-focus) focus-within:shadow-[0_0_0_1px_var(--sidebar-focus)] focus-within:text-(--sidebar-text-strong)">
 		<Search size={12} class="shrink-0" />
 		<input
 			type="search"
@@ -276,5 +276,10 @@
 <style>
 	.app-nav__scrollbox::-webkit-scrollbar {
 		width: 4px;
+	}
+
+	@media (pointer: coarse) {
+		.app-nav__search { min-height: var(--control-height-comfortable); }
+		.app-nav__search input { min-height: var(--control-height-comfortable); }
 	}
 </style>

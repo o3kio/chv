@@ -391,12 +391,6 @@ test.describe('UX12 consistent resource details and relationships', () => {
 			cardForHeading(page, 'Networks').getByRole('link', { name: 'default-net' })
 		).toHaveAttribute('href', '/networks/net-1');
 
-		await summary.getByRole('button', { name: 'Copy Instance ID vm-1' }).click();
-		await expect(summary.getByRole('status')).toContainText('Copied');
-		expect(
-			await page.evaluate(() => (window as unknown as { __copiedText?: string }).__copiedText)
-		).toBe('vm-1');
-
 		const expert = page.getByTestId('expert-disclosure').first();
 		await expect(expert).not.toHaveAttribute('open', '');
 		const expertSummary = expert.locator('summary');
@@ -406,6 +400,11 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(expert).toContainText('Volume attachments');
 		await expect(expert).toContainText('Network interfaces');
 		await expect(expert).toContainText('PLACEMENT_FAILED');
+		await expert.getByRole('button', { name: 'Copy Instance ID vm-1' }).click();
+		await expect(expert.getByRole('status')).toContainText('Copied');
+		expect(
+			await page.evaluate(() => (window as unknown as { __copiedText?: string }).__copiedText)
+		).toBe('vm-1');
 		await expect(expert.getByRole('link', { name: 'default-net' })).toHaveAttribute(
 			'href',
 			'/networks/net-1'
@@ -555,9 +554,11 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(
 			vmSummary.getByText(/No agent observation of runtime power state was recorded/)
 		).toBeVisible();
-		await expect(vmSummary.getByText(/does not include an observation timestamp/)).toBeVisible();
+		const vmTechnical = page.getByTestId('expert-disclosure').first();
+		await vmTechnical.locator('summary').click();
+		await expect(vmTechnical.getByText(/does not include an observation timestamp/)).toBeVisible();
 		await expect(
-			vmSummary.getByText(/Control-plane desired projection; not an observation/).first()
+			vmSummary.getByText(/Control-plane desired state; not an observation/).first()
 		).toBeVisible();
 		await expect(
 			vmSummary.getByText(/Host placement was not supplied for this instance/)
@@ -565,7 +566,7 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(vmSummary.locator('[data-tone="healthy"]')).toHaveCount(0);
 		await expect(page.getByText('Health reported healthy')).toHaveCount(0);
 		await expect(page.getByTestId('recorded-failures')).toHaveCount(0);
-		await expect(page.getByRole('link', { name: 'vol-missing' })).toHaveAttribute(
+		await expect(page.getByTestId('expert-volumes').getByRole('link', { name: 'vol-missing' })).toHaveAttribute(
 			'href',
 			'/volumes/vol-missing'
 		);
@@ -698,15 +699,15 @@ test.describe('UX12 consistent resource details and relationships', () => {
 				'data-tone',
 				'failed'
 			);
-			await expect(container.getByText('RetryPending', { exact: true })).toHaveAttribute(
+			await expect(container.getByText('Retry pending', { exact: true })).toHaveAttribute(
 				'data-tone',
 				'warning'
 			);
-			await expect(container.getByText('AwaitingOperatorInput', { exact: true })).toHaveAttribute(
+			await expect(container.getByText('Awaiting Input', { exact: true })).toHaveAttribute(
 				'data-tone',
 				'warning'
 			);
-			await expect(container.getByText('Succeeded', { exact: true })).toHaveAttribute(
+			await expect(container.getByText('Completed', { exact: true })).toHaveAttribute(
 				'data-tone',
 				'healthy'
 			);

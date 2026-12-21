@@ -156,4 +156,12 @@
 			width: 100%;
 		}
 	}
+
+	@media (pointer: coarse) {
+		.support-toggle,
+		.support-rail-tab {
+			width: var(--control-height-comfortable);
+			height: var(--control-height-comfortable);
+		}
+	}
 </style>

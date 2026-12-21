@@ -127,4 +127,11 @@
 		font-size: var(--chv-text-xs);
 		color: var(--shell-text-muted);
 	}
+
+	@media (pointer: coarse) {
+		.copyable-id__button {
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

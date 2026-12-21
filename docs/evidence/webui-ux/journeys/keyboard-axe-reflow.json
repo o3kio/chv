@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
   "journeyId": "keyboard-axe-reflow",
-  "testTitle": "keyboard focus, Axe structural checks, and 640px/2x DPR reflow checks pass on key surfaces",
-  "title": "Keyboard focus, Axe non-contrast checks, and 640px/2x DPR reflow",
+  "testTitle": "keyboard focus, Axe structural checks, and 1280x800 at 200% zoom reflow checks pass on key surfaces",
+  "title": "Keyboard focus, Axe non-contrast checks, and 200% zoom reflow",
   "persona": "cross-role",
   "role": "admin",
   "theme": "light",
   "viewport": "1440x900",
   "status": "passed",
-  "durationMs": 11954,
-  "startedAt": "2026-12-20T17:16:46.722Z",
-  "finishedAt": "2026-12-20T17:16:58.676Z",
+  "durationMs": 14110,
+  "startedAt": "2026-12-21T20:07:58.606Z",
+  "finishedAt": "2026-12-21T20:08:12.716Z",
   "checks": [
     {
       "name": "tray-keyboard-focus",
@@ -30,7 +30,7 @@
     },
     {
       "name": "dpr-2x-reflow",
-      "detail": "CDP emulated 640 CSS px @ 2x DPR; 3 reflow checks and Axe passed"
+      "detail": "CDP emulated 1280x800 at 200% zoom (640x400 CSS px @ 2x DPR); 3 reflow checks and Axe passed"
     }
   ],
   "consequenceChecklist": {
@@ -47,7 +47,7 @@
     "reflowAndZoomEquivalence": {
       "status": "passed",
       "source": "assertion",
-      "detail": "Key routes showed no page-level horizontal overflow at 390px, 640px (200% zoom-equivalent), and CDP 640 CSS px at 2x DPR."
+      "detail": "Key routes showed no page-level horizontal overflow at 390px, 640px-wide, and 1280x800 at 200% browser zoom (CDP 640x400 CSS px @ 2x DPR)."
     },
     "manualKeyboardScreenReader": {
       "status": "pending",
@@ -95,13 +95,13 @@
     "axe": [
       {
         "label": "dashboard 1440 light",
-        "passes": 28,
-        "incomplete": 1,
+        "passes": 31,
+        "incomplete": 0,
         "violations": 0
       },
       {
         "label": "instances 1440 light",
-        "passes": 31,
+        "passes": 29,
         "incomplete": 0,
         "violations": 0
       },
@@ -119,19 +119,19 @@
       },
       {
         "label": "bulk confirmation dialog 1440 light",
-        "passes": 22,
+        "passes": 23,
         "incomplete": 0,
         "violations": 0
       },
       {
-        "label": "dashboard 640px 200% zoom-equivalent",
-        "passes": 24,
-        "incomplete": 1,
+        "label": "dashboard 640px reflow",
+        "passes": 29,
+        "incomplete": 0,
         "violations": 0
       },
       {
-        "label": "instance detail 640px/2x DPR",
-        "passes": 25,
+        "label": "instance detail 640x400/2x DPR (200% zoom)",
+        "passes": 27,
         "incomplete": 0,
         "violations": 0
       }
@@ -211,7 +211,7 @@
       },
       {
         "path": "/",
-        "viewport": "640x800@2x",
+        "viewport": "640x400@2x",
         "documentScrollWidth": 640,
         "documentClientWidth": 640,
         "bodyScrollWidth": 640,
@@ -220,7 +220,7 @@
       },
       {
         "path": "/vms",
-        "viewport": "640x800@2x",
+        "viewport": "640x400@2x",
         "documentScrollWidth": 640,
         "documentClientWidth": 640,
         "bodyScrollWidth": 640,
@@ -229,7 +229,7 @@
       },
       {
         "path": "/vms/vm-047",
-        "viewport": "640x800@2x",
+        "viewport": "640x400@2x",
         "documentScrollWidth": 640,
         "documentClientWidth": 640,
         "bodyScrollWidth": 640,

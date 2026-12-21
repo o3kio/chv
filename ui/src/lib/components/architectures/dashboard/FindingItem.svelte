@@ -81,79 +81,79 @@
 	.finding {
 		display: flex;
 		flex-direction: column;
-		gap: 0.35rem;
-		padding: 0.65rem 0.85rem;
-		border: 1px solid var(--chv-color-neutral-200);
+		gap: 0.25rem;
+		padding: 0.5rem 0.6rem;
+		border: 1px solid var(--shell-line);
 		border-left-width: 3px;
 		border-radius: var(--radius-xs);
-		background: var(--bg-surface);
+		background: var(--shell-surface);
 		font-size: var(--chv-text-sm);
 	}
 
 	.finding-error {
-		border-left-color: var(--color-danger, #b91c1c);
+		border-left-color: var(--status-failed-text);
 	}
 
 	.finding-warning {
-		border-left-color: #b45309; /* amber-700 — WCAG AA on white */
+		border-left-color: var(--status-warning-text);
 	}
 
 	.finding-info {
-		border-left-color: var(--color-primary);
+		border-left-color: var(--shell-accent);
 	}
 
 	.finding-head {
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
+		gap: 0.4rem;
 		flex-wrap: wrap;
 	}
 
 	.severity-pill {
 		display: inline-block;
 		padding: 0.1rem 0.45rem;
-		font-size: 11px;
+		font-size: var(--chv-text-xs);
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
 		border-radius: var(--radius-xs);
-		color: white;
+		border: 1px solid transparent;
 	}
 
 	.severity-error {
-		background: #b91c1c; /* red-700 — 4.5:1 on white */
+		background: var(--status-failed-bg); border-color: var(--status-failed-border); color: var(--status-failed-text);
 	}
 
 	.severity-warning {
-		background: #b45309;
+		background: var(--status-warning-bg); border-color: var(--status-warning-border); color: var(--status-warning-text);
 	}
 
 	.severity-info {
-		background: #1d4ed8; /* blue-700 */
+		background: var(--status-degraded-bg); border-color: var(--status-degraded-border); color: var(--status-degraded-text);
 	}
 
 	.blocking-pill {
 		display: inline-block;
 		padding: 0.05rem 0.4rem;
-		font-size: 10px;
+		font-size: var(--chv-text-xs);
 		font-weight: 600;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		color: #7f1d1d;
-		border: 1px solid #b91c1c;
+		color: var(--status-failed-text);
+		border: 1px solid var(--status-failed-border);
 		border-radius: var(--radius-xs);
-		background: #fee2e2;
+		background: var(--status-failed-bg);
 	}
 
 	.code {
 		font-family: var(--chv-font-mono, monospace);
-		font-size: 12px;
-		color: var(--chv-color-neutral-700);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 	}
 
 	.message {
 		margin: 0;
-		color: var(--chv-color-neutral-900);
+		color: var(--shell-text);
 		line-height: 1.4;
 	}
 
@@ -168,8 +168,8 @@
 		flex: 1 1 auto;
 		min-width: 0;
 		font-family: var(--chv-font-mono, monospace);
-		font-size: 11px;
-		color: var(--chv-color-neutral-500);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
 		white-space: nowrap;
 		overflow: hidden;
 		text-overflow: ellipsis;
@@ -180,16 +180,16 @@
 		display: inline-block;
 		padding: 0.1rem 0.45rem;
 		font-family: var(--chv-font-mono, monospace);
-		font-size: 11px;
-		color: var(--chv-color-neutral-700);
-		background: var(--chv-color-neutral-50, #f8fafc);
-		border: 1px solid var(--chv-color-neutral-300);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
+		background: var(--shell-surface-muted);
+		border: 1px solid var(--shell-line-strong);
 		border-radius: var(--radius-xs);
 		cursor: pointer;
 	}
 
 	.resource-pill:hover {
-		background: var(--chv-color-neutral-100);
+		background: var(--content-hover);
 	}
 
 	.resource-pill:focus-visible {
@@ -197,4 +197,12 @@
 		outline-offset: 2px;
 	}
 
+	@media (pointer: coarse) {
+		.resource-pill {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable, 2.5rem);
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
+	}
 </style>

@@ -1396,7 +1396,7 @@ export function qualificationScreenshotDir(): string {
 export function writeJourneyMetric(payload: Record<string, unknown>): void {
 	const dir = process.env.UX16_METRICS_DIR
 		? path.resolve(process.env.UX16_METRICS_DIR)
-		: path.join(qualificationEvidenceDir(), '.metrics');
+		: path.join(qualificationEvidenceDir(), 'journeys');
 	fs.mkdirSync(dir, { recursive: true });
 	const id = String(payload.journeyId ?? 'journey').replace(/[^a-zA-Z0-9._-]/g, '-');
 	fs.writeFileSync(path.join(dir, `${id}.json`), `${JSON.stringify(payload, null, 2)}\n`);

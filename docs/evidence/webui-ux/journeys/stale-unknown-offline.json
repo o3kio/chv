@@ -8,29 +8,29 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 1304,
-  "startedAt": "2026-12-20T17:16:24.017Z",
-  "finishedAt": "2026-12-20T17:16:25.321Z",
+  "durationMs": 1446,
+  "startedAt": "2026-12-21T20:07:29.992Z",
+  "finishedAt": "2026-12-21T20:07:31.438Z",
   "checks": [
     {
       "name": "stale-row",
-      "detail": "hv-stale default TENANTREADY · STALE OBSERVATION 2M AGO (STALE) 128 512 GiB 20 TiB KVM v0.4.0-rc.23"
+      "detail": "hv-stale default TenantReady · stale observation 2m ago (stale) 128 512 GiB 20 TiB KVM v0.4.0-rc.23"
     },
     {
       "name": "unknown-row",
-      "detail": "hv-unknown default UNKNOWN NOT OBSERVED 64 256 GiB 20 TiB — v0.4.0-rc.23"
+      "detail": "hv-unknown default Unknown Not observed 64 256 GiB 20 TiB — v0.4.0-rc.23"
     },
     {
       "name": "stale-node-detail",
-      "detail": "Hosts HOST ID NODE-3 hv-stale TENANTREADY · STALE OBSERVATION Enter maintenance Drain host Pause scheduling Resume scheduling Remove host"
+      "detail": "Hosts Host ID node-3 hv-stale TenantReady · stale observation Enter maintenance Drain host Pause scheduling Resume scheduling Remove host"
     },
     {
       "name": "vms-unobserved-summary",
-      "detail": "35 observed running and 41 desired running among 50 instances on this page(120 matching in total)(4 without an observation on this page)."
+      "detail": "Observed and desired power counts are separate; the observed-count help explains the missing observation."
     },
     {
       "name": "vm-063-unknown-explanation",
-      "detail": "INSTANCE SUMMARY Instance ledger-worker-063 Reported power state Running (desired) Control-plane desired projection; not an observation. Desired power state Running Control-plane desired state; not an observation. Observed power state Not observed No agent observation of runtime power state was recorded. Health Not observed No health signal was supplied; health is not inferred from power or lifecycle state. Freshness Not observed Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time. Active operation None reported No active operation appears in the recent tasks supplied for this resource. State source desired Control-plane desired projection;"
+      "detail": "INSTANCE SUMMARY Desired power state Running Control-plane desired state; not an observation. Observed power state Not observed No agent observation of runtime power state was recorded. Health Not observed No health signal was supplied; health is not inferred from power or lifecycle state. Active operation None reported No active operation appears in the recent tasks supplied for this resource. vCPUs (allocated) 4 Configured allocation; utilization is under Monitoring. Memory (allocated) 8 GiB Configured allocation; utilization is under Monitoring. Host node-3"
     },
     {
       "name": "offline-stale-notice",

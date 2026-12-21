@@ -1,7 +1,5 @@
 <script lang="ts">
 	import { LayoutGrid } from 'lucide-svelte';
-	import Button from '#lib/components/primitives/Button.svelte';
-	import { goto } from '$app/navigation';
 
 	let { ctaHref = '/architectures/new' }: { ctaHref?: string } = $props();
 </script>
@@ -22,9 +20,9 @@
 		Fleet check, generate a Plan, Review, confirm Apply, and Observe drift.
 	</p>
 	<div class="empty-state-actions">
-		<Button variant="primary" onclick={() => goto(ctaHref)}>
+		<a class="empty-state-cta" href={ctaHref}>
 			Create your first architecture
-		</Button>
+		</a>
 	</div>
 </div>
 
@@ -64,4 +62,23 @@
 		flex-wrap: wrap;
 		justify-content: center;
 	}
+
+	.empty-state-cta {
+		display: inline-flex;
+		min-height: var(--control-height-compact, 2rem);
+		align-items: center;
+		justify-content: center;
+		padding: 0.25rem 0.75rem;
+		border: 1px solid transparent;
+		border-radius: var(--radius-xs);
+		background: var(--action-primary-bg);
+		color: var(--action-primary-text);
+		font-size: var(--chv-text-xs);
+		font-weight: 600;
+		text-decoration: none;
+	}
+
+	.empty-state-cta:hover { background: var(--action-primary-bg-hover); }
+	.empty-state-cta:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 2px; }
+	@media (pointer: coarse) { .empty-state-cta { min-height: var(--control-height-comfortable, 2.5rem); } }
 </style>

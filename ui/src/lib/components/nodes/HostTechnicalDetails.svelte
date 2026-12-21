@@ -9,9 +9,9 @@
 		formatBytes,
 		notAvailable,
 		recordedFailures,
-		taskStatusTone,
 		valueOrNotAvailable
 	} from '#lib/webui/detail-presentation.ts';
+	import { getTaskStatusMeta } from '#lib/webui/tasks.ts';
 
 	interface Props {
 		summary: NodeDetailModel['summary'];
@@ -139,9 +139,16 @@
 		<div class="failures" data-testid="recorded-failures">
 			<h4>Recorded failures</h4>
 			{#each failedTasks as task (task.task_id)}
+				{@const statusMeta = getTaskStatusMeta(task.status)}
 				<div class="failure-row">
 					<span>{task.summary || task.operation}</span>
-					<StatusBadge label={task.status} tone={taskStatusTone(task.status)} />
+					<StatusBadge
+						label={statusMeta.label}
+						tone={statusMeta.tone}
+						domain="task"
+						value={task.status}
+						domainLabelOverride={statusMeta.label}
+					/>
 					{#if task.error_code}<code>{task.error_code}</code>{/if}
 					{#if task.error_message}<span>{task.error_message}</span>{/if}
 				</div>

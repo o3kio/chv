@@ -180,18 +180,18 @@
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 1rem;
+		gap: 0.6rem;
 	}
 
 	.error-banner {
 		display: flex;
 		flex-direction: column;
-		gap: 0.5rem;
-		padding: 0.75rem 1rem;
-		background: rgba(220, 38, 38, 0.08);
-		border: 1px solid rgba(220, 38, 38, 0.4);
+		gap: 0.3rem;
+		padding: 0.55rem 0.75rem;
+		background: var(--status-failed-bg);
+		border: 1px solid var(--status-failed-border);
 		border-radius: var(--radius-xs);
-		color: rgb(153, 27, 27);
+		color: var(--status-failed-text);
 		font-size: var(--chv-text-sm);
 	}
 </style>

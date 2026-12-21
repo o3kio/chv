@@ -62,52 +62,52 @@
 	.row {
 		display: flex;
 		flex-direction: column;
-		gap: 0.25rem;
-		padding: 0.55rem 0.85rem;
-		background: var(--bg-surface);
-		border: 1px solid var(--chv-color-neutral-200);
+		gap: 0.2rem;
+		padding: 0.4rem 0.55rem;
+		background: var(--shell-surface);
+		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
 	}
-	.head { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+	.head { display: flex; gap: 0.45rem; align-items: center; flex-wrap: wrap; }
 	.ref {
 		font-family: var(--chv-font-mono, monospace);
 		font-size: var(--chv-text-sm);
-		color: var(--chv-color-neutral-900);
+		color: var(--shell-text);
 		font-weight: 600;
 	}
 	.action {
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		font-size: 11px;
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 	}
 	.status {
 		display: inline-block;
-		padding: 0.05rem 0.45rem;
+		padding: 0.08rem 0.35rem;
+		border: 1px solid transparent;
 		border-radius: var(--radius-xs);
-		font-size: 11px;
+		font-size: var(--chv-text-xs);
 		font-weight: 600;
-		color: white;
 	}
-	.status-pending { background: #6b7280; }
-	.status-running { background: #1d4ed8; }
-	.status-succeeded { background: #15803d; }
-	.status-failed { background: #b91c1c; }
-	.status-cancelled { background: #4b5563; }
+	.status-pending { background: var(--status-warning-bg); border-color: var(--status-warning-border); color: var(--status-warning-text); }
+	.status-running { background: var(--status-degraded-bg); border-color: var(--status-degraded-border); color: var(--status-degraded-text); }
+	.status-succeeded { background: var(--status-healthy-bg); border-color: var(--status-healthy-border); color: var(--status-healthy-text); }
+	.status-failed { background: var(--status-failed-bg); border-color: var(--status-failed-border); color: var(--status-failed-text); }
+	.status-cancelled { background: var(--status-unknown-bg); border-color: var(--status-unknown-border); color: var(--status-unknown-text); }
 	.err {
 		margin: 0;
-		font-size: 12px;
-		color: rgb(153, 27, 27);
+		font-size: var(--chv-text-xs);
+		color: var(--status-failed-text);
 	}
 	.guide {
 		margin: 0;
-		font-size: 12px;
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 		line-height: 1.4;
 	}
 	.link {
-		font-size: 12px;
-		color: var(--color-primary);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-accent);
 		text-decoration: none;
 	}
 	.link:hover, .link:focus-visible { text-decoration: underline; }

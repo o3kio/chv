@@ -132,4 +132,13 @@
 		color: var(--shell-accent);
 		text-decoration: underline;
 	}
+
+	@media (pointer: coarse) {
+		.cell-link {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

@@ -147,17 +147,18 @@
 
 <style>
 	.inspector {
-		width: 360px;
+		width: min(300px, 30vw);
+		min-width: 260px;
 		height: 100%;
-		padding: 1rem;
-		background: var(--bg-surface, #fff);
-		border-left: 1px solid var(--chv-color-neutral-200, #ddd5c8);
+		padding: 0.65rem;
+		background: var(--shell-surface);
+		border-left: 1px solid var(--shell-line);
 		display: flex;
 		flex-direction: column;
-		gap: 0.75rem;
+		gap: 0.5rem;
 		overflow-y: auto;
 		font-family: var(--chv-font-sans, 'IBM Plex Sans', system-ui, sans-serif);
-		color: var(--chv-color-neutral-900, #191612);
+		color: var(--shell-text);
 	}
 	.inspector-header {
 		display: flex;
@@ -176,12 +177,12 @@
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		color: var(--chv-color-neutral-700, #423b33);
+		color: var(--shell-text-secondary);
 	}
 	.node-id {
 		font-family: var(--chv-font-mono, 'IBM Plex Mono', monospace);
-		font-size: 11px;
-		color: var(--chv-color-neutral-500, #75695b);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -189,36 +190,44 @@
 	.close {
 		appearance: none;
 		background: transparent;
-		border: 1px solid var(--chv-color-neutral-300, #c7bcac);
+		border: 1px solid var(--shell-line-strong);
 		border-radius: var(--radius-sm, 0.25rem);
 		width: 28px;
 		height: 28px;
 		font-size: 18px;
 		line-height: 1;
 		cursor: pointer;
-		color: var(--chv-color-neutral-700, #423b33);
+		color: var(--shell-text-secondary);
 		flex: 0 0 auto;
 	}
 	.close:hover {
-		background: var(--chv-color-neutral-100, #efe9df);
+		background: var(--content-hover);
 	}
 	.close:focus-visible {
-		outline: 2px solid var(--color-primary, #8f5a2a);
+		outline: 2px solid var(--content-focus);
 		outline-offset: 1px;
 	}
 	.name-row {
 		padding-bottom: 0.5rem;
-		border-bottom: 1px solid var(--chv-color-neutral-200, #ddd5c8);
+		border-bottom: 1px solid var(--shell-line);
 	}
 	.hint {
 		margin: 0.25rem 0 0 0;
 		font-size: var(--chv-text-xs, 0.6875rem);
-		color: var(--chv-color-neutral-500, #75695b);
+		color: var(--shell-text-muted);
 		line-height: 1.3;
 	}
 	.fields {
 		display: flex;
 		flex-direction: column;
-		gap: 0.6rem;
+		gap: 0.45rem;
+	}
+
+	@media (max-width: 960px) { .inspector { width: 100%; min-width: 0; border-left: 0; border-top: 1px solid var(--shell-line); } }
+	@media (pointer: coarse) {
+		.close {
+			width: var(--control-height-comfortable, 2.5rem);
+			height: var(--control-height-comfortable, 2.5rem);
+		}
 	}
 </style>

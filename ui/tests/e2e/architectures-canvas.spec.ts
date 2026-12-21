@@ -352,6 +352,16 @@ test.describe.serial('Architecture Designer — Phase 2 canvas', () => {
 		await expect(page.getByTestId('canvas-node-instance').first()).toContainText(/instance/i);
 	});
 
+	test('keyboard-add: activating a palette button adds and selects a node', async ({ page }) => {
+		await createArchitectureAndOpen(page, 'canvas-keyboard-add');
+		const hostTile = page.getByTestId('palette-tile-host');
+		await hostTile.focus();
+		await hostTile.press('Enter');
+		await expect(page.getByTestId('canvas-node-host').first()).toBeVisible();
+		await expect(page.getByTestId('canvas-inspector-name')).toHaveValue('host-1');
+		await expect(page.getByTestId('canvas-dirty-indicator')).toBeVisible();
+	});
+
 	test('draw placed_on edge from instance to host', async ({ page }) => {
 		await createArchitectureAndOpen(page, 'canvas-edge');
 		await dragPaletteTile(page, 'host');
@@ -552,6 +562,7 @@ test.describe.serial('Architecture Designer — Phase 2 canvas', () => {
 		);
 
 		// Diagnostic field link routes to the canvas with the linked node selected.
+		await page.getByTestId('finding-item').first().locator('.technical-details summary').click();
 		await page.getByTestId('finding-field-link').first().click();
 		await expect(page.getByTestId('finding-context-bar')).toBeVisible();
 		await expect(page.getByTestId('finding-context-code')).toHaveText('INSUFFICIENT_MEMORY');

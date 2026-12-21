@@ -1,8 +1,9 @@
 <script lang="ts">
 	import InventoryTable from '#lib/components/shell/InventoryTable.svelte';
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
-	import { nodeDetailTone, nodeVmColumns } from '#lib/webui/node-detail-view.ts';
+	import { nodeVmColumns } from '#lib/webui/node-detail-view.ts';
 	import { healthPresentation } from '#lib/webui/detail-presentation.ts';
+	import { powerPresentation } from '#lib/webui/vm-detail-power.ts';
 	import type { NodeDetailModel } from '#lib/webui/node-detail-model.ts';
 
 	interface Props {
@@ -13,15 +14,20 @@
 
 	const vmRows = $derived(
 		vms.map((v) => {
-			// #799: qualify a non-observed state so the projection is never presented as an observation.
-			const source = v.power_state_source;
-			const label = source && source !== 'observed' ? `${v.power_state} (${source})` : v.power_state;
-			const tone = source && source !== 'observed' && source !== 'authority' ? 'unknown' : nodeDetailTone(v.power_state);
+			// #799: label, tone, value and source are resolved together so an
+			// observation and a desired projection can never contradict each other.
+			const power = powerPresentation(v);
 			const health = healthPresentation(v.health, 'No instance health signal was supplied.');
 			return {
 				...v,
-				power_state: { label: label || 'Not observed', tone },
-				health: { label: health.value, tone: health.tone }
+				power_state: {
+					label: power.label,
+					tone: power.tone,
+					domain: 'power' as const,
+					value: power.value,
+					source: power.source
+				},
+				health: { label: health.value, tone: health.tone, domain: 'health' as const, value: health.value }
 			};
 		})
 	);
@@ -43,7 +49,14 @@
 					<span class="cell-text">{row.name || 'Not available'}</span>
 				{/if}
 			{:else if column.key === 'power_state' || column.key === 'health'}
-				<StatusBadge label={row[column.key].label} tone={row[column.key].tone} />
+				<StatusBadge
+					label={row[column.key].label}
+					tone={row[column.key].tone}
+					domain={row[column.key].domain}
+					value={row[column.key].value}
+					source={row[column.key].source}
+					domainLabelOverride={row[column.key].domain ? row[column.key].label : undefined}
+				/>
 			{:else}
 				<span class="cell-text">{row[column.key] || 'Not available'}</span>
 			{/if}

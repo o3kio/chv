@@ -232,7 +232,7 @@ test.describe('Architecture Designer — Phase 0 skeleton', () => {
 		await expect(page.getByTestId('empty-guidance')).toContainText(/canvas/i);
 		await expect(page.getByTestId('empty-guidance')).toContainText(/validate[\s\S]*fleet check[\s\S]*plan/i);
 
-		await page.getByRole('button', { name: /create your first/i }).click();
+		await page.getByRole('link', { name: /create your first/i }).click();
 		await expect(page).toHaveURL(/\/architectures\/new$/);
 		await expect(page.getByTestId('start-options')).toBeVisible();
 		await expect(page.getByTestId('starters-empty-guidance')).toBeVisible();
@@ -244,7 +244,7 @@ test.describe('Architecture Designer — Phase 0 skeleton', () => {
 		await expect(page.getByTestId('architectures-empty-state')).toBeVisible();
 
 		// 2. Click "Create your first" -> /architectures/new
-		await page.getByRole('button', { name: /create your first/i }).click();
+		await page.getByRole('link', { name: /create your first/i }).click();
 		await expect(page).toHaveURL(/\/architectures\/new$/);
 
 		// 3. Fill the form and submit

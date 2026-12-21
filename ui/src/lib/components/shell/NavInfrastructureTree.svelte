@@ -295,4 +295,11 @@
 		padding-left: calc(0.5rem - 2px);
 		font-weight: 600;
 	}
+
+	@media (pointer: coarse) {
+		.app-nav__section-toggle,
+		.app-nav__infrastructure-link {
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

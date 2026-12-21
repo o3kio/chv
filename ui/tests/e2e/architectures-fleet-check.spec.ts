@@ -372,6 +372,7 @@ test.describe('Architecture Designer — Phase 3 fleet check', () => {
 		await page.getByTestId('fleet-refresh-button').click();
 		await expect(page.getByTestId('finding-item').first()).toBeVisible();
 
+		await page.getByTestId('finding-item').first().locator('.technical-details summary').click();
 		await page.getByTestId('finding-field-link').first().click();
 
 		// Context bar keeps the exact code/path/resource and exposes the selected node.
@@ -423,6 +424,7 @@ test.describe('Architecture Designer — Phase 3 fleet check', () => {
 		await expect(page.getByTestId('finding-item').first()).toBeVisible();
 
 		// Keyboard activation of the field link routes to the canvas with the node selected.
+		await page.getByTestId('finding-item').first().locator('.technical-details summary').click();
 		const fieldLink = page.getByTestId('finding-field-link').first();
 		await fieldLink.focus();
 		await page.keyboard.press('Enter');

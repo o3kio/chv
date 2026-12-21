@@ -71,4 +71,11 @@
 		font-size: 0.64rem;
 		line-height: 1;
 	}
+
+	@media (pointer: coarse) {
+		.detail-tabs__link {
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
 </style>

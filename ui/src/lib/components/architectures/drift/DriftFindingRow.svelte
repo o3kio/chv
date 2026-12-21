@@ -58,7 +58,10 @@
 	<div class="row-meta">
 		<span class="row-path" aria-label="Path">{finding.path}</span>
 	</div>
-	<p class="row-action" data-testid="drift-finding-action">{actions[finding.code]}</p>
+	<details class="row-guidance">
+		<summary>Recommended next step</summary>
+		<p class="row-action" data-testid="drift-finding-action">{actions[finding.code]}</p>
+	</details>
 
 	{#if finding.code === 'DRIFT_MISSING_RESOURCE'}
 		<div class="diff" aria-label="Missing resource diff">
@@ -106,10 +109,10 @@
 	.row {
 		display: flex;
 		flex-direction: column;
-		gap: 0.25rem;
-		padding: 0.6rem 0.75rem;
-		background: var(--bg-surface);
-		border: 1px solid var(--chv-color-neutral-200);
+		gap: 0.2rem;
+		padding: 0.45rem 0.6rem;
+		background: var(--shell-surface);
+		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
 	}
 
@@ -122,30 +125,30 @@
 	}
 
 	.row-code {
-		font-size: 11px;
+		font-size: var(--chv-text-xs);
 		font-weight: 700;
 		text-transform: uppercase;
 		letter-spacing: 0.04em;
-		color: rgb(120, 53, 15);
+		color: var(--status-warning-text);
 	}
 
 	.row-ref {
 		font-family: var(--chv-font-mono, ui-monospace, monospace);
-		font-size: 12px;
-		color: var(--chv-color-neutral-700);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text);
 	}
 
 	.row-message {
 		font-size: var(--chv-text-sm);
-		color: var(--chv-color-neutral-800);
+		color: var(--shell-text);
 		line-height: 1.4;
 	}
 
 	.row-meta {
 		display: flex;
 		gap: 0.5rem;
-		font-size: 11px;
-		color: var(--chv-color-neutral-500);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
 	}
 
 	.row-path {
@@ -154,47 +157,58 @@
 
 	.row-action {
 		margin: 0;
-		font-size: 12px;
-		color: var(--chv-color-neutral-600);
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-secondary);
 		line-height: 1.4;
 	}
 
+	.row-guidance { color: var(--shell-text-secondary); font-size: var(--chv-text-xs); }
+	.row-guidance summary { width: fit-content; color: var(--shell-accent); cursor: pointer; }
+	.row-guidance summary:focus-visible { outline: 2px solid var(--content-focus); outline-offset: 2px; }
 	.diff-expected-label,
 	.diff-actual-label {
 		font-size: 10px;
 		text-transform: uppercase;
 		letter-spacing: 0.03em;
-		color: var(--chv-color-neutral-500);
+		color: var(--shell-text-muted);
 	}
 
 	.diff {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.35rem;
-		padding: 0.3rem 0.5rem;
-		background: var(--chv-color-neutral-50, #f8fafc);
-		border: 1px dashed var(--chv-color-neutral-200);
+		gap: 0.3rem;
+		padding: 0.25rem 0.4rem;
+		background: var(--shell-surface-muted);
+		border: 1px dashed var(--shell-line);
 		border-radius: var(--radius-xs);
 		font-family: var(--chv-font-mono, ui-monospace, monospace);
 		font-size: 11px;
-		color: var(--chv-color-neutral-700);
+		color: var(--shell-text-secondary);
 	}
 
 	.diff-field {
 		font-weight: 700;
-		color: var(--chv-color-neutral-800);
+		color: var(--shell-text);
 	}
 
 	.diff-arrow {
-		color: var(--chv-color-neutral-400);
+		color: var(--shell-text-muted);
 	}
 
 	.diff-expected {
-		color: rgb(6, 95, 70);
+		color: var(--status-healthy-text);
 	}
 
 	.diff-actual {
-		color: rgb(153, 27, 27);
+		color: var(--status-failed-text);
+	}
+
+	@media (pointer: coarse) {
+		.row-guidance summary {
+			display: flex;
+			align-items: center;
+			min-height: var(--control-height-comfortable, 2.5rem);
+		}
 	}
 </style>

@@ -1,0 +1,1105 @@
+{
+  "schema_version": 2,
+  "generatedAt": "2026-12-21T17:57:59.821Z",
+  "surface": "Inventory (/vms) and Instance detail (/vms/vm-047)",
+  "fixture": "ux16-qualification-fixtures: 120 instances / 4 hosts / deterministic states",
+  "browser": "Chromium 160.0.8195.19 (Playwright)",
+  "themes": [
+    "light",
+    "dark"
+  ],
+  "viewports": [
+    "1440x900",
+    "1280x800"
+  ],
+  "measurements": [
+    {
+      "viewport": "1440x900",
+      "theme": "light",
+      "inventory": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 106.58,
+            "width": 145.8,
+            "height": 29.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 28,
+            "lineHeight": "29.4px",
+            "color": "rgb(22, 22, 22)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 248,
+            "y": 71.69,
+            "width": 1192,
+            "height": 2327.66
+          },
+          "pageRoot": null,
+          "tableRegion": {
+            "x": 268,
+            "y": 351.84,
+            "width": 836,
+            "height": 1893.5
+          },
+          "table": {
+            "x": 269,
+            "y": 352.84,
+            "width": 862.73,
+            "height": 1891.5
+          },
+          "tableWidthRatioOfMain": 0.724
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 71.6875,
+            "bottom": 900,
+            "left": 248,
+            "right": 1440
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 2328,
+          "clientHeight": 2328
+        },
+        "table": {
+          "headerTop": 352.84,
+          "headerHeight": 38.88,
+          "headerClass": "bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgb(241, 237, 228)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 37.06,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 13,
+          "visibleRows": 14,
+          "lastFullyVisibleRowBottom": 873.53,
+          "lastVisibleRowBottom": 910.59
+        },
+        "controls": {
+          "createButton": {
+            "x": 1265.94,
+            "y": 91.83,
+            "width": 154.06,
+            "height": 40
+          },
+          "searchFilter": {
+            "x": 285,
+            "y": 276.34,
+            "width": 267.5,
+            "height": 37.5
+          },
+          "filterToggle": {
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0
+          },
+          "sortButton": {
+            "x": 321,
+            "y": 360.03,
+            "width": 69.56,
+            "height": 24
+          },
+          "metricHelp": null,
+          "contextToggle": null
+        },
+        "fonts": {
+          "loads": {
+            "sans": 0,
+            "mono400": 0,
+            "mono500": 0,
+            "mono600": 0
+          },
+          "faces": {
+            "sans": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            },
+            "mono": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 866.95,
+              "withSerifFallback": 781.36,
+              "fallbackDelta": 85.59,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": false
+            },
+            "mono": {
+              "withMonospaceFallback": 866.95,
+              "withSansFallback": 824.3,
+              "fallbackDelta": 42.65,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": false
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 144.08,
+            "width": 196.08,
+            "height": 26.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 24,
+            "lineHeight": "26.4px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 1152,
+          "height": 99.78
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 1152,
+          "height": 99.78
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 248,
+          "y": 71.69,
+          "width": 1192,
+          "height": 1748.23
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 851.5,
+              "y": 107.69,
+              "width": 84.78,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 940.28,
+              "y": 107.69,
+              "width": 66.44,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 1010.72,
+              "y": 107.69,
+              "width": 94.53,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 1109.25,
+              "y": 107.69,
+              "width": 79.28,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 1097.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 1097.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 1032.47,
+          "width": 1095.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+      }
+    },
+    {
+      "viewport": "1440x900",
+      "theme": "dark",
+      "inventory": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 106.58,
+            "width": 145.8,
+            "height": 29.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 28,
+            "lineHeight": "29.4px",
+            "color": "rgb(245, 242, 236)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 248,
+            "y": 71.69,
+            "width": 1192,
+            "height": 2327.66
+          },
+          "pageRoot": null,
+          "tableRegion": {
+            "x": 268,
+            "y": 351.84,
+            "width": 836,
+            "height": 1893.5
+          },
+          "table": {
+            "x": 269,
+            "y": 352.84,
+            "width": 862.73,
+            "height": 1891.5
+          },
+          "tableWidthRatioOfMain": 0.724
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 71.6875,
+            "bottom": 900,
+            "left": 248,
+            "right": 1440
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 2328,
+          "clientHeight": 2328
+        },
+        "table": {
+          "headerTop": 352.84,
+          "headerHeight": 38.88,
+          "headerClass": "bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgb(30, 28, 24)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 37.06,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 13,
+          "visibleRows": 14,
+          "lastFullyVisibleRowBottom": 873.53,
+          "lastVisibleRowBottom": 910.59
+        },
+        "controls": {
+          "createButton": {
+            "x": 1265.94,
+            "y": 91.83,
+            "width": 154.06,
+            "height": 40
+          },
+          "searchFilter": {
+            "x": 285,
+            "y": 276.34,
+            "width": 267.5,
+            "height": 37.5
+          },
+          "filterToggle": {
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0
+          },
+          "sortButton": {
+            "x": 321,
+            "y": 360.03,
+            "width": 69.56,
+            "height": 24
+          },
+          "metricHelp": null,
+          "contextToggle": null
+        },
+        "fonts": {
+          "loads": {
+            "sans": 0,
+            "mono400": 0,
+            "mono500": 0,
+            "mono600": 0
+          },
+          "faces": {
+            "sans": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            },
+            "mono": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 866.95,
+              "withSerifFallback": 781.36,
+              "fallbackDelta": 85.59,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": false
+            },
+            "mono": {
+              "withMonospaceFallback": 866.95,
+              "withSansFallback": 824.3,
+              "fallbackDelta": 42.65,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": false
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1440,
+          "height": 900,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 144.08,
+            "width": 196.08,
+            "height": 26.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 24,
+            "lineHeight": "26.4px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 1152,
+          "height": 99.78
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 1152,
+          "height": 99.78
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 248,
+          "y": 71.69,
+          "width": 1192,
+          "height": 1748.23
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 851.5,
+              "y": 107.69,
+              "width": 84.78,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 940.28,
+              "y": 107.69,
+              "width": 66.44,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 1010.72,
+              "y": 107.69,
+              "width": 94.53,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 1109.25,
+              "y": 107.69,
+              "width": 79.28,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 1097.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 1097.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 1032.47,
+          "width": 1095.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+      }
+    },
+    {
+      "viewport": "1280x800",
+      "theme": "light",
+      "inventory": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 106.58,
+            "width": 145.8,
+            "height": 29.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 28,
+            "lineHeight": "29.4px",
+            "color": "rgb(22, 22, 22)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 248,
+            "y": 71.69,
+            "width": 1032,
+            "height": 2327.66
+          },
+          "pageRoot": null,
+          "tableRegion": {
+            "x": 268,
+            "y": 351.84,
+            "width": 676,
+            "height": 1893.5
+          },
+          "table": {
+            "x": 269,
+            "y": 352.84,
+            "width": 862.73,
+            "height": 1891.5
+          },
+          "tableWidthRatioOfMain": 0.836
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 71.6875,
+            "bottom": 800,
+            "left": 248,
+            "right": 1280
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 2328,
+          "clientHeight": 2328
+        },
+        "table": {
+          "headerTop": 352.84,
+          "headerHeight": 38.88,
+          "headerClass": "bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgb(241, 237, 228)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 37.06,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(95, 92, 82)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 11,
+          "visibleRows": 12,
+          "lastFullyVisibleRowBottom": 799.41,
+          "lastVisibleRowBottom": 836.47
+        },
+        "controls": {
+          "createButton": {
+            "x": 1105.94,
+            "y": 91.83,
+            "width": 154.06,
+            "height": 40
+          },
+          "searchFilter": {
+            "x": 285,
+            "y": 276.34,
+            "width": 227.5,
+            "height": 37.5
+          },
+          "filterToggle": {
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0
+          },
+          "sortButton": {
+            "x": 321,
+            "y": 360.03,
+            "width": 69.56,
+            "height": 24
+          },
+          "metricHelp": null,
+          "contextToggle": null
+        },
+        "fonts": {
+          "loads": {
+            "sans": 0,
+            "mono400": 0,
+            "mono500": 0,
+            "mono600": 0
+          },
+          "faces": {
+            "sans": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            },
+            "mono": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 866.95,
+              "withSerifFallback": 781.36,
+              "fallbackDelta": 85.59,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": false
+            },
+            "mono": {
+              "withMonospaceFallback": 866.95,
+              "withSansFallback": 824.3,
+              "fallbackDelta": 42.65,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": false
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "light",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 144.08,
+            "width": 196.08,
+            "height": 26.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 24,
+            "lineHeight": "26.4px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 992,
+          "height": 99.78
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 992,
+          "height": 99.78
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 248,
+          "y": 71.69,
+          "width": 1032,
+          "height": 1748.23
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 691.5,
+              "y": 107.69,
+              "width": 84.78,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 780.28,
+              "y": 107.69,
+              "width": 66.44,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 850.72,
+              "y": 107.69,
+              "width": 94.53,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 949.25,
+              "y": 107.69,
+              "width": 79.28,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 937.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 937.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 1032.47,
+          "width": 935.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+      }
+    },
+    {
+      "viewport": "1280x800",
+      "theme": "dark",
+      "inventory": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "pageTitle": {
+          "text": "Instances",
+          "rect": {
+            "x": 306,
+            "y": 106.58,
+            "width": 145.8,
+            "height": 29.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 28,
+            "lineHeight": "29.4px",
+            "color": "rgb(245, 242, 236)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          }
+        },
+        "layout": {
+          "main": {
+            "x": 248,
+            "y": 71.69,
+            "width": 1032,
+            "height": 2327.66
+          },
+          "pageRoot": null,
+          "tableRegion": {
+            "x": 268,
+            "y": 351.84,
+            "width": 676,
+            "height": 1893.5
+          },
+          "table": {
+            "x": 269,
+            "y": 352.84,
+            "width": 862.73,
+            "height": 1891.5
+          },
+          "tableWidthRatioOfMain": 0.836
+        },
+        "mainClipping": {
+          "clip": {
+            "top": 71.6875,
+            "bottom": 800,
+            "left": 248,
+            "right": 1280
+          },
+          "overflowY": "auto",
+          "scrollTop": 0,
+          "scrollHeight": 2328,
+          "clientHeight": 2328
+        },
+        "table": {
+          "headerTop": 352.84,
+          "headerHeight": 38.88,
+          "headerClass": "bg-(--shell-surface-muted) px-3 py-[0.45rem] text-(length:--chv-text-xs) font-semibold uppercase tracking-wider text-(--shell-text-muted) border-b border-(--shell-line) whitespace-nowrap text-left",
+          "headerStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 11,
+            "lineHeight": "16.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgb(30, 28, 24)"
+          },
+          "headerFontSize": 11,
+          "rowCount": 50,
+          "rowHeight": 37.06,
+          "cellFontSize": 13,
+          "cellStyle": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 13,
+            "lineHeight": "19.5px",
+            "color": "rgb(181, 169, 152)",
+            "backgroundColor": "rgba(0, 0, 0, 0)"
+          },
+          "fullyVisibleRows": 11,
+          "visibleRows": 12,
+          "lastFullyVisibleRowBottom": 799.41,
+          "lastVisibleRowBottom": 836.47
+        },
+        "controls": {
+          "createButton": {
+            "x": 1105.94,
+            "y": 91.83,
+            "width": 154.06,
+            "height": 40
+          },
+          "searchFilter": {
+            "x": 285,
+            "y": 276.34,
+            "width": 227.5,
+            "height": 37.5
+          },
+          "filterToggle": {
+            "x": 0,
+            "y": 0,
+            "width": 0,
+            "height": 0
+          },
+          "sortButton": {
+            "x": 321,
+            "y": 360.03,
+            "width": 69.56,
+            "height": 24
+          },
+          "metricHelp": null,
+          "contextToggle": null
+        },
+        "fonts": {
+          "loads": {
+            "sans": 0,
+            "mono400": 0,
+            "mono500": 0,
+            "mono600": 0
+          },
+          "faces": {
+            "sans": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            },
+            "mono": {
+              "total": 0,
+              "loaded": 0,
+              "loadedWeights": []
+            }
+          },
+          "rendered": {
+            "sample": "CHV IBM Plex 0123456789 mmmwww",
+            "sans": {
+              "withMonospaceFallback": 866.95,
+              "withSerifFallback": 781.36,
+              "fallbackDelta": 85.59,
+              "fallbackPairDelta": 85.59,
+              "usesBundledFamily": false
+            },
+            "mono": {
+              "withMonospaceFallback": 866.95,
+              "withSansFallback": 824.3,
+              "fallbackDelta": 42.65,
+              "fallbackPairDelta": 42.65,
+              "usesBundledFamily": false
+            }
+          },
+          "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+        }
+      },
+      "instanceDetail": {
+        "viewport": {
+          "width": 1280,
+          "height": 800,
+          "devicePixelRatio": 1
+        },
+        "theme": "dark",
+        "heading": {
+          "rect": {
+            "x": 268,
+            "y": 144.08,
+            "width": 196.08,
+            "height": 26.39
+          },
+          "style": {
+            "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+            "fontSize": 24,
+            "lineHeight": "26.4px"
+          },
+          "withinMain": true
+        },
+        "headerContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 992,
+          "height": 99.78
+        },
+        "headerWithinMain": true,
+        "resourceHeaderContainer": {
+          "x": 268,
+          "y": 87.69,
+          "width": 992,
+          "height": 99.78
+        },
+        "resourceHeaderWithinMain": true,
+        "main": {
+          "x": 248,
+          "y": 71.69,
+          "width": 1032,
+          "height": 1748.23
+        },
+        "actionButtons": [
+          {
+            "label": "Console",
+            "rect": {
+              "x": 691.5,
+              "y": 107.69,
+              "width": 84.78,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Start",
+            "rect": {
+              "x": 780.28,
+              "y": 107.69,
+              "width": 66.44,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Shutdown",
+            "rect": {
+              "x": 850.72,
+              "y": 107.69,
+              "width": 94.53,
+              "height": 30.39
+            },
+            "withinMain": true
+          },
+          {
+            "label": "Restart",
+            "rect": {
+              "x": 949.25,
+              "y": 107.69,
+              "width": 79.28,
+              "height": 30.39
+            },
+            "withinMain": true
+          }
+        ],
+        "actionButtonHeights": [
+          30.39,
+          30.39,
+          30.39,
+          30.39
+        ],
+        "technicalDisclosure": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 937.61,
+          "height": 34
+        },
+        "technicalDisclosureElement": {
+          "x": 268,
+          "y": 1031.47,
+          "width": 937.61,
+          "height": 34
+        },
+        "technicalDisclosureWithinMain": true,
+        "technicalDisclosureSummary": {
+          "x": 269,
+          "y": 1032.47,
+          "width": 935.61,
+          "height": 32
+        },
+        "technicalDisclosureSummaryHeight": 32,
+        "technicalDisclosureSummaryStyle": {
+          "fontFamily": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif",
+          "fontSize": 11,
+          "lineHeight": "16.5px"
+        },
+        "bodyFontSize": 14,
+        "bodyFontStack": "\"IBM Plex Sans\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, \"Helvetica Neue\", Arial, \"Noto Sans\", sans-serif"
+      }
+    }
+  ]
+}

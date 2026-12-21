@@ -18,7 +18,7 @@
 .chv-fields-grid label {
 	font-size: var(--chv-text-xs, 0.6875rem);
 	font-weight: 600;
-	color: var(--chv-color-neutral-700, #423b33);
+	color: var(--shell-text-secondary);
 	text-transform: uppercase;
 	letter-spacing: 0.04em;
 }
@@ -27,13 +27,14 @@
 .chv-fields-grid select,
 .chv-fields-grid textarea {
 	width: 100%;
-	padding: 0.4rem 0.55rem;
+	min-height: 2rem;
+	padding: 0.3rem 0.45rem;
 	font-size: var(--chv-text-sm, 0.8125rem);
 	font-family: var(--chv-font-sans, 'IBM Plex Sans', system-ui, sans-serif);
-	border: 1px solid var(--chv-color-neutral-300, #c7bcac);
-	border-radius: var(--radius-sm, 0.25rem);
-	background: var(--bg-surface, #fff);
-	color: var(--chv-color-neutral-900, #191612);
+	border: 1px solid var(--shell-line-strong);
+	border-radius: var(--radius-xs);
+	background: var(--shell-surface);
+	color: var(--shell-text);
 }
 
 .chv-fields-grid textarea {
@@ -45,6 +46,13 @@
 .chv-fields-grid input:focus,
 .chv-fields-grid select:focus,
 .chv-fields-grid textarea:focus {
-	outline: 2px solid var(--color-primary, #8f5a2a);
+	outline: 2px solid var(--content-focus);
 	outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+	.chv-fields-grid input,
+	.chv-fields-grid select {
+		min-height: var(--control-height-comfortable, 2.5rem);
+	}
 }

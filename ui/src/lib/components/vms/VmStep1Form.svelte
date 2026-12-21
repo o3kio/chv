@@ -86,11 +86,12 @@
 	}: Props = $props();
 </script>
 
-<div class="space-y-5">
+<div class="space-y-3">
 	<FormField label="Name" error={errors.name} required labelFor="vm-name">
 		<Input
 			id="vm-name"
 			bind:value={name}
+			density="compact"
 			placeholder="my-instance"
 			disabled={submitting}
 			data-focus-initial
@@ -118,18 +119,17 @@
 
 	<div>
 		<p class="text-sm font-medium text-ink">Resource preset</p>
-		<div class="mt-1 flex flex-wrap gap-2" role="group" aria-label="Resource presets">
+		<div class="mt-1 flex flex-wrap gap-1.5" role="group" aria-label="Resource presets">
 			{#each VM_PRESETS as preset}
 				<button
 					type="button"
 					aria-pressed={matchingPreset === preset.id}
 					onclick={() => onSelectPreset(preset)}
 					disabled={submitting}
-					class="rounded-sm border px-3 py-1.5 text-left text-xs transition-colors {matchingPreset === preset.id ? 'border-primary bg-primary/10 text-ink' : 'border-line text-muted hover:bg-chrome'}"
-					title={preset.description}
+					class="min-h-8 rounded-sm border px-2.5 py-1 text-left text-[13px] transition-colors {matchingPreset === preset.id ? 'border-primary bg-primary/10 text-ink' : 'border-line text-muted hover:bg-chrome'}"
 				>
 					<span class="block font-medium">{preset.label}</span>
-					<span class="block">{preset.description}</span>
+					<span class="block text-[11px]">{preset.description}</span>
 				</button>
 			{/each}
 		</div>
@@ -140,9 +140,9 @@
 		</p>
 	</div>
 
-	<div class="grid grid-cols-2 gap-4">
+	<div class="grid grid-cols-2 gap-3">
 		<FormField label="vCPUs" labelFor="vm-vcpu" error={errors.vcpu}>
-			<Input id="vm-vcpu" type="number" bind:value={vcpu} min={1} disabled={submitting} />
+			<Input id="vm-vcpu" type="number" density="compact" bind:value={vcpu} min={1} disabled={submitting} />
 		</FormField>
 		<FormField
 			label="Memory (MB)"
@@ -150,19 +150,19 @@
 			error={errors.memoryMb}
 			helper={`Effective allocated memory: ${formatMemoryMb(Number(memoryMb) || 0)}`}
 		>
-			<Input id="vm-memory" type="number" bind:value={memoryMb} min={1} step={512} disabled={submitting} />
+			<Input id="vm-memory" type="number" density="compact" bind:value={memoryMb} min={1} step={512} disabled={submitting} />
 		</FormField>
 	</div>
 
 	<FormField label="Boot volume size (GB)" labelFor="vm-disk-size" error={errors.volumeSizeGb}>
-		<Input id="vm-disk-size" type="number" bind:value={volumeSizeGb} min={1} max={65536} disabled={submitting} />
+		<Input id="vm-disk-size" type="number" density="compact" bind:value={volumeSizeGb} min={1} max={65536} disabled={submitting} />
 	</FormField>
 
 	<FormField label="Boot volume storage class" labelFor="vm-storage-class" error={errors.storageClass}>
 		<select
 			id="vm-storage-class"
 			bind:value={storageClass}
-			class="h-9 w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-3 py-2 text-sm"
+			class="h-8 w-full rounded-sm border border-(--content-control-border) bg-(--content-surface) px-2 py-1 text-[13px]"
 			disabled={submitting}
 		>
 			<option value="">Host default (local)</option>
@@ -198,3 +198,7 @@
 		onRetry={onRetryHypervisor}
 	/>
 </div>
+
+<style>
+	@media (pointer: coarse) { .min-h-8, .h-8 { min-height: 2.5rem; } }
+</style>

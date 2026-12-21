@@ -8,9 +8,9 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 11325,
-  "startedAt": "2026-12-20T17:16:26.088Z",
-  "finishedAt": "2026-12-20T17:16:37.413Z",
+  "durationMs": 11424,
+  "startedAt": "2026-12-21T20:07:32.301Z",
+  "finishedAt": "2026-12-21T20:07:43.725Z",
   "checks": [
     {
       "name": "technical-disclosure-content",

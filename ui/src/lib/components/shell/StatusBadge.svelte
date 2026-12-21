@@ -1,12 +1,18 @@
 <script lang="ts">
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
+	import DomainStatusBadge from '#lib/components/shared/DomainStatusBadge.svelte';
+	import type { StatusDomain } from '#lib/webui/status-visual.ts';
 
 	interface Props {
 		label: string;
 		tone: ShellTone;
+		domain?: StatusDomain;
+		value?: string | null;
+		source?: string;
+		domainLabelOverride?: string;
 	}
 
-	let { label, tone }: Props = $props();
+	let { label, tone, domain, value, source, domainLabelOverride }: Props = $props();
 
 	const toneClasses: Record<string, string> = {
 		healthy: 'bg-(--status-healthy-bg) border-(--status-healthy-border) text-(--status-healthy-text)',
@@ -17,4 +23,10 @@
 	};
 </script>
 
-<span data-tone={tone} class="inline-flex items-center border rounded-full px-2 py-[0.15rem] text-(length:--chv-text-xs) font-semibold tracking-[0.08em] uppercase whitespace-nowrap {toneClasses[tone]}">{label}</span>
+{#if domain}
+	<!-- Preserve explicit null (for example an unobserved power state) so the
+	     domain visual is not derived from the display label. -->
+	<DomainStatusBadge {domain} value={value === undefined ? label : value} {source} labelOverride={domainLabelOverride} />
+{:else}
+	<span data-tone={tone} class="inline-flex items-center border rounded-sm px-1.5 py-0.5 text-(length:--chv-text-xs) font-medium normal-case whitespace-nowrap {toneClasses[tone]}">{label}</span>
+{/if}

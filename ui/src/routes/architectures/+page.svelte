@@ -102,18 +102,18 @@
 	.page {
 		display: flex;
 		flex-direction: column;
-		gap: 1.25rem;
+		gap: 0.65rem;
 	}
 
 	.page-header {
 		display: flex;
 		justify-content: space-between;
-		align-items: flex-start;
-		gap: 1rem;
+		align-items: center;
+		gap: 0.75rem;
 	}
 
 	.page-title {
-		font-size: var(--chv-text-lg);
+		font-size: var(--chv-text-2xl);
 		font-weight: 700;
 		margin: 0;
 	}
@@ -121,13 +121,13 @@
 	.page-subtitle {
 		margin: 0;
 		font-size: var(--chv-text-sm);
-		color: var(--chv-color-neutral-600);
+		color: var(--shell-text-secondary);
 	}
 
 	.grid {
 		display: grid;
-		grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-		gap: 0.75rem;
+		grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
+		gap: 0.5rem;
 	}
 
 	.error-banner {

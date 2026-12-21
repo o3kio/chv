@@ -8,13 +8,13 @@
   "theme": "light",
   "viewport": "default",
   "status": "passed",
-  "durationMs": 492,
-  "startedAt": "2026-12-20T17:16:45.456Z",
-  "finishedAt": "2026-12-20T17:16:45.948Z",
+  "durationMs": 696,
+  "startedAt": "2026-12-21T20:07:57.023Z",
+  "finishedAt": "2026-12-21T20:07:57.719Z",
   "checks": [
     {
       "name": "drift-guidance",
-      "detail": "Desired (applied): architecture baseline. Observed (runtime): live inventory snapshot. Reconcile drift manually — never auto-applied. Drift compares the applied desired configuration (baseline) with observed runtime inventory. Review each difference, investigate the runtime, then edit the architecture and generate a new plan. Apply only after review and confirmation; destructive changes always require typed confirmation and are never applied automatically."
+      "detail": "Desired (applied): architecture baseline. Observed (runtime): live inventory snapshot. Reconcile drift manually — never auto-applied. Investigation guidance Drift compares the applied desired configuration (baseline) with observed runtime inventory. Review each difference, investigate the runtime, then edit the architecture and generate a new plan. Apply only after review and confirmation; destructive changes always require typed confirmation and are never applied automatically."
     },
     {
       "name": "drift-findings",
@@ -33,9 +33,9 @@
     }
   },
   "sessionMetrics": {
-    "clicks": 2,
+    "clicks": 5,
     "keydowns": 0,
-    "activations": 2,
+    "activations": 5,
     "keyActivations": 0,
     "navigations": [
       "/architectures/arch-qual"

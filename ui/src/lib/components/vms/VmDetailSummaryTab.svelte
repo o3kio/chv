@@ -2,7 +2,6 @@
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
-	import VMMetricsWidget from './VMMetricsWidget.svelte';
 	import VmTechnicalDetails from './VmTechnicalDetails.svelte';
 	import VmSummaryAttachments from './VmSummaryAttachments.svelte';
 	import { Activity } from 'lucide-svelte';
@@ -10,8 +9,6 @@
 	import {
 		activeOperationFromTasks,
 		healthPresentation,
-		notObserved,
-		sourceExplanation,
 		taskStatusTone,
 		valueOrNotAvailable,
 		valueOrNotObserved
@@ -52,14 +49,11 @@
 		snapshotCount = 0
 	}: Props = $props();
 
-	// #799: the posture donut counts real observations only.
-	const observed = $derived((observedPowerState ?? 'unknown').toLowerCase());
 	const healthSignal = $derived(healthPresentation(health));
 	const activeOperation = $derived(activeOperationFromTasks(recentTasks));
 	const host = $derived(
 		valueOrNotAvailable(nodeId, 'Host placement was not supplied for this instance.')
 	);
-	const instanceId = $derived(valueOrNotAvailable(vmId, 'Instance ID was not supplied.'));
 	const desired = $derived(
 		valueOrNotAvailable(
 			desiredPowerState,
@@ -81,18 +75,6 @@
 
 	const summaryProps = $derived([
 		{
-			label: 'Instance',
-			value: name || 'Not available',
-			subtext: name ? undefined : 'Instance name was not supplied.'
-		},
-		{
-			label: 'Reported power state',
-			value: powerState || 'Not observed',
-			subtext: powerStateSource
-				? sourceExplanation(powerStateSource)
-				: 'No state source was reported.'
-		},
-		{
 			label: 'Desired power state',
 			value: desired.value,
 			subtext: desired.subtext ?? 'Control-plane desired state; not an observation.'
@@ -109,20 +91,9 @@
 			subtext: healthSignal.subtext ?? 'Reported health signal; never inferred from power state.'
 		},
 		{
-			label: 'Freshness',
-			...notObserved(
-				'Instance detail does not include an observation timestamp; freshness cannot be computed from fetch time.'
-			)
-		},
-		{
 			label: 'Active operation',
 			value: activeOperation.value,
 			subtext: activeOperation.subtext
-		},
-		{
-			label: 'State source',
-			value: powerStateSource || 'Not available',
-			subtext: sourceExplanation(powerStateSource)
 		},
 		{
 			label: 'vCPUs (allocated)',
@@ -133,11 +104,6 @@
 			label: 'Memory (allocated)',
 			value: memoryValue.value,
 			subtext: memoryValue.subtext ?? 'Configured allocation; utilization is under Monitoring.'
-		},
-		{
-			label: 'Instance ID',
-			...instanceId,
-			...(vmId ? { copyLabel: 'Instance ID' } : {})
 		},
 		{
 			label: 'Host',
@@ -157,18 +123,11 @@
 	<PropertyGrid properties={summaryProps} columns={3} />
 </SectionCard>
 
-<VMMetricsWidget vms={{
-	total: 1,
-	// #799: the posture donut counts real observations only.
-	running: observed === 'running' ? 1 : 0,
-	stopped: observed === 'stopped' ? 1 : 0,
-	error:
-		observed === 'failed' || observed === 'error' || health.toLowerCase() === 'error' ? 1 : 0
-}} />
-
 <VmTechnicalDetails
 	{vmId}
 	{nodeId}
+	{name}
+	{powerState}
 	{powerStateSource}
 	{volumes}
 	{nics}

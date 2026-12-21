@@ -1,5 +1,6 @@
 <script lang="ts">
 	import StatusBadge from './StatusBadge.svelte';
+	import type { StatusDomain } from '#lib/webui/status-visual.ts';
 	import type { ShellTone } from '#lib/shell/app-shell.ts';
 	import { ChevronRight } from 'lucide-svelte';
 
@@ -8,32 +9,42 @@
 		eyebrow?: string;
 		tone?: ShellTone;
 		statusLabel?: string;
+		statusDomain?: StatusDomain;
+		statusValue?: string | null;
+		statusSource?: string;
 		description?: string;
 		parentHref?: string;
 		parentLabel?: string;
 		actions?: import('svelte').Snippet;
 	}
 
-	let { title, eyebrow, tone = 'unknown', statusLabel, description, parentHref, parentLabel, actions }: Props = $props();
+	let { title, eyebrow, tone = 'unknown', statusLabel, statusDomain, statusValue, statusSource, description, parentHref, parentLabel, actions }: Props = $props();
 </script>
 
-<header class="flex justify-between items-start py-4 px-0 border-b border-(--shell-line) mb-4 gap-8 max-[768px]:flex-col max-[768px]:gap-4">
-	<div class="flex flex-col gap-1 flex-1">
+<header class="flex justify-between items-start py-2 px-0 border-b border-(--shell-line) mb-3 gap-4 max-[768px]:flex-col max-[768px]:gap-2">
+	<div class="flex flex-col gap-0.5 flex-1">
 		{#if parentHref && parentLabel}
 			<nav class="flex items-center gap-1 text-(length:--chv-text-xs) text-(--shell-text-muted)">
-				<a href={parentHref} class="text-inherit no-underline hover:text-(--shell-text)">{parentLabel}</a>
+				<a href={parentHref} class="resource-detail-parent text-inherit no-underline hover:text-(--shell-text)">{parentLabel}</a>
 				<ChevronRight size={12} class="opacity-50" />
 			</nav>
 		{/if}
 		
-		<div class="flex items-baseline gap-3">
+			<div class="flex flex-wrap items-baseline gap-2">
 			<div class="flex flex-col">
-				{#if eyebrow}<span class="text-(length:--chv-text-xs) font-bold uppercase tracking-wider text-(--shell-text-muted)">{eyebrow}</span>{/if}
-				<h1 class="text-(length:--chv-text-2xl) font-bold text-(--shell-text) m-0 leading-[1.1]">{title}</h1>
+				{#if eyebrow}<span class="text-(length:--chv-text-xs) font-medium text-(--shell-text-muted)">{eyebrow}</span>{/if}
+				<h1 class="text-(length:--chv-text-2xl) font-semibold text-(--shell-text) m-0 leading-tight">{title}</h1>
 			</div>
 			
 			<div>
-				<StatusBadge label={statusLabel || 'unknown'} {tone} />
+				<StatusBadge
+					label={statusLabel || 'unknown'}
+					{tone}
+					domain={statusDomain}
+					value={statusValue}
+					source={statusSource}
+					domainLabelOverride={statusDomain ? statusLabel : undefined}
+				/>
 			</div>
 		</div>
 
@@ -48,3 +59,14 @@
 		</div>
 	{/if}
 </header>
+
+<style>
+	@media (pointer: coarse) {
+		.resource-detail-parent {
+			display: inline-flex;
+			align-items: center;
+			min-width: var(--control-height-comfortable);
+			min-height: var(--control-height-comfortable);
+		}
+	}
+</style>
