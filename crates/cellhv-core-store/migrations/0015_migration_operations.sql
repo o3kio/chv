@@ -132,6 +132,11 @@ CREATE TABLE migration_records (
     activated_at TEXT,
     refusal_code TEXT,
     refusal_reason TEXT,
+    resolution_note TEXT,
+    resolution_completed INTEGER CHECK (
+        resolution_completed IS NULL OR resolution_completed IN (0, 1)
+    ),
+    resolution_recorded_at TEXT,
     terminal_at TEXT,
     active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
@@ -147,7 +152,9 @@ CREATE TABLE migration_records (
         )
     ),
     CHECK ((intent_cleared_at IS NULL) = (intent_clear_reason IS NULL)),
-    CHECK ((refusal_code IS NULL) = (refusal_reason IS NULL))
+    CHECK ((refusal_code IS NULL) = (refusal_reason IS NULL)),
+    CHECK ((resolution_note IS NULL) = (resolution_recorded_at IS NULL)),
+    CHECK ((resolution_note IS NULL) = (resolution_completed IS NULL))
 ) STRICT;
 
 CREATE UNIQUE INDEX migration_records_active_vm_idx

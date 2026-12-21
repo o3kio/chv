@@ -3074,6 +3074,14 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
             "MIGRATION_UNSUPPORTED_QCOW2",
         ),
         (
+            RuntimeFailure::MigrationVolumeReadOnly,
+            "MIGRATION_VOLUME_READ_ONLY",
+        ),
+        (
+            RuntimeFailure::MigrationUnsupportedNetwork,
+            "MIGRATION_UNSUPPORTED_NETWORK",
+        ),
+        (
             RuntimeFailure::MigrationDiskBufferedIo,
             "MIGRATION_DISK_BUFFERED_IO",
         ),
@@ -3088,10 +3096,6 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
         (
             RuntimeFailure::MigrationActivationFailed,
             "MIGRATION_ACTIVATION_FAILED",
-        ),
-        (
-            RuntimeFailure::MigrationOutputUnknown,
-            "MIGRATION_OUTPUT_UNKNOWN",
         ),
         (
             RuntimeFailure::MigrationSourceResumed,
@@ -3333,10 +3337,10 @@ async fn migration_post_send_unknown_is_inspect_required_quarantined_and_never_r
             && failure.operation_id.as_ref() == Some(&migration_op)
     }));
     assert!(
-        report.failures.iter().all(|failure| {
-            failure.code != ExecutionFailureCode::MigrationOutputUnknown
-                && failure.code != ExecutionFailureCode::MigrationActivationFailed
-        }),
+        report
+            .failures
+            .iter()
+            .all(|failure| { failure.code != ExecutionFailureCode::MigrationActivationFailed }),
         "the migration cutover-unknown code must be preserved"
     );
     stop(f).await;

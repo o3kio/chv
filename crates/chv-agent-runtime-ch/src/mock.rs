@@ -613,6 +613,48 @@ impl HostResourceController for MockHostResourceController {
 /// `(vm_id, snapshot_dir, operation_id)` recorded for a fresh restore call.
 pub type RestoreSnapshotFreshCall = (String, String, Option<String>);
 
+/// Broadcast wakeup used by mock migration receive controls to model the
+/// standby VMM deletion interrupting an in-flight receive/readiness wait.
+/// Receivers subscribe before waiting, so an abort signal cannot be lost to a
+/// scheduling gap; the counter is incremented on every `fire()`.
+#[derive(Debug, Clone)]
+pub struct MigrationAbortSignal {
+    generation: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for MigrationAbortSignal {
+    fn default() -> Self {
+        Self {
+            generation: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+impl MigrationAbortSignal {
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    fn fire(&self) {
+        self.generation.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+}
+
+async fn wait_for_abort(receiver: &mut tokio::sync::watch::Receiver<u64>, mut seen: u64) -> bool {
+    loop {
+        let current = *receiver.borrow_and_update();
+        if current != seen {
+            return true;
+        }
+        seen = current;
+        if receiver.changed().await.is_err() {
+            return false;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockCloudHypervisorAdapter {
     pub vms: Arc<Mutex<HashMap<String, VmConfig>>>,
@@ -708,6 +750,26 @@ pub struct MockCloudHypervisorAdapter {
     pub migration_calls: Arc<Mutex<Vec<String>>>,
     /// When true, `receive_migration_ready` fails with `Timeout`.
     pub migration_receive_ready_failure: Arc<Mutex<bool>>,
+    /// One-shot deterministic park inside `receive_migration` after the call
+    /// is recorded and `migration_receive_started` fires; the call waits for
+    /// `migration_receive_release` or the standby VMM being deleted
+    /// (`migration_receive_aborted`). Lets tests cancel while the receiver
+    /// task is awaiting the incoming transfer without force-dropping it.
+    pub migration_receive_park: Arc<Mutex<bool>>,
+    pub migration_receive_started: Arc<tokio::sync::Notify>,
+    pub migration_receive_release: Arc<tokio::sync::Notify>,
+    /// One-shot deterministic park inside `receive_migration_ready` after the
+    /// ready call is recorded and `migration_receive_ready_started` fires; the
+    /// wait ends on `migration_receive_ready_release` or standby deletion.
+    /// Lets tests cancel while the runtime is awaiting receiver readiness.
+    pub migration_receive_ready_park: Arc<Mutex<bool>>,
+    pub migration_receive_ready_started: Arc<tokio::sync::Notify>,
+    pub migration_receive_ready_release: Arc<tokio::sync::Notify>,
+    /// Incremented whenever `delete_vm` succeeds, modelling the real adapter
+    /// closing the standby VMM API socket so an in-flight receive fails.
+    pub migration_receive_aborted: Arc<MigrationAbortSignal>,
+    /// Fires once a parked `receive_migration` exits (release or abort).
+    pub migration_receive_finished: Arc<tokio::sync::Notify>,
     /// One-shot deterministic park inside `send_migration` after the call is
     /// recorded and before it returns: `migration_send_started` fires and the
     /// call waits for `migration_send_release`. Lets tests inspect durable
@@ -891,6 +953,20 @@ impl MockCloudHypervisorAdapter {
         *self.migration_send_park.lock().unwrap() = true;
     }
 
+    /// Park the next `receive_migration` call after it records the call and
+    /// fires `migration_receive_started`; it waits for release or standby
+    /// deletion. One-shot.
+    pub fn park_next_migration_receive(&self) {
+        *self.migration_receive_park.lock().unwrap() = true;
+    }
+
+    /// Park the next `receive_migration_ready` call after it records the call
+    /// and fires `migration_receive_ready_started`; it waits for release or
+    /// standby deletion. One-shot.
+    pub fn park_next_migration_receive_ready(&self) {
+        *self.migration_receive_ready_park.lock().unwrap() = true;
+    }
+
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
     /// tests to distinguish a running guest from an already paused/stopped
     /// one without driving a full create.
@@ -1025,6 +1101,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             });
         }
         self.vm_states.lock().unwrap().remove(vm_id);
+        self.migration_receive_aborted.fire();
         Ok(())
     }
 
@@ -1439,6 +1516,22 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             "receive:{vm_id}:{receiver_url}:{}",
             operation_id.unwrap_or("-")
         ));
+        let mut abort = self.migration_receive_aborted.subscribe();
+        let abort_seen = *abort.borrow();
+        if std::mem::take(&mut *self.migration_receive_park.lock().unwrap()) {
+            self.migration_receive_started.notify_one();
+            tokio::select! {
+                _ = self.migration_receive_release.notified() => {}
+                _ = wait_for_abort(&mut abort, abort_seen) => {
+                    self.migration_receive_finished.notify_one();
+                    return Err(ChvError::NotFound {
+                        resource: "vm".to_string(),
+                        id: vm_id.to_string(),
+                    });
+                }
+            }
+            self.migration_receive_finished.notify_one();
+        }
         if *self.migration_timeout.lock().unwrap() {
             return Err(ChvError::Timeout {
                 operation: "receive-migration (mock)".to_string(),
@@ -1474,6 +1567,19 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .push(format!("ready:{receiver_url}"));
+        let mut abort = self.migration_receive_aborted.subscribe();
+        let abort_seen = *abort.borrow();
+        if std::mem::take(&mut *self.migration_receive_ready_park.lock().unwrap()) {
+            self.migration_receive_ready_started.notify_one();
+            tokio::select! {
+                _ = self.migration_receive_ready_release.notified() => {}
+                _ = wait_for_abort(&mut abort, abort_seen) => {
+                    return Err(ChvError::Internal {
+                        reason: "standby VMM deleted while awaiting receiver readiness".to_string(),
+                    });
+                }
+            }
+        }
         if *self.migration_receive_ready_failure.lock().unwrap() {
             return Err(ChvError::Timeout {
                 operation: format!("waiting for the migration receiver on {receiver_url}"),

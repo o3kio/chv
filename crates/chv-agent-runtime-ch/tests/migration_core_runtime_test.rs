@@ -19,10 +19,11 @@ use cellhv_core_operations::{
     SubmitMutation,
 };
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, HostId, HostIdentity, IdempotencyKey, MigrationId, MigrationMode,
-    MigrationPhase, MigrationRestartClass, MigrationRole, ObservedPowerState, Operation,
-    OperationId, OperationKind, OperationRequestMetadata, OperationStatus, RequestedPowerState,
-    ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
+    BootSpec, ComputeSpec, HostId, HostIdentity, HypervisorTuning, IdempotencyKey, MigrationId,
+    MigrationMode, MigrationPhase, MigrationRestartClass, MigrationRole, NetworkAttachmentL2,
+    NetworkAttachmentRef, ObservedPowerState, Operation, OperationId, OperationKind,
+    OperationRequestMetadata, OperationStatus, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
@@ -64,7 +65,10 @@ fn migration_definition(vm_id: &str) -> VmDefinition {
         observed_power_state: ObservedPowerState::Unknown,
         resource_version: ResourceVersion::ONE,
         cloud_init_userdata: None,
-        hypervisor_tuning: None,
+        hypervisor_tuning: Some(HypervisorTuning {
+            memory_shared: Some(true),
+            ..HypervisorTuning::default()
+        }),
         vsock: None,
     }
 }
@@ -274,6 +278,56 @@ impl MigrationHarness {
             .unwrap();
         self.adapter.seed_vm(vm_id, "Running");
         vm_id_type
+    }
+
+    async fn create_running_source_with(&self, definition: VmDefinition) -> VmId {
+        let vm_id = definition.id.clone();
+        let vm_name = vm_id.as_str().to_string();
+        self.authority
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                &format!("create-{vm_name}"),
+                &format!("key-create-{vm_name}"),
+                1,
+            ))
+            .await
+            .unwrap();
+        self.authority
+            .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Running)
+            .await
+            .unwrap();
+        self.authority
+            .submit(submission(
+                MutationCommand::StartVm {
+                    vm_id: vm_id.clone(),
+                },
+                &format!("start-{vm_name}"),
+                &format!("key-start-{vm_name}"),
+                1,
+            ))
+            .await
+            .unwrap();
+        self.adapter.seed_vm(&vm_name, "Running");
+        vm_id
+    }
+
+    async fn create_destination_vm_with(&self, definition: VmDefinition) -> VmId {
+        let vm_id = definition.id.clone();
+        let vm_name = vm_id.as_str().to_string();
+        self.authority
+            .submit(submission(
+                MutationCommand::CreateVm { definition },
+                &format!("create-{vm_name}"),
+                &format!("key-create-{vm_name}"),
+                1,
+            ))
+            .await
+            .unwrap();
+        self.authority
+            .persist_observed_vm_state(vm_id.clone(), ObservedPowerState::Stopped)
+            .await
+            .unwrap();
+        vm_id
     }
 
     async fn create_destination_vm(&self, vm_id: &str) -> VmId {
@@ -606,13 +660,13 @@ async fn source_post_send_unknown_is_needs_attention_and_never_resumes() {
     let operation_id = source_entry.operation.id.clone();
     assert_eq!(
         h.runtime.execute(source_entry.clone()).await.unwrap_err(),
-        RuntimeFailure::MigrationOutputUnknown
+        RuntimeFailure::MigrationCutoverUnknown
     );
     let record = h.record("m-unknown", MigrationRole::Source).await;
     assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
     assert_eq!(
         record.refusal_code.as_deref(),
-        Some("MIGRATION_OUTPUT_UNKNOWN")
+        Some("MIGRATION_CUTOVER_UNKNOWN")
     );
     assert!(record.intent_recorded_at.is_some());
     assert!(record.send_invoked_at.is_some());
@@ -646,7 +700,7 @@ async fn source_post_send_unknown_is_needs_attention_and_never_resumes() {
     .unwrap();
     assert_eq!(
         h.runtime.execute(source_entry.clone()).await.unwrap_err(),
-        RuntimeFailure::MigrationOutputUnknown
+        RuntimeFailure::MigrationCutoverUnknown
     );
     assert_eq!(h.migration_calls().len(), 1, "replay must not resend");
     let marker = h
@@ -1130,6 +1184,484 @@ async fn cancel_migration_operation_is_effect_free_and_requires_durable_marker()
         RuntimeFailure::MigrationPreconditionFailed
     );
     assert!(h.controller_calls().is_empty());
+    assert!(h.migration_calls().is_empty());
+    h.finish().await;
+}
+
+fn migration_network(l2: Option<NetworkAttachmentL2>) -> NetworkAttachmentRef {
+    NetworkAttachmentRef {
+        attachment_id: "nic-0".to_owned(),
+        network_ref: "net-0".to_owned(),
+        mac_address: None,
+        addressing: None,
+        firewall_policy_json: None,
+        l2,
+    }
+}
+
+fn valid_l2() -> NetworkAttachmentL2 {
+    NetworkAttachmentL2 {
+        vlan_id: None,
+        uplink_iface: Some("eth1".to_owned()),
+        l2_segment_id: Some("seg-a".to_owned()),
+        mtu: None,
+        dhcp_mode: Some("external".to_owned()),
+        migratable: true,
+        role: Some("tenant".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn destination_pre_send_cancel_while_awaiting_receiver_rolls_back_safely() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-cancel-recv").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-cancel-recv",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    h.adapter.park_next_migration_receive();
+    h.adapter.park_next_migration_receive_ready();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    let receive_started = h.adapter.migration_receive_started.notified();
+    let ready_started = h.adapter.migration_receive_ready_started.notified();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        receive_started.await;
+        ready_started.await;
+    })
+    .await
+    .expect("receiver handshake should start and park");
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-cancel-recv"));
+    let receive_finished = h.adapter.migration_receive_finished.notified();
+
+    h.authority
+        .submit(cancel_submission(
+            "m-cancel-recv",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("cancellation must interrupt the awaiting receiver")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationPreconditionFailed));
+    tokio::time::timeout(Duration::from_secs(5), receive_finished)
+        .await
+        .expect("standby deletion must terminate the spawned receive task without aborting it");
+
+    let record = h.record("m-cancel-recv", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.receive_started_at.is_none());
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(!h.adapter.vms.lock().unwrap().contains_key("vm-cancel-recv"));
+    let calls = h.controller_calls();
+    assert!(calls.iter().any(|line| line == "detach:vol-0"), "{calls:?}");
+    assert!(calls.iter().any(|line| line == "close:vol-0"), "{calls:?}");
+    assert_eq!(h.controller.standby_open_calls.lock().unwrap().len(), 1);
+    let cancel_op = OperationId::new(
+        cellhv_core_types::migration_cancel_operation_id(
+            &MigrationId::new("m-cancel-recv").unwrap(),
+            MigrationRole::Destination,
+        )
+        .unwrap()
+        .to_string(),
+    )
+    .unwrap();
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_post_receive_start_definitive_error_parks_needs_attention_without_cleanup() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-fail").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    *h.adapter.migration_definitive_failure.lock().unwrap() = true;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-fail",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h.record("m-dst-fail", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.receive_started_at.is_some());
+    assert!(record.receive_completed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst-fail"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "post-receive-start failure must not clean standby/release tickets: {calls:?}"
+    );
+    let migration_calls_before_replay = h.migration_calls().len();
+    assert_eq!(migration_calls_before_replay, 2);
+
+    // Replay preserves NeedsAttention/CutoverUnknown and performs no cleanup
+    // or second receive.
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst-fail"));
+    assert_eq!(h.migration_calls().len(), migration_calls_before_replay);
+    let record = h.record("m-dst-fail", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_post_receive_start_cancellation_parks_needs_attention_without_cleanup() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-cancel-post").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-cancel-post",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    h.adapter.park_next_migration_receive();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_receive_started.notified(),
+    )
+    .await
+    .expect("receive should start and park");
+    let mut record = h
+        .record("m-dst-cancel-post", MigrationRole::Destination)
+        .await;
+    for _ in 0..500 {
+        if record.receive_started_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        record = h
+            .record("m-dst-cancel-post", MigrationRole::Destination)
+            .await;
+    }
+    assert!(record.receive_started_at.is_some());
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-cancel-post",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("post-receive-start cancellation must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+    let record = h
+        .record("m-dst-cancel-post", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.receive_started_at.is_some());
+    assert!(record.receive_completed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-cancel-post"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "post-receive-start cancellation must not clean standby/release tickets: {calls:?}"
+    );
+    let cancel_op = OperationId::new(
+        cellhv_core_types::migration_cancel_operation_id(
+            &MigrationId::new("m-dst-cancel-post").unwrap(),
+            MigrationRole::Destination,
+        )
+        .unwrap()
+        .to_string(),
+    )
+    .unwrap();
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::NeedsAttention)
+    );
+    let finished = h.adapter.migration_receive_finished.notified();
+    h.adapter.migration_receive_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("released receive task should finish");
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn migration_preflight_refuses_read_only_memory_and_network_before_effects() {
+    let h = MigrationHarness::new().await;
+
+    let mut source_read_only = migration_definition("vm-src-ro");
+    source_read_only.storage[0].read_only = true;
+    let vm_id = h.create_running_source_with(source_read_only).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-ro",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationVolumeReadOnly
+    );
+    let record = h.record("m-src-ro", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_VOLUME_READ_ONLY")
+    );
+    assert!(record.send_invoked_at.is_none());
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(h.migration_calls().is_empty());
+
+    let mut source_memory = migration_definition("vm-src-mem");
+    source_memory.hypervisor_tuning = None;
+    let vm_id = h.create_running_source_with(source_memory).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-mem",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationMemoryNotShared
+    );
+    let record = h.record("m-src-mem", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_MEMORY_NOT_SHARED")
+    );
+    assert!(record.send_invoked_at.is_none());
+    assert!(!record.active);
+    assert!(h.migration_calls().is_empty());
+
+    let mut source_network = migration_definition("vm-src-net");
+    source_network.networks = vec![migration_network(None)];
+    let vm_id = h.create_running_source_with(source_network).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-net",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationUnsupportedNetwork
+    );
+    let record = h.record("m-src-net", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_UNSUPPORTED_NETWORK")
+    );
+    assert!(record.send_invoked_at.is_none());
+    assert!(!record.active);
+    assert!(h.migration_calls().is_empty());
+
+    let mut destination_read_only = migration_definition("vm-dst-ro");
+    destination_read_only.storage[0].read_only = true;
+    let vm_id = h.create_destination_vm_with(destination_read_only).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-ro",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationVolumeReadOnly
+    );
+    let record = h.record("m-dst-ro", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_VOLUME_READ_ONLY")
+    );
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(!h.adapter.vms.lock().unwrap().contains_key("vm-dst-ro"));
+
+    let mut destination_memory = migration_definition("vm-dst-mem");
+    destination_memory.hypervisor_tuning = Some(HypervisorTuning {
+        memory_shared: Some(false),
+        memory_hugepages: Some(false),
+        ..HypervisorTuning::default()
+    });
+    let vm_id = h.create_destination_vm_with(destination_memory).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-mem",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationMemoryNotShared
+    );
+    let record = h.record("m-dst-mem", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_MEMORY_NOT_SHARED")
+    );
+    assert!(!record.active);
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+
+    let mut destination_network = migration_definition("vm-dst-net");
+    destination_network.networks = vec![migration_network(Some(NetworkAttachmentL2 {
+        migratable: false,
+        dhcp_mode: Some("none".to_owned()),
+        l2_segment_id: Some("seg-a".to_owned()),
+        uplink_iface: Some("eth1".to_owned()),
+        ..NetworkAttachmentL2::default()
+    }))];
+    let vm_id = h.create_destination_vm_with(destination_network).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-net",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationUnsupportedNetwork
+    );
+    let record = h.record("m-dst-net", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_UNSUPPORTED_NETWORK")
+    );
+    assert!(!record.active);
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(!h.adapter.vms.lock().unwrap().contains_key("vm-dst-net"));
+
+    let mut destination_dhcp = migration_definition("vm-dst-dhcp");
+    destination_dhcp.networks = vec![migration_network(Some(NetworkAttachmentL2 {
+        dhcp_mode: None,
+        ..valid_l2()
+    }))];
+    let vm_id = h.create_destination_vm_with(destination_dhcp).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-dhcp",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        RuntimeFailure::MigrationUnsupportedNetwork
+    );
+    let record = h.record("m-dst-dhcp", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_UNSUPPORTED_NETWORK")
+    );
+    assert!(!record.active);
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
     assert!(h.migration_calls().is_empty());
     h.finish().await;
 }

@@ -7015,6 +7015,66 @@ mod tests {
                 .operation_id,
             cancel_id
         );
+        // Operator resolution goes through the authority boundary: only an
+        // active NeedsAttention record is resolvable, destination completion
+        // requires activation proof, and inspection notes preserve refusal
+        // evidence through the actor.
+        assert!(authority
+            .resolve_migration_needs_attention(
+                migration_id.clone(),
+                MigrationRole::Destination,
+                operation_id.clone(),
+                false,
+                "must not resolve an in-flight standby".to_owned(),
+            )
+            .await
+            .is_err());
+        let attention = authority
+            .record_migration_needs_attention(
+                migration_id.clone(),
+                MigrationRole::Destination,
+                operation_id.clone(),
+                Some("MIGRATION_CUTOVER_UNKNOWN".to_owned()),
+                "destination state requires inspection".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(authority
+            .resolve_migration_needs_attention(
+                migration_id.clone(),
+                MigrationRole::Destination,
+                operation_id.clone(),
+                true,
+                "must not complete without activation proof".to_owned(),
+            )
+            .await
+            .is_err());
+        let resolved = authority
+            .resolve_migration_needs_attention(
+                migration_id.clone(),
+                MigrationRole::Destination,
+                operation_id.clone(),
+                false,
+                "operator inspected; awaiting activation proof".to_owned(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.local_phase, MigrationPhase::NeedsAttention);
+        assert!(resolved.active);
+        assert_eq!(
+            resolved.resolution_note.as_deref(),
+            Some("operator inspected; awaiting activation proof")
+        );
+        assert_eq!(resolved.resolution_completed, Some(false));
+        assert_eq!(
+            resolved.refusal_code.as_deref(),
+            Some("MIGRATION_CUTOVER_UNKNOWN")
+        );
+        assert_eq!(
+            resolved.refusal_reason.as_deref(),
+            Some("destination state requires inspection")
+        );
         authority.shutdown().await.unwrap();
         join.join().await.unwrap();
     }

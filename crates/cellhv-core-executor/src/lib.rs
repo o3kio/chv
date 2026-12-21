@@ -85,6 +85,8 @@ pub enum RuntimeFailure {
     /// into a generic conflict.
     MigrationUnsupportedLocalStorage,
     MigrationUnsupportedQcow2,
+    MigrationVolumeReadOnly,
+    MigrationUnsupportedNetwork,
     MigrationDiskBufferedIo,
     MigrationMemoryNotShared,
     /// Post-send migration outcome unknown. Non-terminal: the executor leaves
@@ -94,10 +96,6 @@ pub enum RuntimeFailure {
     /// Destination activation/promotion failed or timed out after cutover.
     /// Non-terminal NeedsAttention/InspectRequired, never rollback/resume.
     MigrationActivationFailed,
-    /// Output-unknown send failure where Cloud Hypervisor did not prove the
-    /// source resumed (for example connection loss mid-transfer). Treated as
-    /// ambiguous/InspectRequired.
-    MigrationOutputUnknown,
     /// Typed ADR-033 signal that send failed and Cloud Hypervisor resumed the
     /// source. Clears source intent only under explicit proof/recovery rules;
     /// never an implicit source-start authorization.
@@ -138,11 +136,12 @@ impl RuntimeFailure {
             Self::MigrationDestCapacity => "MIGRATION_DEST_CAPACITY",
             Self::MigrationUnsupportedLocalStorage => "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
             Self::MigrationUnsupportedQcow2 => "MIGRATION_UNSUPPORTED_QCOW2",
+            Self::MigrationVolumeReadOnly => "MIGRATION_VOLUME_READ_ONLY",
+            Self::MigrationUnsupportedNetwork => "MIGRATION_UNSUPPORTED_NETWORK",
             Self::MigrationDiskBufferedIo => "MIGRATION_DISK_BUFFERED_IO",
             Self::MigrationMemoryNotShared => "MIGRATION_MEMORY_NOT_SHARED",
             Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
-            Self::MigrationOutputUnknown => "MIGRATION_OUTPUT_UNKNOWN",
             Self::MigrationSourceResumed => "MIGRATION_SOURCE_RESUMED",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
@@ -199,7 +198,6 @@ pub enum ExecutionFailureCode {
     RuntimeAmbiguous,
     MigrationCutoverUnknown,
     MigrationActivationFailed,
-    MigrationOutputUnknown,
 }
 
 impl ExecutionFailureCode {
@@ -217,7 +215,6 @@ impl ExecutionFailureCode {
             Self::RuntimeAmbiguous => "RUNTIME_AMBIGUOUS",
             Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
-            Self::MigrationOutputUnknown => "MIGRATION_OUTPUT_UNKNOWN",
         }
     }
 }
@@ -1073,13 +1070,6 @@ async fn execute_one(
                 operation_id: Some(work.operation_id),
                 subject: work.subject,
                 code: ExecutionFailureCode::MigrationActivationFailed,
-            })
-        }
-        Err(RuntimeFailure::MigrationOutputUnknown) => {
-            return WorkOutcome::Failure(ExecutionFailure {
-                operation_id: Some(work.operation_id),
-                subject: work.subject,
-                code: ExecutionFailureCode::MigrationOutputUnknown,
             })
         }
         Err(error) => TerminalOutcome::Failed(error.into_json()),
