@@ -43,13 +43,13 @@ use crate::restore_marker::{
 };
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
-    AuthorityHandle, CanonicalRequest, MigrationCancellationOutcome, MigrationRecord,
-    MutationCommand, OperationJournalEntry,
+    AuthorityActorError, AuthorityHandle, CanonicalRequest, MigrationCancellationOutcome,
+    MigrationRecord, MutationCommand, OperationJournalEntry, OperationServiceError,
 };
 use cellhv_core_types::{
-    migration_cancel_operation_id, migration_operation_id, validate_migration_receiver_url,
-    MigrationId, MigrationPhase, MigrationRole, OperationKind, RequestedPowerState,
-    StorageAttachmentRef, VmDefinition, VmId,
+    migration_cancel_operation_id, migration_operation_id, MigrationId, MigrationMode,
+    MigrationPhase, MigrationRole, OperationKind, RequestedPowerState, StorageAttachmentRef,
+    VmDefinition, VmId,
 };
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
@@ -317,6 +317,14 @@ fn nfs_attachment_identity(
 /// case-insensitive read (then normalizes to the canonical token); any
 /// other value is refused instead of silently becoming `Raw` or falling
 /// back to autodetect.
+fn canonical_persisted_migration_image_type(value: Option<&str>) -> Option<&'static str> {
+    match value? {
+        "Raw" => Some("raw"),
+        "Qcow2" => Some("qcow2"),
+        _ => None,
+    }
+}
+
 fn declared_image_type(value: Option<&str>) -> Result<Option<&'static str>, ChvError> {
     value
         .map(|declared| {
@@ -435,6 +443,14 @@ pub struct CloudHypervisorCoreRuntime {
     /// `receiver_ready_at` -> `receive_started_at` window. `None` in all
     /// production paths.
     migration_post_receiver_ready_gate: Mutex<Option<MigrationPostReceiverReadyGate>>,
+    /// Doc-hidden integration-test gate immediately before a completed
+    /// migration's pending-cancellation drain/consume. `None` in all
+    /// production paths.
+    migration_completed_cancellation_gate: Mutex<Option<MigrationPostReceiverReadyGate>>,
+    /// Doc-hidden integration-test gate immediately before a pre-send
+    /// rollback/terminal-replay pending-cancellation consume. `None` in all
+    /// production paths.
+    migration_pre_send_cancellation_gate: Mutex<Option<MigrationPostReceiverReadyGate>>,
     /// E04 M2: live-disk copy gate. Fail-closed by default; production wires
     /// the NodeCache-backed oracle.
     volume_in_use: Arc<dyn VolumeInUseOracle>,
@@ -489,6 +505,8 @@ impl CloudHypervisorCoreRuntime {
             migration_activation_timeout: Duration::from_secs(60),
             migration_receiver_ready_timeout: Duration::from_secs(5),
             migration_post_receiver_ready_gate: Mutex::new(None),
+            migration_completed_cancellation_gate: Mutex::new(None),
+            migration_pre_send_cancellation_gate: Mutex::new(None),
             volume_in_use: Arc::new(AssumeVolumeInUse),
             volume_generation: Arc::new(AssumeVolumeUnobserved),
         }
@@ -584,8 +602,36 @@ impl CloudHypervisorCoreRuntime {
 
     /// De-envelope the canonical request into its command. A value that is not
     /// the canonical envelope shape is a malformed request.
+    /// Detect a raw shared-storage migration request that explicitly tries to
+    /// smuggle the pause-first option into the canonical envelope. The Core
+    /// `MigrationCommand` intentionally has no `pause_first` field; this
+    /// check exists only to preserve the exact contract refusal code.
+    fn request_has_pause_first_shared_migration(request: &serde_json::Value) -> bool {
+        let Some(command) = request.get("command").and_then(|value| value.as_object()) else {
+            return false;
+        };
+        command.get("command").and_then(|value| value.as_str()) == Some("migrate_vm")
+            && command.get("mode").and_then(|value| value.as_str()) == Some("shared_storage_memory")
+            && command.get("pause_first").and_then(|value| value.as_bool()) == Some(true)
+    }
+
     fn request_command(request: &serde_json::Value) -> Result<MutationCommand, RuntimeFailure> {
-        let envelope = match CanonicalRequest::try_from_value(request) {
+        // Recognize `pause_first=true` on a shared-mode raw request, strip
+        // only that field to recover the deterministic identity for the
+        // durable refusal, then deserialize strictly. Every other unknown
+        // field still fails closed as InvalidRequest.
+        let normalized;
+        let value = if Self::request_has_pause_first_shared_migration(request) {
+            let mut value = request.clone();
+            if let Some(command) = value.get_mut("command").and_then(|v| v.as_object_mut()) {
+                command.remove("pause_first");
+            }
+            normalized = value;
+            &normalized
+        } else {
+            request
+        };
+        let envelope = match CanonicalRequest::try_from_value(value) {
             Ok(Some(envelope)) => envelope,
             Ok(None) | Err(_) => return Err(RuntimeFailure::InvalidRequest),
         };
@@ -671,24 +717,74 @@ impl CloudHypervisorCoreRuntime {
             "MIGRATION_CUTOVER_UNKNOWN" => Some(RuntimeFailure::MigrationCutoverUnknown),
             "MIGRATION_ACTIVATION_FAILED" => Some(RuntimeFailure::MigrationActivationFailed),
             "MIGRATION_SOURCE_RESUMED" => Some(RuntimeFailure::MigrationSourceResumed),
+            "MIGRATION_DISK_SPEC_UNRESOLVED" => Some(RuntimeFailure::MigrationDiskSpecUnresolved),
+            "MIGRATION_UNSUPPORTED_NAT" => Some(RuntimeFailure::MigrationUnsupportedNat),
+            "MIGRATION_CPU_INCOMPATIBLE" => Some(RuntimeFailure::MigrationCpuIncompatible),
+            "MIGRATION_DEST_PATH_MISMATCH" => Some(RuntimeFailure::MigrationDestPathMismatch),
+            "MIGRATION_PAUSE_FIRST_UNSUPPORTED" => {
+                Some(RuntimeFailure::MigrationPauseFirstUnsupported)
+            }
+            "MIGRATION_VM_UNHEALTHY" => Some(RuntimeFailure::MigrationVmUnhealthy),
+            "MIGRATION_SEED_LOCAL" => Some(RuntimeFailure::MigrationSeedLocal),
+            "MIGRATION_ANTI_AFFINITY" => Some(RuntimeFailure::MigrationAntiAffinity),
+            "MIGRATION_SOURCE_UNREACHABLE" => Some(RuntimeFailure::MigrationSourceUnreachable),
+            "MIGRATION_DEST_UNREACHABLE" => Some(RuntimeFailure::MigrationDestUnreachable),
+            "MIGRATION_DID_NOT_CONVERGE" => Some(RuntimeFailure::MigrationDidNotConverge),
+            "AMBIGUOUS" => Some(RuntimeFailure::Ambiguous),
             _ => None,
         }
     }
 
-    fn map_migration_authority_error(
-        error: cellhv_core_operations::AuthorityActorError,
-    ) -> RuntimeFailure {
+    /// Classify a Core authority error so post-cutover handlers can tell a
+    /// deterministic authority refusal apart from transport/store/authority
+    /// failures in logs and durable evidence while keeping every post-cutover
+    /// outcome non-terminal.
+    fn migration_authority_error_class(error: &AuthorityActorError) -> (&'static str, String) {
         match error {
-            cellhv_core_operations::AuthorityActorError::Service(
-                cellhv_core_operations::OperationServiceError::Refused { code, reason },
-            ) => {
-                warn!(code = %code, reason = %reason, "Core authority refused migration transition");
+            AuthorityActorError::Service(OperationServiceError::Refused { code, reason }) => (
+                "deterministic_authority_refusal",
+                format!("authority refused migration transition code={code} reason={reason}"),
+            ),
+            AuthorityActorError::Service(OperationServiceError::Store(store_error)) => (
+                "authority_store_failure",
+                format!("Core authority store failure: {store_error}"),
+            ),
+            AuthorityActorError::Service(other) => (
+                "authority_service_failure",
+                format!("Core authority service failure: {other}"),
+            ),
+            AuthorityActorError::Unavailable => (
+                "authority_unavailable",
+                "Core authority is unavailable".to_string(),
+            ),
+            other => (
+                "authority_transport_failure",
+                format!("Core authority transport failure: {other}"),
+            ),
+        }
+    }
+
+    fn map_migration_authority_error(error: AuthorityActorError) -> RuntimeFailure {
+        let (kind, detail) = Self::migration_authority_error_class(&error);
+        match error {
+            AuthorityActorError::Service(OperationServiceError::Refused { code, reason }) => {
+                warn!(
+                    code = %code,
+                    reason = %reason,
+                    kind,
+                    "Core authority refused migration transition"
+                );
                 Self::migration_failure_for_code(&code)
                     .unwrap_or(RuntimeFailure::MigrationPreconditionFailed)
             }
             other => {
-                warn!(error = %other, "Core authority migration transition failed; failing closed");
-                RuntimeFailure::MigrationPreconditionFailed
+                warn!(
+                    error = %other,
+                    kind,
+                    detail = %detail,
+                    "Core authority migration transition failed; failing closed as non-terminal ambiguity"
+                );
+                RuntimeFailure::Ambiguous
             }
         }
     }
@@ -698,6 +794,155 @@ impl CloudHypervisorCoreRuntime {
             code: code.to_string(),
             reason: reason.into(),
         }
+    }
+
+    /// Runtime-side canonical migration receiver URL validation. The adapter
+    /// hands the endpoint to `SocketAddr::parse`, which accepts Rust integer
+    /// spellings such as `+49152`/`049152`, and IPv4 broadcast is syntactically
+    /// valid even though it is not a routable migration peer. Require the
+    /// exact canonical `<ipv4>:<port>` text the adapter will dial, then apply
+    /// the shared structural validator and receiver-port pool.
+    fn validate_migration_receiver_url_strict(receiver_url: &str) -> Result<(), RuntimeFailure> {
+        let reject = |detail: String| -> RuntimeFailure {
+            warn!(
+                receiver_url,
+                reason = %detail,
+                "migration receiver URL rejected by canonical runtime validation"
+            );
+            RuntimeFailure::MigrationNetworkUnisolated
+        };
+        let address = receiver_url
+            .strip_prefix("tcp://")
+            .ok_or_else(|| reject("receiver_url must use tcp://<ip>:<port>".to_string()))?;
+        let socket: std::net::SocketAddr = address.parse().map_err(|_| {
+            reject(format!(
+                "receiver_url {receiver_url:?} is not a canonical numeric <ipv4>:<port> endpoint"
+            ))
+        })?;
+        let std::net::SocketAddr::V4(v4) = socket else {
+            return Err(reject(format!(
+                "receiver_url {receiver_url:?} must name an IPv4 address"
+            )));
+        };
+        if socket.to_string() != address {
+            return Err(reject(format!(
+                "receiver_url {receiver_url:?} uses a non-canonical host or port spelling"
+            )));
+        }
+        let host = *v4.ip();
+        if host.is_unspecified()
+            || host.is_loopback()
+            || host.is_multicast()
+            || host.is_broadcast()
+            || host.is_link_local()
+        {
+            return Err(reject(format!(
+                "receiver_url {receiver_url:?} must name a routable migration address"
+            )));
+        }
+        let port = v4.port();
+        if !cellhv_core_types::MIGRATION_RECEIVER_PORTS.contains(&port) {
+            return Err(reject(format!(
+                "receiver_url {receiver_url:?} uses port {port}, outside the approved migration receiver range {}..={}",
+                cellhv_core_types::MIGRATION_RECEIVER_PORTS.start(),
+                cellhv_core_types::MIGRATION_RECEIVER_PORTS.end()
+            )));
+        }
+        cellhv_core_types::validate_migration_receiver_url(receiver_url).map_err(Self::map_err)?;
+        Ok(())
+    }
+
+    /// Normalize one absolute migration path exactly once. Padded values,
+    /// relative paths, `.`/`..` segments, repeated separators, and trailing
+    /// separators are rejected so every later consumer sees the same bytes.
+    fn normalize_migration_absolute_path(value: &str) -> Option<PathBuf> {
+        if value.is_empty()
+            || value != value.trim()
+            || value.contains('\0')
+            || value.contains('\\')
+            || !Path::new(value).is_absolute()
+        {
+            return None;
+        }
+        let mut normalized = PathBuf::from("/");
+        for component in Path::new(value).components() {
+            match component {
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(part) => normalized.push(part),
+                std::path::Component::CurDir
+                | std::path::Component::ParentDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        if normalized.to_string_lossy() != value {
+            return None;
+        }
+        Some(normalized)
+    }
+
+    /// Resolve `path` component-by-component while rejecting existing
+    /// symlink components. Every existing component is inspected with
+    /// `symlink_metadata` (lstat); an existing symlink (including a dangling
+    /// link or one whose target has a missing tail) fails closed instead of
+    /// being followed or lexically appended as an ordinary missing path
+    /// component. Truly absent components are appended unchanged so a missing
+    /// mount path still yields its normalized lexical path for cross-host
+    /// comparison, while seed validation separately requires an existing
+    /// regular file.
+    fn resolve_migration_path_existing_prefix(path: &Path) -> std::io::Result<PathBuf> {
+        let mut resolved = PathBuf::new();
+        let mut missing_tail = false;
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir => {
+                    resolved.push(Path::new("/"));
+                }
+                std::path::Component::CurDir | std::path::Component::ParentDir => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "migration path must be normalized",
+                    ));
+                }
+                std::path::Component::Prefix(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "migration path prefix is unsupported",
+                    ));
+                }
+                std::path::Component::Normal(part) => {
+                    resolved.push(part);
+                    if missing_tail {
+                        continue;
+                    }
+                    match std::fs::symlink_metadata(&resolved) {
+                        Ok(metadata) => {
+                            if metadata.file_type().is_symlink() {
+                                // Reject every existing symlink component
+                                // (including dangling targets and links whose
+                                // target tail is missing): lstat proves the
+                                // component itself is not a symlink, so a
+                                // missing tail can never substitute through a
+                                // link that may later resolve outside the
+                                // export.
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "migration path component {} is a symlink",
+                                        resolved.display()
+                                    ),
+                                ));
+                            }
+                            resolved = std::fs::canonicalize(&resolved)?;
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            missing_tail = true;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// Map an update-compute effector failure to the closed public-safe
@@ -2194,6 +2439,45 @@ impl CloudHypervisorCoreRuntime {
         let release = Arc::new(tokio::sync::Notify::new());
         let mut gate = self
             .migration_post_receiver_ready_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *gate = Some(MigrationPostReceiverReadyGate {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        });
+        (reached, release)
+    }
+
+    /// Doc-hidden integration-test gate immediately before a completed
+    /// migration consumes a pending cancellation marker. Lets tests inject a
+    /// real authority failure after the terminal migration transition.
+    pub fn debug_park_before_migration_completed_cancellation_drain(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut gate = self
+            .migration_completed_cancellation_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *gate = Some(MigrationPostReceiverReadyGate {
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        });
+        (reached, release)
+    }
+
+    /// Doc-hidden integration-test gate immediately before a pre-send terminal
+    /// rollback/replay consumes a pending cancellation marker as
+    /// `PreSendRollback`. Lets tests inject a real authority failure after the
+    /// terminal rollback record was committed.
+    pub fn debug_park_before_migration_pre_send_cancellation_drain(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut gate = self
+            .migration_pre_send_cancellation_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *gate = Some(MigrationPostReceiverReadyGate {
@@ -3850,6 +4134,30 @@ impl CloudHypervisorCoreRuntime {
     }
 }
 
+/// Destination standby resources to unwind with checked evidence.
+struct DestinationCleanupTarget<'a> {
+    vm_id: &'a str,
+    vm_dir: &'a Path,
+    nics: &'a [VmNicAttachmentRef],
+    volumes: &'a [(String, String, bool)],
+    op_id: &'a str,
+    adapter_created: bool,
+}
+
+/// Durable pre-send destination transition that must be committed before any
+/// destructive cleanup or cancellation consumption.
+enum DestinationPreSendTransition<'a> {
+    Refuse {
+        code: &'a str,
+        reason: String,
+        failure: RuntimeFailure,
+    },
+    Rollback {
+        reason: &'a str,
+        failure: RuntimeFailure,
+    },
+}
+
 /// Parsed and authority-verified migration command plus its durable record.
 struct CoreMigrationRequest {
     migration_id: MigrationId,
@@ -3881,6 +4189,25 @@ impl CloudHypervisorCoreRuntime {
                 );
                 RuntimeFailure::MigrationPreconditionFailed
             }
+            // A pre-send migration conflict is the destination stale tap/VM
+            // definition conflict (contract §5.1), not a generic operation
+            // conflict. The source preflight never produces this class.
+            ChvError::AlreadyExists { .. } | ChvError::Conflict { .. } => {
+                warn!(
+                    error = ?error,
+                    "pre-send migration hit a destination/local conflict; refusing as MIGRATION_DEST_CONFLICT"
+                );
+                RuntimeFailure::MigrationDestConflict
+            }
+            ChvError::Precondition { code, .. } => {
+                Self::migration_failure_for_code(&code).unwrap_or_else(|| {
+                    warn!(
+                        code = %code,
+                        "unknown migration precondition code; refusing as MIGRATION_PRECONDITION_FAILED"
+                    );
+                    RuntimeFailure::MigrationPreconditionFailed
+                })
+            }
             other => Self::map_err(other),
         }
     }
@@ -3907,7 +4234,7 @@ impl CloudHypervisorCoreRuntime {
             }
             ChvError::NotFound { .. } => RuntimeFailure::NotFound.code(),
             ChvError::AlreadyExists { .. } | ChvError::Conflict { .. } => {
-                RuntimeFailure::Conflict.code()
+                RuntimeFailure::MigrationDestConflict.code()
             }
             ChvError::Unimplemented { .. } | ChvError::FeatureDisabled { .. } => {
                 RuntimeFailure::Unsupported.code()
@@ -4000,6 +4327,116 @@ impl CloudHypervisorCoreRuntime {
                     ),
                 ));
             }
+            let nfs_mount_path_raw = storage.nfs_mount_path.as_deref();
+            let Some(nfs_mount_path_raw) =
+                nfs_mount_path_raw.filter(|path| !path.trim().is_empty())
+            else {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DEST_PATH_MISMATCH",
+                    format!(
+                        "volume {} carries no nfs_mount_path; live migration cannot prove identical absolute paths and export identity on both hosts",
+                        storage.storage_ref
+                    ),
+                ));
+            };
+            let Some(nfs_mount_path) = Self::normalize_migration_absolute_path(nfs_mount_path_raw)
+            else {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DEST_PATH_MISMATCH",
+                    format!(
+                        "volume {} has a non-normalized or padded nfs_mount_path {nfs_mount_path_raw:?}; live migration requires an identical canonical absolute export path on both hosts",
+                        storage.storage_ref
+                    ),
+                ));
+            };
+            let nfs_fsid_raw = storage.nfs_fsid.as_deref();
+            let Some(nfs_fsid) = nfs_fsid_raw.filter(|fsid| !fsid.trim().is_empty()) else {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DEST_PATH_MISMATCH",
+                    format!(
+                        "volume {} carries no nfs_fsid; live migration cannot prove identical absolute paths and export identity on both hosts",
+                        storage.storage_ref
+                    ),
+                ));
+            };
+            if nfs_fsid != nfs_fsid.trim() {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DEST_PATH_MISMATCH",
+                    format!(
+                        "volume {} has a padded nfs_fsid {nfs_fsid:?}; live migration requires the exact shared export identity",
+                        storage.storage_ref
+                    ),
+                ));
+            }
+            if let Err(reason) = chv_hypervisor_api::resources::nfs_locator_options(
+                nfs_mount_path_raw,
+                nfs_fsid,
+                "raw",
+                true,
+            ) {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DEST_PATH_MISMATCH",
+                    format!(
+                        "volume {} has an invalid nfs export identity: {reason}",
+                        storage.storage_ref
+                    ),
+                ));
+            }
+            if let Some(seed_from_raw) = storage
+                .seed_from
+                .as_deref()
+                .filter(|seed| !seed.trim().is_empty())
+            {
+                let seed_local = |detail: String| {
+                    Self::migration_precondition(
+                        "MIGRATION_SEED_LOCAL",
+                        format!(
+                            "volume {} seed_from {seed_from_raw:?} is not a proven file on the shared nfs export {nfs_mount_path_raw:?}: {detail}",
+                            storage.storage_ref
+                        ),
+                    )
+                };
+                if seed_from_raw != seed_from_raw.trim() {
+                    return Err(seed_local(
+                        "padded path spelling is not accepted".to_string(),
+                    ));
+                }
+                let Some(seed_path) = Self::normalize_migration_absolute_path(seed_from_raw) else {
+                    return Err(seed_local(
+                        "path must be absolute and normalized (no . / .. / repeated or trailing separators)"
+                            .to_string(),
+                    ));
+                };
+                if seed_path == nfs_mount_path || !seed_path.starts_with(&nfs_mount_path) {
+                    return Err(seed_local(
+                        "path is outside the declared nfs export".to_string(),
+                    ));
+                }
+                let resolved_mount = Self::resolve_migration_path_existing_prefix(&nfs_mount_path)
+                    .map_err(|error| {
+                        seed_local(format!("nfs export path could not be resolved: {error}"))
+                    })?;
+                let resolved_seed = Self::resolve_migration_path_existing_prefix(&seed_path)
+                    .map_err(|error| {
+                        seed_local(format!("seed path could not be resolved: {error}"))
+                    })?;
+                if resolved_seed == resolved_mount || !resolved_seed.starts_with(&resolved_mount) {
+                    return Err(seed_local(
+                        "path or one of its symlink components escapes the nfs export".to_string(),
+                    ));
+                }
+                let seed_metadata = std::fs::symlink_metadata(&resolved_seed).map_err(|error| {
+                    seed_local(format!(
+                        "seed path must exist as a regular file on the shared nfs export: {error}"
+                    ))
+                })?;
+                if seed_metadata.file_type().is_symlink() || !seed_metadata.file_type().is_file() {
+                    return Err(seed_local(
+                        "seed path must resolve to a regular file on the shared nfs export"
+                            .to_string(),
+                    ));
+                }
+            }
         }
         let memory_shared = definition
             .hypervisor_tuning
@@ -4084,7 +4521,369 @@ impl CloudHypervisorCoreRuntime {
         Ok(())
     }
 
+    /// Prove the source's *applied* disk configuration matches the live
+    /// definition and was opened with O_DIRECT.
+    ///
+    /// Contract §5.1 `MIGRATION_DISK_SPEC_UNRESOLVED`: the source must read
+    /// and parse its persisted `vm-config.json` (the exact Cloud Hypervisor
+    /// create payload replayed on respawn) rather than assume every disk is
+    /// direct from the desired definition. Missing/malformed/conflicting
+    /// evidence fails closed as unresolved; a resolved entry that explicitly
+    /// lacks `direct=true` is `MIGRATION_DISK_BUFFERED_IO`.
+    fn validate_source_applied_disk_spec(
+        &self,
+        vm_id: &str,
+        definition: &VmDefinition,
+    ) -> Result<(), ChvError> {
+        let unresolved_spec = |detail: String| {
+            Self::migration_precondition(
+                "MIGRATION_DISK_SPEC_UNRESOLVED",
+                format!(
+                    "source vm {vm_id} applied disk spec vm-config.json could not be resolved ({detail}); refusing shared-storage migration because O_DIRECT cannot be proven"
+                ),
+            )
+        };
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
+        let persisted = restore_marker::read_vm_config_json(&vm_dir)
+            .map_err(|reason| unresolved_spec(reason.to_string()))?;
+        let Some(disks) = persisted.get("disks").and_then(|value| value.as_array()) else {
+            return Err(Self::migration_precondition(
+                "MIGRATION_DISK_SPEC_UNRESOLVED",
+                format!(
+                    "source vm {vm_id} persisted vm-config.json has no disks array; refusing shared-storage migration because O_DIRECT cannot be proven"
+                ),
+            ));
+        };
+
+        struct PersistedDisk<'a> {
+            id: Option<&'a str>,
+            path: Option<&'a str>,
+            read_only: bool,
+            image_type: Option<&'a str>,
+            direct: bool,
+        }
+
+        // Parse the complete disk projection strictly before matching:
+        // any malformed field/entry makes the applied spec unprovable.
+        let mut parsed = Vec::with_capacity(disks.len());
+        for (index, disk) in disks.iter().enumerate() {
+            let Some(object) = disk.as_object() else {
+                return Err(unresolved_spec(format!("disks[{index}] is not an object")));
+            };
+            for field in ["id", "path", "image_type"] {
+                if let Some(value) = object.get(field) {
+                    if !value.is_string() {
+                        return Err(unresolved_spec(format!(
+                            "disks[{index}].{field} is not a string"
+                        )));
+                    }
+                }
+            }
+            for field in ["readonly", "direct"] {
+                if let Some(value) = object.get(field) {
+                    if !value.is_boolean() {
+                        return Err(unresolved_spec(format!(
+                            "disks[{index}].{field} is not a boolean"
+                        )));
+                    }
+                }
+            }
+            parsed.push(PersistedDisk {
+                id: object.get("id").and_then(|value| value.as_str()),
+                path: object.get("path").and_then(|value| value.as_str()),
+                read_only: object
+                    .get("readonly")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
+                image_type: object.get("image_type").and_then(|value| value.as_str()),
+                direct: object
+                    .get("direct")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
+            });
+        }
+
+        let mut accounted = vec![false; parsed.len()];
+        for storage in &definition.storage {
+            let unresolved = |detail: String| {
+                Self::migration_precondition(
+                    "MIGRATION_DISK_SPEC_UNRESOLVED",
+                    format!(
+                        "source vm {vm_id} applied disk spec for volume {} is unresolved ({detail}); refusing shared-storage migration because O_DIRECT cannot be proven",
+                        storage.storage_ref
+                    ),
+                )
+            };
+            let expected_image_type = declared_image_type(storage.image_type.as_deref())
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    unresolved("definition carries no canonical raw image type".to_string())
+                })?;
+            let mount_path = storage
+                .nfs_mount_path
+                .as_deref()
+                .ok_or_else(|| unresolved("definition carries no nfs_mount_path".to_string()))?;
+            let mount_path =
+                Self::normalize_migration_absolute_path(mount_path).ok_or_else(|| {
+                    unresolved("definition nfs_mount_path is not normalized absolute".to_string())
+                })?;
+            let mount_path = mount_path
+                .to_str()
+                .ok_or_else(|| unresolved("definition nfs_mount_path is not UTF-8".to_string()))?;
+            let expected_path = chv_hypervisor_api::resources::nfs_volume_locator(
+                mount_path,
+                storage.storage_ref.as_str(),
+            )
+            .map_err(|reason| unresolved(format!("nfs locator path is invalid: {reason}")))?
+            .to_string_lossy()
+            .into_owned();
+
+            let mut matching_indices = Vec::new();
+            for (index, disk) in parsed.iter().enumerate() {
+                let id_matches = disk.id == Some(storage.attachment_id.as_str());
+                let path_matches = disk.path == Some(expected_path.as_str());
+                if id_matches || path_matches {
+                    matching_indices.push(index);
+                }
+            }
+            if matching_indices.len() > 1 {
+                return Err(unresolved(format!(
+                    "vm-config.json has {} conflicting entries for this attachment",
+                    matching_indices.len()
+                )));
+            }
+            let Some(index) = matching_indices.first().copied() else {
+                return Err(unresolved(format!(
+                    "vm-config.json does not carry the requested entry (id {:?}, path {:?})",
+                    storage.attachment_id, expected_path
+                )));
+            };
+            if accounted[index] {
+                return Err(unresolved(
+                    "vm-config.json entry is already claimed by another declared storage entry"
+                        .to_string(),
+                ));
+            }
+            accounted[index] = true;
+            let disk = &parsed[index];
+            if disk.id != Some(storage.attachment_id.as_str())
+                || disk.path != Some(expected_path.as_str())
+            {
+                return Err(unresolved(format!(
+                    "vm-config.json entry has conflicting id {:?} / path {:?}",
+                    disk.id, disk.path
+                )));
+            }
+            if disk.read_only != storage.read_only {
+                return Err(unresolved(format!(
+                    "vm-config.json entry read-only {} does not match definition {}",
+                    disk.read_only, storage.read_only
+                )));
+            }
+            let persisted_image_type = canonical_persisted_migration_image_type(disk.image_type)
+                .ok_or_else(|| {
+                    unresolved(format!(
+                        "vm-config.json entry image_type {:?} is missing, non-string, or unrecognized",
+                        disk.image_type
+                    ))
+                })?;
+            if persisted_image_type != expected_image_type {
+                return Err(unresolved(format!(
+                    "vm-config.json entry image_type {persisted_image_type:?} does not match definition {expected_image_type:?}"
+                )));
+            }
+            if !disk.direct {
+                return Err(Self::migration_precondition(
+                    "MIGRATION_DISK_BUFFERED_IO",
+                    format!(
+                        "source vm {vm_id} applied disk {} has direct=false; shared-storage live migration requires O_DIRECT on every migratable disk",
+                        storage.storage_ref
+                    ),
+                ));
+            }
+        }
+
+        // Every persisted disk must be accounted for: either exactly one
+        // declared migratable storage attachment above, or the single
+        // runtime-generated read-only raw cloud-init seed ISO at
+        // `{vm_dir}/seed.iso`. An extra local/buffered/unmatched disk is not
+        // provably shared or O_DIRECT and fails closed.
+        let expected_seed_path = vm_runtime_dir(&self.runtime_dir, vm_id)
+            .join("seed.iso")
+            .to_string_lossy()
+            .into_owned();
+        let mut seed_seen = false;
+        for (index, disk) in parsed.iter().enumerate() {
+            if accounted[index] {
+                continue;
+            }
+            let unaccounted = |detail: String| {
+                Self::migration_precondition(
+                    "MIGRATION_DISK_SPEC_UNRESOLVED",
+                    format!(
+                        "source vm {vm_id} persisted vm-config.json disks[{index}] is an unaccounted applied disk ({detail}); refusing shared-storage migration because every disk must match declared storage or the runtime seed ISO"
+                    ),
+                )
+            };
+            let is_recognized_seed_iso = disk.id.is_none()
+                && disk.path == Some(expected_seed_path.as_str())
+                && disk.read_only
+                && canonical_persisted_migration_image_type(disk.image_type) == Some("raw")
+                && !disk.direct;
+            if !is_recognized_seed_iso {
+                return Err(unaccounted(format!(
+                    "id {:?} path {:?} readonly={} image_type={:?} direct={}",
+                    disk.id, disk.path, disk.read_only, disk.image_type, disk.direct
+                )));
+            }
+            if seed_seen {
+                return Err(unaccounted("duplicate runtime seed ISO entry".to_string()));
+            }
+            seed_seen = true;
+        }
+        Ok(())
+    }
+
     async fn load_migration_request(
+        &self,
+        operation: &OperationJournalEntry,
+        expected_role: MigrationRole,
+    ) -> Result<(AuthorityHandle, CoreMigrationRequest), RuntimeFailure> {
+        match self
+            .load_migration_request_checked(operation, expected_role)
+            .await
+        {
+            Ok(request) => Ok(request),
+            Err(failure) => {
+                if matches!(
+                    failure,
+                    RuntimeFailure::Ambiguous
+                        | RuntimeFailure::MigrationCutoverUnknown
+                        | RuntimeFailure::MigrationActivationFailed
+                ) {
+                    return Err(failure);
+                }
+                Err(self
+                    .park_active_migration_on_validation_failure(operation, failure)
+                    .await)
+            }
+        }
+    }
+
+    /// A request-validation failure that happens after the Core accepted a
+    /// durable migration record must not terminally fail while leaving the
+    /// active record behind: park durable NeedsAttention and return
+    /// non-terminal `Ambiguous` when the operation maps to an active record.
+    async fn park_active_migration_on_validation_failure(
+        &self,
+        operation: &OperationJournalEntry,
+        failure: RuntimeFailure,
+    ) -> RuntimeFailure {
+        let Some(authority) = self.bound_migration_authority() else {
+            return failure;
+        };
+        let record = match authority
+            .migration_record_by_operation(operation.operation.id.clone())
+            .await
+        {
+            Ok(Some(record)) => record,
+            Ok(None) => return failure,
+            Err(error) => {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    operation_id = operation.operation.id.as_str(),
+                    failure = failure.code(),
+                    kind,
+                    detail = %detail,
+                    "migration request validation failed and durable record lookup also failed; returning non-terminal ambiguity"
+                );
+                return RuntimeFailure::Ambiguous;
+            }
+        };
+        if !record.active || record.terminal_at.is_some() {
+            return failure;
+        }
+        warn!(
+            migration_id = record.migration_id.as_str(),
+            role = %record.role,
+            operation_id = operation.operation.id.as_str(),
+            failure = failure.code(),
+            local_phase = ?record.local_phase,
+            "migration request validation failed while a durable active migration record exists; parking NeedsAttention instead of returning a terminal failure"
+        );
+        self.park_migration_needs_attention(
+            &authority,
+            &record.migration_id,
+            record.role,
+            &record.operation_id,
+            RuntimeFailure::Ambiguous.code(),
+            format!(
+                "migration request validation failed with {} after the durable active record was accepted; operator inspection is required",
+                failure.code()
+            ),
+            RuntimeFailure::Ambiguous,
+            false,
+        )
+        .await
+    }
+
+    /// Handle an early migration authority read/transition failure before any
+    /// terminal or side-effect proof exists. Attempt durable NeedsAttention
+    /// parking when the active record and operation binding permit it, and
+    /// always surface non-terminal `Ambiguous` so replay remains safe and no
+    /// terminal refusal/success is fabricated.
+    #[allow(clippy::too_many_arguments)]
+    async fn early_migration_authority_failure(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &cellhv_core_types::OperationId,
+        context: &str,
+        error: &AuthorityActorError,
+    ) -> RuntimeFailure {
+        let (kind, detail) = Self::migration_authority_error_class(error);
+        let failure = RuntimeFailure::Ambiguous;
+        let reason = format!(
+            "{context} failed ({kind}: {detail}); migration record remains active/non-terminal for replay or operator inspection"
+        );
+        warn!(
+            migration_id = migration_id.as_str(),
+            role = %role,
+            operation_id = operation_id.as_str(),
+            context,
+            kind,
+            detail = %detail,
+            "early migration authority failure; attempting durable NeedsAttention parking and returning non-terminal ambiguity"
+        );
+        if let Err(attention_error) = self
+            .record_migration_attention(
+                authority,
+                migration_id,
+                role,
+                operation_id,
+                failure.code(),
+                reason,
+            )
+            .await
+        {
+            let (attention_kind, attention_detail) =
+                Self::migration_authority_error_class(&attention_error);
+            warn!(
+                migration_id = migration_id.as_str(),
+                role = %role,
+                operation_id = operation_id.as_str(),
+                context,
+                attention_kind,
+                attention_detail = %attention_detail,
+                "early migration authority failure attention persistence also failed; durable record remains active/replay-safe and failure stays non-terminal"
+            );
+        }
+        failure
+    }
+
+    async fn load_migration_request_checked(
         &self,
         operation: &OperationJournalEntry,
         expected_role: MigrationRole,
@@ -4092,6 +4891,7 @@ impl CloudHypervisorCoreRuntime {
         if operation.operation.kind != OperationKind::MigrateVm {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        let pause_first_shared = Self::request_has_pause_first_shared_migration(&operation.request);
         let MutationCommand::MigrateVm {
             migration_id,
             vm_id,
@@ -4107,6 +4907,12 @@ impl CloudHypervisorCoreRuntime {
         };
         if role != expected_role {
             return Err(RuntimeFailure::InvalidRequest);
+        }
+        if mode != MigrationMode::SharedStorageMemory {
+            // The Core command type currently has exactly one live mode; this
+            // explicit guard is defense-in-depth so a future non-shared mode
+            // can never silently enter the shared-storage path.
+            return Err(RuntimeFailure::MigrationPreconditionFailed);
         }
         let subject_vm = operation
             .operation
@@ -4126,20 +4932,34 @@ impl CloudHypervisorCoreRuntime {
             );
             return Err(RuntimeFailure::InvalidRequest);
         }
-        validate_migration_receiver_url(&receiver_url).map_err(Self::map_err)?;
+        Self::validate_migration_receiver_url_strict(&receiver_url)?;
         let authority = self.require_migration_authority()?;
-        let record = authority
+        let record = match authority
             .migration_record_by_operation(operation.operation.id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
-            .ok_or_else(|| {
+        {
+            Ok(Some(record)) => record,
+            Ok(None) => {
                 warn!(
                     vm_id = vm_id.as_str(),
                     operation_id = operation.operation.id.as_str(),
                     "migration operation has no durable migration record"
                 );
-                RuntimeFailure::MigrationPreconditionFailed
-            })?;
+                return Err(RuntimeFailure::MigrationPreconditionFailed);
+            }
+            Err(error) => {
+                return Err(self
+                    .early_migration_authority_failure(
+                        &authority,
+                        &migration_id,
+                        role,
+                        &operation.operation.id,
+                        "migration record read",
+                        &error,
+                    )
+                    .await);
+            }
+        };
         if record.migration_id != migration_id
             || record.role != role
             || record.vm_id != vm_id
@@ -4156,6 +4976,28 @@ impl CloudHypervisorCoreRuntime {
                 "refusing migration operation whose command differs from its durable record"
             );
             return Err(RuntimeFailure::MigrationPreconditionFailed);
+        }
+        if pause_first_shared {
+            let code = RuntimeFailure::MigrationPauseFirstUnsupported.code();
+            let reason = "pause_first=true is not supported with mode=shared_storage_memory; use local_precopy for pause-first".to_string();
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = operation.operation.id.as_str(),
+                migration_id = migration_id.as_str(),
+                code,
+                "shared-storage migration request carried unsupported pause_first=true"
+            );
+            return Err(self
+                .refuse_migration_or_park(
+                    &authority,
+                    &migration_id,
+                    role,
+                    &operation.operation.id,
+                    code,
+                    reason,
+                    RuntimeFailure::MigrationPauseFirstUnsupported,
+                )
+                .await);
         }
         Ok((
             authority,
@@ -4176,8 +5018,8 @@ impl CloudHypervisorCoreRuntime {
         op_id: &cellhv_core_types::OperationId,
         code: &str,
         reason: String,
-    ) {
-        if let Err(error) = authority
+    ) -> Result<(), AuthorityActorError> {
+        authority
             .record_migration_refused(
                 migration_id.clone(),
                 role,
@@ -4186,15 +5028,18 @@ impl CloudHypervisorCoreRuntime {
                 reason,
             )
             .await
-        {
-            warn!(
-                migration_id = migration_id.as_str(),
-                role = %role,
-                code,
-                error = %error,
-                "failed to persist migration refusal; the active record still fails closed"
-            );
-        }
+            .inspect_err(|error| {
+                let (kind, detail) = Self::migration_authority_error_class(error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    role = %role,
+                    code,
+                    kind,
+                    detail = %detail,
+                    "failed to persist migration refusal"
+                );
+            })
+            .map(|_| ())
     }
 
     async fn record_migration_attention(
@@ -4205,8 +5050,8 @@ impl CloudHypervisorCoreRuntime {
         op_id: &cellhv_core_types::OperationId,
         code: &str,
         reason: String,
-    ) {
-        if let Err(error) = authority
+    ) -> Result<(), AuthorityActorError> {
+        authority
             .record_migration_needs_attention(
                 migration_id.clone(),
                 role,
@@ -4215,35 +5060,249 @@ impl CloudHypervisorCoreRuntime {
                 reason,
             )
             .await
+            .inspect_err(|error| {
+                let (kind, detail) = Self::migration_authority_error_class(error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    role = %role,
+                    code,
+                    kind,
+                    detail = %detail,
+                    "failed to persist migration NeedsAttention; fence/attention must be recovered by the authority"
+                );
+            })
+            .map(|_| ())
+    }
+
+    async fn record_migration_cleanup_pending(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        op_id: &cellhv_core_types::OperationId,
+        code: &str,
+        reason: String,
+    ) -> Result<(), AuthorityActorError> {
+        authority
+            .record_migration_cleanup_pending(
+                migration_id.clone(),
+                role,
+                op_id.clone(),
+                code.to_string(),
+                reason,
+            )
+            .await
+            .inspect_err(|error| {
+                let (kind, detail) = Self::migration_authority_error_class(error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    role = %role,
+                    code,
+                    kind,
+                    detail = %detail,
+                    "failed to persist migration cleanup_pending transition"
+                );
+            })
+            .map(|_| ())
+    }
+
+    /// Persist a deterministic pre-send refusal. If the terminal refusal
+    /// cannot be committed (authority refusal/store/transport failure), do
+    /// not return a terminal deterministic failure: attempt to park durable
+    /// attention and return non-terminal `Ambiguous` so the operation remains
+    /// inspectable and the active record is not left behind a `Failed`
+    /// operation.
+    #[allow(clippy::too_many_arguments)]
+    async fn refuse_migration_or_park(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        op_id: &cellhv_core_types::OperationId,
+        code: &str,
+        reason: String,
+        mapped: RuntimeFailure,
+    ) -> RuntimeFailure {
+        match self
+            .record_migration_refusal(authority, migration_id, role, op_id, code, reason)
+            .await
         {
-            warn!(
-                migration_id = migration_id.as_str(),
-                role = %role,
-                code,
-                error = %error,
-                "failed to persist migration NeedsAttention; the send/intent markers still fence the VM"
-            );
+            Ok(()) => mapped,
+            Err(error) => {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                let attention_reason = format!(
+                    "deterministic refusal {code} could not be persisted ({kind}: {detail}); returning non-terminal ambiguity without destructive cleanup"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        role,
+                        op_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                RuntimeFailure::Ambiguous
+            }
         }
     }
 
-    async fn consume_pending_cancellation(
+    /// Record durable NeedsAttention and, when this is not a forward-complete
+    /// path, burn any pending cancellation as NeedsAttention. Always returns
+    /// the caller's non-terminal failure even when the attention write also
+    /// fails (authority unavailable); the failure evidence is logged with the
+    /// deterministic-vs-transport classification.
+    #[allow(clippy::too_many_arguments)]
+    async fn park_migration_needs_attention(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        op_id: &cellhv_core_types::OperationId,
+        code: &str,
+        reason: String,
+        failure: RuntimeFailure,
+        consume_pending_cancellation: bool,
+    ) -> RuntimeFailure {
+        let attention_persisted = match self
+            .record_migration_attention(authority, migration_id, role, op_id, code, reason)
+            .await
+        {
+            Ok(()) => true,
+            Err(error) => {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    role = %role,
+                    operation_id = op_id.as_str(),
+                    code,
+                    kind,
+                    detail = %detail,
+                    "durable NeedsAttention parking failed; surfacing non-terminal ambiguity as operation evidence"
+                );
+                false
+            }
+        };
+        if consume_pending_cancellation {
+            if let Err(error) = self
+                .consume_pending_cancellation_authority(
+                    authority,
+                    op_id,
+                    MigrationCancellationOutcome::NeedsAttention,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    role = %role,
+                    code,
+                    kind,
+                    detail = %detail,
+                    "failed to consume pending migration cancellation as NeedsAttention while parking"
+                );
+            }
+        }
+        if attention_persisted {
+            failure
+        } else {
+            RuntimeFailure::Ambiguous
+        }
+    }
+
+    /// Log a post-cutover authority failure with its deterministic-vs-store/
+    /// transport classification and optionally park attention. Returns the
+    /// caller's non-terminal failure; never a terminal refusal code.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_post_cutover_authority_failure(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        op_id: &cellhv_core_types::OperationId,
+        context: &str,
+        error: &AuthorityActorError,
+        failure: RuntimeFailure,
+        consume_pending_cancellation: bool,
+    ) -> RuntimeFailure {
+        let (kind, detail) = Self::migration_authority_error_class(error);
+        warn!(
+            migration_id = migration_id.as_str(),
+            role = %role,
+            context,
+            kind,
+            detail = %detail,
+            "post-cutover migration authority operation failed; parking NeedsAttention without cleanup or resume"
+        );
+        self.park_migration_needs_attention(
+            authority,
+            migration_id,
+            role,
+            op_id,
+            failure.code(),
+            format!("{context} failed ({kind}): {detail}"),
+            failure,
+            consume_pending_cancellation,
+        )
+        .await
+    }
+
+    async fn consume_pending_cancellation_authority(
         &self,
         authority: &AuthorityHandle,
         op_id: &cellhv_core_types::OperationId,
         outcome: MigrationCancellationOutcome,
-    ) -> Result<bool, RuntimeFailure> {
+    ) -> Result<bool, AuthorityActorError> {
         let Some(cancel) = authority
             .pending_migration_cancellation(op_id.clone())
-            .await
-            .map_err(Self::map_migration_authority_error)?
+            .await?
         else {
             return Ok(false);
         };
         authority
             .consume_migration_cancellation(cancel.operation_id, op_id.clone(), outcome)
-            .await
-            .map_err(Self::map_migration_authority_error)?;
+            .await?;
         Ok(true)
+    }
+
+    /// A cancellation-poll authority error at a pre-send/ambiguous checkpoint
+    /// must never become a terminal deterministic refusal: fail closed, keep
+    /// any materialized resources intact without a durable transition, park
+    /// durable NeedsAttention when possible, and surface non-terminal
+    /// ambiguity so the operation stays inspectable.
+    #[allow(clippy::too_many_arguments)]
+    async fn cancellation_poll_authority_failure(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        op_id: &cellhv_core_types::OperationId,
+        context: &str,
+        error: &AuthorityActorError,
+    ) -> RuntimeFailure {
+        let (kind, detail) = Self::migration_authority_error_class(error);
+        warn!(
+            migration_id = migration_id.as_str(),
+            role = %role,
+            operation_id = op_id.as_str(),
+            context,
+            kind,
+            detail = %detail,
+            "migration cancellation poll failed; parking NeedsAttention without terminal mapping or destructive cleanup"
+        );
+        let failure = RuntimeFailure::Ambiguous;
+        let _ = self
+            .record_migration_attention(
+                authority,
+                migration_id,
+                role,
+                op_id,
+                failure.code(),
+                format!("{context} failed ({kind}): {detail}"),
+            )
+            .await;
+        failure
     }
 
     fn insert_side_effects(
@@ -4292,72 +5351,389 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
-    async fn cleanup_destination_standby(
+    /// Best-effort cleanup helper for pre-send destination rollbacks and
+    /// refusals. Returns detailed failure evidence instead of only warning so
+    /// callers can keep durable attention/cleanup-pending evidence and withhold
+    /// cancellation consumption when cleanup cannot be proven.
+    async fn teardown_partial_create_checked(
         &self,
         vm_id: &str,
         vm_dir: &Path,
         nics: &[VmNicAttachmentRef],
         volumes: &[(String, String, bool)],
         op_id: &str,
-        adapter_created: bool,
-    ) {
-        if adapter_created {
-            if let Err(error) = self.adapter.delete_vm(vm_id, Some(op_id)).await {
-                warn!(
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        for nic in nics.iter().rev() {
+            if let Err(e) = self
+                .resources
+                .detach_vm_nic(
+                    &nic.nic_id,
                     vm_id,
-                    operation_id = op_id,
-                    error = %error,
-                    "destination standby cleanup: adapter delete_vm failed; continuing host unwind"
-                );
+                    &nic.network_id,
+                    &nic.mac_address,
+                    Some(op_id),
+                )
+                .await
+            {
+                warn!(vm_id, nic_id = %nic.nic_id, error = %e, "destination pre-send cleanup: detach_vm_nic failed");
+                failures.push(format!("detach_nic {}: {e}", nic.nic_id));
             }
         }
-        self.teardown_partial_create(vm_id, vm_dir, nics, volumes, op_id)
-            .await;
-        self.remove_side_effects(vm_id);
+        for (volume_id, handle, attached) in volumes.iter().rev() {
+            // `close_volume` requires the volume to have no live VM
+            // attachment. Only close when it was never attached or detach
+            // succeeded; a failed detach leaves the session attached for
+            // reconciliation/operator inspection.
+            let mut can_close = true;
+            if *attached {
+                if let Err(e) = self
+                    .resources
+                    .detach_volume_from_vm(volume_id, vm_id, false, Some(op_id))
+                    .await
+                {
+                    warn!(vm_id, volume_id, error = %e, "destination pre-send cleanup: detach_volume_from_vm failed; skipping close_volume");
+                    failures.push(format!("detach_volume {volume_id}: {e}"));
+                    can_close = false;
+                }
+            }
+            if can_close {
+                if let Err(e) = self
+                    .resources
+                    .close_volume(volume_id, handle, Some(op_id))
+                    .await
+                {
+                    warn!(vm_id, volume_id, error = %e, "destination pre-send cleanup: close_volume failed");
+                    failures.push(format!("close_volume {volume_id}: {e}"));
+                }
+            }
+        }
+        match tokio::fs::remove_dir_all(vm_dir).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                warn!(
+                    vm_id,
+                    path = %vm_dir.display(),
+                    error = %error,
+                    "destination pre-send cleanup: failed to remove runtime dir"
+                );
+                failures.push(format!("remove_runtime_dir {}: {error}", vm_dir.display()));
+            }
+        }
+        failures
     }
 
-    /// Pre-send destination cancellation rollback: commit the destination
-    /// rollback, then clean standby resources (including deleting a standby
-    /// VMM, which interrupts an awaiting CH receive request without aborting
-    /// the spawned task) and consume the cancellation marker. Only called
-    /// strictly before the durable `receiver_ready_at` boundary; committing
-    /// the store transition before destructive cleanup makes the store guard
-    /// authoritative if that boundary was crossed.
+    async fn cleanup_destination_standby_checked(
+        &self,
+        target: &DestinationCleanupTarget<'_>,
+    ) -> Result<(), Vec<String>> {
+        let mut failures = Vec::new();
+        if target.adapter_created {
+            match self
+                .adapter
+                .delete_vm(target.vm_id, Some(target.op_id))
+                .await
+            {
+                Ok(()) => {}
+                Err(ChvError::NotFound { .. }) => {}
+                Err(error) => {
+                    warn!(
+                        vm_id = target.vm_id,
+                        operation_id = target.op_id,
+                        error = %error,
+                        "destination cleanup: adapter delete_vm failed; continuing host unwind"
+                    );
+                    failures.push(format!("delete_vm {}: {error}", target.vm_id));
+                }
+            }
+        }
+        failures.extend(
+            self.teardown_partial_create_checked(
+                target.vm_id,
+                target.vm_dir,
+                target.nics,
+                target.volumes,
+                target.op_id,
+            )
+            .await,
+        );
+        if failures.is_empty() {
+            self.remove_side_effects(target.vm_id);
+            Ok(())
+        } else {
+            Err(failures)
+        }
+    }
+
+    /// Commit the terminal pre-send refusal/rollback transition after cleanup
+    /// is proven (or directly when there is no cleanup target).
     #[allow(clippy::too_many_arguments)]
-    async fn rollback_destination_pre_send(
+    async fn finalize_destination_pre_send_transition(
         &self,
         authority: &AuthorityHandle,
         migration_id: &MigrationId,
         operation_id: &cellhv_core_types::OperationId,
-        cancel_operation_id: cellhv_core_types::OperationId,
-        vm_id: &str,
-        vm_dir: &Path,
-        nics: &[VmNicAttachmentRef],
-        volumes: &[(String, String, bool)],
-        op_id: &str,
-        adapter_created: bool,
-        reason: &str,
-    ) -> Result<(), RuntimeFailure> {
-        authority
-            .record_migration_rolled_back(
-                migration_id.clone(),
+        refusal: Option<(&str, &str)>,
+        rollback_reason: Option<&str>,
+    ) -> Result<(), AuthorityActorError> {
+        if let Some((code, reason)) = refusal {
+            self.record_migration_refusal(
+                authority,
+                migration_id,
                 MigrationRole::Destination,
-                operation_id.clone(),
+                operation_id,
+                code,
                 reason.to_string(),
             )
             .await
-            .map_err(Self::map_migration_authority_error)?;
-        self.cleanup_destination_standby(vm_id, vm_dir, nics, volumes, op_id, adapter_created)
-            .await;
-        authority
-            .consume_migration_cancellation(
-                cancel_operation_id,
-                operation_id.clone(),
-                MigrationCancellationOutcome::PreSendRollback,
+        } else {
+            let reason = rollback_reason.unwrap_or("cancelled_pre_send");
+            authority
+                .record_migration_rolled_back(
+                    migration_id.clone(),
+                    MigrationRole::Destination,
+                    operation_id.clone(),
+                    reason.to_string(),
+                )
+                .await
+                .inspect_err(|error| {
+                    let (kind, detail) = Self::migration_authority_error_class(error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = operation_id.as_str(),
+                        reason,
+                        kind,
+                        detail = %detail,
+                        "destination pre-send rollback transition failed"
+                    );
+                })
+                .map(|_| ())
+        }
+    }
+
+    /// Funnel every pre-send destination refusal/rollback unwind through the
+    /// store-transition-first ordering:
+    /// 1. if standby resources may exist, commit the durable active
+    ///    `cleanup_pending` window (code/reason) before destructive cleanup;
+    ///    on failure do no cleanup and return non-terminal ambiguity;
+    /// 2. prove cleanup; on failure park active NeedsAttention/cleanup-pending
+    ///    evidence (never finalize refused/rolled_back) and withhold
+    ///    cancellation consumption;
+    /// 3. after cleanup success, finalize Refused/RolledBack from
+    ///    CleanupPending; on failure park active NeedsAttention and withhold
+    ///    cancellation;
+    /// 4. consume the cancellation only after terminal finalization is proven.
+    ///
+    /// With no cleanup target the direct terminal transition path is kept.
+    #[allow(clippy::too_many_arguments)]
+    async fn unwind_destination_pre_send(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        operation_id: &cellhv_core_types::OperationId,
+        cancel_operation_id: Option<cellhv_core_types::OperationId>,
+        transition: DestinationPreSendTransition<'_>,
+        cleanup: Option<DestinationCleanupTarget<'_>>,
+    ) -> RuntimeFailure {
+        let (failure, pending_code, pending_reason, refusal, rollback_reason) = match transition {
+            DestinationPreSendTransition::Refuse {
+                code,
+                reason,
+                failure,
+            } => (
+                failure,
+                code.to_string(),
+                reason.clone(),
+                Some((code.to_string(), reason)),
+                None,
+            ),
+            DestinationPreSendTransition::Rollback { reason, failure } => (
+                failure,
+                RuntimeFailure::MigrationPreconditionFailed
+                    .code()
+                    .to_string(),
+                reason.to_string(),
+                None,
+                Some(reason.to_string()),
+            ),
+        };
+        let refusal_ref = refusal
+            .as_ref()
+            .map(|(code, reason)| (code.as_str(), reason.as_str()));
+        let rollback_ref = rollback_reason.as_deref();
+
+        if let Some(target) = cleanup {
+            if let Err(error) = self
+                .record_migration_cleanup_pending(
+                    authority,
+                    migration_id,
+                    MigrationRole::Destination,
+                    operation_id,
+                    &pending_code,
+                    pending_reason.clone(),
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    code = %pending_code,
+                    kind,
+                    detail = %detail,
+                    "destination pre-send cleanup_pending transition failed; no destructive cleanup performed"
+                );
+                let attention_reason = format!(
+                    "destination pre-send cleanup_pending {pending_code} could not be persisted ({kind}: {detail}); no cleanup performed and cancellation not consumed"
+                );
+                let _ = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await;
+                return RuntimeFailure::Ambiguous;
+            }
+
+            if let Err(evidence) = self.cleanup_destination_standby_checked(&target).await {
+                let detail = evidence.join("; ");
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    cleanup_pending_code = %pending_code,
+                    cleanup_failures = %detail,
+                    "destination pre-send cleanup failed; parking active NeedsAttention/cleanup-pending evidence and withholding cancellation consumption"
+                );
+                let attention_reason = format!(
+                    "destination pre-send cleanup failed while cleanup_pending ({pending_code}): {detail}; cancellation not consumed and standby resources require inspection"
+                );
+                if let Err(error) = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = operation_id.as_str(),
+                        kind,
+                        detail = %detail,
+                        "cleanup failure attention persistence failed; record remains active cleanup_pending and non-terminal"
+                    );
+                }
+                return RuntimeFailure::Ambiguous;
+            }
+
+            if let Err(error) = self
+                .finalize_destination_pre_send_transition(
+                    authority,
+                    migration_id,
+                    operation_id,
+                    refusal_ref,
+                    rollback_ref,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    kind,
+                    detail = %detail,
+                    "destination cleanup succeeded but terminal refusal/rollback finalization failed; parking active NeedsAttention and withholding cancellation"
+                );
+                let attention_reason = format!(
+                    "destination cleanup succeeded but terminal pre-send finalization failed ({kind}: {detail}); record remains active for inspection and cancellation is not consumed"
+                );
+                if let Err(error) = self
+                    .record_migration_attention(
+                        authority,
+                        migration_id,
+                        MigrationRole::Destination,
+                        operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        attention_reason,
+                    )
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = operation_id.as_str(),
+                        kind,
+                        detail = %detail,
+                        "finalization failure attention persistence failed; record remains active cleanup_pending and non-terminal"
+                    );
+                }
+                return RuntimeFailure::Ambiguous;
+            }
+        } else if let Err(error) = self
+            .finalize_destination_pre_send_transition(
+                authority,
+                migration_id,
+                operation_id,
+                refusal_ref,
+                rollback_ref,
             )
             .await
-            .map_err(Self::map_migration_authority_error)?;
-        Ok(())
+        {
+            let (kind, detail) = Self::migration_authority_error_class(&error);
+            warn!(
+                migration_id = migration_id.as_str(),
+                operation_id = operation_id.as_str(),
+                kind,
+                detail = %detail,
+                "destination pre-send refusal/rollback transition failed; no destructive cleanup performed"
+            );
+            let attention_reason = format!(
+                "destination pre-send terminal transition could not be persisted ({kind}: {detail}); no cleanup performed and cancellation not consumed"
+            );
+            let _ = self
+                .record_migration_attention(
+                    authority,
+                    migration_id,
+                    MigrationRole::Destination,
+                    operation_id,
+                    RuntimeFailure::Ambiguous.code(),
+                    attention_reason,
+                )
+                .await;
+            return RuntimeFailure::Ambiguous;
+        }
+
+        if let Some(cancel_operation_id) = cancel_operation_id {
+            if let Err(error) = authority
+                .consume_migration_cancellation(
+                    cancel_operation_id,
+                    operation_id.clone(),
+                    MigrationCancellationOutcome::PreSendRollback,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = operation_id.as_str(),
+                    kind,
+                    detail = %detail,
+                    "destination pre-send transition finalized and cleanup proven, but cancellation consumption failed"
+                );
+                return RuntimeFailure::Ambiguous;
+            }
+        }
+
+        failure
     }
 
     async fn run_migration_post_receiver_ready_gate(&self) {
@@ -4371,12 +5747,132 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
+    async fn run_migration_completed_cancellation_gate(&self) {
+        let gate = match self.migration_completed_cancellation_gate.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    async fn run_migration_pre_send_cancellation_gate(&self) {
+        let gate = match self.migration_pre_send_cancellation_gate.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(gate) = gate {
+            gate.reached.notify_one();
+            gate.release.notified().await;
+        }
+    }
+
+    /// Mirror the store's durable pre-send boundary classification. A
+    /// terminal source/destination record is only eligible for a
+    /// `PreSendRollback` cancellation drain while none of the send / receiver
+    /// readiness / post-cutover markers have been committed. In particular a
+    /// source-resumed record (`rolled_back` with `send_invoked_at` set) is
+    /// post-send and must never use the pre-send drain outcome.
+    fn migration_pre_send_boundary_reached(record: &MigrationRecord) -> bool {
+        let progressed_phase = matches!(
+            record.local_phase,
+            MigrationPhase::Transferring
+                | MigrationPhase::CutoverObserved
+                | MigrationPhase::Activated
+                | MigrationPhase::Completed
+        );
+        match record.role {
+            MigrationRole::Source => {
+                record.send_invoked_at.is_some()
+                    || record.cutover_observed_at.is_some()
+                    || record.activation_observed_at.is_some()
+                    || record.activated_at.is_some()
+                    || progressed_phase
+            }
+            MigrationRole::Destination => {
+                record.receiver_ready_at.is_some()
+                    || record.receive_started_at.is_some()
+                    || record.receive_completed_at.is_some()
+                    || record.cutover_observed_at.is_some()
+                    || record.activation_observed_at.is_some()
+                    || record.activated_at.is_some()
+                    || progressed_phase
+            }
+        }
+    }
+
+    /// Drain any still-pending cancellation for a terminal pre-send
+    /// `Refused`/`RolledBack` record before replay returns its stored terminal
+    /// result. A consume failure stays non-terminal `Ambiguous` so a later
+    /// replay retries the same `PreSendRollback` drain while the terminal
+    /// record remains intact.
+    async fn drain_terminal_pre_send_migration_cancellation(
+        &self,
+        authority: &AuthorityHandle,
+        operation_id: &cellhv_core_types::OperationId,
+        record: &MigrationRecord,
+    ) -> Result<(), RuntimeFailure> {
+        if !matches!(
+            record.local_phase,
+            MigrationPhase::Refused | MigrationPhase::RolledBack
+        ) || Self::migration_pre_send_boundary_reached(record)
+        {
+            return Ok(());
+        }
+        self.run_migration_pre_send_cancellation_gate().await;
+        if let Err(error) = self
+            .consume_pending_cancellation_authority(
+                authority,
+                operation_id,
+                MigrationCancellationOutcome::PreSendRollback,
+            )
+            .await
+        {
+            let (kind, detail) = Self::migration_authority_error_class(&error);
+            warn!(
+                migration_id = record.migration_id.as_str(),
+                role = %record.role,
+                operation_id = operation_id.as_str(),
+                kind,
+                detail = %detail,
+                "terminal pre-send migration replay could not drain pending cancellation as PreSendRollback; preserving terminal record and returning non-terminal ambiguity for retry"
+            );
+            return Err(RuntimeFailure::Ambiguous);
+        }
+        Ok(())
+    }
+
     fn source_requested_failure(record: &MigrationRecord) -> RuntimeFailure {
-        record
+        if record.role == MigrationRole::Source
+            && record.send_invoked_at.is_some()
+            && record.intent_clear_reason.as_deref() == Some("source_resumed")
+        {
+            return RuntimeFailure::MigrationSourceResumed;
+        }
+        let mapped = record
             .refusal_code
             .as_deref()
             .and_then(Self::migration_failure_for_code)
-            .unwrap_or(RuntimeFailure::MigrationPreconditionFailed)
+            .unwrap_or(RuntimeFailure::MigrationPreconditionFailed);
+        if record.local_phase == MigrationPhase::NeedsAttention
+            && !matches!(
+                mapped,
+                RuntimeFailure::Ambiguous
+                    | RuntimeFailure::MigrationCutoverUnknown
+                    | RuntimeFailure::MigrationActivationFailed
+            )
+        {
+            warn!(
+                migration_id = record.migration_id.as_str(),
+                role = %record.role,
+                refusal_code = ?record.refusal_code,
+                "NeedsAttention migration record carried a terminal failure code; preserving non-terminal CutoverUnknown"
+            );
+            return RuntimeFailure::MigrationCutoverUnknown;
+        }
+        mapped
     }
 
     /// Execute the source role of a shared-storage-memory migration.
@@ -4386,6 +5882,32 @@ impl CloudHypervisorCoreRuntime {
     /// is set. A pre-send cancellation rolls back cleanly; every non-typed
     /// outcome after the send marker is NeedsAttention/InspectRequired and
     /// never resumes the source.
+    async fn drain_completed_migration_cancellation(
+        &self,
+        authority: &AuthorityHandle,
+        operation_id: &cellhv_core_types::OperationId,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        self.run_migration_completed_cancellation_gate().await;
+        if let Err(error) = self
+            .consume_pending_cancellation_authority(
+                authority,
+                operation_id,
+                MigrationCancellationOutcome::PostSendForward,
+            )
+            .await
+        {
+            let (kind, detail) = Self::migration_authority_error_class(&error);
+            warn!(
+                operation_id = operation_id.as_str(),
+                kind,
+                detail = %detail,
+                "completed migration replay could not drain pending cancellation as PostSendForward; returning non-terminal CutoverUnknown for retry"
+            );
+            return Err(RuntimeFailure::MigrationCutoverUnknown);
+        }
+        Ok(None)
+    }
+
     async fn migrate_vm_source(
         &self,
         operation: &OperationJournalEntry,
@@ -4403,84 +5925,168 @@ impl CloudHypervisorCoreRuntime {
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
             if record.local_phase == MigrationPhase::Completed {
-                return Ok(None);
+                return self
+                    .drain_completed_migration_cancellation(&authority, &operation_id)
+                    .await;
             }
+            self.drain_terminal_pre_send_migration_cancellation(&authority, &operation_id, &record)
+                .await?;
             return Err(Self::source_requested_failure(&record));
         }
         if !record.active {
             return Err(Self::source_requested_failure(&record));
         }
-        // A durable NeedsAttention phase is a post-send/ambiguous parking
-        // state. Replay must never re-run preflight or side effects; surface
-        // the recorded contract failure and keep the source fenced.
-        if record.local_phase == MigrationPhase::NeedsAttention {
-            let _ = self
-                .consume_pending_cancellation(
-                    &authority,
-                    &operation_id,
-                    MigrationCancellationOutcome::NeedsAttention,
-                )
-                .await;
-            return Err(Self::source_requested_failure(&record));
-        }
 
-        // Already-set send marker: never invoke send a second time and never
-        // re-run live preflight (the source may already be stopped at
-        // cutover). A prior cutover proof may still be completed
-        // idempotently; otherwise park in NeedsAttention/CutoverUnknown for
-        // inspection.
-        if record.send_invoked_at.is_some() {
-            if record.cutover_observed_at.is_some() {
-                if let Err(error) = authority
+        // Durable proof forward-completion runs before the generic
+        // NeedsAttention short-circuit: once send-invoked and cutover-observed
+        // are both durable, replay completes the source idempotently without
+        // re-running live preflight or sending again.
+        if record.send_invoked_at.is_some() && record.cutover_observed_at.is_some() {
+            let completion = if record.local_phase == MigrationPhase::NeedsAttention {
+                authority
+                    .resolve_migration_needs_attention_forward_complete(
+                        migration_id.clone(),
+                        MigrationRole::Source,
+                        operation_id.clone(),
+                        "source forward completion re-verified durable send-invoked and cutover-observed proofs; source intent remains retained".to_string(),
+                    )
+                    .await
+            } else {
+                authority
                     .record_migration_source_completed(
                         migration_id.clone(),
                         operation_id.clone(),
                         None,
                     )
                     .await
-                {
+            };
+            match completion {
+                Ok(_) => {
+                    if let Err(error) = self
+                        .consume_pending_cancellation_authority(
+                            &authority,
+                            &operation_id,
+                            MigrationCancellationOutcome::PostSendForward,
+                        )
+                        .await
+                    {
+                        let (kind, detail) = Self::migration_authority_error_class(&error);
+                        warn!(
+                            migration_id = migration_id.as_str(),
+                            operation_id = op_id,
+                            kind,
+                            detail = %detail,
+                            "source cutover forward-completion succeeded but pending cancellation drain failed; replay will retry"
+                        );
+                        return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    }
+                    return Ok(None);
+                }
+                Err(error) => {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
                     warn!(
                         migration_id = migration_id.as_str(),
-                        error = %error,
-                        "failed to complete an already-cutover source migration"
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "source cutover proof is durable but forward-completion write failed; parking NeedsAttention without resume"
                     );
-                    return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    let failure = RuntimeFailure::MigrationCutoverUnknown;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "source cutover proof is durable but terminal completion failed ({kind}): {detail}"
+                            ),
+                            failure,
+                            true,
+                        )
+                        .await);
                 }
-                let _ = self
-                    .consume_pending_cancellation(
+            }
+        }
+
+        // A durable NeedsAttention phase without forward-completion proof must
+        // never re-run preflight or side effects. Post-send parking consumes a
+        // pending cancellation as NeedsAttention; a provably pre-send park
+        // withholds consumption so operator finalization and terminal replay
+        // can drain it as PreSendRollback once the record is resolved.
+        if record.local_phase == MigrationPhase::NeedsAttention {
+            let failure = Self::source_requested_failure(&record);
+            if Self::migration_pre_send_boundary_reached(&record) {
+                if let Err(error) = self
+                    .consume_pending_cancellation_authority(
                         &authority,
                         &operation_id,
-                        MigrationCancellationOutcome::PostSendForward,
+                        MigrationCancellationOutcome::NeedsAttention,
                     )
-                    .await;
-                return Ok(None);
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "failed to consume pending source cancellation on NeedsAttention replay"
+                    );
+                }
             }
-            let _ = self
-                .consume_pending_cancellation(
+            return Err(failure);
+        }
+
+        // Already-set send marker: never invoke send a second time and never
+        // re-run live preflight (the source may already be stopped at
+        // cutover). Without cutover proof, park in NeedsAttention/CutoverUnknown
+        // for bounded inspection and never resume the source.
+        if record.send_invoked_at.is_some() {
+            let failure = RuntimeFailure::MigrationCutoverUnknown;
+            warn!(
+                migration_id = migration_id.as_str(),
+                operation_id = op_id,
+                code = failure.code(),
+                "source send-invoked marker is already set without durable cutover proof; refusing a second send and parking for inspection"
+            );
+            return Err(self
+                .park_migration_needs_attention(
                     &authority,
+                    &migration_id,
+                    MigrationRole::Source,
                     &operation_id,
-                    MigrationCancellationOutcome::NeedsAttention,
+                    failure.code(),
+                    "source send-invoked marker is already set without durable cutover proof; refusing a second send (inspection required, source must not resume)"
+                        .to_string(),
+                    failure,
+                    true,
                 )
-                .await;
-            self.record_migration_attention(
-                &authority,
-                &migration_id,
-                MigrationRole::Source,
-                &operation_id,
-                RuntimeFailure::MigrationCutoverUnknown.code(),
-                "source send-invoked marker is already set; refusing a second send".to_string(),
-            )
-            .await;
-            return Err(RuntimeFailure::MigrationCutoverUnknown);
+                .await);
         }
 
         // Safe point before any intent: a pre-send cancel rolls back with no
         // side effect and a deterministic refusal.
-        if let Some(cancel) = authority
+        let pending_cancel = match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
         {
+            Ok(cancel) => cancel,
+            Err(error) => {
+                return Err(self
+                    .cancellation_poll_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Source,
+                        &operation_id,
+                        "source pre-intent cancellation poll",
+                        &error,
+                    )
+                    .await);
+            }
+        };
+        if let Some(cancel) = pending_cancel {
             let rollback = if record.intent_recorded_at.is_some() {
                 authority
                     .clear_migration_source_intent_pre_send(
@@ -4500,46 +6106,84 @@ impl CloudHypervisorCoreRuntime {
                     .await
             };
             if let Err(error) = rollback {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
                 warn!(
                     migration_id = migration_id.as_str(),
-                    error = %error,
-                    "pre-send cancellation rollback transition failed; failing closed"
+                    operation_id = op_id,
+                    kind,
+                    detail = %detail,
+                    "source pre-send cancellation rollback transition failed; failing closed without consuming cancellation"
                 );
-                return Err(Self::map_migration_authority_error(error));
+                let _ = self
+                    .record_migration_attention(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Source,
+                        &operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        format!(
+                            "source pre-send cancellation rollback failed ({kind}): {detail}; cancellation remains pending"
+                        ),
+                    )
+                    .await;
+                return Err(RuntimeFailure::Ambiguous);
             }
-            authority
+            self.run_migration_pre_send_cancellation_gate().await;
+            if let Err(error) = authority
                 .consume_migration_cancellation(
                     cancel.operation_id,
                     operation_id.clone(),
                     MigrationCancellationOutcome::PreSendRollback,
                 )
                 .await
-                .map_err(Self::map_migration_authority_error)?;
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id,
+                    kind,
+                    detail = %detail,
+                    "source pre-send rollback persisted (terminal record intact) but cancellation consumption failed; returning non-terminal ambiguity for replay retry"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
             return Err(RuntimeFailure::MigrationPreconditionFailed);
         }
 
         // Re-validate the live definition's storage contract and source
         // running state before any durable intent or hypervisor call.
-        let definition = authority
-            .vm(vm_id.clone())
-            .await
-            .map_err(Self::map_migration_authority_error)?;
+        let definition = match authority.vm(vm_id.clone()).await {
+            Ok(definition) => definition,
+            Err(error) => {
+                return Err(self
+                    .early_migration_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Source,
+                        &operation_id,
+                        "source vm definition read",
+                        &error,
+                    )
+                    .await);
+            }
+        };
         let live_state = match self.adapter.get_vm_state(vm_id.as_str()).await {
             Ok(state) if state.eq_ignore_ascii_case("running") => Ok(()),
             Ok(state) => Err(Self::migration_precondition(
-                "MIGRATION_PRECONDITION_FAILED",
+                "MIGRATION_VM_UNHEALTHY",
                 format!(
                     "source vm {} is not running (state {state})",
                     vm_id.as_str()
                 ),
             )),
             Err(error) => Err(Self::migration_precondition(
-                "MIGRATION_PRECONDITION_FAILED",
+                "MIGRATION_VM_UNHEALTHY",
                 format!("source vm {} state probe failed: {error}", vm_id.as_str()),
             )),
         };
-        if let Err(error) =
-            live_state.and_then(|()| self.validate_migration_definition(&definition))
+        if let Err(error) = live_state
+            .and_then(|()| self.validate_migration_definition(&definition))
+            .and_then(|()| self.validate_source_applied_disk_spec(vm_id.as_str(), &definition))
         {
             let (code, reason) = Self::migration_error_record(&error);
             warn!(
@@ -4550,30 +6194,57 @@ impl CloudHypervisorCoreRuntime {
                 reason = %reason,
                 "source migration preflight refused"
             );
-            self.record_migration_refusal(
-                &authority,
-                &migration_id,
-                MigrationRole::Source,
-                &operation_id,
-                &code,
-                reason,
-            )
-            .await;
-            return Err(Self::map_migration_pre_send_err(error));
+            let mapped = Self::map_migration_pre_send_err(error);
+            return Err(self
+                .refuse_migration_or_park(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Source,
+                    &operation_id,
+                    &code,
+                    reason,
+                    mapped,
+                )
+                .await);
         }
 
         // Durable source intent commits before send.
-        authority
+        if let Err(error) = authority
             .record_migration_source_intent(migration_id.clone(), operation_id.clone(), None)
             .await
-            .map_err(Self::map_migration_authority_error)?;
+        {
+            return Err(self
+                .early_migration_authority_failure(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Source,
+                    &operation_id,
+                    "source pre-send intent transition",
+                    &error,
+                )
+                .await);
+        }
 
         // Re-check cancellation after intent, still strictly before send.
-        if let Some(cancel) = authority
+        let pending_cancel = match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
         {
+            Ok(cancel) => cancel,
+            Err(error) => {
+                return Err(self
+                    .cancellation_poll_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Source,
+                        &operation_id,
+                        "source post-intent pre-send cancellation poll",
+                        &error,
+                    )
+                    .await);
+            }
+        };
+        if let Some(cancel) = pending_cancel {
             if let Err(error) = authority
                 .clear_migration_source_intent_pre_send(
                     migration_id.clone(),
@@ -4582,21 +6253,47 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await
             {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
                 warn!(
                     migration_id = migration_id.as_str(),
-                    error = %error,
+                    operation_id = op_id,
+                    kind,
+                    detail = %detail,
                     "failed to clear source intent after pre-send cancellation"
                 );
-                return Err(Self::map_migration_authority_error(error));
+                let _ = self
+                    .record_migration_attention(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Source,
+                        &operation_id,
+                        RuntimeFailure::Ambiguous.code(),
+                        format!(
+                            "source intent clear after pre-send cancellation failed ({kind}): {detail}"
+                        ),
+                    )
+                    .await;
+                return Err(RuntimeFailure::Ambiguous);
             }
-            authority
+            self.run_migration_pre_send_cancellation_gate().await;
+            if let Err(error) = authority
                 .consume_migration_cancellation(
                     cancel.operation_id,
                     operation_id.clone(),
                     MigrationCancellationOutcome::PreSendRollback,
                 )
                 .await
-                .map_err(Self::map_migration_authority_error)?;
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id,
+                    kind,
+                    detail = %detail,
+                    "source pre-send rollback persisted (terminal record intact) but cancellation consumption failed; returning non-terminal ambiguity for replay retry"
+                );
+                return Err(RuntimeFailure::Ambiguous);
+            }
             return Err(RuntimeFailure::MigrationPreconditionFailed);
         }
 
@@ -4616,11 +6313,43 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await
             {
+                let (kind, detail) = Self::migration_authority_error_class(&clear_error);
                 warn!(
                     migration_id = migration_id.as_str(),
                     error = %clear_error,
+                    kind,
+                    detail = %detail,
                     "send marker failed and pre-send intent rollback also failed; keeping the fence"
                 );
+                return Err(self
+                    .early_migration_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Source,
+                        &operation_id,
+                        "source send-marker transition with pre-send intent rollback",
+                        &clear_error,
+                    )
+                    .await);
+            }
+            self.run_migration_pre_send_cancellation_gate().await;
+            if let Err(consume_error) = self
+                .consume_pending_cancellation_authority(
+                    &authority,
+                    &operation_id,
+                    MigrationCancellationOutcome::PreSendRollback,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&consume_error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id,
+                    kind,
+                    detail = %detail,
+                    "source send marker failed and pre-send intent rollback persisted (terminal record intact), but pending cancellation drain failed; returning non-terminal ambiguity for replay retry"
+                );
+                return Err(RuntimeFailure::Ambiguous);
             }
             return Err(mapped);
         }
@@ -4652,13 +6381,10 @@ impl CloudHypervisorCoreRuntime {
 
         match send_result {
             Ok(()) => {
-                let _ = self
-                    .consume_pending_cancellation(
-                        &authority,
-                        &operation_id,
-                        MigrationCancellationOutcome::PostSendForward,
-                    )
-                    .await;
+                // Persist cutover proof before consuming any pending
+                // cancellation as a forward completion: if this write fails,
+                // the cancellation is burned as NeedsAttention below instead
+                // of being silently treated as forward-complete.
                 if let Err(error) = authority
                     .record_migration_cutover_observed(
                         migration_id.clone(),
@@ -4667,22 +6393,29 @@ impl CloudHypervisorCoreRuntime {
                     )
                     .await
                 {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
                     warn!(
                         migration_id = migration_id.as_str(),
-                        error = %error,
-                        "send_migration succeeded but cutover proof could not be persisted"
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "send_migration succeeded but cutover proof could not be persisted; parking NeedsAttention without resume"
                     );
-                    self.record_migration_attention(
-                        &authority,
-                        &migration_id,
-                        MigrationRole::Source,
-                        &operation_id,
-                        RuntimeFailure::MigrationCutoverUnknown.code(),
-                        "send_migration succeeded but durable cutover proof was not recorded"
-                            .to_string(),
-                    )
-                    .await;
-                    return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    let failure = RuntimeFailure::MigrationCutoverUnknown;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "send_migration succeeded but durable cutover proof was not recorded ({kind}): {detail}"
+                            ),
+                            failure,
+                            true,
+                        )
+                        .await);
                 }
                 if let Err(error) = authority
                     .record_migration_source_completed(
@@ -4692,43 +6425,118 @@ impl CloudHypervisorCoreRuntime {
                     )
                     .await
                 {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
                     warn!(
                         migration_id = migration_id.as_str(),
-                        error = %error,
-                        "source cutover proof persisted but terminal completion failed"
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "source cutover proof persisted but terminal completion failed; parking NeedsAttention with forward-completion replay"
                     );
-                    self.record_migration_attention(
+                    let failure = RuntimeFailure::MigrationCutoverUnknown;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "source cutover observed but terminal completion was not recorded ({kind}): {detail}"
+                            ),
+                            failure,
+                            true,
+                        )
+                        .await);
+                }
+                self.run_migration_completed_cancellation_gate().await;
+                if let Err(error) = self
+                    .consume_pending_cancellation_authority(
                         &authority,
-                        &migration_id,
-                        MigrationRole::Source,
                         &operation_id,
-                        RuntimeFailure::MigrationCutoverUnknown.code(),
-                        "source cutover observed but terminal completion was not recorded"
-                            .to_string(),
+                        MigrationCancellationOutcome::PostSendForward,
                     )
-                    .await;
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "source migration completed but pending cancellation consumption failed; replay will retry"
+                    );
                     return Err(RuntimeFailure::MigrationCutoverUnknown);
                 }
                 Ok(None)
             }
             Err(ChvError::MigrationSourceResumed { .. }) => {
-                if let Err(error) = authority
-                    .record_migration_source_resumed(migration_id.clone(), operation_id.clone())
-                    .await
-                {
-                    warn!(
-                        migration_id = migration_id.as_str(),
-                        error = %error,
-                        "typed source-resumed proof could not be persisted; keeping the fence closed"
-                    );
-                }
-                let _ = self
-                    .consume_pending_cancellation(
+                // Consume pending cancellation before committing the terminal
+                // resumed proof so a cancellation-authority failure keeps the
+                // durable source intent/fence closed. Only return the terminal
+                // `MigrationSourceResumed` after both the cancellation drain
+                // and the durable resumed transition succeed.
+                self.run_migration_completed_cancellation_gate().await;
+                if let Err(error) = self
+                    .consume_pending_cancellation_authority(
                         &authority,
                         &operation_id,
                         MigrationCancellationOutcome::NeedsAttention,
                     )
-                    .await;
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "typed source-resumed proof received but pending cancellation consumption failed; keeping the source fence closed"
+                    );
+                    let failure = RuntimeFailure::Ambiguous;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "typed source-resumed proof received but pending cancellation consumption failed ({kind}): {detail}; source fence remains closed and operator inspection is required"
+                            ),
+                            failure,
+                            false,
+                        )
+                        .await);
+                }
+                if let Err(error) = authority
+                    .record_migration_source_resumed(migration_id.clone(), operation_id.clone())
+                    .await
+                {
+                    let (kind, detail) = Self::migration_authority_error_class(&error);
+                    warn!(
+                        migration_id = migration_id.as_str(),
+                        operation_id = op_id,
+                        kind,
+                        detail = %detail,
+                        "typed source-resumed proof could not be persisted; keeping the fence closed"
+                    );
+                    let failure = RuntimeFailure::Ambiguous;
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Source,
+                            &operation_id,
+                            failure.code(),
+                            format!(
+                                "typed source-resumed proof could not be persisted ({kind}): {detail}; keeping the source fence closed and source unresumed"
+                            ),
+                            failure,
+                            false,
+                        )
+                        .await);
+                }
                 Err(RuntimeFailure::MigrationSourceResumed)
             }
             Err(error) => {
@@ -4749,24 +6557,143 @@ impl CloudHypervisorCoreRuntime {
                     error = ?error,
                     "post-send migration outcome is not proven; parking in NeedsAttention and never resuming source"
                 );
-                let _ = self
-                    .consume_pending_cancellation(
+                Err(self
+                    .park_migration_needs_attention(
                         &authority,
+                        &migration_id,
+                        MigrationRole::Source,
                         &operation_id,
-                        MigrationCancellationOutcome::NeedsAttention,
+                        failure.code(),
+                        detail,
+                        failure,
+                        true,
                     )
-                    .await;
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Source,
-                    &operation_id,
-                    failure.code(),
-                    detail,
-                )
-                .await;
-                Err(failure)
+                    .await)
             }
+        }
+    }
+
+    /// Execute the destination role of a shared-storage-memory migration.
+    ///
+    /// The standby VMM is created serial-off with no boot and opens every
+    /// volume through the non-writable standby/ticket seam. Receive runs once;
+    /// activation/promotion is observed only after CP activation, never
+    /// self-promoted before it. Running-without-activation fails closed into
+    /// NeedsAttention/ActivationFailed and is never rolled back.
+    /// Check for a pending cancellation after the durable receiver-ready
+    /// boundary (or after cutover). A pending marker or authority poll error
+    /// parks durable NeedsAttention and returns the non-terminal failure; no
+    /// destructive cleanup or resume is ever performed.
+    async fn post_cutover_cancellation_failure(
+        &self,
+        authority: &AuthorityHandle,
+        migration_id: &MigrationId,
+        operation_id: &cellhv_core_types::OperationId,
+        cancelled_reason: &str,
+        poll_context: &str,
+    ) -> Option<RuntimeFailure> {
+        match authority
+            .pending_migration_cancellation(operation_id.clone())
+            .await
+        {
+            Ok(Some(_)) => Some(
+                self.park_migration_needs_attention(
+                    authority,
+                    migration_id,
+                    MigrationRole::Destination,
+                    operation_id,
+                    RuntimeFailure::MigrationCutoverUnknown.code(),
+                    cancelled_reason.to_string(),
+                    RuntimeFailure::MigrationCutoverUnknown,
+                    true,
+                )
+                .await,
+            ),
+            Ok(None) => None,
+            Err(error) => Some(
+                self.handle_post_cutover_authority_failure(
+                    authority,
+                    migration_id,
+                    MigrationRole::Destination,
+                    operation_id,
+                    poll_context,
+                    &error,
+                    RuntimeFailure::MigrationCutoverUnknown,
+                    false,
+                )
+                .await,
+            ),
+        }
+    }
+
+    /// Re-verify CP promotion and the running destination state before
+    /// forward-completing a destination record whose durable
+    /// `receive_completed_at` + `activation_observed_at` proof survived a
+    /// crash/failure of the final activated transition.
+    async fn verify_destination_activation_for_forward_completion(
+        &self,
+        definition: &VmDefinition,
+        vm_id: &str,
+        op_id: &str,
+    ) -> Result<(), String> {
+        let volume_ids: Vec<String> = definition
+            .storage
+            .iter()
+            .map(|storage| storage.storage_ref.clone())
+            .collect();
+        if volume_ids.is_empty() {
+            return Err("destination has no standby volume to verify activation".to_string());
+        }
+        let deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
+        let mut promoted = vec![false; volume_ids.len()];
+        let mut last_promotion_error: Option<String> = None;
+        loop {
+            let mut all_promoted = true;
+            for (index, volume_id) in volume_ids.iter().enumerate() {
+                if promoted[index] {
+                    continue;
+                }
+                match self
+                    .resources
+                    .promote_standby_volume(volume_id, Some(op_id))
+                    .await
+                {
+                    Ok(true) => {
+                        promoted[index] = true;
+                        last_promotion_error = None;
+                    }
+                    Ok(false) => all_promoted = false,
+                    Err(error) => {
+                        last_promotion_error = Some(format!(
+                            "standby activation promotion for volume {volume_id} failed: {error}"
+                        ));
+                        all_promoted = false;
+                    }
+                }
+            }
+            if all_promoted {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(match last_promotion_error {
+                    Some(error) => format!(
+                        "CP activation was not re-observed before the bounded deadline: {error}"
+                    ),
+                    None => {
+                        "CP activation was not re-observed before the bounded deadline".to_string()
+                    }
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        match self.adapter.get_vm_state(vm_id).await {
+            Ok(state) if state.eq_ignore_ascii_case("running") => Ok(()),
+            Ok(state) => Err(format!(
+                "destination is not running after activation re-verification: {state}"
+            )),
+            Err(error) => Err(format!(
+                "destination running-state probe failed during forward completion: {error}"
+            )),
         }
     }
 
@@ -4794,18 +6721,156 @@ impl CloudHypervisorCoreRuntime {
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
             if record.local_phase == MigrationPhase::Completed {
-                return Ok(None);
+                return self
+                    .drain_completed_migration_cancellation(&authority, &operation_id)
+                    .await;
             }
+            self.drain_terminal_pre_send_migration_cancellation(&authority, &operation_id, &record)
+                .await?;
             return Err(Self::source_requested_failure(&record));
         }
         if !record.active {
             return Err(Self::source_requested_failure(&record));
         }
-        // Any destination progress beyond the fresh `Accepted` state means
-        // local standby/receiver/cutover/activation effects may exist. A
-        // replay or restart has no in-memory Cloud Hypervisor task handle, so
-        // it must fail closed to NeedsAttention/InspectRequired: never treat
-        // a possible standby as a fresh destination conflict, and never
+
+        // Durable activation proofs permit idempotent forward completion on
+        // replay even when the record was parked in NeedsAttention or the
+        // final activated transition failed. Re-verify promotion/running
+        // state, record activation terminal, then drain any post-cutover
+        // cancellation as a forward completion. No cleanup or receive is ever
+        // repeated.
+        if record.receive_completed_at.is_some() && record.activation_observed_at.is_some() {
+            let definition = match authority.vm(vm_id.clone()).await {
+                Ok(definition) => definition,
+                Err(error) => {
+                    return Err(self
+                        .handle_post_cutover_authority_failure(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Destination,
+                            &operation_id,
+                            "destination forward-completion definition read",
+                            &error,
+                            RuntimeFailure::MigrationCutoverUnknown,
+                            true,
+                        )
+                        .await);
+                }
+            };
+            if let Err(reason) = self
+                .verify_destination_activation_for_forward_completion(
+                    &definition,
+                    vm_id.as_str(),
+                    op_id,
+                )
+                .await
+            {
+                warn!(
+                    vm_id = vm_id.as_str(),
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id,
+                    reason = %reason,
+                    "destination activation forward-completion re-verification failed; parking NeedsAttention without cleanup"
+                );
+                return Err(self
+                    .park_migration_needs_attention(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        RuntimeFailure::MigrationActivationFailed.code(),
+                        reason,
+                        RuntimeFailure::MigrationActivationFailed,
+                        true,
+                    )
+                    .await);
+            }
+            let completion = if record.local_phase == MigrationPhase::NeedsAttention {
+                authority
+                    .resolve_migration_needs_attention_forward_complete(
+                        migration_id.clone(),
+                        MigrationRole::Destination,
+                        operation_id.clone(),
+                        "destination forward completion re-verified durable receive-completed and activation-observed proofs and running activation".to_string(),
+                    )
+                    .await
+            } else {
+                authority
+                    .record_migration_activated(migration_id.clone(), operation_id.clone(), None)
+                    .await
+            };
+            if let Err(error) = completion {
+                return Err(self
+                    .handle_post_cutover_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        "destination forward-completion activated/resolved transition",
+                        &error,
+                        RuntimeFailure::MigrationCutoverUnknown,
+                        true,
+                    )
+                    .await);
+            }
+            if let Err(error) = self
+                .consume_pending_cancellation_authority(
+                    &authority,
+                    &operation_id,
+                    MigrationCancellationOutcome::PostSendForward,
+                )
+                .await
+            {
+                let (kind, detail) = Self::migration_authority_error_class(&error);
+                warn!(
+                    migration_id = migration_id.as_str(),
+                    operation_id = op_id,
+                    kind,
+                    detail = %detail,
+                    "destination forward completion succeeded but pending cancellation drain failed; replay will retry"
+                );
+                return Err(RuntimeFailure::MigrationCutoverUnknown);
+            }
+            return Ok(None);
+        }
+
+        // An active CleanupPending record is the durable pre-send cleanup
+        // window. A restart has no in-memory handle state and cannot prove
+        // which resources were already released, so fail closed to durable
+        // NeedsAttention/Ambiguous without blind cleanup, terminal refusal,
+        // resume, or cancellation consumption.
+        if record.local_phase == MigrationPhase::CleanupPending {
+            let failure = RuntimeFailure::Ambiguous;
+            let reason = format!(
+                "destination replay found an active cleanup_pending record (code {:?}, reason {:?}); cleanup is unproven, no blind cleanup or terminal refusal performed, operator inspection is required",
+                record.refusal_code, record.refusal_reason
+            );
+            warn!(
+                vm_id = vm_id.as_str(),
+                migration_id = migration_id.as_str(),
+                operation_id = op_id,
+                refusal_code = ?record.refusal_code,
+                "destination replay encountered active cleanup_pending; failing closed to NeedsAttention without cleanup or cancellation consumption"
+            );
+            return Err(self
+                .park_migration_needs_attention(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &operation_id,
+                    failure.code(),
+                    reason,
+                    failure,
+                    false,
+                )
+                .await);
+        }
+
+        // Any other destination progress beyond the fresh `Accepted` state
+        // means local standby/receiver/cutover effects may exist. A replay or
+        // restart has no in-memory Cloud Hypervisor task handle, so it must
+        // fail closed to NeedsAttention/InspectRequired: never treat a
+        // possible standby as a fresh destination conflict, and never
         // cleanup/delete a destination that may be the running guest.
         if record.local_phase != MigrationPhase::Accepted
             || record.receiver_ready_at.is_some()
@@ -4815,105 +6880,147 @@ impl CloudHypervisorCoreRuntime {
             || record.activation_observed_at.is_some()
             || record.activated_at.is_some()
         {
-            let _ = self
-                .consume_pending_cancellation(
-                    &authority,
-                    &operation_id,
-                    MigrationCancellationOutcome::NeedsAttention,
-                )
-                .await;
-            let failure = if record.local_phase == MigrationPhase::NeedsAttention {
-                Self::source_requested_failure(&record)
+            if record.local_phase == MigrationPhase::NeedsAttention {
+                let failure = Self::source_requested_failure(&record);
+                if Self::migration_pre_send_boundary_reached(&record) {
+                    if let Err(error) = self
+                        .consume_pending_cancellation_authority(
+                            &authority,
+                            &operation_id,
+                            MigrationCancellationOutcome::NeedsAttention,
+                        )
+                        .await
+                    {
+                        let (kind, detail) = Self::migration_authority_error_class(&error);
+                        warn!(
+                            migration_id = migration_id.as_str(),
+                            operation_id = op_id,
+                            kind,
+                            detail = %detail,
+                            "failed to consume pending destination cancellation on NeedsAttention replay"
+                        );
+                    }
+                }
+                return Err(failure);
+            }
+            let failure = RuntimeFailure::MigrationCutoverUnknown;
+            let reason = if record.receive_completed_at.is_some()
+                || record.cutover_observed_at.is_some()
+                || record.activation_observed_at.is_some()
+            {
+                "destination receive/cutover already progressed before restart; forward completion requires explicit inspection, no cleanup performed"
+            } else if record.receive_started_at.is_some() {
+                "destination receive was already started before restart; outcome unknown, no cleanup performed"
+            } else if record.receiver_ready_at.is_some() {
+                "destination receiver was already ready before restart; source dispatch may have been authorized, no cleanup performed"
             } else {
-                RuntimeFailure::MigrationCutoverUnknown
+                "destination standby preparation was already started before restart; inspection required, no cleanup performed"
             };
-            if record.local_phase != MigrationPhase::NeedsAttention {
-                let reason = if record.receive_completed_at.is_some()
-                    || record.cutover_observed_at.is_some()
-                    || record.activation_observed_at.is_some()
-                {
-                    "destination receive/cutover already progressed before restart; forward completion requires explicit inspection, no cleanup performed"
-                } else if record.receive_started_at.is_some() {
-                    "destination receive was already started before restart; outcome unknown, no cleanup performed"
-                } else if record.receiver_ready_at.is_some() {
-                    "destination receiver was already ready before restart; source dispatch may have been authorized, no cleanup performed"
-                } else {
-                    "destination standby preparation was already started before restart; inspection required, no cleanup performed"
-                };
-                self.record_migration_attention(
+            // A `Prepared` destination with no receiver-ready/receive/cutover
+            // markers is still provably pre-send (standby-preparing only), so
+            // its parking must withhold pending cancellation consumption. The
+            // marker stays pending for terminal replay to drain as
+            // `PreSendRollback` after operator pre-send finalization.
+            let consume_pending_cancellation = Self::migration_pre_send_boundary_reached(&record);
+            return Err(self
+                .park_migration_needs_attention(
                     &authority,
                     &migration_id,
                     MigrationRole::Destination,
                     &operation_id,
                     failure.code(),
                     reason.to_string(),
+                    failure,
+                    consume_pending_cancellation,
                 )
-                .await;
-            }
-            return Err(failure);
+                .await);
         }
 
         // Cancellation before any destination side effect rolls back cleanly.
-        if let Some(cancel) = authority
+        let pending_cancel = match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
         {
-            authority
-                .record_migration_rolled_back(
-                    migration_id.clone(),
-                    MigrationRole::Destination,
-                    operation_id.clone(),
-                    "cancelled_before_standby".to_string(),
+            Ok(cancel) => cancel,
+            Err(error) => {
+                return Err(self
+                    .cancellation_poll_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        "destination pre-standby cancellation poll",
+                        &error,
+                    )
+                    .await);
+            }
+        };
+        if let Some(cancel) = pending_cancel {
+            let failure = RuntimeFailure::MigrationPreconditionFailed;
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    Some(cancel.operation_id),
+                    DestinationPreSendTransition::Rollback {
+                        reason: "cancelled_before_standby",
+                        failure,
+                    },
+                    None,
                 )
-                .await
-                .map_err(Self::map_migration_authority_error)?;
-            authority
-                .consume_migration_cancellation(
-                    cancel.operation_id,
-                    operation_id.clone(),
-                    MigrationCancellationOutcome::PreSendRollback,
-                )
-                .await
-                .map_err(Self::map_migration_authority_error)?;
-            return Err(RuntimeFailure::MigrationPreconditionFailed);
+                .await);
         }
 
         // Fresh local destination-conflict check before touching any resource.
         match self.adapter.vm_info(vm_id.as_str()).await {
             Ok(_) => {
-                self.record_migration_refusal(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationDestConflict.code(),
-                    format!("destination vm {} already exists locally", vm_id.as_str()),
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationDestConflict);
+                let mapped = RuntimeFailure::MigrationDestConflict;
+                return Err(self
+                    .refuse_migration_or_park(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        mapped.code(),
+                        format!("destination vm {} already exists locally", vm_id.as_str()),
+                        mapped,
+                    )
+                    .await);
             }
             Err(ChvError::NotFound { .. }) => {}
             Err(error) => {
                 let reason = format!("destination conflict probe failed: {error}");
                 let mapped = RuntimeFailure::MigrationPreconditionFailed;
-                self.record_migration_refusal(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    mapped.code(),
-                    reason,
-                )
-                .await;
-                return Err(mapped);
+                return Err(self
+                    .refuse_migration_or_park(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        mapped.code(),
+                        reason,
+                        mapped,
+                    )
+                    .await);
             }
         }
 
-        let definition = authority
-            .vm(vm_id.clone())
-            .await
-            .map_err(Self::map_migration_authority_error)?;
+        let definition = match authority.vm(vm_id.clone()).await {
+            Ok(definition) => definition,
+            Err(error) => {
+                return Err(self
+                    .early_migration_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        "destination vm definition read",
+                        &error,
+                    )
+                    .await);
+            }
+        };
         if let Err(error) = self.validate_migration_definition(&definition) {
             let (code, reason) = Self::migration_error_record(&error);
             warn!(
@@ -4924,51 +7031,90 @@ impl CloudHypervisorCoreRuntime {
                 reason = %reason,
                 "destination migration preflight refused"
             );
-            self.record_migration_refusal(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                &code,
-                reason,
-            )
-            .await;
-            return Err(Self::map_migration_pre_send_err(error));
+            let mapped = Self::map_migration_pre_send_err(error);
+            return Err(self
+                .refuse_migration_or_park(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &operation_id,
+                    &code,
+                    reason,
+                    mapped,
+                )
+                .await);
         }
         // Commit a durable standby-preparation marker before creating any
         // destination side effect. A crash from here on must fail closed to
         // inspection instead of being mistaken for a fresh destination
         // conflict or silently re-preparing.
-        authority
+        if let Err(error) = authority
             .record_migration_standby_preparing(migration_id.clone(), operation_id.clone(), None)
             .await
-            .map_err(Self::map_migration_authority_error)?;
+        {
+            return Err(self
+                .early_migration_authority_failure(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &operation_id,
+                    "destination standby-preparing transition",
+                    &error,
+                )
+                .await);
+        }
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id.as_str());
         if let Err(error) = ensure_vm_runtime_dir(&vm_dir).await {
             let (code, reason) = Self::migration_error_record(&error);
-            self.record_migration_refusal(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                &code,
-                reason,
-            )
-            .await;
-            return Err(Self::map_migration_pre_send_err(error));
+            let mapped = Self::map_migration_pre_send_err(error);
+            let cleanup = DestinationCleanupTarget {
+                vm_id: vm_id.as_str(),
+                vm_dir: &vm_dir,
+                nics: &[],
+                volumes: &[],
+                op_id,
+                adapter_created: false,
+            };
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    None,
+                    DestinationPreSendTransition::Refuse {
+                        code: &code,
+                        reason,
+                        failure: mapped,
+                    },
+                    Some(cleanup),
+                )
+                .await);
         }
         if let Err(failure) = verify_vm_dir_within_base(&vm_dir, &self.runtime_dir.join("vms")) {
-            let _ = tokio::fs::remove_dir_all(&vm_dir).await;
-            self.record_migration_refusal(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                failure.code(),
-                "destination VM runtime dir escaped the runtime root".to_string(),
-            )
-            .await;
-            return Err(failure);
+            let code = failure.code();
+            let reason = "destination VM runtime dir escaped the runtime root".to_string();
+            let cleanup = DestinationCleanupTarget {
+                vm_id: vm_id.as_str(),
+                vm_dir: &vm_dir,
+                nics: &[],
+                volumes: &[],
+                op_id,
+                adapter_created: false,
+            };
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    None,
+                    DestinationPreSendTransition::Refuse {
+                        code,
+                        reason,
+                        failure,
+                    },
+                    Some(cleanup),
+                )
+                .await);
         }
 
         let mut opened_volumes: Vec<(String, String, bool)> = Vec::new();
@@ -4982,26 +7128,30 @@ impl CloudHypervisorCoreRuntime {
                 match self.storage_open_plan(storage, &vm_dir) {
                     Ok(plan) => plan,
                     Err(error) => {
-                        self.cleanup_destination_standby(
-                            vm_id.as_str(),
-                            &vm_dir,
-                            &attached_nic_ids,
-                            &opened_volumes,
-                            op_id,
-                            false,
-                        )
-                        .await;
                         let (code, reason) = Self::migration_error_record(&error);
-                        self.record_migration_refusal(
-                            &authority,
-                            &migration_id,
-                            MigrationRole::Destination,
-                            &operation_id,
-                            &code,
-                            reason,
-                        )
-                        .await;
-                        return Err(Self::map_migration_pre_send_err(error));
+                        let mapped = Self::map_migration_pre_send_err(error);
+                        let cleanup = DestinationCleanupTarget {
+                            vm_id: vm_id.as_str(),
+                            vm_dir: &vm_dir,
+                            nics: &attached_nic_ids,
+                            volumes: &opened_volumes,
+                            op_id,
+                            adapter_created: false,
+                        };
+                        return Err(self
+                            .unwind_destination_pre_send(
+                                &authority,
+                                &migration_id,
+                                &operation_id,
+                                None,
+                                DestinationPreSendTransition::Refuse {
+                                    code: &code,
+                                    reason,
+                                    failure: mapped,
+                                },
+                                Some(cleanup),
+                            )
+                            .await);
                     }
                 };
             let volume_id = storage.storage_ref.as_str();
@@ -5018,26 +7168,30 @@ impl CloudHypervisorCoreRuntime {
             {
                 Ok(opened) => opened,
                 Err(error) => {
-                    self.cleanup_destination_standby(
-                        vm_id.as_str(),
-                        &vm_dir,
-                        &attached_nic_ids,
-                        &opened_volumes,
-                        op_id,
-                        false,
-                    )
-                    .await;
                     let (code, reason) = Self::migration_error_record(&error);
-                    self.record_migration_refusal(
-                        &authority,
-                        &migration_id,
-                        MigrationRole::Destination,
-                        &operation_id,
-                        &code,
-                        reason,
-                    )
-                    .await;
-                    return Err(Self::map_migration_pre_send_err(error));
+                    let mapped = Self::map_migration_pre_send_err(error);
+                    let cleanup = DestinationCleanupTarget {
+                        vm_id: vm_id.as_str(),
+                        vm_dir: &vm_dir,
+                        nics: &attached_nic_ids,
+                        volumes: &opened_volumes,
+                        op_id,
+                        adapter_created: false,
+                    };
+                    return Err(self
+                        .unwind_destination_pre_send(
+                            &authority,
+                            &migration_id,
+                            &operation_id,
+                            None,
+                            DestinationPreSendTransition::Refuse {
+                                code: &code,
+                                reason,
+                                failure: mapped,
+                            },
+                            Some(cleanup),
+                        )
+                        .await);
                 }
             };
             let export_path = match self
@@ -5047,39 +7201,32 @@ impl CloudHypervisorCoreRuntime {
             {
                 Ok((_export_kind, export_path)) => export_path,
                 Err(error) => {
-                    if let Err(close_error) = self
-                        .resources
-                        .close_volume(volume_id, &handle, Some(op_id))
-                        .await
-                    {
-                        warn!(
-                            vm_id = vm_id.as_str(),
-                            volume_id,
-                            operation_id = op_id,
-                            error = %close_error,
-                            "standby attach failed and follow-up close also failed"
-                        );
-                    }
-                    self.cleanup_destination_standby(
-                        vm_id.as_str(),
-                        &vm_dir,
-                        &attached_nic_ids,
-                        &opened_volumes,
-                        op_id,
-                        false,
-                    )
-                    .await;
                     let (code, reason) = Self::migration_error_record(&error);
-                    self.record_migration_refusal(
-                        &authority,
-                        &migration_id,
-                        MigrationRole::Destination,
-                        &operation_id,
-                        &code,
-                        reason,
-                    )
-                    .await;
-                    return Err(Self::map_migration_pre_send_err(error));
+                    let mapped = Self::map_migration_pre_send_err(error);
+                    let mut cleanup_volumes = opened_volumes.clone();
+                    cleanup_volumes.push((volume_id.to_string(), handle.clone(), false));
+                    let cleanup = DestinationCleanupTarget {
+                        vm_id: vm_id.as_str(),
+                        vm_dir: &vm_dir,
+                        nics: &attached_nic_ids,
+                        volumes: &cleanup_volumes,
+                        op_id,
+                        adapter_created: false,
+                    };
+                    return Err(self
+                        .unwind_destination_pre_send(
+                            &authority,
+                            &migration_id,
+                            &operation_id,
+                            None,
+                            DestinationPreSendTransition::Refuse {
+                                code: &code,
+                                reason,
+                                failure: mapped,
+                            },
+                            Some(cleanup),
+                        )
+                        .await);
                 }
             };
             opened_volumes.push((volume_id.to_string(), handle, true));
@@ -5103,63 +7250,76 @@ impl CloudHypervisorCoreRuntime {
                 )
                 .await
             {
-                self.cleanup_destination_standby(
-                    vm_id.as_str(),
-                    &vm_dir,
-                    &attached_nic_ids,
-                    &opened_volumes,
-                    op_id,
-                    false,
-                )
-                .await;
                 let (code, reason) = Self::migration_error_record(&error);
-                self.record_migration_refusal(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    &code,
-                    reason,
-                )
-                .await;
-                return Err(Self::map_migration_pre_send_err(error));
+                let mapped = Self::map_migration_pre_send_err(error);
+                let cleanup = DestinationCleanupTarget {
+                    vm_id: vm_id.as_str(),
+                    vm_dir: &vm_dir,
+                    nics: &attached_nic_ids,
+                    volumes: &opened_volumes,
+                    op_id,
+                    adapter_created: false,
+                };
+                return Err(self
+                    .unwind_destination_pre_send(
+                        &authority,
+                        &migration_id,
+                        &operation_id,
+                        None,
+                        DestinationPreSendTransition::Refuse {
+                            code: &code,
+                            reason,
+                            failure: mapped,
+                        },
+                        Some(cleanup),
+                    )
+                    .await);
             }
         }
 
         // Still before creating the VMM: cancellation cleans standby and
         // releases only this migration's prepared tickets.
-        if let Some(cancel) = authority
+        let pending_cancel = match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
         {
-            self.cleanup_destination_standby(
-                vm_id.as_str(),
-                &vm_dir,
-                &attached_nic_ids,
-                &opened_volumes,
+            Ok(cancel) => cancel,
+            Err(error) => {
+                return Err(self
+                    .cancellation_poll_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        "destination pre-standby-vmm cancellation poll",
+                        &error,
+                    )
+                    .await);
+            }
+        };
+        if let Some(cancel) = pending_cancel {
+            let failure = RuntimeFailure::MigrationPreconditionFailed;
+            let cleanup = DestinationCleanupTarget {
+                vm_id: vm_id.as_str(),
+                vm_dir: &vm_dir,
+                nics: &attached_nic_ids,
+                volumes: &opened_volumes,
                 op_id,
-                false,
-            )
-            .await;
-            authority
-                .record_migration_rolled_back(
-                    migration_id.clone(),
-                    MigrationRole::Destination,
-                    operation_id.clone(),
-                    "cancelled_before_standby_vmm".to_string(),
+                adapter_created: false,
+            };
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    Some(cancel.operation_id),
+                    DestinationPreSendTransition::Rollback {
+                        reason: "cancelled_before_standby_vmm",
+                        failure,
+                    },
+                    Some(cleanup),
                 )
-                .await
-                .map_err(Self::map_migration_authority_error)?;
-            authority
-                .consume_migration_cancellation(
-                    cancel.operation_id,
-                    operation_id.clone(),
-                    MigrationCancellationOutcome::PreSendRollback,
-                )
-                .await
-                .map_err(Self::map_migration_authority_error)?;
-            return Err(RuntimeFailure::MigrationPreconditionFailed);
+                .await);
         }
 
         let vsock = match &definition.vsock {
@@ -5181,26 +7341,30 @@ impl CloudHypervisorCoreRuntime {
                 match prepared {
                     Ok(device) => Some(device),
                     Err(error) => {
-                        self.cleanup_destination_standby(
-                            vm_id.as_str(),
-                            &vm_dir,
-                            &attached_nic_ids,
-                            &opened_volumes,
-                            op_id,
-                            false,
-                        )
-                        .await;
                         let (code, reason) = Self::migration_error_record(&error);
-                        self.record_migration_refusal(
-                            &authority,
-                            &migration_id,
-                            MigrationRole::Destination,
-                            &operation_id,
-                            &code,
-                            reason,
-                        )
-                        .await;
-                        return Err(Self::map_migration_pre_send_err(error));
+                        let mapped = Self::map_migration_pre_send_err(error);
+                        let cleanup = DestinationCleanupTarget {
+                            vm_id: vm_id.as_str(),
+                            vm_dir: &vm_dir,
+                            nics: &attached_nic_ids,
+                            volumes: &opened_volumes,
+                            op_id,
+                            adapter_created: false,
+                        };
+                        return Err(self
+                            .unwind_destination_pre_send(
+                                &authority,
+                                &migration_id,
+                                &operation_id,
+                                None,
+                                DestinationPreSendTransition::Refuse {
+                                    code: &code,
+                                    reason,
+                                    failure: mapped,
+                                },
+                                Some(cleanup),
+                            )
+                            .await);
                     }
                 }
             }
@@ -5230,26 +7394,30 @@ impl CloudHypervisorCoreRuntime {
             vsock,
         };
         if let Err(error) = self.adapter.create_vm(&config, Some(op_id)).await {
-            self.cleanup_destination_standby(
-                vm_id.as_str(),
-                &vm_dir,
-                &attached_nic_ids,
-                &opened_volumes,
-                op_id,
-                false,
-            )
-            .await;
             let (code, reason) = Self::migration_error_record(&error);
-            self.record_migration_refusal(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                &code,
-                reason,
-            )
-            .await;
-            return Err(Self::map_migration_pre_send_err(error));
+            let mapped = Self::map_migration_pre_send_err(error);
+            let cleanup = DestinationCleanupTarget {
+                vm_id: vm_id.as_str(),
+                vm_dir: &vm_dir,
+                nics: &attached_nic_ids,
+                volumes: &opened_volumes,
+                op_id,
+                adapter_created: false,
+            };
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    None,
+                    DestinationPreSendTransition::Refuse {
+                        code: &code,
+                        reason,
+                        failure: mapped,
+                    },
+                    Some(cleanup),
+                )
+                .await);
         }
         let mut networks: Vec<String> = Vec::new();
         for network in &definition.networks {
@@ -5267,38 +7435,47 @@ impl CloudHypervisorCoreRuntime {
         // A cancel arriving after the standby VMM exists but before receiver
         // transfer still rolls back: delete standby, close standby opens (which
         // releases only this migration's prepared tickets), clear record.
-        if let Some(cancel) = authority
+        let pending_cancel = match authority
             .pending_migration_cancellation(operation_id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
         {
-            self.cleanup_destination_standby(
-                vm_id.as_str(),
-                &vm_dir,
-                &attached_nic_ids,
-                &opened_volumes,
+            Ok(cancel) => cancel,
+            Err(error) => {
+                return Err(self
+                    .cancellation_poll_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        "destination pre-receiver cancellation poll",
+                        &error,
+                    )
+                    .await);
+            }
+        };
+        if let Some(cancel) = pending_cancel {
+            let failure = RuntimeFailure::MigrationPreconditionFailed;
+            let cleanup = DestinationCleanupTarget {
+                vm_id: vm_id.as_str(),
+                vm_dir: &vm_dir,
+                nics: &attached_nic_ids,
+                volumes: &opened_volumes,
                 op_id,
-                true,
-            )
-            .await;
-            authority
-                .record_migration_rolled_back(
-                    migration_id.clone(),
-                    MigrationRole::Destination,
-                    operation_id.clone(),
-                    "cancelled_before_receiver".to_string(),
+                adapter_created: true,
+            };
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    Some(cancel.operation_id),
+                    DestinationPreSendTransition::Rollback {
+                        reason: "cancelled_before_receiver",
+                        failure,
+                    },
+                    Some(cleanup),
                 )
-                .await
-                .map_err(Self::map_migration_authority_error)?;
-            authority
-                .consume_migration_cancellation(
-                    cancel.operation_id,
-                    operation_id.clone(),
-                    MigrationCancellationOutcome::PreSendRollback,
-                )
-                .await
-                .map_err(Self::map_migration_authority_error)?;
-            return Err(RuntimeFailure::MigrationPreconditionFailed);
+                .await);
         }
 
         // Bind the receiver and drain the incoming stream through the existing
@@ -5333,41 +7510,42 @@ impl CloudHypervisorCoreRuntime {
                         .await
                     {
                         Ok(Some(cancel)) => {
-                            self.rollback_destination_pre_send(
-                                &authority,
-                                &migration_id,
-                                &operation_id,
-                                cancel.operation_id,
-                                vm_id.as_str(),
-                                &vm_dir,
-                                &attached_nic_ids,
-                                &opened_volumes,
+                            let failure = RuntimeFailure::MigrationPreconditionFailed;
+                            let cleanup = DestinationCleanupTarget {
+                                vm_id: vm_id.as_str(),
+                                vm_dir: &vm_dir,
+                                nics: &attached_nic_ids,
+                                volumes: &opened_volumes,
                                 op_id,
-                                true,
-                                "cancelled_while_awaiting_receiver",
-                            )
-                            .await?;
-                            return Err(RuntimeFailure::MigrationPreconditionFailed);
+                                adapter_created: true,
+                            };
+                            let result = self
+                                .unwind_destination_pre_send(
+                                    &authority,
+                                    &migration_id,
+                                    &operation_id,
+                                    Some(cancel.operation_id),
+                                    DestinationPreSendTransition::Rollback {
+                                        reason: "cancelled_while_awaiting_receiver",
+                                        failure,
+                                    },
+                                    Some(cleanup),
+                                )
+                                .await;
+                            return Err(result);
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            warn!(
-                                vm_id = vm_id.as_str(),
-                                migration_id = migration_id.as_str(),
-                                operation_id = op_id,
-                                error = %error,
-                                "destination cancellation poll failed while awaiting receiver; cleaning pre-send standby"
-                            );
-                            self.cleanup_destination_standby(
-                                vm_id.as_str(),
-                                &vm_dir,
-                                &attached_nic_ids,
-                                &opened_volumes,
-                                op_id,
-                                true,
-                            )
-                            .await;
-                            return Err(Self::map_migration_authority_error(error));
+                            return Err(self
+                                .cancellation_poll_authority_failure(
+                                    &authority,
+                                    &migration_id,
+                                    MigrationRole::Destination,
+                                    &operation_id,
+                                    "destination cancellation poll while awaiting receiver receiver-ready",
+                                    &error,
+                                )
+                                .await);
                         }
                     }
                 }
@@ -5375,18 +7553,9 @@ impl CloudHypervisorCoreRuntime {
         };
         if let Err(error) = ready_result {
             // The receiver never bound: this is still pre-transfer/pre-send.
-            // Deleting the standby VMM interrupts the background receive task
-            // without force-dropping it (the CH request may already be in
-            // flight).
-            self.cleanup_destination_standby(
-                vm_id.as_str(),
-                &vm_dir,
-                &attached_nic_ids,
-                &opened_volumes,
-                op_id,
-                true,
-            )
-            .await;
+            // Commit the durable refusal before cleanup; deleting the standby
+            // VMM interrupts the background receive task without force-dropping
+            // it (the CH request may already be in flight).
             let mapped = RuntimeFailure::MigrationPreconditionFailed;
             let reason = format!("destination receiver failed to become ready: {error}");
             warn!(
@@ -5396,16 +7565,28 @@ impl CloudHypervisorCoreRuntime {
                 reason = %reason,
                 "destination migration receiver readiness refused"
             );
-            self.record_migration_refusal(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                mapped.code(),
-                reason,
-            )
-            .await;
-            return Err(mapped);
+            let cleanup = DestinationCleanupTarget {
+                vm_id: vm_id.as_str(),
+                vm_dir: &vm_dir,
+                nics: &attached_nic_ids,
+                volumes: &opened_volumes,
+                op_id,
+                adapter_created: true,
+            };
+            return Err(self
+                .unwind_destination_pre_send(
+                    &authority,
+                    &migration_id,
+                    &operation_id,
+                    None,
+                    DestinationPreSendTransition::Refuse {
+                        code: mapped.code(),
+                        reason,
+                        failure: mapped,
+                    },
+                    Some(cleanup),
+                )
+                .await);
         }
 
         // The receiver is ready locally, but the durable `receiver_ready_at`
@@ -5416,171 +7597,96 @@ impl CloudHypervisorCoreRuntime {
             .await
         {
             Ok(Some(cancel)) => {
-                self.rollback_destination_pre_send(
-                    &authority,
-                    &migration_id,
-                    &operation_id,
-                    cancel.operation_id,
-                    vm_id.as_str(),
-                    &vm_dir,
-                    &attached_nic_ids,
-                    &opened_volumes,
+                let failure = RuntimeFailure::MigrationPreconditionFailed;
+                let cleanup = DestinationCleanupTarget {
+                    vm_id: vm_id.as_str(),
+                    vm_dir: &vm_dir,
+                    nics: &attached_nic_ids,
+                    volumes: &opened_volumes,
                     op_id,
-                    true,
-                    "cancelled_after_receiver_ready_before_receive_started",
-                )
-                .await?;
-                return Err(RuntimeFailure::MigrationPreconditionFailed);
+                    adapter_created: true,
+                };
+                let result = self
+                    .unwind_destination_pre_send(
+                        &authority,
+                        &migration_id,
+                        &operation_id,
+                        Some(cancel.operation_id),
+                        DestinationPreSendTransition::Rollback {
+                            reason: "cancelled_after_receiver_ready_before_receive_started",
+                            failure,
+                        },
+                        Some(cleanup),
+                    )
+                    .await;
+                return Err(result);
             }
             Ok(None) => {}
             Err(error) => {
-                warn!(
-                    vm_id = vm_id.as_str(),
-                    migration_id = migration_id.as_str(),
-                    operation_id = op_id,
-                    error = %error,
-                    "destination cancellation poll failed after receiver readiness; parking in NeedsAttention without cleanup"
-                );
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationCutoverUnknown.code(),
-                    format!(
-                        "destination cancellation check failed after receiver readiness: {error}"
-                    ),
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationCutoverUnknown);
+                return Err(self
+                    .handle_post_cutover_authority_failure(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        "destination cancellation poll after receiver readiness",
+                        &error,
+                        RuntimeFailure::MigrationCutoverUnknown,
+                        false,
+                    )
+                    .await);
             }
         }
         if let Err(error) = authority
             .record_migration_receiver_ready(migration_id.clone(), operation_id.clone(), None)
             .await
         {
-            warn!(
-                vm_id = vm_id.as_str(),
-                migration_id = migration_id.as_str(),
-                operation_id = op_id,
-                error = %error,
-                "destination receiver became ready but durable readiness marker failed; parking in NeedsAttention without cleanup"
-            );
-            let _ = self
-                .consume_pending_cancellation(
+            return Err(self
+                .handle_post_cutover_authority_failure(
                     &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
                     &operation_id,
-                    MigrationCancellationOutcome::NeedsAttention,
+                    "destination receiver-ready marker persistence",
+                    &error,
+                    RuntimeFailure::MigrationCutoverUnknown,
+                    true,
                 )
-                .await;
-            self.record_migration_attention(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                RuntimeFailure::MigrationCutoverUnknown.code(),
-                format!(
-                    "destination receiver became ready but durable readiness marker failed: {error}"
-                ),
-            )
-            .await;
-            return Err(RuntimeFailure::MigrationCutoverUnknown);
+                .await);
         }
         self.run_migration_post_receiver_ready_gate().await;
         // `receiver_ready_at` is now durable: the control plane may dispatch
         // the source, so cancellation in the receiver-ready -> receive-start
         // window is no longer provably pre-send. Burn it as NeedsAttention and
         // leave the standby VMM, volumes, and prepared tickets untouched.
-        match authority
-            .pending_migration_cancellation(operation_id.clone())
+        if let Some(failure) = self
+            .post_cutover_cancellation_failure(
+                &authority,
+                &migration_id,
+                &operation_id,
+                "cancelled after destination receiver readiness (source dispatch may be authorized); no cleanup performed",
+                "destination cancellation poll after durable receiver readiness",
+            )
             .await
         {
-            Ok(Some(cancel)) => {
-                if let Err(error) = authority
-                    .consume_migration_cancellation(
-                        cancel.operation_id,
-                        operation_id.clone(),
-                        MigrationCancellationOutcome::NeedsAttention,
-                    )
-                    .await
-                {
-                    warn!(
-                        vm_id = vm_id.as_str(),
-                        migration_id = migration_id.as_str(),
-                        operation_id = op_id,
-                        error = %error,
-                        "failed to consume post-receiver-ready cancellation as NeedsAttention"
-                    );
-                }
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationCutoverUnknown.code(),
-                    "cancelled after destination receiver readiness (source dispatch may be authorized); no cleanup performed".to_string(),
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationCutoverUnknown);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                warn!(
-                    vm_id = vm_id.as_str(),
-                    migration_id = migration_id.as_str(),
-                    operation_id = op_id,
-                    error = %error,
-                    "destination cancellation poll failed after durable receiver readiness; parking in NeedsAttention without cleanup"
-                );
-                let _ = self
-                    .consume_pending_cancellation(
-                        &authority,
-                        &operation_id,
-                        MigrationCancellationOutcome::NeedsAttention,
-                    )
-                    .await;
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationCutoverUnknown.code(),
-                    format!(
-                        "destination cancellation check failed after durable receiver readiness: {error}"
-                    ),
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationCutoverUnknown);
-            }
+            return Err(failure);
         }
         if let Err(error) = authority
             .record_migration_receive_started(migration_id.clone(), operation_id.clone(), None)
             .await
         {
-            warn!(
-                vm_id = vm_id.as_str(),
-                migration_id = migration_id.as_str(),
-                operation_id = op_id,
-                error = %error,
-                "destination receiver ready but durable receive-start marker failed; parking in NeedsAttention without cleanup"
-            );
-            let _ = self
-                .consume_pending_cancellation(
+            return Err(self
+                .handle_post_cutover_authority_failure(
                     &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
                     &operation_id,
-                    MigrationCancellationOutcome::NeedsAttention,
+                    "destination receive-start marker persistence",
+                    &error,
+                    RuntimeFailure::MigrationCutoverUnknown,
+                    true,
                 )
-                .await;
-            self.record_migration_attention(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                RuntimeFailure::MigrationCutoverUnknown.code(),
-                format!("destination receive-start marker was not persisted: {error}"),
-            )
-            .await;
-            return Err(RuntimeFailure::MigrationCutoverUnknown);
+                .await);
         }
 
         // `receive_started_at` is now durable (the source may already have
@@ -5592,60 +7698,17 @@ impl CloudHypervisorCoreRuntime {
             tokio::select! {
                 result = &mut receive_handle => break result,
                 _ = cancel_poll.tick() => {
-                    match authority
-                        .pending_migration_cancellation(operation_id.clone())
+                    if let Some(failure) = self
+                        .post_cutover_cancellation_failure(
+                            &authority,
+                            &migration_id,
+                            &operation_id,
+                            "cancelled after destination receive started; destination may hold the guest or an in-flight transfer, no cleanup performed",
+                            "destination cancellation poll after receive start",
+                        )
                         .await
                     {
-                        Ok(Some(cancel)) => {
-                            if let Err(error) = authority
-                                .consume_migration_cancellation(
-                                    cancel.operation_id,
-                                    operation_id.clone(),
-                                    MigrationCancellationOutcome::NeedsAttention,
-                                )
-                                .await
-                            {
-                                warn!(
-                                    vm_id = vm_id.as_str(),
-                                    migration_id = migration_id.as_str(),
-                                    operation_id = op_id,
-                                    error = %error,
-                                    "failed to consume post-receive-start cancellation as NeedsAttention"
-                                );
-                            }
-                            self.record_migration_attention(
-                                &authority,
-                                &migration_id,
-                                MigrationRole::Destination,
-                                &operation_id,
-                                RuntimeFailure::MigrationCutoverUnknown.code(),
-                                "cancelled after destination receive started; destination may hold the guest or an in-flight transfer, no cleanup performed".to_string(),
-                            )
-                            .await;
-                            return Err(RuntimeFailure::MigrationCutoverUnknown);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            warn!(
-                                vm_id = vm_id.as_str(),
-                                migration_id = migration_id.as_str(),
-                                operation_id = op_id,
-                                error = %error,
-                                "destination cancellation poll failed after receive start; parking in NeedsAttention without cleanup"
-                            );
-                            self.record_migration_attention(
-                                &authority,
-                                &migration_id,
-                                MigrationRole::Destination,
-                                &operation_id,
-                                RuntimeFailure::MigrationCutoverUnknown.code(),
-                                format!(
-                                    "destination cancellation check failed after receive start: {error}"
-                                ),
-                            )
-                            .await;
-                            return Err(RuntimeFailure::MigrationCutoverUnknown);
-                        }
+                        return Err(failure);
                     }
                 }
             }
@@ -5661,23 +7724,18 @@ impl CloudHypervisorCoreRuntime {
                     )
                     .await
                 {
-                    warn!(
-                        vm_id = vm_id.as_str(),
-                        migration_id = migration_id.as_str(),
-                        error = %error,
-                        "destination receive completed but durable cutover marker failed"
-                    );
-                    self.record_migration_attention(
-                        &authority,
-                        &migration_id,
-                        MigrationRole::Destination,
-                        &operation_id,
-                        RuntimeFailure::MigrationCutoverUnknown.code(),
-                        "destination receive completed but cutover evidence was not persisted"
-                            .to_string(),
-                    )
-                    .await;
-                    return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    return Err(self
+                        .handle_post_cutover_authority_failure(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Destination,
+                            &operation_id,
+                            "destination receive-completion marker persistence",
+                            &error,
+                            RuntimeFailure::MigrationCutoverUnknown,
+                            true,
+                        )
+                        .await);
                 }
             }
             Ok(Err(error)) => {
@@ -5697,65 +7755,50 @@ impl CloudHypervisorCoreRuntime {
                     error = ?error,
                     "destination receive failed after receive start; parking in NeedsAttention without cleanup"
                 );
-                let _ = self
-                    .consume_pending_cancellation(
+                let failure = RuntimeFailure::MigrationCutoverUnknown;
+                return Err(self
+                    .park_migration_needs_attention(
                         &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
                         &operation_id,
-                        MigrationCancellationOutcome::NeedsAttention,
+                        failure.code(),
+                        detail,
+                        failure,
+                        true,
                     )
-                    .await;
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationCutoverUnknown.code(),
-                    detail,
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    .await);
             }
             Err(join_error) => {
-                let _ = self
-                    .consume_pending_cancellation(
+                let failure = RuntimeFailure::MigrationCutoverUnknown;
+                return Err(self
+                    .park_migration_needs_attention(
                         &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
                         &operation_id,
-                        MigrationCancellationOutcome::NeedsAttention,
+                        failure.code(),
+                        format!("destination receive task failed: {join_error}"),
+                        failure,
+                        true,
                     )
-                    .await;
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationCutoverUnknown.code(),
-                    format!("destination receive task failed: {join_error}"),
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    .await);
             }
         }
 
         // Receive completed (cutover observed); cancellation from here is
         // post-cutover: never rollback/delete the running destination.
-        if self
-            .consume_pending_cancellation(
-                &authority,
-                &operation_id,
-                MigrationCancellationOutcome::NeedsAttention,
-            )
-            .await?
-        {
-            self.record_migration_attention(
+        if let Some(failure) = self
+            .post_cutover_cancellation_failure(
                 &authority,
                 &migration_id,
-                MigrationRole::Destination,
                 &operation_id,
-                RuntimeFailure::MigrationCutoverUnknown.code(),
-                "cancelled after destination cutover but before activation observation".to_string(),
+                "cancelled after destination cutover but before activation observation",
+                "destination cancellation poll after cutover",
             )
-            .await;
-            return Err(RuntimeFailure::MigrationCutoverUnknown);
+            .await
+        {
+            return Err(failure);
         }
 
         // Observe CP activation by retrying promotion of every standby volume.
@@ -5772,41 +7815,35 @@ impl CloudHypervisorCoreRuntime {
                 operation_id = op_id,
                 "destination activation cannot be observed without a standby volume; parking in NeedsAttention"
             );
-            self.record_migration_attention(
-                &authority,
-                &migration_id,
-                MigrationRole::Destination,
-                &operation_id,
-                RuntimeFailure::MigrationActivationFailed.code(),
-                reason,
-            )
-            .await;
-            return Err(RuntimeFailure::MigrationActivationFailed);
+            return Err(self
+                .park_migration_needs_attention(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &operation_id,
+                    RuntimeFailure::MigrationActivationFailed.code(),
+                    reason,
+                    RuntimeFailure::MigrationActivationFailed,
+                    true,
+                )
+                .await);
         }
         {
             let deadline = tokio::time::Instant::now() + self.migration_activation_timeout;
             let mut promoted = vec![false; volume_ids.len()];
             let mut last_promotion_error: Option<String> = None;
             loop {
-                if self
-                    .consume_pending_cancellation(
-                        &authority,
-                        &operation_id,
-                        MigrationCancellationOutcome::NeedsAttention,
-                    )
-                    .await?
-                {
-                    self.record_migration_attention(
+                if let Some(failure) = self
+                    .post_cutover_cancellation_failure(
                         &authority,
                         &migration_id,
-                        MigrationRole::Destination,
                         &operation_id,
-                        RuntimeFailure::MigrationCutoverUnknown.code(),
-                        "cancelled while waiting for CP activation; forward completion not proven"
-                            .to_string(),
+                        "cancelled while waiting for CP activation; forward completion not proven",
+                        "destination cancellation poll while waiting for CP activation",
                     )
-                    .await;
-                    return Err(RuntimeFailure::MigrationCutoverUnknown);
+                    .await
+                {
+                    return Err(failure);
                 }
                 let mut all_promoted = true;
                 for (index, volume_id) in volume_ids.iter().enumerate() {
@@ -5858,16 +7895,18 @@ impl CloudHypervisorCoreRuntime {
                         operation_id = op_id,
                         "destination activation observation timed out; parking in NeedsAttention"
                     );
-                    self.record_migration_attention(
-                        &authority,
-                        &migration_id,
-                        MigrationRole::Destination,
-                        &operation_id,
-                        RuntimeFailure::MigrationActivationFailed.code(),
-                        reason,
-                    )
-                    .await;
-                    return Err(RuntimeFailure::MigrationActivationFailed);
+                    return Err(self
+                        .park_migration_needs_attention(
+                            &authority,
+                            &migration_id,
+                            MigrationRole::Destination,
+                            &operation_id,
+                            RuntimeFailure::MigrationActivationFailed.code(),
+                            reason,
+                            RuntimeFailure::MigrationActivationFailed,
+                            true,
+                        )
+                        .await);
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -5886,29 +7925,33 @@ impl CloudHypervisorCoreRuntime {
                     reason = %reason,
                     "destination post-cutover health check failed; parking in NeedsAttention"
                 );
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationActivationFailed.code(),
-                    reason,
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationActivationFailed);
+                return Err(self
+                    .park_migration_needs_attention(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        RuntimeFailure::MigrationActivationFailed.code(),
+                        reason,
+                        RuntimeFailure::MigrationActivationFailed,
+                        true,
+                    )
+                    .await);
             }
             Err(error) => {
                 let reason = format!("destination running-state probe failed: {error}");
-                self.record_migration_attention(
-                    &authority,
-                    &migration_id,
-                    MigrationRole::Destination,
-                    &operation_id,
-                    RuntimeFailure::MigrationActivationFailed.code(),
-                    reason,
-                )
-                .await;
-                return Err(RuntimeFailure::MigrationActivationFailed);
+                return Err(self
+                    .park_migration_needs_attention(
+                        &authority,
+                        &migration_id,
+                        MigrationRole::Destination,
+                        &operation_id,
+                        RuntimeFailure::MigrationActivationFailed.code(),
+                        reason,
+                        RuntimeFailure::MigrationActivationFailed,
+                        true,
+                    )
+                    .await);
             }
         }
 
@@ -5916,40 +7959,55 @@ impl CloudHypervisorCoreRuntime {
             .record_migration_activation_observed(migration_id.clone(), operation_id.clone(), None)
             .await
         {
-            warn!(
-                vm_id = vm_id.as_str(),
-                migration_id = migration_id.as_str(),
-                error = %error,
-                "destination activation observed but durable marker failed"
-            );
-            return Err(RuntimeFailure::MigrationCutoverUnknown);
+            return Err(self
+                .handle_post_cutover_authority_failure(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &operation_id,
+                    "destination activation-observed marker persistence",
+                    &error,
+                    RuntimeFailure::MigrationCutoverUnknown,
+                    true,
+                )
+                .await);
         }
         if let Err(error) = authority
             .record_migration_activated(migration_id.clone(), operation_id.clone(), None)
             .await
         {
-            warn!(
-                vm_id = vm_id.as_str(),
-                migration_id = migration_id.as_str(),
-                error = %error,
-                "destination activation/promotion succeeded but terminal completion failed"
-            );
-            return Err(RuntimeFailure::MigrationCutoverUnknown);
+            return Err(self
+                .handle_post_cutover_authority_failure(
+                    &authority,
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &operation_id,
+                    "destination activated transition persistence",
+                    &error,
+                    RuntimeFailure::MigrationCutoverUnknown,
+                    true,
+                )
+                .await);
         }
         // Cancellation after full activation/running is a forward completion.
+        self.run_migration_completed_cancellation_gate().await;
         if let Err(error) = self
-            .consume_pending_cancellation(
+            .consume_pending_cancellation_authority(
                 &authority,
                 &operation_id,
                 MigrationCancellationOutcome::PostSendForward,
             )
             .await
         {
+            let (kind, detail) = Self::migration_authority_error_class(&error);
             warn!(
                 migration_id = migration_id.as_str(),
-                error = ?error,
-                "destination migration completed but pending cancellation marker consumption failed"
+                operation_id = op_id,
+                kind,
+                detail = %detail,
+                "destination migration completed but pending cancellation marker consumption failed; returning non-terminal CutoverUnknown for replay drain"
             );
+            return Err(RuntimeFailure::MigrationCutoverUnknown);
         }
         Ok(None)
     }
@@ -6000,11 +8058,25 @@ impl CloudHypervisorCoreRuntime {
         // Durable cancellation markers are persisted atomically at acceptance;
         // this control never issues a hypervisor effect. Verify the durable
         // marker exists and still matches the command before succeeding.
-        let marker = authority
+        let marker = match authority
             .migration_cancellation(operation.operation.id.clone())
             .await
-            .map_err(Self::map_migration_authority_error)?
-            .ok_or(RuntimeFailure::MigrationPreconditionFailed)?;
+        {
+            Ok(Some(marker)) => marker,
+            Ok(None) => return Err(RuntimeFailure::MigrationPreconditionFailed),
+            Err(error) => {
+                return Err(self
+                    .early_migration_authority_failure(
+                        &authority,
+                        &migration_id,
+                        target_role,
+                        &target_operation_id,
+                        "cancel migration marker read",
+                        &error,
+                    )
+                    .await);
+            }
+        };
         if marker.migration_id != migration_id
             || marker.vm_id != vm_id
             || marker.target_role != target_role
@@ -6096,16 +8168,19 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::AttachNetwork | OperationKind::DetachNetwork => {
                 Err(RuntimeFailure::Unsupported)
             }
-            OperationKind::MigrateVm => match Self::request_command(&operation.request)? {
-                MutationCommand::MigrateVm {
+            OperationKind::MigrateVm => match Self::request_command(&operation.request) {
+                Ok(MutationCommand::MigrateVm {
                     role: MigrationRole::Source,
                     ..
-                } => self.migrate_vm_source(&operation, op_id).await,
-                MutationCommand::MigrateVm {
+                }) => self.migrate_vm_source(&operation, op_id).await,
+                Ok(MutationCommand::MigrateVm {
                     role: MigrationRole::Destination,
                     ..
-                } => self.migrate_vm_destination(&operation, op_id).await,
-                _ => Err(RuntimeFailure::InvalidRequest),
+                }) => self.migrate_vm_destination(&operation, op_id).await,
+                Ok(_) => Err(RuntimeFailure::InvalidRequest),
+                Err(failure) => Err(self
+                    .park_active_migration_on_validation_failure(&operation, failure)
+                    .await),
             },
             OperationKind::CancelMigration => self.cancel_migration(&operation).await,
         }
@@ -6313,6 +8388,302 @@ mod tests {
     }
 
     #[test]
+    fn migration_preflight_refusals_cover_storage_identity_and_seed_rules() {
+        let runtime = CloudHypervisorCoreRuntime::new(
+            Arc::new(crate::mock::MockCloudHypervisorAdapter::default()),
+            Arc::new(crate::mock::MockHostResourceController::new()),
+            PathBuf::from("/tmp/chv-migration-preflight-storage-unit"),
+        );
+        let valid = migration_preflight_definition("vm-valid");
+
+        let mut local_class = valid.clone();
+        local_class.storage[0].backend_class = Some("local".to_owned());
+        assert_migration_preflight_code(
+            &runtime,
+            &local_class,
+            "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+        );
+
+        let mut not_migratable = valid.clone();
+        not_migratable.storage[0].migratable = Some(false);
+        assert_migration_preflight_code(
+            &runtime,
+            &not_migratable,
+            "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+        );
+
+        let mut qcow2 = valid.clone();
+        qcow2.storage[0].image_type = Some("qcow2".to_owned());
+        assert_migration_preflight_code(&runtime, &qcow2, "MIGRATION_UNSUPPORTED_QCOW2");
+
+        let mut unknown_image = valid.clone();
+        unknown_image.storage[0].image_type = Some("vmdk".to_owned());
+        assert_migration_preflight_code(&runtime, &unknown_image, "MIGRATION_UNSUPPORTED_QCOW2");
+
+        let mut buffered = valid.clone();
+        buffered.storage[0].direct = Some(false);
+        assert_migration_preflight_code(&runtime, &buffered, "MIGRATION_DISK_BUFFERED_IO");
+
+        let mut no_direct = valid.clone();
+        no_direct.storage[0].direct = None;
+        assert_migration_preflight_code(&runtime, &no_direct, "MIGRATION_DISK_BUFFERED_IO");
+
+        let mut relative_mount = valid.clone();
+        relative_mount.storage[0].nfs_mount_path = Some("mnt/chv-shared".to_owned());
+        assert_migration_preflight_code(&runtime, &relative_mount, "MIGRATION_DEST_PATH_MISMATCH");
+
+        let mut blank_fsid = valid.clone();
+        blank_fsid.storage[0].nfs_fsid = Some("   ".to_owned());
+        assert_migration_preflight_code(&runtime, &blank_fsid, "MIGRATION_DEST_PATH_MISMATCH");
+
+        let mut missing_mount = valid.clone();
+        missing_mount.storage[0].nfs_mount_path = None;
+        assert_migration_preflight_code(&runtime, &missing_mount, "MIGRATION_DEST_PATH_MISMATCH");
+
+        let mut missing_fsid = valid.clone();
+        missing_fsid.storage[0].nfs_fsid = None;
+        assert_migration_preflight_code(&runtime, &missing_fsid, "MIGRATION_DEST_PATH_MISMATCH");
+
+        let mut local_seed = valid.clone();
+        local_seed.storage[0].seed_from = Some("/var/lib/images/base.iso".to_owned());
+        assert_migration_preflight_code(&runtime, &local_seed, "MIGRATION_SEED_LOCAL");
+
+        let mut escaping_seed = valid.clone();
+        escaping_seed.storage[0].seed_from = Some("/mnt/chv-shared/../etc/base.iso".to_owned());
+        assert_migration_preflight_code(&runtime, &escaping_seed, "MIGRATION_SEED_LOCAL");
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mount_dir = temp.path().join("shared-mount");
+        std::fs::create_dir_all(&mount_dir).unwrap();
+        let seed_file = mount_dir.join("base.iso");
+        std::fs::write(&seed_file, b"seed").unwrap();
+        let mount_path = mount_dir.to_string_lossy().into_owned();
+        let seed_path = seed_file.to_string_lossy().into_owned();
+
+        let mut shared_seed = valid.clone();
+        shared_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+        shared_seed.storage[0].seed_from = Some(seed_path.clone());
+        assert!(runtime.validate_migration_definition(&shared_seed).is_ok());
+
+        // A missing seed tail is not accepted as a synthetic lexical path.
+        let mut missing_seed = valid.clone();
+        missing_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+        missing_seed.storage[0].seed_from = Some(format!("{mount_path}/missing/base.iso"));
+        assert_migration_preflight_code(&runtime, &missing_seed, "MIGRATION_SEED_LOCAL");
+
+        // A dangling symlink seed must not be folded into the missing tail
+        // (lstat sees the symlink itself and rejects it).
+        let dangling = mount_dir.join("dangling.iso");
+        std::os::unix::fs::symlink(mount_dir.join("missing-target.iso"), &dangling).unwrap();
+        let mut dangling_seed = valid.clone();
+        dangling_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+        dangling_seed.storage[0].seed_from = Some(dangling.to_string_lossy().into_owned());
+        assert_migration_preflight_code(&runtime, &dangling_seed, "MIGRATION_SEED_LOCAL");
+
+        // A symlink component followed by a missing tail is rejected too.
+        let outside_dir = temp.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let symlink_tail = mount_dir.join("alias");
+        std::os::unix::fs::symlink(&outside_dir, &symlink_tail).unwrap();
+        let mut symlink_missing_tail = valid;
+        symlink_missing_tail.storage[0].nfs_mount_path = Some(mount_path.clone());
+        symlink_missing_tail.storage[0].seed_from =
+            Some(format!("{mount_path}/alias/missing/base.iso"));
+        assert_migration_preflight_code(&runtime, &symlink_missing_tail, "MIGRATION_SEED_LOCAL");
+    }
+
+    #[test]
+    fn migration_failure_mapping_preserves_every_contract_code() {
+        let cases = [
+            (
+                "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+                RuntimeFailure::MigrationUnsupportedLocalStorage,
+            ),
+            (
+                "MIGRATION_UNSUPPORTED_QCOW2",
+                RuntimeFailure::MigrationUnsupportedQcow2,
+            ),
+            (
+                "MIGRATION_VOLUME_READ_ONLY",
+                RuntimeFailure::MigrationVolumeReadOnly,
+            ),
+            (
+                "MIGRATION_DISK_BUFFERED_IO",
+                RuntimeFailure::MigrationDiskBufferedIo,
+            ),
+            (
+                "MIGRATION_DISK_SPEC_UNRESOLVED",
+                RuntimeFailure::MigrationDiskSpecUnresolved,
+            ),
+            (
+                "MIGRATION_UNSUPPORTED_NETWORK",
+                RuntimeFailure::MigrationUnsupportedNetwork,
+            ),
+            (
+                "MIGRATION_UNSUPPORTED_NAT",
+                RuntimeFailure::MigrationUnsupportedNat,
+            ),
+            (
+                "MIGRATION_CPU_INCOMPATIBLE",
+                RuntimeFailure::MigrationCpuIncompatible,
+            ),
+            (
+                "MIGRATION_MEMORY_NOT_SHARED",
+                RuntimeFailure::MigrationMemoryNotShared,
+            ),
+            (
+                "MIGRATION_DEST_PATH_MISMATCH",
+                RuntimeFailure::MigrationDestPathMismatch,
+            ),
+            (
+                "MIGRATION_DEST_CAPACITY",
+                RuntimeFailure::MigrationDestCapacity,
+            ),
+            ("MIGRATION_IN_PROGRESS", RuntimeFailure::MigrationInProgress),
+            (
+                "MIGRATION_NETWORK_UNISOLATED",
+                RuntimeFailure::MigrationNetworkUnisolated,
+            ),
+            (
+                "MIGRATION_LEASE_CONFLICT",
+                RuntimeFailure::MigrationLeaseConflict,
+            ),
+            (
+                "MIGRATION_PAUSE_FIRST_UNSUPPORTED",
+                RuntimeFailure::MigrationPauseFirstUnsupported,
+            ),
+            (
+                "MIGRATION_VM_UNHEALTHY",
+                RuntimeFailure::MigrationVmUnhealthy,
+            ),
+            ("MIGRATION_SEED_LOCAL", RuntimeFailure::MigrationSeedLocal),
+            (
+                "MIGRATION_ANTI_AFFINITY",
+                RuntimeFailure::MigrationAntiAffinity,
+            ),
+            (
+                "MIGRATION_DEST_CONFLICT",
+                RuntimeFailure::MigrationDestConflict,
+            ),
+            (
+                "MIGRATION_PRECONDITION_FAILED",
+                RuntimeFailure::MigrationPreconditionFailed,
+            ),
+            (
+                "MIGRATION_SOURCE_UNREACHABLE",
+                RuntimeFailure::MigrationSourceUnreachable,
+            ),
+            (
+                "MIGRATION_DEST_UNREACHABLE",
+                RuntimeFailure::MigrationDestUnreachable,
+            ),
+            (
+                "MIGRATION_ACTIVATION_FAILED",
+                RuntimeFailure::MigrationActivationFailed,
+            ),
+            (
+                "MIGRATION_CUTOVER_UNKNOWN",
+                RuntimeFailure::MigrationCutoverUnknown,
+            ),
+            (
+                "MIGRATION_SOURCE_RESUMED",
+                RuntimeFailure::MigrationSourceResumed,
+            ),
+            (
+                "MIGRATION_DID_NOT_CONVERGE",
+                RuntimeFailure::MigrationDidNotConverge,
+            ),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(
+                CloudHypervisorCoreRuntime::migration_failure_for_code(code),
+                Some(expected),
+                "{code}"
+            );
+            assert_eq!(expected.code(), code);
+
+            let error = ChvError::Precondition {
+                code: code.to_owned(),
+                reason: "contract mapping test".to_owned(),
+            };
+            assert_eq!(
+                CloudHypervisorCoreRuntime::map_migration_pre_send_err(error),
+                expected,
+                "{code}"
+            );
+            let error = ChvError::Precondition {
+                code: code.to_owned(),
+                reason: "contract mapping test".to_owned(),
+            };
+            assert_eq!(
+                CloudHypervisorCoreRuntime::migration_error_code(&error),
+                code,
+                "{code}"
+            );
+        }
+
+        let unknown = ChvError::Precondition {
+            code: "MIGRATION_NOT_IN_CONTRACT".to_owned(),
+            reason: "unknown".to_owned(),
+        };
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_pre_send_err(unknown),
+            RuntimeFailure::MigrationPreconditionFailed
+        );
+        let unknown = ChvError::Precondition {
+            code: "MIGRATION_NOT_IN_CONTRACT".to_owned(),
+            reason: "unknown".to_owned(),
+        };
+        assert_eq!(
+            CloudHypervisorCoreRuntime::migration_error_code(&unknown),
+            "MIGRATION_PRECONDITION_FAILED"
+        );
+
+        // A pre-send destination/local conflict maps with the same stable
+        // code as its durable refusal record.
+        for conflict in [
+            ChvError::AlreadyExists {
+                resource: "tap".to_owned(),
+                id: "tap-vm-1".to_owned(),
+            },
+            ChvError::Conflict {
+                resource: "vm".to_owned(),
+                id: "vm-1".to_owned(),
+            },
+        ] {
+            assert_eq!(
+                CloudHypervisorCoreRuntime::map_migration_pre_send_err(conflict),
+                RuntimeFailure::MigrationDestConflict
+            );
+        }
+        let conflict = ChvError::Conflict {
+            resource: "vm".to_owned(),
+            id: "vm-1".to_owned(),
+        };
+        assert_eq!(
+            CloudHypervisorCoreRuntime::migration_error_code(&conflict),
+            "MIGRATION_DEST_CONFLICT"
+        );
+
+        let timeout = ChvError::Timeout {
+            operation: "pre-send migration step".to_owned(),
+            secs: 1,
+        };
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_pre_send_err(timeout),
+            RuntimeFailure::MigrationPreconditionFailed
+        );
+        let timeout = ChvError::Timeout {
+            operation: "pre-send migration step".to_owned(),
+            secs: 1,
+        };
+        assert_eq!(
+            CloudHypervisorCoreRuntime::migration_error_code(&timeout),
+            "MIGRATION_PRECONDITION_FAILED"
+        );
+    }
+
+    #[test]
     fn tuning_to_legacy_pins_field_parity_with_core_mirror() {
         // Fully populated on BOTH sides so the compiler forces this fixture
         // to grow whenever either struct gains a field. The total check is
@@ -6421,6 +8792,72 @@ mod tests {
         });
         assert!(matches!(failure, RuntimeFailure::BootDidNotExecute));
         assert_eq!(failure.code(), "BOOT_DID_NOT_EXECUTE");
+    }
+
+    #[test]
+    fn migration_authority_errors_classify_refusals_vs_store_and_transport_failures() {
+        let refused = AuthorityActorError::Service(OperationServiceError::Refused {
+            code: "MIGRATION_DEST_CONFLICT".to_owned(),
+            reason: "destination vm already live".to_owned(),
+        });
+        let (kind, detail) = CloudHypervisorCoreRuntime::migration_authority_error_class(&refused);
+        assert_eq!(kind, "deterministic_authority_refusal");
+        assert!(detail.contains("MIGRATION_DEST_CONFLICT"), "{detail}");
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_authority_error(refused),
+            RuntimeFailure::MigrationDestConflict
+        );
+
+        let unknown_refusal = AuthorityActorError::Service(OperationServiceError::Refused {
+            code: "NOT_A_MIGRATION_CODE".to_owned(),
+            reason: "unmapped refusal".to_owned(),
+        });
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_authority_error(unknown_refusal),
+            RuntimeFailure::MigrationPreconditionFailed
+        );
+
+        let store = AuthorityActorError::Service(OperationServiceError::Store(
+            cellhv_core_store::StoreError::Conflict {
+                kind: "operation",
+                id: "migration:m-1:source is not running".to_owned(),
+            },
+        ));
+        let (kind, detail) = CloudHypervisorCoreRuntime::migration_authority_error_class(&store);
+        assert_eq!(kind, "authority_store_failure");
+        assert!(
+            detail.contains("migration:m-1:source is not running"),
+            "{detail}"
+        );
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_authority_error(store),
+            RuntimeFailure::Ambiguous
+        );
+
+        let service =
+            AuthorityActorError::Service(OperationServiceError::Invalid("bad request".to_owned()));
+        let (kind, _) = CloudHypervisorCoreRuntime::migration_authority_error_class(&service);
+        assert_eq!(kind, "authority_service_failure");
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_authority_error(service),
+            RuntimeFailure::Ambiguous
+        );
+
+        let unavailable = AuthorityActorError::Unavailable;
+        let (kind, _) = CloudHypervisorCoreRuntime::migration_authority_error_class(&unavailable);
+        assert_eq!(kind, "authority_unavailable");
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_authority_error(unavailable),
+            RuntimeFailure::Ambiguous
+        );
+
+        let transport = AuthorityActorError::ThreadPanicked;
+        let (kind, _) = CloudHypervisorCoreRuntime::migration_authority_error_class(&transport);
+        assert_eq!(kind, "authority_transport_failure");
+        assert_eq!(
+            CloudHypervisorCoreRuntime::map_migration_authority_error(transport),
+            RuntimeFailure::Ambiguous
+        );
     }
 
     #[test]

@@ -10,13 +10,15 @@
 use crate::VmSpec;
 use cellhv_core_operations::{MutationCommand, SubmitMutation};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, HypervisorTuning, IdempotencyKey, NetworkAttachmentL2,
-    NetworkAttachmentRef, NicAddressing, ObservedPowerState, OperationId, OperationRequestMetadata,
-    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId,
-    VsockDeviceSpec, LEGACY_OPERATION_ID_PREFIX,
+    migration_cancel_operation_id, migration_operation_id, validate_migration_receiver_url,
+    BootSpec, ComputeSpec, HostId, HypervisorTuning, IdempotencyKey, MigrationId, MigrationMode,
+    MigrationRole, NetworkAttachmentL2, NetworkAttachmentRef, NicAddressing, ObservedPowerState,
+    OperationId, OperationRequestMetadata, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VsockDeviceSpec, LEGACY_OPERATION_ID_PREFIX,
 };
 use cellhv_nodecache_migration::{legacy_network_attachment_id, legacy_storage_attachment_id};
 use chv_errors::ChvError;
+use control_plane_node_api::control_plane_node_api as proto;
 use std::path::{Component, Path};
 
 const SCOPE_PREFIX: &str = "control-plane-node.v1";
@@ -45,6 +47,54 @@ pub struct LegacyMutationIntent {
     pub request_unix_ms: i64,
     pub version: LegacyVersionContext,
     pub submission: SubmitMutation,
+}
+
+/// Core-managed live-migration fields carried by a `MigrateVmRequest`.
+///
+/// `mode` is the raw proto `MigrationMode` value; `None` represents an absent
+/// config/mode and is refused (there is no pause-first fallback on the Core
+/// path). `destination_receiver_url` is the destination agent's locally bound
+/// receiver endpoint, created from the validated `[migration] advertise_address`;
+/// it is required for the destination role and forbidden for the source role,
+/// whose receiver URL comes from `receiver_url` (the CP-forwarded destination
+/// endpoint).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreMigrateVmInput {
+    pub migration_id: String,
+    pub vm_id: String,
+    pub source_node_id: String,
+    pub destination_node_id: String,
+    pub role: i32,
+    pub mode: Option<i32>,
+    pub pause_first: bool,
+    pub volume_authorization_count: usize,
+    /// `MigrationConfig.receiver_url` as supplied by the caller. For the source
+    /// role this is the validated destination receiver endpoint. For the
+    /// destination role it must be empty: the destination must not accept a
+    /// caller-chosen bind/redirect endpoint.
+    pub receiver_url: String,
+    /// Trusted locally-bound destination receiver URL (destination role only).
+    pub destination_receiver_url: Option<String>,
+    pub expected_placement_generation: u64,
+    pub handoff_epoch: u64,
+    pub expected_vm_version: u64,
+}
+
+/// Core-managed cancellation fields carried by a `CancelMigrationRequest`.
+///
+/// `original_operation_id` is `CancelMigrationRequest.operation_id`: the
+/// original migrate operation id retained for correlation. The Core cancel
+/// operation id and target migrate operation id are always derived
+/// deterministically from `(migration_id, target_role)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreCancelMigrationInput {
+    pub migration_id: String,
+    pub vm_id: String,
+    pub target_role: i32,
+    pub original_operation_id: String,
+    pub expected_placement_generation: u64,
+    pub handoff_epoch: u64,
+    pub expected_vm_version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -382,6 +432,445 @@ fn build_vm_intent(
         },
         submission,
     })
+}
+
+/// Translate a Core-managed `MigrateVmRequest` into a journalable Core
+/// `MigrateVm` submission.
+///
+/// Pure and side-effect-free: no receiver socket, Core journal row, or
+/// migration record is created. `destination_receiver_url` is only meaningful
+/// for the destination role; it is the validated endpoint returned by
+/// [`crate::migration::prepare_destination_receiver`]. A destination request
+/// that carries a caller-supplied `MigrationConfig.receiver_url` is refused.
+pub fn adapt_core_migrate_vm_request(
+    request: &proto::MigrateVmRequest,
+    destination_receiver_url: Option<&str>,
+) -> Result<LegacyMutationIntent, ChvError> {
+    let meta = proto_request_meta(request.meta.as_ref())?;
+    let config = request.config.as_ref();
+    let input = CoreMigrateVmInput {
+        migration_id: request.migration_id.clone(),
+        vm_id: request.vm_id.clone(),
+        source_node_id: request.source_node_id.clone(),
+        destination_node_id: request.destination_node_id.clone(),
+        role: request.role,
+        mode: config.map(|config| config.mode),
+        pause_first: config.is_some_and(|config| config.pause_first),
+        volume_authorization_count: config
+            .map(|config| config.volume_authorizations.len())
+            .unwrap_or(0),
+        receiver_url: config
+            .map(|config| config.receiver_url.clone())
+            .unwrap_or_default(),
+        destination_receiver_url: destination_receiver_url.map(str::to_owned),
+        expected_placement_generation: request.expected_placement_generation,
+        handoff_epoch: request.handoff_epoch,
+        expected_vm_version: request.expected_vm_version,
+    };
+    adapt_core_migrate_vm(&meta, &request.node_id, input)
+}
+
+/// Translate Core-managed migration fields into a Core `MigrateVm` submission.
+///
+/// Validates the role, source/destination/peer identities, shared-storage
+/// mode, pause-first refusal, receiver endpoint policy, positive authority and
+/// VM fences, deterministic operation id, and idempotency envelope before
+/// returning. The resulting operation id is the deterministic non-legacy
+/// `migration:{migration_id}:{source|destination}` binding.
+pub fn adapt_core_migrate_vm(
+    meta: &LegacyRequestMeta,
+    node_id: &str,
+    input: CoreMigrateVmInput,
+) -> Result<LegacyMutationIntent, ChvError> {
+    require_non_empty("node_id", node_id)?;
+    require_non_empty("target_node_id", &meta.target_node_id)?;
+    if meta.target_node_id != node_id {
+        return invalid("target_node_id", "must match request node_id");
+    }
+    require_non_empty("operation_id", &meta.operation_id)?;
+
+    let mode = match input.mode {
+        Some(value) if value == proto::MigrationMode::SharedStorageMemory as i32 => {
+            MigrationMode::SharedStorageMemory
+        }
+        Some(value) if value == proto::MigrationMode::Unspecified as i32 => {
+            return invalid(
+                "config.mode",
+                "shared_storage_memory is required; absent migration mode cannot use the legacy pause-first fallback",
+            );
+        }
+        Some(value) if value == proto::MigrationMode::LocalPrecopy as i32 => {
+            return invalid(
+                "config.mode",
+                "local_precopy is legacy-only and unsupported for Core-managed migration",
+            );
+        }
+        Some(value) => {
+            return invalid(
+                "config.mode",
+                &format!("unknown migration mode {value}: expected shared_storage_memory"),
+            );
+        }
+        None => {
+            return invalid(
+                "config.mode",
+                "shared_storage_memory is required; absent migration mode cannot use the legacy pause-first fallback",
+            );
+        }
+    };
+    match mode {
+        MigrationMode::SharedStorageMemory => {}
+    }
+
+    if input.pause_first {
+        return Err(ChvError::Precondition {
+            code: "MIGRATION_PAUSE_FIRST_UNSUPPORTED".to_owned(),
+            reason: "pause_first=true is not supported with mode=shared_storage_memory; the shared-storage migration path transfers memory only".to_owned(),
+        });
+    }
+    if input.volume_authorization_count != 0 {
+        return invalid(
+            "config.volume_authorizations",
+            "shared_storage_memory must not carry per-volume migration authorizations",
+        );
+    }
+
+    let role = proto_migration_role(input.role, "role")?;
+    require_strict_safe_id("node_id", node_id)?;
+    require_strict_safe_id("source_node_id", &input.source_node_id)?;
+    require_strict_safe_id("destination_node_id", &input.destination_node_id)?;
+    if input.source_node_id == input.destination_node_id {
+        return invalid("destination_node_id", "must differ from source_node_id");
+    }
+    let peer_node_id_text = match role {
+        MigrationRole::Source => {
+            if node_id != input.source_node_id {
+                return invalid("node_id", "source role request must target source_node_id");
+            }
+            input.destination_node_id.as_str()
+        }
+        MigrationRole::Destination => {
+            if node_id != input.destination_node_id {
+                return invalid(
+                    "node_id",
+                    "destination role request must target destination_node_id",
+                );
+            }
+            input.source_node_id.as_str()
+        }
+    };
+    let peer_node_id = HostId::new(peer_node_id_text)?;
+
+    require_strict_safe_id("migration_id", &input.migration_id)?;
+    require_strict_safe_id("vm_id", &input.vm_id)?;
+    let migration_id = MigrationId::new(input.migration_id)?;
+    let vm_id = VmId::new(input.vm_id)?;
+
+    let expected_placement_generation = positive_migration_fence(
+        "expected_placement_generation",
+        input.expected_placement_generation,
+    )?;
+    let handoff_epoch = positive_migration_fence("handoff_epoch", input.handoff_epoch)?;
+    let expected_vm_version =
+        positive_migration_fence("expected_vm_version", input.expected_vm_version)?;
+
+    let receiver_url = match role {
+        MigrationRole::Source => {
+            if input.destination_receiver_url.is_some() {
+                return invalid(
+                    "destination_receiver_url",
+                    "must not be supplied for the source role; use config.receiver_url",
+                );
+            }
+            let receiver_url = input.receiver_url;
+            validate_migration_receiver_url(&receiver_url)?;
+            receiver_url
+        }
+        MigrationRole::Destination => {
+            if !input.receiver_url.is_empty() {
+                return invalid(
+                    "config.receiver_url",
+                    "destination role must not accept a caller-supplied receiver_url; the destination binds its configured advertise_address",
+                );
+            }
+            let receiver_url =
+                input
+                    .destination_receiver_url
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "destination_receiver_url".to_owned(),
+                        reason: "destination role requires the locally bound receiver_url"
+                            .to_owned(),
+                    })?;
+            validate_migration_receiver_url(&receiver_url)?;
+            receiver_url
+        }
+    };
+
+    let operation_id = migration_operation_id(&migration_id, role)?;
+    if operation_id
+        .as_str()
+        .starts_with(LEGACY_OPERATION_ID_PREFIX)
+    {
+        return Err(ChvError::InvalidArgument {
+            field: "migration_id".to_owned(),
+            reason: "migration operation id must not carry the legacy prefix".to_owned(),
+        });
+    }
+
+    let (generation_text, legacy_generation) =
+        migration_idempotency_generation(meta, input.expected_placement_generation)?;
+    let metadata = OperationRequestMetadata {
+        requested_by: meta.requested_by.clone(),
+        external_operation_id: meta.operation_id.clone(),
+        request_unix_ms: meta.request_unix_ms,
+        legacy_generation,
+    };
+    metadata
+        .validate()
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "meta".to_owned(),
+            reason,
+        })?;
+
+    let role_text = role.as_str();
+    let idempotency_scope = format!(
+        "{SCOPE_PREFIX}/node/{}:{node_id}/vm/{}:{vm_id}/migration-role/{}:{role_text}",
+        node_id.len(),
+        vm_id.as_str().len(),
+        role_text.len(),
+    );
+    let idempotency_key = IdempotencyKey::new(format!(
+        "operation/{}:{}/generation/{}:{}",
+        meta.operation_id.len(),
+        meta.operation_id,
+        generation_text.len(),
+        generation_text
+    ))?;
+
+    let command = MutationCommand::MigrateVm {
+        migration_id,
+        vm_id,
+        role,
+        peer_node_id,
+        mode: MigrationMode::SharedStorageMemory,
+        expected_placement_generation,
+        handoff_epoch,
+        receiver_url,
+    };
+    let submission = SubmitMutation {
+        operation_id,
+        idempotency_scope,
+        idempotency_key,
+        expected_vm_version: Some(expected_vm_version),
+        metadata: metadata.clone(),
+        command,
+    };
+    Ok(LegacyMutationIntent {
+        external_operation_id: metadata.external_operation_id,
+        requested_by: metadata.requested_by,
+        request_unix_ms: metadata.request_unix_ms,
+        version: LegacyVersionContext {
+            desired_generation: parse_generation(&generation_text)?,
+            expected_core_version: Some(expected_vm_version),
+        },
+        submission,
+    })
+}
+
+/// Translate a Core-managed `CancelMigrationRequest` into a journalable Core
+/// `CancelMigration` submission.
+///
+/// Pure and side-effect-free. The cancel operation id is the deterministic
+/// `migration:{migration_id}:cancel:{target_role}` binding; the command's
+/// `target_operation_id` is the deterministic migrate role id
+/// `migration:{migration_id}:{target_role}`. A non-empty
+/// `CancelMigrationRequest.operation_id` is preserved as the original migrate
+/// operation correlation in the idempotency key and request metadata.
+pub fn adapt_core_cancel_migration_request(
+    request: &proto::CancelMigrationRequest,
+) -> Result<LegacyMutationIntent, ChvError> {
+    let meta = proto_request_meta(request.meta.as_ref())?;
+    let input = CoreCancelMigrationInput {
+        migration_id: request.migration_id.clone(),
+        vm_id: request.vm_id.clone(),
+        target_role: request.target_role,
+        original_operation_id: request.operation_id.clone(),
+        expected_placement_generation: request.expected_placement_generation,
+        handoff_epoch: request.handoff_epoch,
+        expected_vm_version: request.expected_vm_version,
+    };
+    adapt_core_cancel_migration(&meta, &request.node_id, input)
+}
+
+/// Translate Core-managed cancellation fields into a Core `CancelMigration`
+/// submission, validating every identity and fence before returning.
+pub fn adapt_core_cancel_migration(
+    meta: &LegacyRequestMeta,
+    node_id: &str,
+    input: CoreCancelMigrationInput,
+) -> Result<LegacyMutationIntent, ChvError> {
+    require_non_empty("node_id", node_id)?;
+    require_non_empty("target_node_id", &meta.target_node_id)?;
+    if meta.target_node_id != node_id {
+        return invalid("target_node_id", "must match request node_id");
+    }
+    require_strict_safe_id("node_id", node_id)?;
+    require_non_empty("operation_id", &meta.operation_id)?;
+
+    if !input.original_operation_id.is_empty() && input.original_operation_id.trim().is_empty() {
+        return invalid("operation_id", "must not be whitespace-only");
+    }
+    let target_role = proto_migration_role(input.target_role, "target_role")?;
+
+    require_strict_safe_id("migration_id", &input.migration_id)?;
+    require_strict_safe_id("vm_id", &input.vm_id)?;
+    let migration_id = MigrationId::new(input.migration_id)?;
+    let vm_id = VmId::new(input.vm_id)?;
+
+    let expected_placement_generation = positive_migration_fence(
+        "expected_placement_generation",
+        input.expected_placement_generation,
+    )?;
+    let handoff_epoch = positive_migration_fence("handoff_epoch", input.handoff_epoch)?;
+    let expected_vm_version =
+        positive_migration_fence("expected_vm_version", input.expected_vm_version)?;
+
+    let target_operation_id = migration_operation_id(&migration_id, target_role)?;
+    let operation_id = migration_cancel_operation_id(&migration_id, target_role)?;
+
+    let (generation_text, legacy_generation) =
+        migration_idempotency_generation(meta, input.expected_placement_generation)?;
+    let correlation = if input.original_operation_id.is_empty() {
+        meta.operation_id.as_str()
+    } else {
+        input.original_operation_id.as_str()
+    };
+    let metadata = OperationRequestMetadata {
+        requested_by: meta.requested_by.clone(),
+        external_operation_id: correlation.to_owned(),
+        request_unix_ms: meta.request_unix_ms,
+        legacy_generation,
+    };
+    metadata
+        .validate()
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "meta".to_owned(),
+            reason,
+        })?;
+
+    let role_text = target_role.as_str();
+    let idempotency_scope = format!(
+        "{SCOPE_PREFIX}/node/{}:{node_id}/vm/{}:{vm_id}/migration-role/{}:{role_text}/cancel",
+        node_id.len(),
+        vm_id.as_str().len(),
+        role_text.len(),
+    );
+    let idempotency_key = IdempotencyKey::new(format!(
+        "operation/{}:{}/generation/{}:{}",
+        correlation.len(),
+        correlation,
+        generation_text.len(),
+        generation_text
+    ))?;
+
+    let command = MutationCommand::CancelMigration {
+        migration_id,
+        vm_id,
+        target_role,
+        target_operation_id,
+        expected_placement_generation,
+        handoff_epoch,
+    };
+    let submission = SubmitMutation {
+        operation_id,
+        idempotency_scope,
+        idempotency_key,
+        expected_vm_version: Some(expected_vm_version),
+        metadata: metadata.clone(),
+        command,
+    };
+    Ok(LegacyMutationIntent {
+        external_operation_id: metadata.external_operation_id,
+        requested_by: metadata.requested_by,
+        request_unix_ms: metadata.request_unix_ms,
+        version: LegacyVersionContext {
+            desired_generation: parse_generation(&generation_text)?,
+            expected_core_version: Some(expected_vm_version),
+        },
+        submission,
+    })
+}
+
+fn proto_request_meta(meta: Option<&proto::RequestMeta>) -> Result<LegacyRequestMeta, ChvError> {
+    let meta = meta.ok_or_else(|| ChvError::InvalidArgument {
+        field: "meta".to_owned(),
+        reason: "request metadata is required".to_owned(),
+    })?;
+    Ok(LegacyRequestMeta {
+        operation_id: meta.operation_id.clone(),
+        requested_by: meta.requested_by.clone(),
+        target_node_id: meta.target_node_id.clone(),
+        desired_state_version: meta.desired_state_version.clone(),
+        request_unix_ms: meta.request_unix_ms,
+    })
+}
+
+/// Parse a wire `MigrationRole` for the Core-managed migration lane without
+/// falling back to legacy role derivation.
+pub fn proto_migration_role_for_core(raw: i32, field: &str) -> Result<MigrationRole, ChvError> {
+    proto_migration_role(raw, field)
+}
+
+fn proto_migration_role(raw: i32, field: &str) -> Result<MigrationRole, ChvError> {
+    if raw == proto::MigrationRole::Source as i32 {
+        return Ok(MigrationRole::Source);
+    }
+    if raw == proto::MigrationRole::Destination as i32 {
+        return Ok(MigrationRole::Destination);
+    }
+    if raw == proto::MigrationRole::Unspecified as i32 {
+        return invalid(
+            field,
+            "migration role is required; UNSPECIFIED must not fall back to legacy role derivation",
+        );
+    }
+    invalid(field, &format!("unknown migration role {raw}"))
+}
+
+fn positive_migration_fence(field: &str, value: u64) -> Result<ResourceVersion, ChvError> {
+    if value == 0 || i64::try_from(value).is_err() {
+        return invalid(
+            field,
+            "must be greater than zero and fit the signed journal column",
+        );
+    }
+    ResourceVersion::new(value)
+}
+
+fn require_strict_safe_id(field: &str, value: &str) -> Result<(), ChvError> {
+    let safe = !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !value.contains("..");
+    if !safe {
+        return invalid(
+            field,
+            "must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')",
+        );
+    }
+    Ok(())
+}
+
+fn migration_idempotency_generation(
+    meta: &LegacyRequestMeta,
+    expected_placement_generation: u64,
+) -> Result<(String, Option<u64>), ChvError> {
+    if meta.desired_state_version.is_empty() {
+        return Ok((expected_placement_generation.to_string(), None));
+    }
+    let generation = parse_generation(&meta.desired_state_version)?;
+    Ok((meta.desired_state_version.clone(), Some(generation)))
 }
 
 /// Translate a legacy `ApplyVmDesiredState` update (generation >= 2) into a
@@ -4254,5 +4743,454 @@ mod tests {
                 "{label} must be InvalidArgument, got {error:?}"
             );
         }
+    }
+
+    fn migrate_input(role: proto::MigrationRole) -> CoreMigrateVmInput {
+        CoreMigrateVmInput {
+            migration_id: "mig-1".into(),
+            vm_id: "vm-1".into(),
+            source_node_id: "node-a".into(),
+            destination_node_id: "node-b".into(),
+            role: role as i32,
+            mode: Some(proto::MigrationMode::SharedStorageMemory as i32),
+            pause_first: false,
+            volume_authorization_count: 0,
+            receiver_url: "tcp://10.0.0.2:49152".into(),
+            destination_receiver_url: None,
+            expected_placement_generation: 4,
+            handoff_epoch: 5,
+            expected_vm_version: 2,
+        }
+    }
+
+    fn destination_meta() -> LegacyRequestMeta {
+        let mut meta = meta();
+        meta.target_node_id = "node-b".into();
+        meta
+    }
+
+    #[test]
+    fn migrate_source_builds_deterministic_core_command_and_replays_identically() {
+        let input = migrate_input(proto::MigrationRole::Source);
+        let intent = adapt_core_migrate_vm(&meta(), "node-a", input.clone())
+            .expect("source migration must adapt");
+        let migration_id = MigrationId::new("mig-1").unwrap();
+        let vm_id = VmId::new("vm-1").unwrap();
+        assert_eq!(
+            intent.submission.operation_id,
+            migration_operation_id(&migration_id, MigrationRole::Source).unwrap()
+        );
+        assert_eq!(
+            intent.submission.operation_id.as_str(),
+            "migration:mig-1:source"
+        );
+        assert!(!intent
+            .submission
+            .operation_id
+            .as_str()
+            .starts_with(LEGACY_OPERATION_ID_PREFIX));
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::MigrateVm {
+                migration_id: migration_id.clone(),
+                vm_id: vm_id.clone(),
+                role: MigrationRole::Source,
+                peer_node_id: HostId::new("node-b").unwrap(),
+                mode: MigrationMode::SharedStorageMemory,
+                expected_placement_generation: version(4),
+                handoff_epoch: version(5),
+                receiver_url: "tcp://10.0.0.2:49152".into(),
+            }
+        );
+        assert_eq!(intent.submission.expected_vm_version, Some(version(2)));
+        assert_eq!(intent.submission.metadata.requested_by, "controller-a");
+        assert_eq!(intent.submission.metadata.external_operation_id, "op-42");
+        assert_eq!(
+            intent.submission.metadata.request_unix_ms,
+            1_700_000_000_000
+        );
+        assert_eq!(intent.submission.metadata.legacy_generation, Some(7));
+        assert!(intent.submission.idempotency_scope.contains("node-a"));
+        assert!(intent.submission.idempotency_scope.contains("vm-1"));
+        assert!(intent.submission.idempotency_scope.contains("source"));
+        assert_eq!(
+            intent.submission.idempotency_key.as_str(),
+            "operation/5:op-42/generation/1:7"
+        );
+
+        let again =
+            adapt_core_migrate_vm(&meta(), "node-a", input).expect("identical retry must adapt");
+        assert_eq!(intent, again, "retry must be byte-identical for replay");
+    }
+
+    #[test]
+    fn migrate_destination_uses_local_receiver_url_and_rejects_caller_url() {
+        let mut input = migrate_input(proto::MigrationRole::Destination);
+        input.receiver_url.clear();
+        input.destination_receiver_url = Some("tcp://10.0.0.9:49200".into());
+        let intent = adapt_core_migrate_vm(&destination_meta(), "node-b", input.clone())
+            .expect("destination migration must adapt");
+        let migration_id = MigrationId::new("mig-1").unwrap();
+        let vm_id = VmId::new("vm-1").unwrap();
+        assert_eq!(
+            intent.submission.operation_id,
+            migration_operation_id(&migration_id, MigrationRole::Destination).unwrap()
+        );
+        assert_eq!(
+            intent.submission.operation_id.as_str(),
+            "migration:mig-1:destination"
+        );
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::MigrateVm {
+                migration_id,
+                vm_id,
+                role: MigrationRole::Destination,
+                peer_node_id: HostId::new("node-a").unwrap(),
+                mode: MigrationMode::SharedStorageMemory,
+                expected_placement_generation: version(4),
+                handoff_epoch: version(5),
+                receiver_url: "tcp://10.0.0.9:49200".into(),
+            }
+        );
+
+        input.receiver_url = "tcp://10.0.0.99:49152".into();
+        let error = adapt_core_migrate_vm(&destination_meta(), "node-b", input)
+            .expect_err("destination must refuse a caller-supplied receiver URL");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "config.receiver_url"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_idempotency_scope_and_key_replay_and_conflict_through_core_service() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut service = OperationService::create_new(
+            &directory.path().join("core.db"),
+            &HostIdentity {
+                id: HostId::new("node-b").unwrap(),
+                resource_version: version(1),
+            },
+        )
+        .unwrap();
+        let mut create_meta = meta();
+        create_meta.target_node_id = "node-b".into();
+        create_meta.desired_state_version = "1".into();
+        let create = adapt_legacy_vm_mutation(
+            &create_meta,
+            "node-b",
+            LegacyVmMutation::Create {
+                vm_id: "vm-1".into(),
+                spec: Box::new(minimal_spec()),
+            },
+            version(1),
+        )
+        .unwrap();
+        service.submit(create.submission).unwrap();
+
+        let mut input = migrate_input(proto::MigrationRole::Destination);
+        input.receiver_url.clear();
+        input.destination_receiver_url = Some("tcp://10.0.0.9:49200".into());
+        input.expected_vm_version = 1;
+        let intent = adapt_core_migrate_vm(&destination_meta(), "node-b", input.clone()).unwrap();
+        let accepted = service.submit(intent.submission.clone()).unwrap();
+        assert_eq!(
+            accepted.operation.id.as_str(),
+            "migration:mig-1:destination"
+        );
+        let replay = service.submit(intent.submission).unwrap();
+        assert_eq!(
+            replay.operation.id.as_str(),
+            "migration:mig-1:destination",
+            "same operation_id replay must return the same migration operation/migration_id"
+        );
+        assert_eq!(
+            replay.disposition,
+            cellhv_core_operations::Acceptance::Replay
+        );
+
+        let mut changed = input;
+        changed.source_node_id = "node-c".into();
+        let changed_intent = adapt_core_migrate_vm(&destination_meta(), "node-b", changed).unwrap();
+        let error = service.submit(changed_intent.submission).unwrap_err();
+        assert_eq!(
+            error.class(),
+            cellhv_core_operations::ErrorClass::Conflict,
+            "changed source/destination/mode under the same operation_id must CONFLICT: {error:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_refuses_absent_unknown_and_legacy_modes_and_pause_first() {
+        for mode in [
+            None,
+            Some(proto::MigrationMode::Unspecified as i32),
+            Some(proto::MigrationMode::LocalPrecopy as i32),
+            Some(999),
+        ] {
+            let mut input = migrate_input(proto::MigrationRole::Source);
+            input.mode = mode;
+            let error = adapt_core_migrate_vm(&meta(), "node-a", input)
+                .expect_err("non-shared mode must fail closed");
+            assert!(
+                matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "config.mode"),
+                "mode {mode:?}: {error:?}"
+            );
+        }
+
+        let mut paused = migrate_input(proto::MigrationRole::Source);
+        paused.pause_first = true;
+        let error = adapt_core_migrate_vm(&meta(), "node-a", paused)
+            .expect_err("pause_first with shared mode must be refused");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "MIGRATION_PAUSE_FIRST_UNSUPPORTED"
+            ),
+            "{error:?}"
+        );
+
+        let mut authorized = migrate_input(proto::MigrationRole::Source);
+        authorized.volume_authorization_count = 1;
+        let error = adapt_core_migrate_vm(&meta(), "node-a", authorized)
+            .expect_err("shared storage must not carry volume authorizations");
+        assert!(
+            matches!(error, ChvError::InvalidArgument { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn migrate_refuses_missing_or_invalid_role_fields_urls_and_fences() {
+        for role in [proto::MigrationRole::Unspecified as i32, 99] {
+            let mut input = migrate_input(proto::MigrationRole::Source);
+            input.role = role;
+            let error = adapt_core_migrate_vm(&meta(), "node-a", input)
+                .expect_err("UNSPECIFIED/unknown role must fail closed");
+            assert!(
+                matches!(error, ChvError::InvalidArgument { ref field, .. } if field == "role"),
+                "{error:?}"
+            );
+        }
+
+        let mut same_nodes = migrate_input(proto::MigrationRole::Source);
+        same_nodes.destination_node_id = "node-a".into();
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", same_nodes),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+
+        let mut zero_placement = migrate_input(proto::MigrationRole::Source);
+        zero_placement.expected_placement_generation = 0;
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", zero_placement),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        let mut zero_epoch = migrate_input(proto::MigrationRole::Source);
+        zero_epoch.handoff_epoch = 0;
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", zero_epoch),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        let mut zero_vm_version = migrate_input(proto::MigrationRole::Source);
+        zero_vm_version.expected_vm_version = 0;
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", zero_vm_version),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        let mut missing_migration_id = migrate_input(proto::MigrationRole::Source);
+        missing_migration_id.migration_id.clear();
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", missing_migration_id),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        let mut missing_vm_id = migrate_input(proto::MigrationRole::Source);
+        missing_vm_id.vm_id.clear();
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", missing_vm_id),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        let mut mismatched_role_node = migrate_input(proto::MigrationRole::Source);
+        mismatched_role_node.source_node_id = "node-b".into();
+        mismatched_role_node.destination_node_id = "node-a".into();
+        assert!(matches!(
+            adapt_core_migrate_vm(&meta(), "node-a", mismatched_role_node),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+
+        for bad_url in [
+            "",
+            "tcp://127.0.0.1:49152",
+            "tcp://0.0.0.0:49152",
+            "tcp://10.0.0.2:+49152",
+            "tcp://10.0.0.2:049152",
+            "tcp://10.0.0.2:49151",
+            "http://10.0.0.2:49152",
+        ] {
+            let mut input = migrate_input(proto::MigrationRole::Source);
+            input.receiver_url = bad_url.into();
+            let error = adapt_core_migrate_vm(&meta(), "node-a", input)
+                .expect_err("invalid source receiver URL must be refused");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::Precondition { ref code, .. }
+                        if code == "MIGRATION_NETWORK_UNISOLATED"
+                ),
+                "{bad_url}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_migration_builds_deterministic_ids_and_preserves_original_operation_correlation() {
+        let input = CoreCancelMigrationInput {
+            migration_id: "mig-1".into(),
+            vm_id: "vm-1".into(),
+            target_role: proto::MigrationRole::Source as i32,
+            original_operation_id: "op-migrate-original".into(),
+            expected_placement_generation: 4,
+            handoff_epoch: 5,
+            expected_vm_version: 2,
+        };
+        let intent = adapt_core_cancel_migration(&meta(), "node-a", input.clone())
+            .expect("cancel migration must adapt");
+        let migration_id = MigrationId::new("mig-1").unwrap();
+        let target_operation_id =
+            migration_operation_id(&migration_id, MigrationRole::Source).unwrap();
+        assert_eq!(
+            intent.submission.operation_id,
+            migration_cancel_operation_id(&migration_id, MigrationRole::Source).unwrap()
+        );
+        assert_eq!(
+            intent.submission.operation_id.as_str(),
+            "migration:mig-1:cancel:source"
+        );
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::CancelMigration {
+                migration_id,
+                vm_id: VmId::new("vm-1").unwrap(),
+                target_role: MigrationRole::Source,
+                target_operation_id,
+                expected_placement_generation: version(4),
+                handoff_epoch: version(5),
+            }
+        );
+        assert_eq!(intent.submission.expected_vm_version, Some(version(2)));
+        assert_eq!(
+            intent.submission.metadata.external_operation_id,
+            "op-migrate-original"
+        );
+        assert!(intent
+            .submission
+            .idempotency_key
+            .as_str()
+            .contains("op-migrate-original"));
+        assert!(intent.submission.idempotency_scope.ends_with("/cancel"));
+        assert_ne!(
+            intent.submission.idempotency_scope,
+            adapt_core_migrate_vm(
+                &meta(),
+                "node-a",
+                migrate_input(proto::MigrationRole::Source)
+            )
+            .unwrap()
+            .submission
+            .idempotency_scope,
+            "cancel must not collide with the original migrate idempotency scope"
+        );
+
+        let again = adapt_core_cancel_migration(&meta(), "node-a", input)
+            .expect("identical cancel retry must adapt");
+        assert_eq!(intent, again);
+
+        let mut invalid = CoreCancelMigrationInput {
+            migration_id: "mig-1".into(),
+            vm_id: "vm-1".into(),
+            target_role: proto::MigrationRole::Unspecified as i32,
+            original_operation_id: "op-migrate-original".into(),
+            expected_placement_generation: 4,
+            handoff_epoch: 5,
+            expected_vm_version: 2,
+        };
+        assert!(matches!(
+            adapt_core_cancel_migration(&meta(), "node-a", invalid.clone()),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "target_role"
+        ));
+        invalid.target_role = 77;
+        assert!(matches!(
+            adapt_core_cancel_migration(&meta(), "node-a", invalid),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn proto_wrappers_extract_fields_and_reject_missing_meta() {
+        let request = proto::MigrateVmRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: "op-42".into(),
+                requested_by: "controller-a".into(),
+                target_node_id: "node-a".into(),
+                desired_state_version: "7".into(),
+                request_unix_ms: 1_700_000_000_000,
+            }),
+            node_id: "node-a".into(),
+            vm_id: "vm-1".into(),
+            source_node_id: "node-a".into(),
+            destination_node_id: "node-b".into(),
+            config: Some(proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                receiver_url: "tcp://10.0.0.2:49152".into(),
+                ..Default::default()
+            }),
+            migration_id: "mig-1".into(),
+            expected_placement_generation: 4,
+            handoff_epoch: 5,
+            expected_vm_version: 2,
+            role: proto::MigrationRole::Source as i32,
+        };
+        let intent = adapt_core_migrate_vm_request(&request, None).unwrap();
+        assert_eq!(
+            intent.submission.operation_id.as_str(),
+            "migration:mig-1:source"
+        );
+
+        let mut missing_meta = request.clone();
+        missing_meta.meta = None;
+        assert!(matches!(
+            adapt_core_migrate_vm_request(&missing_meta, None),
+            Err(ChvError::InvalidArgument { ref field, .. }) if field == "meta"
+        ));
+
+        let cancel = proto::CancelMigrationRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: "op-cancel".into(),
+                requested_by: "controller-a".into(),
+                target_node_id: "node-a".into(),
+                desired_state_version: String::new(),
+                request_unix_ms: 1_700_000_000_000,
+            }),
+            node_id: "node-a".into(),
+            operation_id: "op-migrate-original".into(),
+            migration_id: "mig-1".into(),
+            vm_id: "vm-1".into(),
+            target_role: proto::MigrationRole::Destination as i32,
+            expected_placement_generation: 4,
+            handoff_epoch: 5,
+            expected_vm_version: 2,
+        };
+        let cancel_intent = adapt_core_cancel_migration_request(&cancel).unwrap();
+        assert_eq!(
+            cancel_intent.submission.operation_id.as_str(),
+            "migration:mig-1:cancel:destination"
+        );
+        assert_eq!(
+            cancel_intent.submission.metadata.external_operation_id,
+            "op-migrate-original"
+        );
     }
 }

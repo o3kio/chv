@@ -132,12 +132,30 @@ fn validate_receiver_url(plan: &SharedPlan, receiver_url: &str) -> Result<(), Ch
             format!("receiver_url {receiver_url:?} must name an IPv4 address"),
         )
     })?;
+    if host.is_unspecified()
+        || host.is_loopback()
+        || host.is_multicast()
+        || host.is_broadcast()
+        || host.is_link_local()
+    {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!("receiver_url {receiver_url:?} must name a routable migration address"),
+        ));
+    }
+    let port_text = port;
     let port: u16 = port.parse().map_err(|_| {
         refusal(
             "MIGRATION_NETWORK_UNISOLATED",
             format!("receiver_url {receiver_url:?} has an invalid port"),
         )
     })?;
+    if port.to_string() != port_text {
+        return Err(refusal(
+            "MIGRATION_NETWORK_UNISOLATED",
+            format!("receiver_url {receiver_url:?} has a non-canonical port"),
+        ));
+    }
     if host != plan.dest_address {
         return Err(refusal(
             "MIGRATION_NETWORK_UNISOLATED",
@@ -3663,12 +3681,16 @@ mod tests {
             "tcp://10.44.0.99:49152",      // different host
             "tcp://0.0.0.0:49152",         // wildcard
             "tcp://10.44.0.12:22",         // outside the receiver range
+            "tcp://10.44.0.12:+49152",     // non-canonical port spelling
+            "tcp://10.44.0.12:049152",     // leading-zero port spelling
             "tcp://10.44.0.12",            // no port
             "tcp://10.44.0.12:49152/x",    // path
             "tcp://user@10.44.0.12:49152", // userinfo
             "tcp:10.44.0.12:49152",        // not the canonical scheme
             "http://10.44.0.12:49152",     // wrong scheme
             "tcp://localhost:49152",       // host name
+            "tcp://255.255.255.255:49152", // broadcast
+            "tcp://169.254.44.12:49152",   // link-local
         ] {
             let err =
                 validate_receiver_url(&plan, bad).expect_err(&format!("{bad} must be refused"));

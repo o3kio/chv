@@ -263,6 +263,18 @@ impl InventoryReporter {
     }
 
     pub fn build_versions(&self) -> proto::ServiceVersions {
+        // Compatibility-matrix v1 §3.1/§3.3: absence of `live-migration` is a
+        // refusal, never a silent downgrade. Only Core-managed/core-native
+        // agents serve the Core migration lane; explicit `legacy` authority
+        // advertises no migration token so a CP that understands shared mode
+        // refuses dispatch instead of falling back to legacy pause-first.
+        let feature_capabilities = match self.authority_mode {
+            AgentAuthorityMode::Legacy => Vec::new(),
+            AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative => vec![
+                "live-migration".to_string(),
+                "live-migration.shared-storage".to_string(),
+            ],
+        };
         proto::ServiceVersions {
             node_id: self.node_id.clone(),
             chv_agent_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -270,6 +282,7 @@ impl InventoryReporter {
             chv_nwd_version: "".to_string(),
             cloud_hypervisor_version: "".to_string(),
             host_bundle_version: "".to_string(),
+            feature_capabilities,
         }
     }
 }
@@ -389,6 +402,39 @@ mod tests {
                 "{mode:?} must not advertise legacy_copy_replay_v1"
             );
         }
+    }
+
+    #[test]
+    fn inventory_advertises_live_migration_capabilities_only_for_core_modes() {
+        // Compatibility-matrix v1 §3.1/§3.3: `live-migration` alone does not
+        // imply `live-migration.shared-storage`, so Core modes advertise both
+        // tokens explicitly. Explicit legacy advertises neither token, making
+        // shared-storage dispatch refuse as FEATURE_UNAVAILABLE instead of
+        // silently falling back to the legacy pause-first lane.
+        for mode in [
+            AgentAuthorityMode::CoreManaged,
+            AgentAuthorityMode::CoreNative,
+        ] {
+            let versions = InventoryReporter::new("n", "h")
+                .with_authority_mode(mode.clone())
+                .build_versions();
+            assert_eq!(
+                versions.feature_capabilities,
+                vec![
+                    "live-migration".to_string(),
+                    "live-migration.shared-storage".to_string(),
+                ],
+                "{mode:?} must advertise both migration tokens"
+            );
+        }
+        assert!(
+            InventoryReporter::new("n", "h")
+                .with_authority_mode(AgentAuthorityMode::Legacy)
+                .build_versions()
+                .feature_capabilities
+                .is_empty(),
+            "legacy mode must advertise no Core migration token"
+        );
     }
 
     #[test]

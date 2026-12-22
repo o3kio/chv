@@ -3812,6 +3812,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 
@@ -3906,6 +3907,7 @@ async fn report_service_versions_refreshes_the_node_row_agent_version() {
                 chv_nwd_version: "0.4.0-rc.2".into(),
                 cloud_hypervisor_version: "53.0".into(),
                 host_bundle_version: "0.4.0-rc.2".into(),
+                feature_capabilities: Vec::new(),
             }),
         },
     )
@@ -3997,6 +3999,7 @@ async fn test_enrollment_registers_fabric_identity() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 
@@ -4141,6 +4144,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 
@@ -4242,6 +4246,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 
@@ -4315,6 +4320,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 
@@ -5183,6 +5189,7 @@ fn enrollment_request(
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     }
 }
@@ -6357,6 +6364,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "1.0.0".into(),
             host_bundle_version: "1.0.0".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 
@@ -7052,6 +7060,7 @@ fn migrate_vm_request(
         source_node_id: "node-656-a".into(),
         destination_node_id: "node-656-b".into(),
         config,
+        ..Default::default()
     }
 }
 
@@ -24730,6 +24739,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     };
 

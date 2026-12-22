@@ -14,9 +14,9 @@
 
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{
-    AttemptToken, AuthorityActor, AuthorityActorJoin, AuthorityHandle,
+    AttemptToken, AuthorityActor, AuthorityActorError, AuthorityActorJoin, AuthorityHandle,
     MigrationCancellationOutcome, MutationCommand, OperationJournalEntry, OperationService,
-    SubmitMutation,
+    OperationServiceError, SubmitMutation, TerminalOutcome,
 };
 use cellhv_core_types::{
     BootSpec, ComputeSpec, HostId, HostIdentity, HypervisorTuning, IdempotencyKey, MigrationId,
@@ -26,7 +26,9 @@ use cellhv_core_types::{
     StorageAttachmentRef, VmDefinition, VmId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
-use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
+use chv_agent_runtime_ch::mock::{
+    MockCloudHypervisorAdapter, MockHostResourceController, MockStandbyHintState,
+};
 use chv_errors::ChvError;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -105,6 +107,18 @@ fn migration_operation_id(migration_id: &str, role: MigrationRole) -> String {
     cellhv_core_types::migration_operation_id(&MigrationId::new(migration_id).unwrap(), role)
         .unwrap()
         .to_string()
+}
+
+fn cancel_operation_id(migration_id: &str, role: MigrationRole) -> OperationId {
+    OperationId::new(
+        cellhv_core_types::migration_cancel_operation_id(
+            &MigrationId::new(migration_id).unwrap(),
+            role,
+        )
+        .unwrap()
+        .to_string(),
+    )
+    .unwrap()
 }
 
 fn migrate_submission(
@@ -238,51 +252,115 @@ impl MigrationHarness {
     }
 
     async fn finish(mut self) {
+        let _ = self.authority.shutdown().await;
+        if let Some(join) = self.join.take() {
+            join.join().await.unwrap();
+        }
+    }
+
+    /// Stop the sole authority actor so subsequent requests fail with a real
+    /// `Unavailable` transport error, then join it before inspecting the store
+    /// offline through a separate read-only facade handle.
+    async fn stop_authority(&mut self) {
         self.authority.shutdown().await.unwrap();
         if let Some(join) = self.join.take() {
             join.join().await.unwrap();
         }
     }
 
+    fn offline_service(&self) -> OperationService {
+        OperationService::open_read_only(&self._dir.path().join("core").join("core.db")).unwrap()
+    }
+
+    /// Reopen the durable Core store and spawn a fresh authority actor after a
+    /// test deliberately stopped the original actor to inject a transport
+    /// failure. Used to prove replay/retry paths converge once authority is
+    /// reachable again.
+    async fn restart_authority(&mut self) -> AuthorityHandle {
+        assert!(
+            self.join.is_none(),
+            "restart_authority requires the previous actor to be stopped"
+        );
+        let service =
+            OperationService::open_existing(&self._dir.path().join("core").join("core.db"))
+                .unwrap();
+        let (authority, join) = AuthorityActor::spawn(service, 64).unwrap();
+        self.authority = authority.clone();
+        self.join = Some(join);
+        authority
+    }
+
     fn vm_dir(&self, vm_id: &str) -> PathBuf {
         self.runtime_dir.join("vms").join(vm_id)
     }
 
+    fn write_source_disk_config(&self, vm_id: &str, payload: &serde_json::Value) {
+        let vm_dir = self.vm_dir(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(
+            vm_dir.join("vm-config.json"),
+            serde_json::to_vec(payload).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn write_valid_source_disk_config(&self, definition: &VmDefinition) {
+        let mut disks = Vec::new();
+        for storage in &definition.storage {
+            let path = storage
+                .nfs_mount_path
+                .as_deref()
+                .and_then(|mount| {
+                    chv_hypervisor_api::resources::nfs_volume_locator(
+                        mount,
+                        storage.storage_ref.as_str(),
+                    )
+                    .ok()
+                })
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("/mnt/chv-shared/{}.img", storage.storage_ref));
+            let image_type = match storage.image_type.as_deref() {
+                Some(value) if value.eq_ignore_ascii_case("qcow2") => "Qcow2",
+                _ => "Raw",
+            };
+            let mut disk = serde_json::Map::new();
+            disk.insert("path".to_owned(), path.into());
+            if storage.read_only {
+                disk.insert("readonly".to_owned(), true.into());
+            }
+            disk.insert("id".to_owned(), storage.attachment_id.clone().into());
+            disk.insert("image_type".to_owned(), image_type.into());
+            if storage.direct.unwrap_or(false) {
+                disk.insert("direct".to_owned(), true.into());
+            }
+            disks.push(serde_json::Value::Object(disk));
+        }
+        if let Some(seed_from) = definition
+            .storage
+            .iter()
+            .find_map(|storage| storage.seed_from.as_deref())
+        {
+            disks.push(serde_json::json!({
+                "path": seed_from,
+                "readonly": true,
+                "image_type": "Raw",
+            }));
+        }
+        self.write_source_disk_config(
+            definition.id.as_str(),
+            &serde_json::json!({ "disks": disks }),
+        );
+    }
+
     async fn create_running_source(&self, vm_id: &str) -> VmId {
-        let vm_id_type = VmId::new(vm_id).unwrap();
-        self.authority
-            .submit(submission(
-                MutationCommand::CreateVm {
-                    definition: migration_definition(vm_id),
-                },
-                &format!("create-{vm_id}"),
-                &format!("key-create-{vm_id}"),
-                1,
-            ))
+        self.create_running_source_with(migration_definition(vm_id))
             .await
-            .unwrap();
-        self.authority
-            .persist_observed_vm_state(vm_id_type.clone(), ObservedPowerState::Running)
-            .await
-            .unwrap();
-        self.authority
-            .submit(submission(
-                MutationCommand::StartVm {
-                    vm_id: vm_id_type.clone(),
-                },
-                &format!("start-{vm_id}"),
-                &format!("key-start-{vm_id}"),
-                1,
-            ))
-            .await
-            .unwrap();
-        self.adapter.seed_vm(vm_id, "Running");
-        vm_id_type
     }
 
     async fn create_running_source_with(&self, definition: VmDefinition) -> VmId {
         let vm_id = definition.id.clone();
         let vm_name = vm_id.as_str().to_string();
+        self.write_valid_source_disk_config(&definition);
         self.authority
             .submit(submission(
                 MutationCommand::CreateVm { definition },
@@ -361,6 +439,23 @@ impl MigrationHarness {
         self.authority.operation(op_id).await.unwrap()
     }
 
+    /// Terminalize the claimed operation while its runtime worker is parked,
+    /// so every subsequent migration authority write fails closed with the
+    /// store's "operation is not running" binding conflict. This is a real
+    /// authority write-failure injection that keeps the authority handle and
+    /// durable migration record readable for assertions.
+    async fn fail_operation_terminally(&self, op_id: &OperationId) {
+        self.authority
+            .execution_handle()
+            .finish(
+                op_id.clone(),
+                AttemptToken::new("attempt-1").unwrap(),
+                TerminalOutcome::Failed(serde_json::json!({"code": "INJECTED_TEST_FAILURE"})),
+            )
+            .await
+            .unwrap();
+    }
+
     async fn record(
         &self,
         migration_id: &str,
@@ -388,6 +483,112 @@ impl MigrationHarness {
 // through the operations handle and only its serializable shape is used.
 mod cellhv_core_store_record {
     pub use cellhv_core_operations::MigrationRecord;
+}
+
+async fn fresh_bound_runtime(
+    h: &MigrationHarness,
+    activation_timeout: Duration,
+) -> Arc<CloudHypervisorCoreRuntime> {
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(
+            h.adapter.clone(),
+            h.controller.clone(),
+            h.runtime_dir.clone(),
+        )
+        .with_migration_activation_timeout(activation_timeout)
+        .with_migration_receiver_ready_timeout(Duration::ZERO),
+    );
+    runtime.bind_migration_authority(h.authority.clone()).await;
+    runtime
+}
+
+async fn assert_source_refused(
+    h: &MigrationHarness,
+    migration_id: &str,
+    vm_id: &VmId,
+    expected_failure: RuntimeFailure,
+    expected_code: &str,
+) -> cellhv_core_store_record::MigrationRecord {
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            migration_id,
+            vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        expected_failure,
+        "{migration_id}"
+    );
+    let record = h.record(migration_id, MigrationRole::Source).await;
+    assert_eq!(
+        record.local_phase,
+        MigrationPhase::Refused,
+        "{migration_id}"
+    );
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(expected_code),
+        "{migration_id}"
+    );
+    assert!(record.intent_recorded_at.is_none(), "{migration_id}");
+    assert!(record.send_invoked_at.is_none(), "{migration_id}");
+    assert!(!record.active, "{migration_id}");
+    assert!(record.terminal_at.is_some(), "{migration_id}");
+    assert!(h.migration_calls().is_empty(), "{migration_id}");
+    assert!(
+        h.authority
+            .migration_start_fence(vm_id.clone())
+            .await
+            .unwrap()
+            .is_none(),
+        "{migration_id}"
+    );
+    record
+}
+
+async fn assert_destination_refused(
+    h: &MigrationHarness,
+    migration_id: &str,
+    vm_id: &VmId,
+    expected_failure: RuntimeFailure,
+    expected_code: &str,
+) -> cellhv_core_store_record::MigrationRecord {
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            migration_id,
+            vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry).await.unwrap_err(),
+        expected_failure,
+        "{migration_id}"
+    );
+    let record = h.record(migration_id, MigrationRole::Destination).await;
+    assert_eq!(
+        record.local_phase,
+        MigrationPhase::Refused,
+        "{migration_id}"
+    );
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(expected_code),
+        "{migration_id}"
+    );
+    assert!(record.receiver_ready_at.is_none(), "{migration_id}");
+    assert!(!record.active, "{migration_id}");
+    assert!(record.terminal_at.is_some(), "{migration_id}");
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(!h.adapter.vms.lock().unwrap().contains_key(vm_id.as_str()));
+    record
 }
 
 #[tokio::test]
@@ -799,6 +1000,183 @@ async fn typed_migration_source_resumed_clears_the_only_post_send_fence() {
 }
 
 #[tokio::test]
+async fn typed_source_resumed_persistence_failure_keeps_fence_and_returns_non_terminal() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-resume-auth-fail").await;
+    *h.adapter.migration_definitive_failure.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-resume-auth-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    h.adapter.park_next_migration_send();
+    let runtime = h.runtime.clone();
+    let spawned_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_send_started.notified(),
+    )
+    .await
+    .expect("send should start and park");
+    h.fail_operation_terminally(&op_id).await;
+    h.adapter.migration_send_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("source-resumed persistence failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+
+    let record = h
+        .record("m-src-resume-auth-fail", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.intent_recorded_at.is_some());
+    assert!(record.intent_cleared_at.is_none());
+    assert!(record.intent_clear_reason.is_none());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("failed resumed proof must keep the source fence closed");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    let operation = h.authority.operation(op_id).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+
+    // Start-family paths remain fenced while the source-resumed proof is not
+    // durable.
+    let start_entry = entry(
+        OperationKind::StartVm,
+        vm_id.as_str(),
+        "op-start-blocked-after-resume-failure",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(
+        h.runtime.execute(start_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    let resume_entry = entry(
+        OperationKind::ResumeVm,
+        vm_id.as_str(),
+        "op-resume-blocked-after-resume-failure",
+        MutationCommand::ResumeVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert_eq!(
+        h.runtime.execute(resume_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    // Replay neither returns the terminal SourceResumed proof nor sends or
+    // resumes while the durable proof is absent.
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn typed_source_resumed_cancellation_consume_failure_keeps_fence_and_returns_non_terminal() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-resume-consume-fail").await;
+    *h.adapter.migration_definitive_failure.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-resume-consume-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_completed_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let spawned_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("source-resumed branch should reach cancellation handling");
+    h.authority
+        .submit(cancel_submission(
+            "m-src-resume-consume-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-resume-consume-fail", MigrationRole::Source);
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("cancellation-consume failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&source_entry.operation.id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.intent_recorded_at.is_some());
+    assert!(record.intent_cleared_at.is_none());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_none());
+    assert!(record.refusal_code.is_none());
+    let marker = service
+        .migration_cancellation(&cancel_op)
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+    let fence = service
+        .migration_start_fence_for_vm(&vm_id)
+        .unwrap()
+        .expect("failed cancellation handling must keep the source fence closed");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn destination_standby_activation_success_proves_serial_off_standby_and_promotion() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_destination_vm("vm-dst").await;
@@ -1100,13 +1478,26 @@ async fn destination_progressed_restart_fails_closed_without_cleanup() {
         ))
         .await;
     let op_id = destination_entry.operation.id.clone();
+    let replay_entry = destination_entry.clone();
+    let migration_id = MigrationId::new("m-progress").unwrap();
     // Simulate a crash after the durable standby-preparation marker committed
-    // and a standby VMM possibly exists.
+    // and a standby VMM possibly exists. This `Prepared` record has no
+    // receiver-ready/receive/cutover marker, so it is still pre-send.
     h.authority
-        .record_migration_standby_preparing(MigrationId::new("m-progress").unwrap(), op_id, None)
+        .record_migration_standby_preparing(migration_id.clone(), op_id.clone(), None)
         .await
         .unwrap();
     h.adapter.seed_vm("vm-dst", "Created");
+    h.authority
+        .submit(cancel_submission(
+            "m-progress",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-progress", MigrationRole::Destination);
     assert_eq!(
         h.runtime.execute(destination_entry).await.unwrap_err(),
         RuntimeFailure::MigrationCutoverUnknown
@@ -1117,10 +1508,42 @@ async fn destination_progressed_restart_fails_closed_without_cleanup() {
         record.refusal_code.as_deref(),
         Some("MIGRATION_CUTOVER_UNKNOWN")
     );
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.receive_started_at.is_none());
     assert!(record.active);
     assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst"));
     assert!(h.migration_calls().is_empty());
     assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    let calls_before_replay = h.controller_calls();
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(
+        marker.consumed_at.is_none(),
+        "pre-send Prepared destination parking must withhold cancellation consumption"
+    );
+    assert!(marker.outcome.is_none());
+
+    // Replaying the active pre-send NeedsAttention record also withholds the
+    // marker (there is still no receiver-ready/receive/cutover boundary).
+    assert_eq!(
+        h.runtime.execute(replay_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h.record("m-progress", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(h.controller_calls(), calls_before_replay);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker after pre-send NeedsAttention replay");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
     let fence = h
         .authority
         .migration_start_fence(vm_id.clone())
@@ -1128,6 +1551,50 @@ async fn destination_progressed_restart_fails_closed_without_cleanup() {
         .unwrap()
         .expect("needs-attention destination still fenced");
     assert_eq!(fence.role, MigrationRole::Destination);
+
+    // Operator pre-send finalization makes the record terminal, and terminal
+    // replay drains the withheld marker as PreSendRollback with no VM effects.
+    let finalized = h
+        .authority
+        .finalize_migration_needs_attention_pre_send(
+            migration_id,
+            MigrationRole::Destination,
+            op_id,
+            MigrationPhase::RolledBack,
+            "operator confirmed pre-send standby preparation".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finalized.local_phase, MigrationPhase::RolledBack);
+    assert!(!finalized.active);
+    assert!(finalized.terminal_at.is_some());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker after finalization");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+    let replay_runtime = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replay_runtime.execute(replay_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker after terminal replay");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert_eq!(h.controller_calls(), calls_before_replay);
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst"));
     h.finish().await;
 }
 
@@ -1519,6 +1986,124 @@ async fn destination_replay_after_receiver_ready_requires_attention_without_clea
 }
 
 #[tokio::test]
+async fn destination_active_post_boundary_needs_attention_replay_consumes_pending_cancellation() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-ready-attn-replay").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-ready-attn-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let migration_id = MigrationId::new("m-dst-ready-attn-replay").unwrap();
+    let op_id = destination_entry.operation.id.clone();
+    h.authority
+        .record_migration_standby_preparing(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    let ready = h
+        .authority
+        .record_migration_receiver_ready(migration_id, op_id.clone(), None)
+        .await
+        .unwrap();
+    assert!(ready.receiver_ready_at.is_some());
+    assert!(ready.receive_started_at.is_none());
+    h.adapter.seed_vm("vm-dst-ready-attn-replay", "Created");
+
+    // First restart replay has no pending cancellation and parks the durable
+    // active NeedsAttention/CutoverUnknown record past the receiver-ready
+    // pre-send boundary.
+    assert_eq!(
+        h.runtime
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h
+        .record("m-dst-ready-attn-replay", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.receiver_ready_at.is_some());
+    assert!(record.receive_started_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+
+    // Replaying that already-active post-boundary NeedsAttention record with
+    // a pending cancellation must consume it as NeedsAttention without
+    // cleanup or a second receive.
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-ready-attn-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-dst-ready-attn-replay", MigrationRole::Destination);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+    let controller_calls_before = h.controller_calls();
+    let migration_calls_before = h.migration_calls();
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h
+        .record("m-dst-ready-attn-replay", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(h.controller_calls(), controller_calls_before);
+    assert_eq!(h.migration_calls(), migration_calls_before);
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "post-boundary NeedsAttention replay must not clean standby resources: {calls:?}"
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker after replay");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::NeedsAttention)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h
+        .authority
+        .pending_migration_cancellation(op_id)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .is_some());
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn destination_post_receive_start_definitive_error_parks_needs_attention_without_cleanup() {
     let h = MigrationHarness::new().await;
     let vm_id = h.create_destination_vm("vm-dst-fail").await;
@@ -1883,6 +2468,3980 @@ async fn migration_preflight_refuses_read_only_memory_and_network_before_effects
     );
     assert!(!record.active);
     assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_preflight_refuses_local_storage_qcow2_and_local_seed() {
+    let h = MigrationHarness::new().await;
+
+    let mut local = migration_definition("vm-src-local");
+    local.storage[0].backend_class = Some("local".to_owned());
+    let vm = h.create_running_source_with(local).await;
+    assert_source_refused(
+        &h,
+        "m-src-local",
+        &vm,
+        RuntimeFailure::MigrationUnsupportedLocalStorage,
+        "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+    )
+    .await;
+
+    let mut not_migratable = migration_definition("vm-src-not-migratable");
+    not_migratable.storage[0].migratable = Some(false);
+    let vm = h.create_running_source_with(not_migratable).await;
+    assert_source_refused(
+        &h,
+        "m-src-not-migratable",
+        &vm,
+        RuntimeFailure::MigrationUnsupportedLocalStorage,
+        "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+    )
+    .await;
+
+    let mut qcow2 = migration_definition("vm-src-qcow2");
+    qcow2.storage[0].image_type = Some("qcow2".to_owned());
+    let vm = h.create_running_source_with(qcow2).await;
+    assert_source_refused(
+        &h,
+        "m-src-qcow2",
+        &vm,
+        RuntimeFailure::MigrationUnsupportedQcow2,
+        "MIGRATION_UNSUPPORTED_QCOW2",
+    )
+    .await;
+
+    let mut local_seed = migration_definition("vm-src-seed-local");
+    local_seed.storage[0].seed_from = Some("/var/lib/images/seed.iso".to_owned());
+    let vm = h.create_running_source_with(local_seed).await;
+    assert_source_refused(
+        &h,
+        "m-src-seed-local",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_applied_disk_spec_is_required_and_must_prove_direct_io() {
+    let h = MigrationHarness::new().await;
+
+    let vm = h.create_running_source("vm-disk-missing").await;
+    std::fs::remove_file(h.vm_dir("vm-disk-missing").join("vm-config.json")).unwrap();
+    assert_source_refused(
+        &h,
+        "m-disk-missing",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-malformed").await;
+    std::fs::write(
+        h.vm_dir("vm-disk-malformed").join("vm-config.json"),
+        b"{not-json",
+    )
+    .unwrap();
+    assert_source_refused(
+        &h,
+        "m-disk-malformed",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-no-array").await;
+    h.write_source_disk_config(
+        "vm-disk-no-array",
+        &serde_json::json!({ "kernel": "/kernel" }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-no-array",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-unmatched").await;
+    h.write_source_disk_config(
+        "vm-disk-unmatched",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/other.img",
+                "id": "other",
+                "image_type": "Raw",
+                "direct": true
+            }]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-unmatched",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-conflict").await;
+    h.write_source_disk_config(
+        "vm-disk-conflict",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/wrong.img",
+                "id": "vol-0",
+                "image_type": "Raw",
+                "direct": true
+            }]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-conflict",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-image-mismatch").await;
+    h.write_source_disk_config(
+        "vm-disk-image-mismatch",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-0.img",
+                "id": "vol-0",
+                "image_type": "Qcow2",
+                "direct": true
+            }]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-image-mismatch",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-nonbool-direct").await;
+    h.write_source_disk_config(
+        "vm-disk-nonbool-direct",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-0.img",
+                "id": "vol-0",
+                "image_type": "Raw",
+                "direct": "true"
+            }]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-nonbool-direct",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    // The definition claims direct=true, but the applied payload proves the
+    // disk was opened buffered (missing `direct` key).
+    let vm = h.create_running_source("vm-disk-applied-buffered").await;
+    h.write_source_disk_config(
+        "vm-disk-applied-buffered",
+        &serde_json::json!({
+            "disks": [{
+                "path": "/mnt/chv-shared/vol-0.img",
+                "id": "vol-0",
+                "image_type": "Raw"
+            }]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-applied-buffered",
+        &vm,
+        RuntimeFailure::MigrationDiskBufferedIo,
+        "MIGRATION_DISK_BUFFERED_IO",
+    )
+    .await;
+
+    // A matching declared disk does not excuse an extra local/buffered disk
+    // persisted in the applied create payload.
+    let declared_disk = serde_json::json!({
+        "path": "/mnt/chv-shared/vol-0.img",
+        "id": "vol-0",
+        "image_type": "Raw",
+        "direct": true
+    });
+    let vm = h.create_running_source("vm-disk-extra-local").await;
+    h.write_source_disk_config(
+        "vm-disk-extra-local",
+        &serde_json::json!({
+            "disks": [
+                declared_disk.clone(),
+                {
+                    "path": "/var/lib/chv/extra-local.img",
+                    "id": "extra-local",
+                    "image_type": "Raw",
+                    "direct": true
+                }
+            ]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-extra-local",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-disk-extra-buffered").await;
+    h.write_source_disk_config(
+        "vm-disk-extra-buffered",
+        &serde_json::json!({
+            "disks": [
+                declared_disk.clone(),
+                {
+                    "path": "/mnt/chv-shared/extra-buffered.img",
+                    "id": "extra-buffered",
+                    "image_type": "Raw",
+                    "direct": false
+                }
+            ]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-extra-buffered",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    // The same path with a non-runtime seed id/direct shape is not a
+    // recognized seed ISO and fails closed.
+    let vm = h.create_running_source("vm-disk-seed-bad-shape").await;
+    let bad_seed_path = h
+        .vm_dir("vm-disk-seed-bad-shape")
+        .join("seed.iso")
+        .to_string_lossy()
+        .into_owned();
+    h.write_source_disk_config(
+        "vm-disk-seed-bad-shape",
+        &serde_json::json!({
+            "disks": [
+                declared_disk,
+                {
+                    "path": bad_seed_path,
+                    "id": "seed",
+                    "readonly": true,
+                    "image_type": "Raw"
+                }
+            ]
+        }),
+    );
+    assert_source_refused(
+        &h,
+        "m-disk-seed-bad-shape",
+        &vm,
+        RuntimeFailure::MigrationDiskSpecUnresolved,
+        "MIGRATION_DISK_SPEC_UNRESOLVED",
+    )
+    .await;
+
+    // The runtime-generated read-only raw seed ISO at `{vm_dir}/seed.iso` is
+    // the one recognized non-storage disk and is accepted.
+    let vm = h.create_running_source("vm-disk-seed-ok").await;
+    let seed_path = h
+        .vm_dir("vm-disk-seed-ok")
+        .join("seed.iso")
+        .to_string_lossy()
+        .into_owned();
+    std::fs::write(&seed_path, b"seed").unwrap();
+    h.write_source_disk_config(
+        "vm-disk-seed-ok",
+        &serde_json::json!({
+            "disks": [
+                declared_disk.clone(),
+                {
+                    "path": seed_path,
+                    "readonly": true,
+                    "image_type": "Raw"
+                }
+            ]
+        }),
+    );
+    let seed_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-disk-seed-ok",
+            &vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(h.runtime.execute(seed_entry).await.unwrap(), None);
+    assert_eq!(
+        h.record("m-disk-seed-ok", MigrationRole::Source)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_unhealthy_state_and_state_probe_failure_refuse_before_intent() {
+    let h = MigrationHarness::new().await;
+
+    let vm = h.create_running_source("vm-src-paused").await;
+    h.adapter.seed_vm("vm-src-paused", "Paused");
+    assert_source_refused(
+        &h,
+        "m-src-paused",
+        &vm,
+        RuntimeFailure::MigrationVmUnhealthy,
+        "MIGRATION_VM_UNHEALTHY",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-src-stopped").await;
+    h.adapter.seed_vm("vm-src-stopped", "Stopped");
+    assert_source_refused(
+        &h,
+        "m-src-stopped",
+        &vm,
+        RuntimeFailure::MigrationVmUnhealthy,
+        "MIGRATION_VM_UNHEALTHY",
+    )
+    .await;
+
+    let vm = h.create_running_source("vm-src-probe-error").await;
+    h.adapter.fail_next_get_vm_state();
+    assert_source_refused(
+        &h,
+        "m-src-probe-error",
+        &vm,
+        RuntimeFailure::MigrationVmUnhealthy,
+        "MIGRATION_VM_UNHEALTHY",
+    )
+    .await;
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_preflight_refuses_storage_path_seed_and_probe_failure_before_effects() {
+    let h = MigrationHarness::new().await;
+
+    let mut local = migration_definition("vm-dst-local");
+    local.storage[0].backend_class = Some("local".to_owned());
+    let vm = h.create_destination_vm_with(local).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-local",
+        &vm,
+        RuntimeFailure::MigrationUnsupportedLocalStorage,
+        "MIGRATION_UNSUPPORTED_LOCAL_STORAGE",
+    )
+    .await;
+
+    let mut qcow2 = migration_definition("vm-dst-qcow2");
+    qcow2.storage[0].image_type = Some("qcow2".to_owned());
+    let vm = h.create_destination_vm_with(qcow2).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-qcow2",
+        &vm,
+        RuntimeFailure::MigrationUnsupportedQcow2,
+        "MIGRATION_UNSUPPORTED_QCOW2",
+    )
+    .await;
+
+    let mut relative_mount = migration_definition("vm-dst-relative");
+    relative_mount.storage[0].nfs_mount_path = Some("mnt/chv-shared".to_owned());
+    let vm = h.create_destination_vm_with(relative_mount).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-relative",
+        &vm,
+        RuntimeFailure::MigrationDestPathMismatch,
+        "MIGRATION_DEST_PATH_MISMATCH",
+    )
+    .await;
+
+    let mut local_seed = migration_definition("vm-dst-seed-local");
+    local_seed.storage[0].seed_from = Some("/var/lib/images/seed.iso".to_owned());
+    let vm = h.create_destination_vm_with(local_seed).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-seed-local",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    for (index, mount_path) in [
+        " /mnt/chv-shared",
+        "/mnt/chv-shared ",
+        "/mnt/chv-shared/",
+        "/mnt/chv-shared/.",
+        "/mnt/chv-shared/../etc",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut padded_or_non_normalized =
+            migration_definition(&format!("vm-dst-mount-bad-{index}"));
+        padded_or_non_normalized.storage[0].nfs_mount_path = Some(mount_path.to_owned());
+        let vm = h.create_destination_vm_with(padded_or_non_normalized).await;
+        assert_destination_refused(
+            &h,
+            &format!("m-dst-mount-bad-{index}"),
+            &vm,
+            RuntimeFailure::MigrationDestPathMismatch,
+            "MIGRATION_DEST_PATH_MISMATCH",
+        )
+        .await;
+    }
+
+    let mut padded_fsid = migration_definition("vm-dst-fsid-padded");
+    padded_fsid.storage[0].nfs_fsid = Some(" 0x5f3a1c2b0000000a".to_owned());
+    let vm = h.create_destination_vm_with(padded_fsid).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-fsid-padded",
+        &vm,
+        RuntimeFailure::MigrationDestPathMismatch,
+        "MIGRATION_DEST_PATH_MISMATCH",
+    )
+    .await;
+
+    for (index, seed_from) in [
+        "/mnt/chv-shared/seed.iso ",
+        " /mnt/chv-shared/seed.iso",
+        "/mnt/chv-shared/./seed.iso",
+        "/mnt/chv-shared/sub/../seed.iso",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut bad_seed = migration_definition(&format!("vm-dst-seed-bad-{index}"));
+        bad_seed.storage[0].seed_from = Some(seed_from.to_owned());
+        let vm = h.create_destination_vm_with(bad_seed).await;
+        assert_destination_refused(
+            &h,
+            &format!("m-dst-seed-bad-{index}"),
+            &vm,
+            RuntimeFailure::MigrationSeedLocal,
+            "MIGRATION_SEED_LOCAL",
+        )
+        .await;
+    }
+
+    // A seed path that lexically lives under the mount but escapes through a
+    // symlink component is rejected: containment is verified after resolving
+    // the existing prefix.
+    let mount_dir = h._dir.path().join("nfs-mount-symlink");
+    let outside_dir = h._dir.path().join("nfs-outside");
+    std::fs::create_dir_all(&mount_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_seed = outside_dir.join("seed.iso");
+    std::fs::write(&outside_seed, b"outside").unwrap();
+    let mount_path = mount_dir.to_string_lossy().into_owned();
+    std::os::unix::fs::symlink(&outside_seed, mount_dir.join("escape.iso")).unwrap();
+    let mut symlink_seed = migration_definition("vm-dst-seed-symlink");
+    symlink_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+    symlink_seed.storage[0].seed_from = Some(format!("{mount_path}/escape.iso"));
+    let vm = h.create_destination_vm_with(symlink_seed).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-seed-symlink",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    std::os::unix::fs::symlink(&outside_dir, mount_dir.join("escape-dir")).unwrap();
+    let mut symlink_parent_seed = migration_definition("vm-dst-seed-symlink-dir");
+    symlink_parent_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+    symlink_parent_seed.storage[0].seed_from = Some(format!("{mount_path}/escape-dir/seed.iso"));
+    let vm = h.create_destination_vm_with(symlink_parent_seed).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-seed-symlink-dir",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    // Dangling leaf symlink: lstat must reject the symlink itself rather than
+    // treating the missing target as part of a lexical missing tail.
+    std::os::unix::fs::symlink(
+        mount_dir.join("missing-leaf-target.iso"),
+        mount_dir.join("dangling.iso"),
+    )
+    .unwrap();
+    let mut dangling_seed = migration_definition("vm-dst-seed-dangling-symlink");
+    dangling_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+    dangling_seed.storage[0].seed_from = Some(format!("{mount_path}/dangling.iso"));
+    let vm = h.create_destination_vm_with(dangling_seed).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-seed-dangling-symlink",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    // Dangling directory symlink in the seed path tail is rejected too.
+    std::os::unix::fs::symlink(
+        mount_dir.join("missing-dir-target"),
+        mount_dir.join("dangling-dir"),
+    )
+    .unwrap();
+    let mut dangling_dir_seed = migration_definition("vm-dst-seed-dangling-dir");
+    dangling_dir_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+    dangling_dir_seed.storage[0].seed_from = Some(format!("{mount_path}/dangling-dir/seed.iso"));
+    let vm = h.create_destination_vm_with(dangling_dir_seed).await;
+    assert_destination_refused(
+        &h,
+        "m-dst-seed-dangling-dir",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    // Existing symlink component followed by a missing tail is rejected
+    // without walking/resolving the missing tail lexically.
+    let mut symlink_missing_tail_seed = migration_definition("vm-dst-seed-symlink-missing-tail");
+    symlink_missing_tail_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+    symlink_missing_tail_seed.storage[0].seed_from =
+        Some(format!("{mount_path}/escape-dir/missing/seed.iso"));
+    let vm = h
+        .create_destination_vm_with(symlink_missing_tail_seed)
+        .await;
+    assert_destination_refused(
+        &h,
+        "m-dst-seed-symlink-missing-tail",
+        &vm,
+        RuntimeFailure::MigrationSeedLocal,
+        "MIGRATION_SEED_LOCAL",
+    )
+    .await;
+
+    let mut legitimate_seed = migration_definition("vm-dst-seed-shared-ok");
+    legitimate_seed.storage[0].nfs_mount_path = Some(mount_path.clone());
+    std::fs::write(mount_dir.join("legit.iso"), b"legit").unwrap();
+    legitimate_seed.storage[0].seed_from = Some(format!("{mount_path}/legit.iso"));
+    let _vm = h.create_destination_vm_with(legitimate_seed).await;
+
+    let vm = h.create_destination_vm("vm-dst-probe-failure").await;
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "fresh destination probe failed".to_owned(),
+    });
+    assert_destination_refused(
+        &h,
+        "m-dst-probe-failure",
+        &vm,
+        RuntimeFailure::MigrationPreconditionFailed,
+        "MIGRATION_PRECONDITION_FAILED",
+    )
+    .await;
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn receiver_url_mode_pause_first_and_authorization_requests_fail_closed() {
+    let h = MigrationHarness::new().await;
+
+    for bad_url in [
+        "",
+        "tcp://127.0.0.1:49152",
+        "tcp://0.0.0.0:49152",
+        "tcp://10.0.0.2:49151",
+        "tcp://10.0.0.2:49201",
+        "tcp://10.0.0.2:+49152",
+        "tcp://10.0.0.2:049152",
+        "tcp://255.255.255.255:49152",
+        "tcp://010.000.000.002:49152",
+        "tcp://migration.example:49152",
+        "udp://10.0.0.2:49152",
+    ] {
+        let op_id = migration_operation_id("m-bad-url", MigrationRole::Source);
+        let command = MutationCommand::MigrateVm {
+            migration_id: MigrationId::new("m-bad-url").unwrap(),
+            vm_id: VmId::new("vm-url").unwrap(),
+            role: MigrationRole::Source,
+            peer_node_id: HostId::new("peer-node-2").unwrap(),
+            mode: MigrationMode::SharedStorageMemory,
+            expected_placement_generation: version(3),
+            handoff_epoch: version(4),
+            receiver_url: bad_url.to_owned(),
+        };
+        let bad_entry = entry(OperationKind::MigrateVm, "vm-url", &op_id, command);
+        assert_eq!(
+            h.runtime.execute(bad_entry).await.unwrap_err(),
+            RuntimeFailure::MigrationNetworkUnisolated,
+            "receiver_url {bad_url:?}"
+        );
+    }
+    assert!(h
+        .authority
+        .migration_record(
+            MigrationId::new("m-bad-url").unwrap(),
+            MigrationRole::Source
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(h.controller_calls().is_empty());
+    assert!(h.migration_calls().is_empty());
+
+    // Core acceptance refuses the same unisolated URL before journaling.
+    let vm = h.create_running_source("vm-url-accept").await;
+    let refused = h
+        .authority
+        .submit(migrate_submission(
+            "m-url-accept",
+            &vm,
+            MigrationRole::Source,
+            2,
+            "tcp://127.0.0.1:49152",
+        ))
+        .await
+        .unwrap_err();
+    match refused {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_NETWORK_UNISOLATED");
+        }
+        other => panic!("expected Refused MIGRATION_NETWORK_UNISOLATED, got {other:?}"),
+    }
+
+    // Unknown mode is rejected by strict command deserialization, never
+    // reinterpreted as shared storage.
+    let op_id = migration_operation_id("m-unknown-mode", MigrationRole::Source);
+    let command = MutationCommand::MigrateVm {
+        migration_id: MigrationId::new("m-unknown-mode").unwrap(),
+        vm_id: VmId::new("vm-unknown-mode").unwrap(),
+        role: MigrationRole::Source,
+        peer_node_id: HostId::new("peer-node-2").unwrap(),
+        mode: MigrationMode::SharedStorageMemory,
+        expected_placement_generation: version(3),
+        handoff_epoch: version(4),
+        receiver_url: RECEIVER_URL.to_owned(),
+    };
+    let mut unknown_mode = entry(OperationKind::MigrateVm, "vm-unknown-mode", &op_id, command);
+    unknown_mode.request["command"]["mode"] = serde_json::json!("local_precopy");
+    assert_eq!(
+        h.runtime.execute(unknown_mode).await.unwrap_err(),
+        RuntimeFailure::InvalidRequest
+    );
+    assert!(h.controller_calls().is_empty());
+    assert!(h.migration_calls().is_empty());
+
+    // pause_first=true smuggled into a shared-mode raw request maps to the
+    // exact contract refusal and records the durable refusal code.
+    let pause_vm = h.create_running_source("vm-pause-first").await;
+    let mut pause_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-pause-first",
+            &pause_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    pause_entry.request["command"]["pause_first"] = serde_json::json!(true);
+    assert_eq!(
+        h.runtime.execute(pause_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationPauseFirstUnsupported
+    );
+    let record = h.record("m-pause-first", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_PAUSE_FIRST_UNSUPPORTED")
+    );
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(h.migration_calls().is_empty());
+    assert!(h
+        .authority
+        .migration_start_fence(pause_vm.clone())
+        .await
+        .unwrap()
+        .is_none());
+
+    // Shared mode carries no per-volume migration authorization field; a raw
+    // request that tries to add one fails closed with no side effect.
+    let auth_vm = h.create_running_source("vm-volume-auth").await;
+    let mut auth_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-volume-auth",
+            &auth_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    auth_entry.request["command"]["volume_authorizations"] =
+        serde_json::json!([{"volume_id": "vol-0"}]);
+    assert_eq!(
+        h.runtime.execute(auth_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h.record("m-volume-auth", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.controller_calls().is_empty());
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn early_request_validation_failure_parks_active_migration_attention_non_terminal() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-validation-active").await;
+    let mut source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-validation-active",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    source_entry.request["command"]["unexpected_validation_field"] = serde_json::json!(true);
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h.record("m-validation-active", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("validation failed"), "{reason}");
+    assert!(reason.contains("INVALID_REQUEST"), "{reason}");
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.controller_calls().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    // No source intent was recorded, so the pre-send validation failure keeps
+    // the active record but does not manufacture a post-intent start fence.
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .is_none());
+    let blocked = h
+        .authority
+        .submit(migrate_submission(
+            "m-validation-active-next",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await
+        .unwrap_err();
+    match blocked {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_IN_PROGRESS");
+        }
+        other => panic!("expected Refused MIGRATION_IN_PROGRESS, got {other:?}"),
+    }
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn operations_acceptance_produces_in_progress_unhealthy_and_destination_conflict_refusals() {
+    let h = MigrationHarness::new().await;
+
+    let active_vm = h.create_running_source("vm-active").await;
+    let _active_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-active-first",
+            &active_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let duplicate = h
+        .authority
+        .submit(migrate_submission(
+            "m-active-second",
+            &active_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await
+        .unwrap_err();
+    match duplicate {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_IN_PROGRESS");
+        }
+        other => panic!("expected Refused MIGRATION_IN_PROGRESS, got {other:?}"),
+    }
+    assert!(h
+        .authority
+        .migration_record(
+            MigrationId::new("m-active-second").unwrap(),
+            MigrationRole::Source
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    let stopped_vm = h.create_destination_vm("vm-stopped").await;
+    let unhealthy = h
+        .authority
+        .submit(migrate_submission(
+            "m-source-stopped",
+            &stopped_vm,
+            MigrationRole::Source,
+            1,
+            RECEIVER_URL,
+        ))
+        .await
+        .unwrap_err();
+    match unhealthy {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_VM_UNHEALTHY");
+        }
+        other => panic!("expected Refused MIGRATION_VM_UNHEALTHY, got {other:?}"),
+    }
+
+    let live_vm = h.create_running_source("vm-live-destination").await;
+    let conflict = h
+        .authority
+        .submit(migrate_submission(
+            "m-destination-live",
+            &live_vm,
+            MigrationRole::Destination,
+            2,
+            RECEIVER_URL,
+        ))
+        .await
+        .unwrap_err();
+    match conflict {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_DEST_CONFLICT");
+        }
+        other => panic!("expected Refused MIGRATION_DEST_CONFLICT, got {other:?}"),
+    }
+    assert!(h
+        .authority
+        .migration_record(
+            MigrationId::new("m-destination-live").unwrap(),
+            MigrationRole::Destination
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_and_destination_restart_preserve_ambiguity_without_resume_or_cleanup() {
+    let h = MigrationHarness::new().await;
+
+    let source_vm = h.create_running_source("vm-restart-src").await;
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-restart-src",
+            &source_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = false;
+
+    let restarted_source_runtime = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        restarted_source_runtime
+            .execute(source_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    assert_eq!(
+        h.migration_calls().len(),
+        1,
+        "a restarted source runtime must never issue a second send"
+    );
+    let source_record = h.record("m-restart-src", MigrationRole::Source).await;
+    assert_eq!(source_record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        source_record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(source_record.send_invoked_at.is_some());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let start_blocked = entry(
+        OperationKind::StartVm,
+        "vm-restart-src",
+        "op-start-after-restart",
+        MutationCommand::StartVm {
+            vm_id: source_vm.clone(),
+        },
+    );
+    assert_eq!(
+        restarted_source_runtime
+            .execute(start_blocked)
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    let destination_vm = h.create_destination_vm("vm-restart-dst").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-restart-dst",
+            &destination_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let destination_migration = MigrationId::new("m-restart-dst").unwrap();
+    let destination_op = destination_entry.operation.id.clone();
+    h.authority
+        .record_migration_standby_preparing(
+            destination_migration.clone(),
+            destination_op.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receiver_ready(
+            destination_migration.clone(),
+            destination_op.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_started(destination_migration, destination_op, None)
+        .await
+        .unwrap();
+    h.adapter.seed_vm("vm-restart-dst", "Created");
+
+    let restarted_destination_runtime = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        restarted_destination_runtime
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let destination_record = h.record("m-restart-dst", MigrationRole::Destination).await;
+    assert_eq!(
+        destination_record.local_phase,
+        MigrationPhase::NeedsAttention
+    );
+    assert_eq!(
+        destination_record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(destination_record.receiver_ready_at.is_some());
+    assert!(destination_record.receive_started_at.is_some());
+    assert!(destination_record.active);
+    assert!(destination_record.terminal_at.is_none());
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-restart-dst"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "restarted destination must not cleanup a possibly running guest: {calls:?}"
+    );
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert_eq!(h.migration_calls().len(), 1);
+
+    // Replaying the progressed destination again on a fresh runtime preserves
+    // NeedsAttention/CutoverUnknown and performs no cleanup or receive.
+    let restarted_again = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        restarted_again
+            .execute(destination_entry)
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-restart-dst"));
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert_eq!(h.migration_calls().len(), 1);
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_activation_retries_promotion_and_requires_running_state() {
+    let h = MigrationHarness::new().await;
+
+    let vm = h.create_destination_vm("vm-act-retry").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let runtime = fresh_bound_runtime(&h, Duration::from_secs(5)).await;
+    let entry = h
+        .submit_and_claim(migrate_submission(
+            "m-act-retry",
+            &vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let runner = runtime.clone();
+    let execution = tokio::spawn(async move { runner.execute(entry).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !h
+                .controller
+                .standby_promote_calls
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first activation promotion attempt should be observed");
+    h.controller.activate_migration();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("activation retry should converge after promotion")
+        .unwrap();
+    assert_eq!(result, Ok(None));
+    let promotes = h.controller.standby_promote_calls.lock().unwrap().clone();
+    assert!(
+        promotes.len() >= 2,
+        "activation observation must retry until promoted: {promotes:?}"
+    );
+    let record = h.record("m-act-retry", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.activated_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    // Final running proof failure after paid activation parks NeedsAttention
+    // with MIGRATION_ACTIVATION_FAILED and no cleanup.
+    let vm_not_running = h.create_destination_vm("vm-act-not-running").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    h.adapter.fail_next_get_vm_state();
+    let entry_not_running = h
+        .submit_and_claim(migrate_submission(
+            "m-act-not-running",
+            &vm_not_running,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(entry_not_running).await.unwrap_err(),
+        RuntimeFailure::MigrationActivationFailed
+    );
+    let record = h
+        .record("m-act-not-running", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_ACTIVATION_FAILED")
+    );
+    assert!(record.activated_at.is_none());
+    assert!(record.terminal_at.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-act-not-running"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "post-cutover activation failure must not cleanup standby: {calls:?}"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn cancel_migration_verifies_durable_marker_identity_without_effects() {
+    let h = MigrationHarness::new().await;
+    let vm_a = h.create_running_source("vm-cancel-a").await;
+    let vm_b = h.create_running_source("vm-cancel-b").await;
+    let cancel_entry = h
+        .submit_and_claim(cancel_submission(
+            "m-cancel-identity",
+            &vm_a,
+            MigrationRole::Source,
+            2,
+        ))
+        .await;
+    let cancel_op_id = cancel_entry.operation.id.clone();
+    let target_op = OperationId::new(migration_operation_id(
+        "m-cancel-identity",
+        MigrationRole::Source,
+    ))
+    .unwrap();
+    let mismatched = entry(
+        OperationKind::CancelMigration,
+        "vm-cancel-b",
+        cancel_op_id.as_str(),
+        MutationCommand::CancelMigration {
+            migration_id: MigrationId::new("m-cancel-identity").unwrap(),
+            vm_id: vm_b,
+            target_role: MigrationRole::Source,
+            target_operation_id: target_op,
+            expected_placement_generation: version(3),
+            handoff_epoch: version(4),
+        },
+    );
+    assert_eq!(
+        h.runtime.execute(mismatched).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    assert!(h.controller_calls().is_empty());
+    assert!(h.migration_calls().is_empty());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op_id)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+
+    assert_eq!(h.runtime.execute(cancel_entry).await.unwrap(), None);
+    assert!(h.controller_calls().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_cleanup_failure_parks_cleanup_pending_attention_and_withholds_cancellation() {
+    let mut h = MigrationHarness::new().await;
+
+    // Detach failure during a pre-send cancellation rollback: the durable
+    // cleanup_pending window commits before destructive cleanup, cleanup
+    // failure is recorded as active NeedsAttention/AMBIGUOUS, and the pending
+    // cancellation is not consumed because cleanup is unproven.
+    let vm_id = h.create_destination_vm("vm-cleanup-detach").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-cleanup-detach",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let detach_op_id = destination_entry.operation.id.clone();
+    let replay_entry = destination_entry.clone();
+    h.adapter.park_next_migration_receive();
+    h.adapter.park_next_migration_receive_ready();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    let receive_started = h.adapter.migration_receive_started.notified();
+    let ready_started = h.adapter.migration_receive_ready_started.notified();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        receive_started.await;
+        ready_started.await;
+    })
+    .await
+    .expect("receiver handshake should start and park");
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-cleanup-detach"));
+    let receive_finished = h.adapter.migration_receive_finished.notified();
+    *h.controller.fail_next.lock().unwrap() = Some("detach:1".to_owned());
+    h.authority
+        .submit(cancel_submission(
+            "m-cleanup-detach",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("cleanup failure must still converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    tokio::time::timeout(Duration::from_secs(5), receive_finished)
+        .await
+        .expect("standby deletion interrupts the receiving task");
+
+    let record = h
+        .record("m-cleanup-detach", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("cleanup failed"), "{reason}");
+    assert!(reason.contains("detach_volume vol-0"), "{reason}");
+    let calls = h.controller_calls();
+    assert!(
+        !calls.iter().any(|line| line == "detach:vol-0"),
+        "injected detach failure must not record a successful detach: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|line| line == "close:vol-0"),
+        "a volume whose detach failed must not be closed: {calls:?}"
+    );
+    let cancel_op = cancel_operation_id("m-cleanup-detach", MigrationRole::Destination);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(
+        marker.consumed_at.is_none(),
+        "unproven cleanup must withhold cancellation consumption"
+    );
+    assert!(marker.outcome.is_none());
+
+    // Replaying the active cleanup-failure NeedsAttention record is effect-free
+    // and provably pre-send, so it must continue to withhold cancellation
+    // consumption until terminal pre-send finalization/replay drains it.
+    let controller_calls_before_replay = h.controller_calls();
+    let migration_calls_before_replay = h.migration_calls();
+    assert_eq!(
+        h.runtime.execute(replay_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-cleanup-detach", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(h.controller_calls(), controller_calls_before_replay);
+    assert_eq!(h.migration_calls(), migration_calls_before_replay);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker after NeedsAttention replay");
+    assert!(
+        marker.consumed_at.is_none(),
+        "pre-send NeedsAttention replay must withhold cancellation consumption"
+    );
+    assert!(marker.outcome.is_none());
+
+    // The active NeedsAttention record remains resolvable without authorizing
+    // completion, and continues to block a new migration for the same VM.
+    let resolved = h
+        .authority
+        .resolve_migration_needs_attention(
+            MigrationId::new("m-cleanup-detach").unwrap(),
+            MigrationRole::Destination,
+            detach_op_id.clone(),
+            false,
+            "operator inspected failed standby cleanup".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved.local_phase, MigrationPhase::NeedsAttention);
+    assert!(resolved.active);
+    assert!(resolved.terminal_at.is_none());
+    assert_eq!(resolved.resolution_completed, Some(false));
+    assert_eq!(
+        resolved.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let blocked = h
+        .authority
+        .submit(migrate_submission(
+            "m-cleanup-detach-next",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await
+        .unwrap_err();
+    match blocked {
+        AuthorityActorError::Service(OperationServiceError::Refused { code, .. }) => {
+            assert_eq!(code, "MIGRATION_IN_PROGRESS");
+        }
+        other => panic!("expected Refused MIGRATION_IN_PROGRESS, got {other:?}"),
+    }
+
+    // Delete failure during receiver-readiness refusal: the durable
+    // cleanup_pending window commits first, cleanup fails on delete_vm, and the
+    // runtime surfaces active non-terminal Ambiguous/cleanup-pending instead of
+    // a terminal deterministic refusal. The standby remains present for
+    // inspection.
+    let delete_vm = h.create_destination_vm("vm-cleanup-delete").await;
+    let delete_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-cleanup-delete",
+            &delete_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    *h.adapter.migration_receive_ready_failure.lock().unwrap() = true;
+    *h.adapter.fail_delete.lock().unwrap() = true;
+    assert_eq!(
+        h.runtime.execute(delete_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-cleanup-delete", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("cleanup failed"), "{reason}");
+    assert!(reason.contains("delete_vm vm-cleanup-delete"), "{reason}");
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-cleanup-delete"));
+
+    // Reopen the Core store read-only after stopping the authority and prove
+    // the active/non-terminal cleanup-attention state and unconsumed marker
+    // survived durably.
+    h.stop_authority().await;
+    let service = h.offline_service();
+    let reopened = service
+        .migration_record_by_operation(&detach_op_id)
+        .unwrap()
+        .expect("migration record after reopen");
+    assert_eq!(reopened.local_phase, MigrationPhase::NeedsAttention);
+    assert!(reopened.active);
+    assert!(reopened.terminal_at.is_none());
+    assert_eq!(reopened.resolution_completed, Some(false));
+    assert_eq!(
+        reopened.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reopened_marker = service
+        .migration_cancellation(&cancel_op)
+        .unwrap()
+        .expect("cancel marker after reopen");
+    assert!(reopened_marker.consumed_at.is_none());
+    assert!(reopened_marker.outcome.is_none());
+    drop(reopened_marker);
+    drop(reopened);
+    drop(service);
+
+    // The explicit pre-send NeedsAttention finalization consumer can close
+    // the provably pre-send cleanup-failure record with an operator note. It
+    // preserves refusal evidence, frees the VM slot, and leaves the withheld
+    // cancellation marker unconsumed until a later terminal replay drains it.
+    h.restart_authority().await;
+    let finalize_note = "operator confirmed pre-send standby cleanup failure";
+    let finalized = h
+        .authority
+        .finalize_migration_needs_attention_pre_send(
+            MigrationId::new("m-cleanup-detach").unwrap(),
+            MigrationRole::Destination,
+            detach_op_id.clone(),
+            MigrationPhase::RolledBack,
+            finalize_note.to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finalized.local_phase, MigrationPhase::RolledBack);
+    assert!(!finalized.active);
+    assert!(finalized.terminal_at.is_some());
+    assert_eq!(finalized.resolution_note.as_deref(), Some(finalize_note));
+    assert_eq!(finalized.resolution_completed, Some(false));
+    assert_eq!(
+        finalized.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reason = finalized.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("cleanup failed"), "{reason}");
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker after finalization");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+
+    // Once finalization makes the pre-send failure terminal, terminal replay
+    // drains the withheld cancellation as PreSendRollback with no VM effects.
+    let controller_calls_before_terminal_replay = h.controller_calls();
+    let migration_calls_before_terminal_replay = h.migration_calls();
+    let replay_runtime = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replay_runtime.execute(replay_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker after terminal replay");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert_eq!(
+        h.controller_calls(),
+        controller_calls_before_terminal_replay
+    );
+    assert_eq!(h.migration_calls(), migration_calls_before_terminal_replay);
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_replay_of_active_cleanup_pending_fails_closed_without_cleanup_or_cancel_consumption(
+) {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-cleanup-replay").await;
+    h.adapter.seed_vm("vm-cleanup-replay", "Created");
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-cleanup-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    let replay_entry = destination_entry.clone();
+    let migration_id = MigrationId::new("m-cleanup-replay").unwrap();
+    let pending = h
+        .authority
+        .record_migration_cleanup_pending(
+            migration_id.clone(),
+            MigrationRole::Destination,
+            op_id.clone(),
+            "MIGRATION_PRECONDITION_FAILED".to_owned(),
+            "destination standby cleanup pending".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.local_phase, MigrationPhase::CleanupPending);
+    assert!(pending.active);
+    assert!(pending.terminal_at.is_none());
+    h.authority
+        .submit(cancel_submission(
+            "m-cleanup-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-cleanup-replay", MigrationRole::Destination);
+    let controller_calls_before = h.controller_calls();
+    let migration_calls_before = h.migration_calls();
+
+    // Replay with no in-memory cleanup handles must fail closed to durable
+    // NeedsAttention/Ambiguous: no blind cleanup, terminal refusal, or
+    // cancellation consumption.
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-cleanup-replay", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("cleanup_pending"), "{reason}");
+    assert!(reason.contains("cleanup is unproven"), "{reason}");
+    assert_eq!(h.controller_calls(), controller_calls_before);
+    assert_eq!(h.migration_calls(), migration_calls_before);
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-cleanup-replay"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "cleanup_pending replay must not clean standby resources: {calls:?}"
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(
+        marker.consumed_at.is_none(),
+        "cleanup_pending replay must not consume cancellation"
+    );
+    assert!(marker.outcome.is_none());
+
+    // A second replay now sees the active NeedsAttention park (still no
+    // send/receiver markers), so it must also withhold cancellation rather
+    // than burning it as NeedsAttention.
+    assert_eq!(
+        h.runtime.execute(replay_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-cleanup-replay", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(h.controller_calls(), controller_calls_before);
+    assert_eq!(h.migration_calls(), migration_calls_before);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker after NeedsAttention replay");
+    assert!(
+        marker.consumed_at.is_none(),
+        "pre-send NeedsAttention replay must not consume cancellation"
+    );
+    assert!(marker.outcome.is_none());
+
+    // Operator pre-send finalization makes it terminal, and terminal replay
+    // drains the withheld marker as PreSendRollback.
+    let finalized = h
+        .authority
+        .finalize_migration_needs_attention_pre_send(
+            migration_id,
+            MigrationRole::Destination,
+            op_id,
+            MigrationPhase::RolledBack,
+            "operator confirmed unproven cleanup_pending without handles".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finalized.local_phase, MigrationPhase::RolledBack);
+    assert!(!finalized.active);
+    assert!(finalized.terminal_at.is_some());
+    assert_eq!(
+        h.runtime.execute(replay_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker after terminal replay");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert_eq!(h.controller_calls(), controller_calls_before);
+    assert_eq!(h.migration_calls(), migration_calls_before);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_refusal_transition_failure_skips_cleanup_and_returns_non_terminal_ambiguity() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-transition-fail").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-transition-fail",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    h.adapter.park_next_migration_receive();
+    h.adapter.park_next_migration_receive_ready();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    let receive_started = h.adapter.migration_receive_started.notified();
+    let ready_started = h.adapter.migration_receive_ready_started.notified();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        receive_started.await;
+        ready_started.await;
+    })
+    .await
+    .expect("receiver handshake should start and park");
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-transition-fail"));
+    h.fail_operation_terminally(&op_id).await;
+    *h.adapter.migration_receive_ready_failure.lock().unwrap() = true;
+    h.adapter.migration_receive_ready_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("transition failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+
+    let record = h
+        .record("m-transition-fail", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Prepared);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-transition-fail"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "failed durable transition must not destructive-cleanup: {calls:?}"
+    );
+    assert_eq!(h.controller.standby_open_calls.lock().unwrap().len(), 1);
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-transition-fail"));
+    let operation = h.authority.operation(op_id).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+    assert!(operation.recovery_assessment.is_none());
+    let finished = h.adapter.migration_receive_finished.notified();
+    h.adapter.migration_receive_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("released receive task should finish");
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-transition-fail"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn refusal_persistence_failures_return_non_terminal_ambiguity_without_terminal_records() {
+    let h = MigrationHarness::new().await;
+
+    // Source preflight refusal cannot be persisted because the operation is no
+    // longer running: it must not become a terminal Refused record or a
+    // terminal deterministic failure, and must never send or resume.
+    let source_vm = h.create_running_source("vm-src-refuse-fail").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-refuse-fail",
+            &source_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let source_op = source_entry.operation.id.clone();
+    h.fail_operation_terminally(&source_op).await;
+    h.adapter.seed_vm("vm-src-refuse-fail", "Paused");
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h.record("m-src-refuse-fail", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Accepted);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let operation = h.authority.operation(source_op).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+    assert!(operation.recovery_assessment.is_none());
+
+    // Destination conflict refusal persistence failure: non-terminal
+    // Ambiguous, no destructive cleanup, standby untouched, record stays
+    // Accepted/active for inspection.
+    let destination_vm = h.create_destination_vm("vm-dst-refuse-fail").await;
+    h.adapter.seed_vm("vm-dst-refuse-fail", "Created");
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-refuse-fail",
+            &destination_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let destination_op = destination_entry.operation.id.clone();
+    h.fail_operation_terminally(&destination_op).await;
+    assert_eq!(
+        h.runtime.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-dst-refuse-fail", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Accepted);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-refuse-fail"));
+    let operation = h.authority.operation(destination_op).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+    assert!(operation.recovery_assessment.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn post_send_attention_persistence_failure_returns_non_terminal_ambiguity_and_keeps_fence() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-post-send-auth-fail").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-post-send-auth-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    h.adapter.park_next_migration_send();
+    *h.adapter.migration_outcome_unknown.lock().unwrap() = true;
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(source_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_send_started.notified(),
+    )
+    .await
+    .expect("send should start and park");
+    h.fail_operation_terminally(&op_id).await;
+    h.adapter.migration_send_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("post-send ambiguity must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+
+    let record = h
+        .record("m-post-send-auth-fail", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.intent_recorded_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("unresolved post-send source fence must remain");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    let operation = h.authority.operation(op_id).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+    assert!(operation.recovery_assessment.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_post_cutover_authority_failure_is_non_terminal_and_performs_no_cleanup() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-post-cutover-auth").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-post-cutover-auth",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    h.adapter.park_next_migration_receive();
+    let runtime = h.runtime.clone();
+    let execution = tokio::spawn(async move { runtime.execute(destination_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_receive_started.notified(),
+    )
+    .await
+    .expect("receive should start and park");
+    let mut record = h
+        .record("m-post-cutover-auth", MigrationRole::Destination)
+        .await;
+    for _ in 0..500 {
+        if record.receive_started_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        record = h
+            .record("m-post-cutover-auth", MigrationRole::Destination)
+            .await;
+    }
+    assert!(record.receive_started_at.is_some());
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    h.fail_operation_terminally(&op_id).await;
+    h.adapter.migration_receive_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("post-cutover authority failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+
+    let record = h
+        .record("m-post-cutover-auth", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.receive_started_at.is_some());
+    assert!(record.receive_completed_at.is_none());
+    assert!(record.activation_observed_at.is_none());
+    assert!(record.activated_at.is_none());
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-post-cutover-auth"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "post-cutover authority failure must not cleanup the destination: {calls:?}"
+    );
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .is_some());
+    let operation = h.authority.operation(op_id).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+    assert!(operation.recovery_assessment.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_forward_completion_replay_from_durable_cutover_proof_is_idempotent() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-forward").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-forward",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-src-forward").unwrap();
+    h.authority
+        .record_migration_source_intent(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_send_invoked(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_cutover_observed(migration_id, op_id, None)
+        .await
+        .unwrap();
+    assert!(h.migration_calls().is_empty());
+    h.authority
+        .submit(cancel_submission(
+            "m-src-forward",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-forward", MigrationRole::Source);
+
+    let restarted = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(restarted.execute(source_entry.clone()).await.unwrap(), None);
+    let record = h.record("m-src-forward", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.cutover_observed_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert!(record.has_unresolved_source_intent());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PostSendForward)
+    );
+    assert!(marker.consumed_at.is_some());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("post-cutover source intent remains fenced");
+    assert_eq!(fence.restart_class, MigrationRestartClass::PostCutover);
+
+    // Replaying the completed source again is also idempotent and effect-free.
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(replayed.execute(source_entry).await.unwrap(), None);
+    assert!(h.migration_calls().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_send_marker_without_cutover_proof_parks_needs_attention_without_resend_or_resume() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-no-cutover").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-no-cutover",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-src-no-cutover").unwrap();
+    h.authority
+        .record_migration_source_intent(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_send_invoked(migration_id, op_id, None)
+        .await
+        .unwrap();
+    h.authority
+        .submit(cancel_submission(
+            "m-src-no-cutover",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        h.runtime.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationCutoverUnknown
+    );
+    let record = h.record("m-src-no-cutover", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let cancel_op = cancel_operation_id("m-src-no-cutover", MigrationRole::Source);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::NeedsAttention)
+    );
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .expect("send marker keeps source fenced");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_cutover_marker_write_failure_keeps_fence_and_never_resumes_or_resends() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-cutover-write-fail").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-cutover-write-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    h.adapter.park_next_migration_send();
+    let runtime = h.runtime.clone();
+    let spawned_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.adapter.migration_send_started.notified(),
+    )
+    .await
+    .expect("send should start and park");
+    h.fail_operation_terminally(&op_id).await;
+    h.adapter.migration_send_release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("cutover marker failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+
+    let record = h
+        .record("m-src-cutover-write-fail", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Transferring);
+    assert!(record.intent_recorded_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id.clone())
+        .await
+        .unwrap()
+        .expect("unresolved send fence remains");
+    assert_eq!(
+        fence.restart_class,
+        MigrationRestartClass::SendInvokedAmbiguous
+    );
+    let operation = h.authority.operation(op_id).await.unwrap();
+    assert_eq!(operation.operation.status, OperationStatus::Failed);
+    assert!(operation.recovery_assessment.is_none());
+
+    // Replay refuses a second send and never resumes; with the authority
+    // still unable to persist attention it surfaces non-terminal ambiguity.
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_forward_completion_replay_from_durable_activation_proof_is_idempotent() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-forward").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-forward",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-dst-forward").unwrap();
+    h.authority
+        .record_migration_standby_preparing(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receiver_ready(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_started(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_receive_completed(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_activation_observed(migration_id, op_id.clone(), None)
+        .await
+        .unwrap();
+    assert!(h.migration_calls().is_empty());
+    h.adapter.seed_vm("vm-dst-forward", "Created");
+    // Model the cached prepared handoff ticket that a prior standby open would
+    // leave behind across the restart; promotion remains deferred until CP
+    // activation is observable.
+    h.controller
+        .set_standby_hint("vol-0", MockStandbyHintState::Prepared);
+
+    // Durable receive+activation proof without a running/activated destination
+    // must not claim completion or cleanup; it parks ActivationFailed.
+    let restarted = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        restarted
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationActivationFailed
+    );
+    let record = h.record("m-dst-forward", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_ACTIVATION_FAILED")
+    );
+    assert!(record.receive_completed_at.is_some());
+    assert!(record.activation_observed_at.is_some());
+    assert!(record.activated_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst-forward"));
+    let calls = h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "failed forward completion re-verification must not cleanup: {calls:?}"
+    );
+    let promotes_before_completion = {
+        let promotes = h.controller.standby_promote_calls.lock().unwrap().clone();
+        assert!(!promotes.is_empty());
+        assert!(
+            promotes
+                .iter()
+                .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(op_id.as_str())),
+            "forward-completion re-verification must forward the operation id: {promotes:?}"
+        );
+        promotes.len()
+    };
+
+    // Once CP promotion and running state are observable, replay forward
+    // completes idempotently, drains any pending cancellation as
+    // PostSendForward, and never repeats receive/cleanup.
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-forward",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-dst-forward", MigrationRole::Destination);
+    h.controller.activate_migration();
+    h.adapter.seed_vm("vm-dst-forward", "Running");
+    let completed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        completed.execute(destination_entry.clone()).await.unwrap(),
+        None
+    );
+    let record = h.record("m-dst-forward", MigrationRole::Destination).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.activated_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    assert_eq!(record.resolution_completed, Some(true));
+    let resolution_note = record.resolution_note.as_deref().unwrap_or_default();
+    assert!(
+        resolution_note.contains("forward completion"),
+        "{resolution_note}"
+    );
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.vms.lock().unwrap().contains_key("vm-dst-forward"));
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PostSendForward)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .is_none());
+    let promotes_after_completion = {
+        let promotes = h.controller.standby_promote_calls.lock().unwrap().clone();
+        assert!(
+            promotes.len() > promotes_before_completion,
+            "forward completion must re-observe promotion idempotently: {promotes:?}"
+        );
+        assert!(
+            promotes
+                .iter()
+                .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(op_id.as_str())),
+            "every promotion observation must carry the operation id: {promotes:?}"
+        );
+        promotes.len()
+    };
+
+    // A further completed replay remains effect-free and does not re-run
+    // activation promotion.
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(replayed.execute(destination_entry).await.unwrap(), None);
+    assert!(h.migration_calls().is_empty());
+    assert_eq!(
+        h.controller.standby_promote_calls.lock().unwrap().len(),
+        promotes_after_completion
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_success_cancellation_consume_failure_surfaces_non_terminal_cutover_unknown() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-consume-fail").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-consume-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_completed_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let execution_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(execution_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("source success path should reach cancellation consumption after completion");
+    h.authority
+        .submit(cancel_submission(
+            "m-src-consume-fail",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-consume-fail", MigrationRole::Source);
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("consume failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&source_entry.operation.id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.intent_recorded_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    let marker = service
+        .migration_cancellation(&cancel_op)
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_success_cancellation_consume_failure_surfaces_non_terminal_cutover_unknown() {
+    let mut h = MigrationHarness::new().await;
+    h.controller.activate_migration();
+    let vm_id = h.create_destination_vm("vm-dst-consume-fail").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-consume-fail",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_completed_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let execution_entry = destination_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(execution_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("destination success path should reach cancellation consumption after activation");
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-consume-fail",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-dst-consume-fail", MigrationRole::Destination);
+    let calls_before = h.migration_calls().len();
+    let controller_calls_before = h.controller_calls();
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("consume failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+    assert_eq!(h.migration_calls().len(), calls_before);
+    assert_eq!(h.controller_calls(), controller_calls_before);
+
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&destination_entry.operation.id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.receive_completed_at.is_some());
+    assert!(record.activation_observed_at.is_some());
+    assert!(record.activated_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    let marker = service
+        .migration_cancellation(&cancel_op)
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn completed_source_replay_drains_pending_cancellation_and_returns_non_terminal_on_failure() {
+    let mut h = MigrationHarness::new().await;
+
+    let vm_id = h.create_running_source("vm-src-done-drain").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-done-drain",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(h.runtime.execute(source_entry.clone()).await.unwrap(), None);
+    assert_eq!(h.migration_calls().len(), 1);
+    assert_eq!(
+        h.record("m-src-done-drain", MigrationRole::Source)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+    h.authority
+        .submit(cancel_submission(
+            "m-src-done-drain",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-done-drain", MigrationRole::Source);
+    let restarted = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(restarted.execute(source_entry.clone()).await.unwrap(), None);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PostSendForward)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert_eq!(h.migration_calls().len(), 1);
+    assert_eq!(
+        h.record("m-src-done-drain", MigrationRole::Source)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+
+    // A completed replay always attempts pending-cancellation consumption. If
+    // that drain fails after the durable record was loaded, it must return
+    // non-terminal CutoverUnknown and leave the marker pending for retry
+    // rather than succeeding or sending again.
+    let drain_fail_vm = h.create_running_source("vm-src-done-drain-fail").await;
+    let drain_fail_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-done-drain-fail",
+            &drain_fail_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(drain_fail_entry.clone()).await.unwrap(),
+        None
+    );
+    let calls_before = h.migration_calls().len();
+    h.authority
+        .submit(cancel_submission(
+            "m-src-done-drain-fail",
+            &drain_fail_vm,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let drain_cancel_op = cancel_operation_id("m-src-done-drain-fail", MigrationRole::Source);
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_completed_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let replay_entry = drain_fail_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(replay_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("completed replay should reach cancellation drain");
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("drain failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+    assert_eq!(h.migration_calls().len(), calls_before);
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&drain_fail_entry.operation.id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    let marker = service
+        .migration_cancellation(&drain_cancel_op)
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn completed_destination_replay_drains_pending_cancellation_and_returns_non_terminal_on_failure(
+) {
+    let mut h = MigrationHarness::new().await;
+    h.controller.activate_migration();
+
+    let vm_id = h.create_destination_vm("vm-dst-done-drain").await;
+    *h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-done-drain",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(destination_entry.clone()).await.unwrap(),
+        None
+    );
+    let calls_before = h.migration_calls().len();
+    assert_eq!(
+        h.record("m-dst-done-drain", MigrationRole::Destination)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-done-drain",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-dst-done-drain", MigrationRole::Destination);
+    let restarted = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(restarted.execute(destination_entry).await.unwrap(), None);
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PostSendForward)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert_eq!(h.migration_calls().len(), calls_before);
+    assert_eq!(
+        h.record("m-dst-done-drain", MigrationRole::Destination)
+            .await
+            .local_phase,
+        MigrationPhase::Completed
+    );
+
+    let drain_fail_vm = h.create_destination_vm("vm-dst-done-drain-fail").await;
+    let drain_fail_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-done-drain-fail",
+            &drain_fail_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    assert_eq!(
+        h.runtime.execute(drain_fail_entry.clone()).await.unwrap(),
+        None
+    );
+    let drain_calls_before = h.migration_calls().len();
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-done-drain-fail",
+            &drain_fail_vm,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let drain_cancel_op = cancel_operation_id("m-dst-done-drain-fail", MigrationRole::Destination);
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_completed_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let replay_entry = drain_fail_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(replay_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("completed destination replay should reach cancellation drain");
+    let controller_calls_before = h.controller_calls();
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("drain failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::MigrationCutoverUnknown));
+    assert_eq!(h.migration_calls().len(), drain_calls_before);
+    assert_eq!(h.controller_calls(), controller_calls_before);
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&drain_fail_entry.operation.id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.terminal_at.is_some());
+    assert!(!record.active);
+    let marker = service
+        .migration_cancellation(&drain_cancel_op)
+        .unwrap()
+        .expect("cancel marker");
+    assert!(marker.consumed_at.is_none());
+    assert!(marker.outcome.is_none());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_receiver_ready_poll_authority_failure_fails_closed_without_cleanup() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-poll-auth-fail").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-poll-auth-fail",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    h.adapter.park_next_migration_receive();
+    h.adapter.park_next_migration_receive_ready();
+    let runtime = h.runtime.clone();
+    let execution_entry = destination_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(execution_entry).await });
+    let receive_started = h.adapter.migration_receive_started.notified();
+    let ready_started = h.adapter.migration_receive_ready_started.notified();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        receive_started.await;
+        ready_started.await;
+    })
+    .await
+    .expect("receiver handshake should start and park");
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-poll-auth-fail"));
+
+    // The authority disappears while the destination awaits receiver
+    // readiness. The cancellation poll fails with a real transport error and
+    // must fail closed: no durable transition, no destructive cleanup, no
+    // terminal record, and the standby stays intact for inspection.
+    h.stop_authority().await;
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("poll authority failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    let calls = h.controller_calls();
+    assert!(
+        calls.iter().any(|line| line.starts_with("standby_open:")),
+        "standby resource prep should have happened before the poll failure: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "poll authority failure without durable transition must not cleanup: {calls:?}"
+    );
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-poll-auth-fail"));
+    let service = h.offline_service();
+    let record = service
+        .migration_record_by_operation(&destination_entry.operation.id)
+        .unwrap()
+        .expect("migration record");
+    assert_eq!(record.local_phase, MigrationPhase::Prepared);
+    assert!(record.receiver_ready_at.is_none());
+    assert!(record.receive_started_at.is_none());
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.refusal_code.is_none());
+
+    let finished = h.adapter.migration_receive_finished.notified();
+    h.adapter.migration_receive_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("released receive task should finish");
+    assert!(h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-poll-auth-fail"));
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_pre_intent_cancel_consume_failure_keeps_terminal_and_replay_retries_pre_send() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-pre-consume").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-pre-consume",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    h.authority
+        .submit(cancel_submission(
+            "m-src-pre-consume",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-pre-consume", MigrationRole::Source);
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_pre_send_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let spawned_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("source pre-intent rollback should reach the cancellation drain gate");
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("consume failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+
+    {
+        let service = h.offline_service();
+        let record = service
+            .migration_record_by_operation(&op_id)
+            .unwrap()
+            .expect("migration record");
+        assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+        assert!(!record.active);
+        assert!(record.terminal_at.is_some());
+        assert!(record.send_invoked_at.is_none());
+        assert!(record.refusal_code.is_none());
+        assert!(record.intent_recorded_at.is_none());
+        let marker = service
+            .migration_cancellation(&cancel_op)
+            .unwrap()
+            .expect("cancel marker");
+        assert!(marker.consumed_at.is_none());
+        assert!(marker.outcome.is_none());
+    }
+
+    h.restart_authority().await;
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    let record = h.record("m-src-pre-consume", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(record.refusal_code.is_none());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h.migration_calls().is_empty());
+
+    // A further terminal replay is effect-free and keeps the consumed marker.
+    let replayed_again = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed_again.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    assert_eq!(
+        h.record("m-src-pre-consume", MigrationRole::Source)
+            .await
+            .local_phase,
+        MigrationPhase::RolledBack
+    );
+    assert_eq!(h.migration_calls().len(), 0);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn source_post_intent_clear_consume_failure_keeps_terminal_and_replay_retries_pre_send() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-intent-consume").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-intent-consume",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-src-intent-consume").unwrap();
+    h.authority
+        .record_migration_source_intent(migration_id, op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .submit(cancel_submission(
+            "m-src-intent-consume",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-intent-consume", MigrationRole::Source);
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_pre_send_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let spawned_entry = source_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("source post-intent clear should reach the cancellation drain gate");
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("consume failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+
+    {
+        let service = h.offline_service();
+        let record = service
+            .migration_record_by_operation(&op_id)
+            .unwrap()
+            .expect("migration record");
+        assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+        assert!(!record.active);
+        assert!(record.terminal_at.is_some());
+        assert!(record.intent_recorded_at.is_some());
+        assert!(record.intent_cleared_at.is_some());
+        assert_eq!(
+            record.intent_clear_reason.as_deref(),
+            Some("cancelled_pre_send")
+        );
+        assert!(record.send_invoked_at.is_none());
+        assert!(record.refusal_code.is_none());
+        let marker = service
+            .migration_cancellation(&cancel_op)
+            .unwrap()
+            .expect("cancel marker");
+        assert!(marker.consumed_at.is_none());
+        assert!(marker.outcome.is_none());
+    }
+
+    h.restart_authority().await;
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    let record = h
+        .record("m-src-intent-consume", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert_eq!(
+        record.intent_clear_reason.as_deref(),
+        Some("cancelled_pre_send")
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h.migration_calls().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_pre_send_destination_replay_drain_failure_keeps_terminal_and_retries_pre_send() {
+    let mut h = MigrationHarness::new().await;
+    let vm_id = h.create_destination_vm("vm-dst-pre-replay").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-pre-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = destination_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-dst-pre-replay").unwrap();
+    h.authority
+        .submit(cancel_submission(
+            "m-dst-pre-replay",
+            &vm_id,
+            MigrationRole::Destination,
+            1,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-dst-pre-replay", MigrationRole::Destination);
+    let rolled_back = h
+        .authority
+        .record_migration_rolled_back(
+            migration_id,
+            MigrationRole::Destination,
+            op_id.clone(),
+            "pre_send_replay_test".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rolled_back.local_phase, MigrationPhase::RolledBack);
+    assert!(!rolled_back.active);
+    assert!(rolled_back.terminal_at.is_some());
+    let (reached, release) = h
+        .runtime
+        .debug_park_before_migration_pre_send_cancellation_drain();
+    let runtime = h.runtime.clone();
+    let spawned_entry = destination_entry.clone();
+    let execution = tokio::spawn(async move { runtime.execute(spawned_entry).await });
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("terminal pre-send replay should reach cancellation drain gate");
+    h.stop_authority().await;
+    release.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(5), execution)
+        .await
+        .expect("drain failure must converge promptly")
+        .unwrap();
+    assert_eq!(result, Err(RuntimeFailure::Ambiguous));
+    assert!(h.migration_calls().is_empty());
+    assert!(h.controller_calls().is_empty());
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+
+    {
+        let service = h.offline_service();
+        let record = service
+            .migration_record_by_operation(&op_id)
+            .unwrap()
+            .expect("migration record");
+        assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+        assert!(!record.active);
+        assert!(record.terminal_at.is_some());
+        assert!(record.refusal_code.is_none());
+        assert!(record.receiver_ready_at.is_none());
+        let marker = service
+            .migration_cancellation(&cancel_op)
+            .unwrap()
+            .expect("cancel marker");
+        assert!(marker.consumed_at.is_none());
+        assert!(marker.outcome.is_none());
+    }
+
+    h.restart_authority().await;
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(destination_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationPreconditionFailed
+    );
+    let record = h
+        .record("m-dst-pre-replay", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(record.refusal_code.is_none());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.controller_calls().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_refused_source_replay_drains_pending_cancel_as_pre_send_rollback() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-refused-replay").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-refused-replay",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-src-refused-replay").unwrap();
+    h.authority
+        .submit(cancel_submission(
+            "m-src-refused-replay",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-refused-replay", MigrationRole::Source);
+    h.authority
+        .record_migration_refused(
+            migration_id,
+            MigrationRole::Source,
+            op_id,
+            "MIGRATION_VM_UNHEALTHY".to_owned(),
+            "source vm was not running".to_owned(),
+        )
+        .await
+        .unwrap();
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationVmUnhealthy
+    );
+    let record = h
+        .record("m-src-refused-replay", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_VM_UNHEALTHY")
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn terminal_source_resumed_replay_never_drains_pending_cancel_as_pre_send_rollback() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-resumed-replay").await;
+    *h.adapter.migration_definitive_failure.lock().unwrap() = true;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-resumed-replay",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    assert_eq!(
+        h.runtime.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::MigrationSourceResumed
+    );
+    let record = h
+        .record("m-src-resumed-replay", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::RolledBack);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert!(record.send_invoked_at.is_some());
+    assert_eq!(
+        record.intent_clear_reason.as_deref(),
+        Some("source_resumed")
+    );
+    h.authority
+        .submit(cancel_submission(
+            "m-src-resumed-replay",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-resumed-replay", MigrationRole::Source);
+    assert!(h
+        .authority
+        .pending_migration_cancellation(op_id)
+        .await
+        .unwrap()
+        .is_some());
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationSourceResumed
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(
+        marker.consumed_at.is_none(),
+        "post-send source-resumed replay must never drain as PreSendRollback"
+    );
+    assert!(marker.outcome.is_none());
+    assert_eq!(h.migration_calls().len(), 1);
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn early_source_authority_failure_parks_durable_attention_and_stays_replay_safe() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-early-park").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-early-park",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-src-early-park").unwrap();
+    let pending = h
+        .authority
+        .record_migration_cleanup_pending(
+            migration_id.clone(),
+            MigrationRole::Source,
+            op_id.clone(),
+            "MIGRATION_PRECONDITION_FAILED".to_owned(),
+            "synthetic active phase forcing the source intent transition to fail".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.local_phase, MigrationPhase::CleanupPending);
+    assert!(pending.active);
+
+    assert_eq!(
+        h.runtime.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h.record("m-src-early-park", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some(RuntimeFailure::Ambiguous.code())
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("source pre-send intent transition"),
+        "{reason}"
+    );
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+
+    h.authority
+        .submit(cancel_submission(
+            "m-src-early-park",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-early-park", MigrationRole::Source);
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h.record("m-src-early-park", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op.clone())
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert!(
+        marker.consumed_at.is_none(),
+        "pre-send source NeedsAttention replay must withhold cancellation consumption"
+    );
+    assert!(marker.outcome.is_none());
+
+    let finalized = h
+        .authority
+        .finalize_migration_needs_attention_pre_send(
+            migration_id,
+            MigrationRole::Source,
+            op_id,
+            MigrationPhase::RolledBack,
+            "operator confirmed source pre-send attention without send".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(finalized.local_phase, MigrationPhase::RolledBack);
+    assert!(!finalized.active);
+    assert!(finalized.terminal_at.is_some());
+    assert_eq!(
+        replayed.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker after terminal replay");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PreSendRollback)
+    );
+    assert!(marker.consumed_at.is_some());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn early_authority_transition_and_attention_failures_keep_active_records_replay_safe() {
+    let h = MigrationHarness::new().await;
+
+    let source_vm = h.create_running_source("vm-src-early-auth-fail").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-early-auth-fail",
+            &source_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let source_op = source_entry.operation.id.clone();
+    h.fail_operation_terminally(&source_op).await;
+    assert_eq!(
+        h.runtime.execute(source_entry.clone()).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-src-early-auth-fail", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Accepted);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert!(record.intent_recorded_at.is_none());
+    assert!(record.send_invoked_at.is_none());
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+    let replayed_source = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed_source.execute(source_entry).await.unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-src-early-auth-fail", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Accepted);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h.migration_calls().is_empty());
+
+    let destination_vm = h.create_destination_vm("vm-dst-early-auth-fail").await;
+    let destination_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-dst-early-auth-fail",
+            &destination_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let destination_op = destination_entry.operation.id.clone();
+    h.fail_operation_terminally(&destination_op).await;
+    assert_eq!(
+        h.runtime
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-dst-early-auth-fail", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Accepted);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(record.refusal_code.is_none());
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    assert!(h.migration_calls().is_empty());
+    assert!(!h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-early-auth-fail"));
+    let replayed_destination = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(
+        replayed_destination
+            .execute(destination_entry)
+            .await
+            .unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    let record = h
+        .record("m-dst-early-auth-fail", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Accepted);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert!(h.controller.standby_open_calls.lock().unwrap().is_empty());
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn destination_standby_mock_fidelity_covers_idempotent_grant_hint_mismatch_and_authority_errors(
+) {
+    // Already-promoted active grant: forward completion re-verifies promotion
+    // idempotently without another authority acquire and carries the operation
+    // id.
+    let active_h = MigrationHarness::new().await;
+    let active_vm = active_h.create_destination_vm("vm-dst-active-grant").await;
+    let active_entry = active_h
+        .submit_and_claim(migrate_submission(
+            "m-dst-active-grant",
+            &active_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let active_op = active_entry.operation.id.clone();
+    let active_migration = MigrationId::new("m-dst-active-grant").unwrap();
+    active_h
+        .authority
+        .record_migration_standby_preparing(active_migration.clone(), active_op.clone(), None)
+        .await
+        .unwrap();
+    active_h
+        .authority
+        .record_migration_receiver_ready(active_migration.clone(), active_op.clone(), None)
+        .await
+        .unwrap();
+    active_h
+        .authority
+        .record_migration_receive_started(active_migration.clone(), active_op.clone(), None)
+        .await
+        .unwrap();
+    active_h
+        .authority
+        .record_migration_receive_completed(active_migration.clone(), active_op.clone(), None)
+        .await
+        .unwrap();
+    active_h
+        .authority
+        .record_migration_activation_observed(active_migration, active_op.clone(), None)
+        .await
+        .unwrap();
+    active_h.adapter.seed_vm("vm-dst-active-grant", "Running");
+    active_h
+        .controller
+        .set_standby_hint("vol-0", MockStandbyHintState::Active);
+    assert_eq!(active_h.runtime.execute(active_entry).await.unwrap(), None);
+    let record = active_h
+        .record("m-dst-active-grant", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(record.activated_at.is_some());
+    assert!(record.terminal_at.is_some());
+    assert_eq!(
+        *active_h.controller.standby_promote_acquires.lock().unwrap(),
+        0
+    );
+    let promotes = active_h
+        .controller
+        .standby_promote_calls
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(!promotes.is_empty());
+    assert!(promotes
+        .iter()
+        .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(active_op.as_str())));
+    assert!(active_h.migration_calls().is_empty());
+    assert!(active_h
+        .controller
+        .standby_open_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    active_h.finish().await;
+
+    // Prepared-hint grant mismatch fails closed after activation is observable
+    // (NFS_LEASE_FENCED) and parks non-terminal ActivationFailed without
+    // cleanup, terminal refusal, or activation.
+    let mismatch_h = MigrationHarness::new().await;
+    let mismatch_vm = mismatch_h.create_destination_vm("vm-dst-mismatch").await;
+    let mismatch_entry = mismatch_h
+        .submit_and_claim(migrate_submission(
+            "m-dst-mismatch",
+            &mismatch_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let mismatch_op = mismatch_entry.operation.id.clone();
+    let mismatch_migration = MigrationId::new("m-dst-mismatch").unwrap();
+    mismatch_h
+        .authority
+        .record_migration_standby_preparing(mismatch_migration.clone(), mismatch_op.clone(), None)
+        .await
+        .unwrap();
+    mismatch_h
+        .authority
+        .record_migration_receiver_ready(mismatch_migration.clone(), mismatch_op.clone(), None)
+        .await
+        .unwrap();
+    mismatch_h
+        .authority
+        .record_migration_receive_started(mismatch_migration.clone(), mismatch_op.clone(), None)
+        .await
+        .unwrap();
+    mismatch_h
+        .authority
+        .record_migration_receive_completed(mismatch_migration.clone(), mismatch_op.clone(), None)
+        .await
+        .unwrap();
+    mismatch_h
+        .authority
+        .record_migration_activation_observed(mismatch_migration, mismatch_op.clone(), None)
+        .await
+        .unwrap();
+    mismatch_h.adapter.seed_vm("vm-dst-mismatch", "Running");
+    mismatch_h.controller.activate_migration();
+    mismatch_h
+        .controller
+        .set_standby_hint("vol-0", MockStandbyHintState::PreparedGrantMismatch);
+    assert_eq!(
+        mismatch_h
+            .runtime
+            .execute(mismatch_entry)
+            .await
+            .unwrap_err(),
+        RuntimeFailure::MigrationActivationFailed
+    );
+    let record = mismatch_h
+        .record("m-dst-mismatch", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_ACTIVATION_FAILED")
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("NFS_LEASE_FENCED"), "{reason}");
+    assert!(record.activated_at.is_none());
+    assert!(mismatch_h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-mismatch"));
+    let calls = mismatch_h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "promotion mismatch must not cleanup the standby: {calls:?}"
+    );
+    let promotes = mismatch_h
+        .controller
+        .standby_promote_calls
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(!promotes.is_empty());
+    assert!(promotes
+        .iter()
+        .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(mismatch_op.as_str())));
+    mismatch_h.finish().await;
+
+    // Standby-open authority errors are wrapped as MIGRATION_LEASE_CONFLICT
+    // and propagate as the deterministic lease-conflict refusal.
+    let open_h = MigrationHarness::new().await;
+    let open_vm = open_h.create_destination_vm("vm-dst-open-auth").await;
+    let open_entry = open_h
+        .submit_and_claim(migrate_submission(
+            "m-dst-open-auth",
+            &open_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    open_h
+        .controller
+        .fail_next_standby_open_authority_with(ChvError::ControlPlaneUnavailable {
+            reason: "standby lease cp unavailable".to_owned(),
+        });
+    assert_eq!(
+        open_h.runtime.execute(open_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationLeaseConflict
+    );
+    let record = open_h
+        .record("m-dst-open-auth", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Refused);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_LEASE_CONFLICT")
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(reason.contains("standby lease cp unavailable"), "{reason}");
+    assert!(open_h
+        .controller
+        .standby_open_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(!open_h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-open-auth"));
+    open_h.finish().await;
+
+    // Raw promotion authority errors propagate into the activation failure
+    // reason and park non-terminal ActivationFailed without cleanup.
+    let promote_h = MigrationHarness::new().await;
+    let promote_vm = promote_h.create_destination_vm("vm-dst-promote-auth").await;
+    *promote_h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    promote_h.controller.activate_migration();
+    let promote_entry = promote_h
+        .submit_and_claim(migrate_submission(
+            "m-dst-promote-auth",
+            &promote_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let promote_op = promote_entry.operation.id.clone();
+    promote_h
+        .controller
+        .fail_next_standby_promote_with(ChvError::ControlPlaneUnavailable {
+            reason: "promotion lease cp unavailable".to_owned(),
+        });
+    assert_eq!(
+        promote_h.runtime.execute(promote_entry).await.unwrap_err(),
+        RuntimeFailure::MigrationActivationFailed
+    );
+    let record = promote_h
+        .record("m-dst-promote-auth", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+    assert!(record.active);
+    assert!(record.terminal_at.is_none());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_ACTIVATION_FAILED")
+    );
+    let reason = record.refusal_reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("promotion lease cp unavailable"),
+        "{reason}"
+    );
+    let promotes = promote_h
+        .controller
+        .standby_promote_calls
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(!promotes.is_empty());
+    assert!(promotes
+        .iter()
+        .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some(promote_op.as_str())));
+    assert!(promote_h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-promote-auth"));
+    let calls = promote_h.controller_calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|line| line.starts_with("detach:") || line.starts_with("close:")),
+        "promotion authority failure must not cleanup the standby: {calls:?}"
+    );
+    promote_h.finish().await;
+}
+
+#[tokio::test]
+async fn early_record_read_authority_failure_keeps_active_records_replay_safe_and_converges_after_restart(
+) {
+    // Source: authority transport failure on the very first durable record
+    // read must attempt attention, return non-terminal Ambiguous, and leave
+    // the accepted record active so a restarted authority replay succeeds.
+    let mut source_h = MigrationHarness::new().await;
+    let source_vm = source_h.create_running_source("vm-src-read-retry").await;
+    let source_entry = source_h
+        .submit_and_claim(migrate_submission(
+            "m-src-read-retry",
+            &source_vm,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let source_op = source_entry.operation.id.clone();
+    source_h.stop_authority().await;
+    assert_eq!(
+        source_h
+            .runtime
+            .execute(source_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    assert!(source_h.migration_calls().is_empty());
+    assert!(source_h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(source_h.adapter.resume_calls.lock().unwrap().is_empty());
+    {
+        let service = source_h.offline_service();
+        let record = service
+            .migration_record_by_operation(&source_op)
+            .unwrap()
+            .expect("migration record");
+        assert_eq!(record.local_phase, MigrationPhase::Accepted);
+        assert!(record.active);
+        assert!(record.terminal_at.is_none());
+        assert!(record.refusal_code.is_none());
+        assert!(record.intent_recorded_at.is_none());
+        assert!(record.send_invoked_at.is_none());
+    }
+    source_h.restart_authority().await;
+    let source_replay = fresh_bound_runtime(&source_h, Duration::ZERO).await;
+    assert_eq!(source_replay.execute(source_entry).await.unwrap(), None);
+    let record = source_h
+        .record("m-src-read-retry", MigrationRole::Source)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert_eq!(source_h.migration_calls().len(), 1);
+    assert!(source_h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(source_h.adapter.resume_calls.lock().unwrap().is_empty());
+    source_h.finish().await;
+
+    // Destination: the same early read failure must not materialize standby
+    // resources, fabricate a terminal refusal, or consume any cancellation.
+    let mut destination_h = MigrationHarness::new().await;
+    let destination_vm = destination_h
+        .create_destination_vm("vm-dst-read-retry")
+        .await;
+    let destination_entry = destination_h
+        .submit_and_claim(migrate_submission(
+            "m-dst-read-retry",
+            &destination_vm,
+            MigrationRole::Destination,
+            1,
+            RECEIVER_URL,
+        ))
+        .await;
+    let destination_op = destination_entry.operation.id.clone();
+    *destination_h.adapter.create_vm_state.lock().unwrap() = Some("Created".to_owned());
+    destination_h.controller.activate_migration();
+    destination_h.stop_authority().await;
+    assert_eq!(
+        destination_h
+            .runtime
+            .execute(destination_entry.clone())
+            .await
+            .unwrap_err(),
+        RuntimeFailure::Ambiguous
+    );
+    assert!(destination_h.migration_calls().is_empty());
+    assert!(destination_h
+        .controller
+        .standby_open_calls
+        .lock()
+        .unwrap()
+        .is_empty());
+    assert!(destination_h.controller_calls().is_empty());
+    assert!(!destination_h
+        .adapter
+        .vms
+        .lock()
+        .unwrap()
+        .contains_key("vm-dst-read-retry"));
+    {
+        let service = destination_h.offline_service();
+        let record = service
+            .migration_record_by_operation(&destination_op)
+            .unwrap()
+            .expect("migration record");
+        assert_eq!(record.local_phase, MigrationPhase::Accepted);
+        assert!(record.active);
+        assert!(record.terminal_at.is_none());
+        assert!(record.refusal_code.is_none());
+        assert!(record.receiver_ready_at.is_none());
+    }
+    destination_h.restart_authority().await;
+    let destination_replay = fresh_bound_runtime(&destination_h, Duration::ZERO).await;
+    assert_eq!(
+        destination_replay.execute(destination_entry).await.unwrap(),
+        None
+    );
+    let record = destination_h
+        .record("m-dst-read-retry", MigrationRole::Destination)
+        .await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert_eq!(
+        destination_h
+            .controller
+            .standby_open_calls
+            .lock()
+            .unwrap()
+            .len(),
+        1
+    );
+    destination_h.finish().await;
+}
+
+#[tokio::test]
+async fn source_needs_attention_forward_completion_replay_resolves_and_retains_source_intent() {
+    let h = MigrationHarness::new().await;
+    let vm_id = h.create_running_source("vm-src-needs-forward").await;
+    let source_entry = h
+        .submit_and_claim(migrate_submission(
+            "m-src-needs-forward",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+            RECEIVER_URL,
+        ))
+        .await;
+    let op_id = source_entry.operation.id.clone();
+    let migration_id = MigrationId::new("m-src-needs-forward").unwrap();
+    h.authority
+        .record_migration_source_intent(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_send_invoked(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_cutover_observed(migration_id.clone(), op_id.clone(), None)
+        .await
+        .unwrap();
+    h.authority
+        .record_migration_needs_attention(
+            migration_id.clone(),
+            MigrationRole::Source,
+            op_id.clone(),
+            Some(RuntimeFailure::MigrationCutoverUnknown.code().to_owned()),
+            "synthetic source quarantine with complete durable cutover proof".to_owned(),
+        )
+        .await
+        .unwrap();
+    h.authority
+        .submit(cancel_submission(
+            "m-src-needs-forward",
+            &vm_id,
+            MigrationRole::Source,
+            2,
+        ))
+        .await
+        .unwrap();
+    let cancel_op = cancel_operation_id("m-src-needs-forward", MigrationRole::Source);
+    assert!(h.migration_calls().is_empty());
+
+    let replayed = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(replayed.execute(source_entry.clone()).await.unwrap(), None);
+    let record = h.record("m-src-needs-forward", MigrationRole::Source).await;
+    assert_eq!(record.local_phase, MigrationPhase::Completed);
+    assert!(!record.active);
+    assert!(record.terminal_at.is_some());
+    assert_eq!(record.resolution_completed, Some(true));
+    let resolution_note = record.resolution_note.as_deref().unwrap_or_default();
+    assert!(
+        resolution_note.contains("forward completion"),
+        "{resolution_note}"
+    );
+    assert!(record.has_unresolved_source_intent());
+    assert!(record.send_invoked_at.is_some());
+    assert!(record.cutover_observed_at.is_some());
+    assert_eq!(
+        record.refusal_code.as_deref(),
+        Some("MIGRATION_CUTOVER_UNKNOWN")
+    );
+    let marker = h
+        .authority
+        .migration_cancellation(cancel_op)
+        .await
+        .unwrap()
+        .expect("cancel marker");
+    assert_eq!(
+        marker.outcome,
+        Some(MigrationCancellationOutcome::PostSendForward)
+    );
+    assert!(marker.consumed_at.is_some());
+    let fence = h
+        .authority
+        .migration_start_fence(vm_id)
+        .await
+        .unwrap()
+        .expect("forward-completed source intent remains fenced");
+    assert_eq!(fence.restart_class, MigrationRestartClass::PostCutover);
+    assert!(h.migration_calls().is_empty());
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+
+    let completed_replay = fresh_bound_runtime(&h, Duration::ZERO).await;
+    assert_eq!(completed_replay.execute(source_entry).await.unwrap(), None);
     assert!(h.migration_calls().is_empty());
     h.finish().await;
 }

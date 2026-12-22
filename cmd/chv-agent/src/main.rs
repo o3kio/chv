@@ -3121,6 +3121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_stord_backend(stord_backend.clone())
     .with_volume_leases(volume_leases.clone())
     .with_migration_advertise_addr(parsed_migration_advertise_addr(&config))
+    .with_authority_mode(config.authority_mode.clone())
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
