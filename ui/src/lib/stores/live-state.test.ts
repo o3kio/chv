@@ -1193,12 +1193,40 @@ describe('liveState', () => {
 			event_unix_ms: 2
 		});
 		handle({
+			task_id: 'op-attach-failed',
+			status: 'Failed',
+			summary: 'AttachVolume',
+			resource_kind: 'volume',
+			resource_id: 'vol-2',
+			event_unix_ms: 3,
+			error_code: 'ATTACH_FAILED',
+			error_message: 'device is busy'
+		});
+		handle({
+			task_id: 'op-detach-failed',
+			status: 'Failed',
+			summary: 'DetachVolume',
+			resource_kind: 'volume',
+			resource_id: 'vol-3',
+			event_unix_ms: 4,
+			error_code: 'DETACH_FAILED',
+			error_message: 'guest still mounted volume'
+		});
+		handle({
+			task_id: 'op-create-volume',
+			status: 'Succeeded',
+			summary: 'CreateVolume',
+			resource_kind: 'volume',
+			resource_id: 'vol-4',
+			event_unix_ms: 5
+		});
+		handle({
 			task_id: 'op-policy',
 			status: 'Failed',
 			summary: 'UpdateNetworkPolicy',
 			resource_kind: 'network',
 			resource_id: 'net-1',
-			event_unix_ms: 3,
+			event_unix_ms: 6,
 			error_code: 'POLICY_FAILED',
 			error_message: 'rule apply failed'
 		});
@@ -1208,14 +1236,23 @@ describe('liveState', () => {
 			summary: 'FutureNodeOperation',
 			resource_kind: 'Node',
 			resource_id: 'node-2',
-			event_unix_ms: 4
+			event_unix_ms: 7
 		});
 
 		expect(refreshSpy).toHaveBeenCalledWith(
 			expect.objectContaining({ patterns: ['nodes:'], detailId: 'node-1' })
 		);
 		expect(refreshSpy).toHaveBeenCalledWith(
-			expect.objectContaining({ patterns: ['volumes:'], detailId: 'vol-1' })
+			expect.objectContaining({ patterns: ['volumes:', 'vms:'], detailId: 'vol-1' })
+		);
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['volumes:', 'vms:'], detailId: 'vol-2' })
+		);
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['volumes:', 'vms:'], detailId: 'vol-3' })
+		);
+		expect(refreshSpy).toHaveBeenCalledWith(
+			expect.objectContaining({ patterns: ['volumes:'], detailId: 'vol-4' })
 		);
 		expect(refreshSpy).toHaveBeenCalledWith(
 			expect.objectContaining({ patterns: ['networks:'], detailId: 'net-1' })
@@ -1223,7 +1260,7 @@ describe('liveState', () => {
 		expect(refreshSpy).toHaveBeenCalledWith(
 			expect.objectContaining({ patterns: ['nodes:'], detailId: 'node-2' })
 		);
-		expect(refreshSpy).toHaveBeenCalledTimes(4);
+		expect(refreshSpy).toHaveBeenCalledTimes(7);
 		toast.clear();
 	});
 

@@ -3,13 +3,18 @@
 	import Modal from '#lib/components/primitives/Modal.svelte';
 	import FormField from '#lib/components/shared/FormField.svelte';
 	import Select from '#lib/components/primitives/Select.svelte';
+	import OperationOutcomeNotice from './OperationOutcomeNotice.svelte';
 	import { getStoredToken } from '#lib/api/client.ts';
 	import { listVolumes, mutateVolume } from '#lib/bff/volumes.ts';
 	import type { VolumeListItem } from '#lib/bff/types.ts';
-	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { isMutationOutcomeError, mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 	import {
+		attachDiskOperation,
 		buildAttachVolumePayload,
-		filterUnattachedVolumesForNode
+		collectAllVolumePages,
+		filterUnattachedVolumesForNode,
+		VOLUME_LIST_PAGE_SIZE
 	} from '#lib/webui/vm-disks.ts';
 
 	interface Props {
@@ -28,9 +33,18 @@
 	let submitting = $state(false);
 	let loadError = $state('');
 	let formError = $state('');
+	let outcomeKey = $state<string | null>(null);
+	let outcomeOperationId = $state<string | null>(null);
+	let outcomeLocked = $state(false);
+	let outcomeMessage = $state('');
 
 	const nodeUnavailable = $derived(nodeId.trim() === '');
 	const vmLabel = $derived(vmName.trim() || vmId);
+	const outcome = $derived(
+		outcomeOperationId
+			? operationOutcomes.byOperationId(outcomeOperationId)
+			: operationOutcomes.byKey(outcomeKey)
+	);
 	const options = $derived(
 		volumes.map((volume) => ({
 			value: volume.volume_id,
@@ -45,6 +59,7 @@
 			selectedId = '';
 			formError = '';
 			loadError = '';
+			clearOutcome();
 		}
 	});
 
@@ -52,10 +67,18 @@
 		return err instanceof Error && err.message ? err.message : fallback;
 	}
 
+	function clearOutcome() {
+		outcomeKey = null;
+		outcomeOperationId = null;
+		outcomeLocked = false;
+		outcomeMessage = '';
+	}
+
 	async function loadVolumes() {
 		selectedId = '';
 		formError = '';
 		loadError = '';
+		clearOutcome();
 		if (nodeUnavailable) {
 			volumes = [];
 			return;
@@ -63,8 +86,10 @@
 		loading = true;
 		try {
 			const token = getStoredToken() ?? undefined;
-			const response = await listVolumes({ page: 1, page_size: 200, filters: {} }, token);
-			volumes = filterUnattachedVolumesForNode(response.items ?? [], nodeId);
+			const items = await collectAllVolumePages((page) =>
+				listVolumes({ page, page_size: VOLUME_LIST_PAGE_SIZE, filters: {} }, token)
+			);
+			volumes = filterUnattachedVolumesForNode(items, nodeId);
 		} catch (err) {
 			volumes = [];
 			loadError = errorText(err, 'Failed to load volumes');
@@ -74,7 +99,7 @@
 	}
 
 	async function handleAttach() {
-		if (submitting) return;
+		if (submitting || outcomeLocked) return;
 		formError = '';
 		const selected = volumes.find((volume) => volume.volume_id === selectedId);
 		if (!selected) {
@@ -82,6 +107,7 @@
 			return;
 		}
 		submitting = true;
+		clearOutcome();
 		const token = getStoredToken() ?? undefined;
 		const label = selected.name || selected.volume_id;
 		try {
@@ -91,19 +117,20 @@
 					patterns: ['volumes:', 'vms:'],
 					detailId: vmId,
 					successMessage: `Attach volume ${label} accepted`,
-					operation: {
-						action: 'AttachVolume',
-						actionLabel: 'Attach existing disk',
-						targetKind: 'volume',
-						targetId: selected.volume_id,
-						targetLabel: label,
-						pendingNote: 'The disk appears under Disks once the attach task completes.'
-					}
+					throwOnRefreshFailure: true,
+					operation: attachDiskOperation(selected.volume_id, label, 'Attach existing disk')
 				}
 			);
 			open = false;
 		} catch (err) {
-			formError = errorText(err, 'Attach failed');
+			if (isMutationOutcomeError(err) && err.outcomePhase !== 'rejected') {
+				outcomeKey = err.outcomeKey ?? null;
+				outcomeOperationId = err.operationId ?? null;
+				outcomeLocked = true;
+				outcomeMessage = err.message;
+			} else {
+				formError = errorText(err, 'Attach failed');
+			}
 		} finally {
 			submitting = false;
 		}
@@ -117,7 +144,13 @@
 	closeDisabled={submitting}
 >
 	<div class="attach-body">
-		{#if nodeUnavailable}
+		{#if outcome}
+			<OperationOutcomeNotice entry={outcome} fallbackTarget={vmLabel} />
+		{:else if outcomeLocked}
+			<div class="form-error" role="alert" data-testid="attach-disk-outcome">
+				{outcomeMessage || 'The attach outcome is unknown — reconcile before retrying.'}
+			</div>
+		{:else if nodeUnavailable}
 			<div class="form-error" role="alert" data-testid="attach-disk-error">
 				Instance host placement is unavailable; volumes cannot be matched to this instance.
 			</div>
@@ -132,7 +165,7 @@
 				<Select
 					id={`${ids}-volume`}
 					bind:value={selectedId}
-					options={options}
+					{options}
 					placeholder="Select an unattached volume..."
 					disabled={submitting}
 				/>
@@ -143,25 +176,31 @@
 		{/if}
 	</div>
 	{#snippet footer()}
-		<Button
-			type="button"
-			variant="secondary"
-			size="sm"
-			disabled={submitting}
-			onclick={() => (open = false)}
-		>
-			Cancel
-		</Button>
-		<Button
-			type="button"
-			variant="primary"
-			size="sm"
-			loading={submitting}
-			disabled={!selectedId || loading || submitting}
-			onclick={handleAttach}
-		>
-			Attach
-		</Button>
+		{#if outcome || outcomeLocked}
+			<Button type="button" variant="secondary" size="sm" onclick={() => (open = false)}>
+				Close
+			</Button>
+		{:else}
+			<Button
+				type="button"
+				variant="secondary"
+				size="sm"
+				disabled={submitting}
+				onclick={() => (open = false)}
+			>
+				Cancel
+			</Button>
+			<Button
+				type="button"
+				variant="primary"
+				size="sm"
+				loading={submitting}
+				disabled={!selectedId || loading || submitting}
+				onclick={handleAttach}
+			>
+				Attach
+			</Button>
+		{/if}
 	{/snippet}
 </Modal>
 

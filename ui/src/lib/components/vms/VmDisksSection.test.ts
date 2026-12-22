@@ -95,11 +95,12 @@ describe('VmDisksSection', () => {
 		expect(within(section).getByRole('link', { name: 'root-volume' }).getAttribute('href')).toBe(
 			'/volumes/vol-1'
 		);
-		expect(within(section).getByTestId('disk-resize-reason').textContent).toContain(
-			DISK_RESIZE_DISABLED_REASON
-		);
+		const reason = within(section).getByTestId('disk-resize-reason');
+		expect(reason.id).not.toBe('');
+		expect(reason.textContent).toContain(DISK_RESIZE_DISABLED_REASON);
 		const resize = within(section).getByTestId('disk-resize-vol-1');
 		expect(resize.getAttribute('aria-disabled')).toBe('true');
+		expect(resize.getAttribute('aria-describedby')).toBe(reason.id);
 		expect(resize.getAttribute('title')).toBe(DISK_RESIZE_DISABLED_REASON);
 		expect(
 			within(section).getByRole('link', { name: 'Volume page for root-volume' }).getAttribute('href')
@@ -348,5 +349,429 @@ describe('VmDisksSection', () => {
 
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Detach' }));
 		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('clears submitting after create rejection, re-enables Cancel/Add disk, and shows the inline error', async () => {
+		vi.mocked(createVolume).mockRejectedValueOnce(
+			new BFFError('volume name already exists on node-1', 409, 'CONFLICT')
+		);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const error = await within(dialog).findByTestId('add-disk-error');
+		expect(error.textContent).toContain('volume name already exists on node-1');
+		const add = within(dialog).getByRole('button', { name: 'Add disk' }) as HTMLButtonElement;
+		const cancel = within(dialog).getByRole('button', { name: 'Cancel' }) as HTMLButtonElement;
+		expect(add.disabled).toBe(false);
+		expect(cancel.disabled).toBe(false);
+		expect(mutateVolume).not.toHaveBeenCalled();
+
+		await fireEvent.click(cancel);
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('surfaces a rejected create operation response inline without leaving submitting stuck', async () => {
+		vi.mocked(createVolume).mockResolvedValueOnce({
+			accepted: false,
+			error_code: 'QUOTA_EXCEEDED',
+			error_message: 'volume quota exceeded',
+			summary: 'Volume quota exceeded'
+		} as never);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const error = await within(dialog).findByTestId('add-disk-error');
+		expect(error.textContent).toContain('volume quota exceeded');
+		expect(error.textContent).not.toBe('Failed to create volume');
+		const add = within(dialog).getByRole('button', { name: 'Add disk' }) as HTMLButtonElement;
+		expect(add.disabled).toBe(false);
+		expect(mutateVolume).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries.some((entry) => entry.errorCode === 'QUOTA_EXCEEDED')).toBe(
+			true
+		);
+	});
+
+	it('validates add-disk fields locally before calling create', async () => {
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.input(within(dialog).getByLabelText(/Name/), { target: { value: '' } });
+		await fireEvent.input(within(dialog).getByLabelText(/Size \(GiB\)/), { target: { value: '0' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		expect(await within(dialog).findByText('Name is required')).toBeTruthy();
+		expect(
+			within(dialog).getByText('Size must be between 1 and 65536 GiB (64 TiB)')
+		).toBeTruthy();
+		expect(createVolume).not.toHaveBeenCalled();
+		expect(mutateVolume).not.toHaveBeenCalled();
+		expect(
+			(within(dialog).getByRole('button', { name: 'Add disk' }) as HTMLButtonElement).disabled
+		).toBe(false);
+	});
+
+	it('locks the add-disk create form on an ambiguous timeout instead of allowing blind resubmission', async () => {
+		vi.mocked(createVolume).mockRejectedValueOnce(new BFFError('Request timed out', 0, 'TIMEOUT'));
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('ambiguous');
+		expect(notice.textContent).toContain('Request timed out');
+		expect(notice.textContent).toContain('No success or failure is confirmed');
+		expect(within(dialog).queryByRole('button', { name: 'Add disk' })).toBeNull();
+		expect(within(dialog).queryByLabelText(/Name/)).toBeNull();
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(mutateVolume).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries.some((entry) => entry.phase === 'ambiguous')).toBe(true);
+
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('keeps create locked when an accepted response omits volume_id', async () => {
+		vi.mocked(createVolume).mockResolvedValueOnce({
+			accepted: true,
+			task_id: 'task-create-idless',
+			volume_id: '',
+			summary: 'Creating volume idless-disk',
+			next_refresh_path: '/api/v1/tasks/task-create-idless'
+		});
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const blocked = await within(dialog).findByTestId('add-disk-outcome');
+		expect(blocked.textContent).toContain('did not include a volume ID');
+		expect(blocked.textContent).toContain('task-create-idless');
+		expect(blocked.textContent).toContain('Do not submit another create');
+		expect(within(dialog).queryByRole('button', { name: 'Add disk' })).toBeNull();
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(createVolume).toHaveBeenCalledTimes(1);
+		expect(mutateVolume).not.toHaveBeenCalled();
+	});
+
+	it('keeps a refresh-unknown outcome notice when create state refresh fails', async () => {
+		vi.mocked(createVolume).mockResolvedValueOnce(createdResponse());
+		vi.mocked(liveState.invalidateAndRefresh).mockRejectedValueOnce(new Error('inventory 503'));
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('refresh-unknown');
+		expect(notice.textContent).toContain('inventory 503');
+		expect(within(dialog).getByTestId('operation-refresh')).toBeTruthy();
+		expect(within(dialog).queryByRole('button', { name: 'Add disk' })).toBeNull();
+		expect(mutateVolume).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries.some((entry) => entry.phase === 'refresh-unknown')).toBe(
+			true
+		);
+	});
+
+	it('distinguishes an ambiguous attach outcome and suppresses blind Attach retry', async () => {
+		vi.mocked(createVolume).mockResolvedValueOnce(createdResponse());
+		vi.mocked(mutateVolume).mockRejectedValueOnce(
+			new BFFError('Request timed out', 0, 'TIMEOUT')
+		);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const recovery = await within(dialog).findByTestId('add-disk-recovery');
+		expect(recovery.getAttribute('data-mode')).toBe('unknown');
+		expect(recovery.textContent).toContain('(vol-new) was created; attach outcome unknown');
+		expect(recovery.textContent).toContain('reconcile before retrying.');
+		expect(
+			within(recovery).getByTestId('operation-outcome').getAttribute('data-phase')
+		).toBe('ambiguous');
+		expect(within(dialog).queryByRole('button', { name: 'Attach' })).toBeNull();
+		expect(within(dialog).getByRole('button', { name: 'Delete volume' })).toBeTruthy();
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(createVolume).toHaveBeenCalledTimes(1);
+		expect(mutateVolume).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps the created volume recovery distinct when attach state refresh is unknown', async () => {
+		vi.mocked(createVolume).mockResolvedValueOnce(createdResponse());
+		vi.mocked(mutateVolume).mockResolvedValueOnce(attachedResponse());
+		vi.mocked(liveState.invalidateAndRefresh)
+			.mockReset()
+			.mockResolvedValueOnce(undefined)
+			.mockRejectedValueOnce(new Error('inventory 503'));
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const recovery = await within(dialog).findByTestId('add-disk-recovery');
+		expect(recovery.getAttribute('data-mode')).toBe('unknown');
+		expect(recovery.textContent).toContain('attach outcome unknown — reconcile before retrying.');
+		expect(
+			within(recovery).getByTestId('operation-outcome').getAttribute('data-phase')
+		).toBe('refresh-unknown');
+		expect(within(recovery).getByTestId('operation-refresh')).toBeTruthy();
+		expect(within(dialog).queryByRole('button', { name: 'Attach' })).toBeNull();
+		expect(within(dialog).getByRole('button', { name: 'Delete volume' })).toBeTruthy();
+		expect(mutateVolume).toHaveBeenCalledTimes(1);
+	});
+
+	it('offers explicit Attach recovery only for a confirmed terminal attach failure', async () => {
+		vi.mocked(createVolume).mockResolvedValueOnce(createdResponse());
+		vi.mocked(mutateVolume).mockResolvedValueOnce({
+			accepted: true,
+			task_id: 'task-attach-failed',
+			volume_id: 'vol-new',
+			summary: 'Attaching volume vol-new',
+			recorded_status: 'Failed',
+			error_code: 'ATTACH_FAILED',
+			error_message: 'device is busy'
+		} as never);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-add'));
+		const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+		const recovery = await within(dialog).findByTestId('add-disk-recovery');
+		expect(recovery.getAttribute('data-mode')).toBe('failed');
+		expect(recovery.textContent).toContain('the attach task failed — review the cause before retrying.');
+		expect(
+			within(recovery).getByTestId('operation-outcome').getAttribute('data-phase')
+		).toBe('terminal-failure');
+		expect(within(dialog).getByRole('button', { name: 'Attach' })).toBeTruthy();
+		expect(within(dialog).getByRole('button', { name: 'Delete volume' })).toBeTruthy();
+	});
+
+	it('paginates attach-existing volume loading through every page', async () => {
+		const volumeItem = (volumeId: string) => ({
+			volume_id: volumeId,
+			name: volumeId,
+			node_id: 'node-1',
+			health: 'healthy',
+			size: '10 GiB',
+			attached_vm_id: '',
+			attached_vm_name: '',
+			status: 'Available',
+			last_task: ''
+		});
+		vi.mocked(listVolumes).mockImplementation(async (req) => ({
+			items: req.page === 1 ? [volumeItem('vol-page-1')] : [volumeItem('vol-page-2')],
+			page: { page: req.page, page_size: 200, total_items: 2, total_pages: 2 },
+			filters: { applied: {} }
+		}));
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-attach-existing'));
+		const dialog = await screen.findByRole('dialog', { name: 'Attach existing disk' });
+		const select = (await within(dialog).findByLabelText(/Volume/)) as HTMLSelectElement;
+		expect(Array.from(select.options).map((option) => option.value)).toEqual([
+			'',
+			'vol-page-1',
+			'vol-page-2'
+		]);
+		expect(listVolumes).toHaveBeenCalledTimes(2);
+		expect(listVolumes).toHaveBeenNthCalledWith(
+			1,
+			{ page: 1, page_size: 200, filters: {} },
+			'test-token'
+		);
+		expect(listVolumes).toHaveBeenNthCalledWith(
+			2,
+			{ page: 2, page_size: 200, filters: {} },
+			'test-token'
+		);
+	});
+
+	it('shows attach-existing load failure inline and disables Attach', async () => {
+		vi.mocked(listVolumes).mockRejectedValueOnce(
+			new BFFError('volume inventory unavailable', 503, 'UNAVAILABLE')
+		);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-attach-existing'));
+		const dialog = await screen.findByRole('dialog', { name: 'Attach existing disk' });
+		const error = await within(dialog).findByTestId('attach-disk-error');
+		expect(error.textContent).toContain('volume inventory unavailable');
+		expect(within(dialog).queryByLabelText(/Volume/)).toBeNull();
+		expect(
+			(within(dialog).getByRole('button', { name: 'Attach' }) as HTMLButtonElement).disabled
+		).toBe(true);
+	});
+
+	it('keeps attach-existing form available after a rejected attach and shows the reason inline', async () => {
+		vi.mocked(listVolumes).mockResolvedValueOnce({
+			items: [
+				{
+					volume_id: 'vol-free',
+					name: 'scratch',
+					node_id: 'node-1',
+					health: 'healthy',
+					size: '10 GiB',
+					attached_vm_id: '',
+					attached_vm_name: '',
+					status: 'Available',
+					last_task: ''
+				}
+			],
+			page: { page: 1, page_size: 200, total_items: 1 },
+			filters: { applied: {} }
+		});
+		vi.mocked(mutateVolume).mockRejectedValueOnce(
+			new BFFError('volume vol-free is busy on node-1', 409, 'CONFLICT')
+		);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-attach-existing'));
+		const dialog = await screen.findByRole('dialog', { name: 'Attach existing disk' });
+		await fireEvent.change((await within(dialog).findByLabelText(/Volume/)) as HTMLSelectElement, {
+			target: { value: 'vol-free' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Attach' }));
+
+		const error = await within(dialog).findByTestId('attach-disk-error');
+		expect(error.textContent).toContain('volume vol-free is busy on node-1');
+		expect(within(dialog).getByLabelText(/Volume/)).toBeTruthy();
+		expect(
+			(within(dialog).getByRole('button', { name: 'Attach' }) as HTMLButtonElement).disabled
+		).toBe(false);
+		expect(mutateVolume).toHaveBeenCalledTimes(1);
+	});
+
+	it('keeps a persistent ambiguous outcome notice for attach-existing timeouts', async () => {
+		vi.mocked(listVolumes).mockResolvedValueOnce({
+			items: [
+				{
+					volume_id: 'vol-free',
+					name: 'scratch',
+					node_id: 'node-1',
+					health: 'healthy',
+					size: '10 GiB',
+					attached_vm_id: '',
+					attached_vm_name: '',
+					status: 'Available',
+					last_task: ''
+				}
+			],
+			page: { page: 1, page_size: 200, total_items: 1 },
+			filters: { applied: {} }
+		});
+		vi.mocked(mutateVolume).mockRejectedValueOnce(
+			new BFFError('Request timed out', 0, 'TIMEOUT')
+		);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-attach-existing'));
+		const dialog = await screen.findByRole('dialog', { name: 'Attach existing disk' });
+		await fireEvent.change((await within(dialog).findByLabelText(/Volume/)) as HTMLSelectElement, {
+			target: { value: 'vol-free' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Attach' }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('ambiguous');
+		expect(notice.textContent).toContain('Request timed out');
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(within(dialog).queryByRole('button', { name: 'Attach' })).toBeNull();
+		expect(within(dialog).queryByLabelText(/Volume/)).toBeNull();
+	});
+
+	it('keeps a persistent refresh-unknown outcome notice for attach-existing state refresh failures', async () => {
+		vi.mocked(listVolumes).mockResolvedValueOnce({
+			items: [
+				{
+					volume_id: 'vol-free',
+					name: 'scratch',
+					node_id: 'node-1',
+					health: 'healthy',
+					size: '10 GiB',
+					attached_vm_id: '',
+					attached_vm_name: '',
+					status: 'Available',
+					last_task: ''
+				}
+			],
+			page: { page: 1, page_size: 200, total_items: 1 },
+			filters: { applied: {} }
+		});
+		vi.mocked(mutateVolume).mockResolvedValueOnce({
+			accepted: true,
+			task_id: 'task-attach-1',
+			volume_id: 'vol-free',
+			summary: 'Attaching volume vol-free'
+		});
+		vi.mocked(liveState.invalidateAndRefresh).mockRejectedValueOnce(new Error('inventory 503'));
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-attach-existing'));
+		const dialog = await screen.findByRole('dialog', { name: 'Attach existing disk' });
+		await fireEvent.change((await within(dialog).findByLabelText(/Volume/)) as HTMLSelectElement, {
+			target: { value: 'vol-free' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Attach' }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('refresh-unknown');
+		expect(notice.textContent).toContain('displayed state is stale');
+		expect(within(dialog).getByTestId('operation-refresh')).toBeTruthy();
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(within(dialog).queryByRole('button', { name: 'Attach' })).toBeNull();
+		expect(within(dialog).queryByLabelText(/Volume/)).toBeNull();
+	});
+
+	it('keeps a persistent refresh-unknown outcome notice for detach state refresh failures', async () => {
+		vi.mocked(mutateVolume).mockResolvedValueOnce({
+			accepted: true,
+			task_id: 'task-detach-1',
+			volume_id: 'vol-1',
+			summary: 'Detaching volume root-volume'
+		});
+		vi.mocked(liveState.invalidateAndRefresh).mockRejectedValueOnce(new Error('inventory 503'));
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-detach-vol-1'));
+		const dialog = await screen.findByRole('dialog', { name: 'Detach disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Detach' }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('refresh-unknown');
+		expect(notice.textContent).toContain('displayed state is stale');
+		expect(within(dialog).getByTestId('operation-refresh')).toBeTruthy();
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(within(dialog).queryByRole('button', { name: 'Detach' })).toBeNull();
+	});
+
+	it('keeps a persistent ambiguous outcome notice for detach timeouts', async () => {
+		vi.mocked(mutateVolume).mockRejectedValueOnce(
+			new BFFError('Request timed out', 0, 'TIMEOUT')
+		);
+		renderSection();
+
+		await fireEvent.click(screen.getByTestId('disk-detach-vol-1'));
+		const dialog = await screen.findByRole('dialog', { name: 'Detach disk' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Detach' }));
+
+		const notice = await within(dialog).findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('ambiguous');
+		expect(notice.textContent).toContain('Request timed out');
+		expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+		expect(within(dialog).queryByRole('button', { name: 'Detach' })).toBeNull();
 	});
 });

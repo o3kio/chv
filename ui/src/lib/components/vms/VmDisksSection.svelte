@@ -20,6 +20,7 @@
 
 	let { vmId, vmName = '', nodeId, volumes = [] }: Props = $props();
 
+	const resizeReasonId = $props.id();
 	let addOpen = $state(false);
 	let attachOpen = $state(false);
 	let detachOpen = $state(false);
@@ -97,6 +98,7 @@
 							type="button"
 							class="inline-action"
 							aria-disabled="true"
+							aria-describedby={resizeReasonId}
 							title={DISK_RESIZE_DISABLED_REASON}
 							data-testid={`disk-resize-${row.volume_id}`}
 						>
@@ -123,7 +125,7 @@
 				{/if}
 			{/snippet}
 		</InventoryTable>
-		<p class="resize-note" data-testid="disk-resize-reason">
+		<p id={resizeReasonId} class="resize-note" data-testid="disk-resize-reason">
 			{DISK_RESIZE_DISABLED_REASON}. Open a volume page to resize it after detaching.
 		</p>
 	{/if}

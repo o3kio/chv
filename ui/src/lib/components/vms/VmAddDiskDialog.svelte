@@ -1,23 +1,31 @@
 <script lang="ts">
-	import Button from '#lib/components/primitives/Button.svelte';
 	import Modal from '#lib/components/primitives/Modal.svelte';
+	import OperationOutcomeNotice from './OperationOutcomeNotice.svelte';
 	import { getStoredToken } from '#lib/api/client.ts';
+	import { createVolume, deleteVolume, getVolume, mutateVolume } from '#lib/bff/volumes.ts';
 	import {
-		createVolume,
-		deleteVolume,
-		getVolume,
-		mutateVolume
-	} from '#lib/bff/volumes.ts';
-	import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+		isMutationOutcomeError,
+		mutateWithRefresh,
+		type MutationOutcomeError
+	} from '#lib/stores/mutation.svelte.ts';
+	import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
 	import { buildDeleteVolumePayload } from '#lib/webui/volume-delete.ts';
 	import type { VolumeCreateFieldErrors } from '#lib/webui/volume-create.ts';
 	import {
+		attachDiskOperation,
+		attachDiskRecovery,
 		buildAttachVolumePayload,
+		createDiskOperation,
+		CREATE_MISSING_VOLUME_ID_MESSAGE,
+		deleteCreatedDiskOperation,
 		formatAttachFailureMessage,
 		suggestDiskName,
-		validateAddDiskInput
+		validateAddDiskInput,
+		type AddDiskRecovery
 	} from '#lib/webui/vm-disks.ts';
 	import { untrack } from 'svelte';
+	import VmAddDiskBlocked from './VmAddDiskBlocked.svelte';
+	import VmAddDiskFooter from './VmAddDiskFooter.svelte';
 	import VmAddDiskForm from './VmAddDiskForm.svelte';
 	import VmAddDiskRecovery from './VmAddDiskRecovery.svelte';
 
@@ -37,13 +45,31 @@
 	let errors = $state<VolumeCreateFieldErrors>({});
 	let formError = $state('');
 	let submitting = $state(false);
-	let recovery = $state<{ volumeId: string; name: string; message: string } | null>(null);
+	let recovery = $state<AddDiskRecovery | null>(null);
 	let recoveryError = $state('');
 	let attaching = $state(false);
 	let deleting = $state(false);
+	let outcomeKey = $state<string | null>(null);
+	let outcomeOperationId = $state<string | null>(null);
+	let outcomeLocked = $state(false);
+	let outcomeMessage = $state('');
 
 	const vmLabel = $derived(vmName.trim() || vmId);
 	const nodeUnavailable = $derived(nodeId.trim() === '');
+	const outcome = $derived(
+		outcomeOperationId
+			? operationOutcomes.byOperationId(outcomeOperationId)
+			: operationOutcomes.byKey(outcomeKey)
+	);
+	const footerMode = $derived<'form' | 'outcome' | 'failed' | 'unknown'>(
+		recovery
+			? recovery.mode === 'failed'
+				? 'failed'
+				: 'unknown'
+			: outcome || outcomeLocked
+				? 'outcome'
+				: 'form'
+	);
 
 	$effect(() => {
 		if (open) {
@@ -58,6 +84,7 @@
 				recoveryError = '';
 				attaching = false;
 				deleting = false;
+				clearOutcome();
 			});
 		}
 	});
@@ -66,9 +93,25 @@
 		return err instanceof Error && err.message ? err.message : fallback;
 	}
 
+	function clearOutcome() {
+		outcomeKey = null;
+		outcomeOperationId = null;
+		outcomeLocked = false;
+		outcomeMessage = '';
+	}
+
+	function recordNonRejectedOutcome(err: unknown): MutationOutcomeError | null {
+		if (!isMutationOutcomeError(err) || err.outcomePhase === 'rejected') return null;
+		outcomeKey = err.outcomeKey ?? null;
+		outcomeOperationId = err.operationId ?? null;
+		outcomeLocked = true;
+		outcomeMessage = err.message;
+		return err;
+	}
+
 	async function handleSubmit(event?: Event) {
 		event?.preventDefault();
-		if (submitting || recovery) return;
+		if (submitting || recovery || outcomeLocked) return;
 		formError = '';
 		const validation = validateAddDiskInput({ name, nodeId, sizeGib, storageClass });
 		errors = validation.errors;
@@ -77,69 +120,71 @@
 		const token = getStoredToken() ?? undefined;
 		const payload = validation.payload;
 		submitting = true;
-		let createdId = '';
+		clearOutcome();
 		try {
-			const created = await mutateWithRefresh(() => createVolume(payload, token), {
-				patterns: ['volumes:', 'vms:'],
-				detailId: vmId,
-				successMessage: `Create disk ${payload.name} accepted`,
-				operation: {
-					action: 'CreateVolume',
-					actionLabel: 'Create disk',
-					targetKind: 'volume',
-					targetLabel: payload.name,
-					pendingNote: 'The disk is created standalone, then attached as a second tracked operation.'
-				}
-			});
-			createdId = created?.volume_id ?? '';
-			if (!createdId) {
-				formError =
-					'The volume was accepted, but the response did not include a volume ID. Attach it from the Volumes page.';
-				return;
-			}
-		} catch (err) {
-			formError = errorText(err, 'Failed to create volume');
-			return;
-		}
-
-		try {
-			await mutateWithRefresh(
-				() => mutateVolume(buildAttachVolumePayload(createdId, vmId), token),
-				{
+			let createdId = '';
+			try {
+				const created = await mutateWithRefresh(() => createVolume(payload, token), {
 					patterns: ['volumes:', 'vms:'],
 					detailId: vmId,
-					successMessage: `Attach disk ${payload.name} accepted`,
-					operation: {
-						action: 'AttachVolume',
-						actionLabel: 'Attach disk',
-						targetKind: 'volume',
-						targetId: createdId,
-						targetLabel: payload.name,
-						pendingNote: 'The disk appears under Disks once the attach task completes.'
-					}
+					successMessage: `Create disk ${payload.name} accepted`,
+					throwOnRefreshFailure: true,
+					operation: createDiskOperation(payload.name)
+				});
+				createdId = created?.volume_id ?? '';
+				if (!createdId) {
+					outcomeLocked = true;
+					const taskId = created?.task_id?.trim();
+					outcomeMessage = taskId
+						? `${CREATE_MISSING_VOLUME_ID_MESSAGE} (task ${taskId})`
+						: CREATE_MISSING_VOLUME_ID_MESSAGE;
+					return;
 				}
-			);
-			open = false;
-		} catch (err) {
-			recovery = {
-				volumeId: createdId,
-				name: payload.name,
-				message: formatAttachFailureMessage(
-					payload.name,
-					createdId,
-					errorText(err, 'Attach failed')
-				)
-			};
+			} catch (err) {
+				if (!recordNonRejectedOutcome(err)) {
+					formError = errorText(err, 'Failed to create volume');
+				}
+				return;
+			}
+
+			try {
+				await mutateWithRefresh(
+					() => mutateVolume(buildAttachVolumePayload(createdId, vmId), token),
+					{
+						patterns: ['volumes:', 'vms:'],
+						detailId: vmId,
+						successMessage: `Attach disk ${payload.name} accepted`,
+						throwOnRefreshFailure: true,
+						operation: attachDiskOperation(createdId, payload.name)
+					}
+				);
+				open = false;
+			} catch (err) {
+				const outcomeErr = recordNonRejectedOutcome(err);
+				recovery = outcomeErr
+					? attachDiskRecovery(createdId, payload.name, outcomeErr.outcomePhase)
+					: {
+							volumeId: createdId,
+							name: payload.name,
+							mode: 'failed',
+							message: formatAttachFailureMessage(
+								payload.name,
+								createdId,
+								errorText(err, 'Attach failed')
+							)
+						};
+			}
 		} finally {
 			submitting = false;
 		}
 	}
 
 	async function handleRetryAttach() {
-		if (!recovery || attaching || deleting) return;
+		if (!recovery || recovery.mode !== 'failed' || attaching || deleting) return;
 		const current = recovery;
 		attaching = true;
 		recoveryError = '';
+		clearOutcome();
 		const token = getStoredToken() ?? undefined;
 		try {
 			await mutateWithRefresh(
@@ -148,19 +193,18 @@
 					patterns: ['volumes:', 'vms:'],
 					detailId: vmId,
 					successMessage: `Attach disk ${current.name} accepted`,
-					operation: {
-						action: 'AttachVolume',
-						actionLabel: 'Retry attach disk',
-						targetKind: 'volume',
-						targetId: current.volumeId,
-						targetLabel: current.name,
-						pendingNote: 'The disk appears under Disks once the attach task completes.'
-					}
+					throwOnRefreshFailure: true,
+					operation: attachDiskOperation(current.volumeId, current.name, 'Retry attach disk')
 				}
 			);
 			open = false;
 		} catch (err) {
-			recoveryError = errorText(err, 'Attach failed');
+			const outcomeErr = recordNonRejectedOutcome(err);
+			if (outcomeErr) {
+				recovery = attachDiskRecovery(current.volumeId, current.name, outcomeErr.outcomePhase);
+			} else {
+				recoveryError = errorText(err, 'Attach failed');
+			}
 		} finally {
 			attaching = false;
 		}
@@ -170,31 +214,32 @@
 		if (!recovery || attaching || deleting) return;
 		deleting = true;
 		recoveryError = '';
+		clearOutcome();
 		const token = getStoredToken() ?? undefined;
-		const volumeId = recovery.volumeId;
-		const volumeName = recovery.name;
+		const { volumeId, name: volumeName } = recovery;
 		try {
 			const detail = await getVolume({ volume_id: volumeId }, token);
-			const generation = detail.summary.desired_generation;
 			await mutateWithRefresh(
-				() => deleteVolume(buildDeleteVolumePayload(volumeId, generation), token),
+				() =>
+					deleteVolume(
+						buildDeleteVolumePayload(volumeId, detail.summary.desired_generation),
+						token
+					),
 				{
 					patterns: ['volumes:', 'vms:'],
 					detailId: vmId,
 					successMessage: `Delete volume ${volumeName} accepted`,
-					operation: {
-						action: 'DeleteVolume',
-						actionLabel: 'Delete created disk',
-						targetKind: 'volume',
-						targetId: volumeId,
-						targetLabel: volumeName,
-						pendingNote: 'Deleting the unattached volume removes its backing store on the node.'
-					}
+					throwOnRefreshFailure: true,
+					operation: deleteCreatedDiskOperation(volumeId, volumeName)
 				}
 			);
 			open = false;
 		} catch (err) {
-			recoveryError = errorText(err, 'Delete volume failed');
+			if (recordNonRejectedOutcome(err)) {
+				recovery = null;
+			} else {
+				recoveryError = errorText(err, 'Delete volume failed');
+			}
 		} finally {
 			deleting = false;
 		}
@@ -208,7 +253,19 @@
 	closeDisabled={submitting || attaching || deleting}
 >
 	{#if recovery}
-		<VmAddDiskRecovery message={recovery.message} error={recoveryError} />
+		<VmAddDiskRecovery
+			message={recovery.message}
+			error={recoveryError}
+			mode={recovery.mode}
+			{outcome}
+			target={vmLabel}
+		/>
+	{:else if outcome}
+		<OperationOutcomeNotice entry={outcome} fallbackTarget={vmLabel} />
+	{:else if outcomeLocked}
+		<VmAddDiskBlocked
+			message={outcomeMessage || 'The create outcome is unknown — reconcile before retrying.'}
+		/>
 	{:else}
 		<VmAddDiskForm
 			idPrefix={ids}
@@ -224,56 +281,16 @@
 		/>
 	{/if}
 	{#snippet footer()}
-		{#if recovery}
-			<Button
-				type="button"
-				variant="secondary"
-				size="sm"
-				disabled={attaching || deleting}
-				onclick={() => (open = false)}
-			>
-				Close
-			</Button>
-			<Button
-				type="button"
-				variant="danger"
-				size="sm"
-				loading={deleting}
-				disabled={attaching || deleting}
-				onclick={handleDeleteCreated}
-			>
-				Delete volume
-			</Button>
-			<Button
-				type="button"
-				variant="primary"
-				size="sm"
-				loading={attaching}
-				disabled={attaching || deleting}
-				onclick={handleRetryAttach}
-			>
-				Attach
-			</Button>
-		{:else}
-			<Button
-				type="button"
-				variant="secondary"
-				size="sm"
-				disabled={submitting}
-				onclick={() => (open = false)}
-			>
-				Cancel
-			</Button>
-			<Button
-				type="button"
-				variant="primary"
-				size="sm"
-				loading={submitting}
-				disabled={nodeUnavailable || submitting}
-				onclick={() => void handleSubmit()}
-			>
-				Add disk
-			</Button>
-		{/if}
+		<VmAddDiskFooter
+			mode={footerMode}
+			{submitting}
+			{attaching}
+			{deleting}
+			{nodeUnavailable}
+			onClose={() => (open = false)}
+			onSubmit={() => void handleSubmit()}
+			onRetryAttach={handleRetryAttach}
+			onDeleteVolume={handleDeleteCreated}
+		/>
 	{/snippet}
 </Modal>

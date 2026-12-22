@@ -6,7 +6,9 @@
 // the sibling volume-create / volume-delete helpers.
 import type {
 	CreateVolumeRequest,
+	ListVolumesResponse,
 	MutateVolumeRequest,
+	PageMeta,
 	VolumeListItem
 } from '#lib/bff/types.ts';
 import {
@@ -14,12 +16,95 @@ import {
 	validateVolumeCreateInput,
 	type VolumeCreateFieldErrors
 } from './volume-create.ts';
+import type { OperationContext } from './operation-outcome.ts';
 
 export const DISK_RESIZE_DISABLED_REASON =
 	'Resize requires a detached local raw volume (online resize pending B3)';
 
 export const MISSING_NODE_ERROR =
 	'Placement node is required; the instance has no host placement.';
+
+export const ATTACH_ACCEPTED_PENDING_NOTE =
+	'Attach is accepted; the guest gains the disk only when the task completes (optimistic desired state may show it immediately).';
+
+export const DETACH_ACCEPTED_PENDING_NOTE =
+	'Detach is accepted; the guest loses the disk only when the task completes (optimistic desired state may hide it immediately).';
+
+export const CREATE_DISK_PENDING_NOTE =
+	'The disk is created standalone, then attached as a second tracked operation.';
+
+export const CREATE_MISSING_VOLUME_ID_MESSAGE =
+	'The volume create was accepted but the response did not include a volume ID — inspect task history and the Volumes list before creating another disk.';
+
+export const DELETE_CREATED_DISK_PENDING_NOTE =
+	'Deleting the unattached volume removes its backing store on the node only when the task completes.';
+
+export const VOLUME_LIST_PAGE_SIZE = 200;
+export const MAX_VOLUME_LIST_PAGES = 50;
+export const VOLUME_LIST_TRUNCATED_ERROR =
+	'Volume list is too large to enumerate safely; open the Volumes page or narrow the selection instead.';
+
+export type AddDiskRecovery = {
+	volumeId: string;
+	name: string;
+	message: string;
+	mode: 'failed' | 'unknown';
+};
+
+export function attachDiskRecovery(
+	volumeId: string,
+	volumeName: string,
+	outcomePhase: string
+): AddDiskRecovery {
+	return {
+		volumeId,
+		name: volumeName,
+		mode: outcomePhase === 'terminal-failure' ? 'failed' : 'unknown',
+		message: formatAttachOutcomeMessage(volumeName, volumeId, outcomePhase)
+	};
+}
+
+export function createDiskOperation(volumeName: string): OperationContext {
+	return {
+		action: 'CreateVolume',
+		actionLabel: 'Create disk',
+		targetKind: 'volume',
+		targetLabel: volumeName,
+		pendingNote: CREATE_DISK_PENDING_NOTE,
+		expectOperationReference: true
+	};
+}
+
+export function attachDiskOperation(
+	volumeId: string,
+	volumeName: string,
+	actionLabel = 'Attach disk'
+): OperationContext {
+	return {
+		action: 'AttachVolume',
+		actionLabel,
+		targetKind: 'volume',
+		targetId: volumeId,
+		targetLabel: volumeName,
+		pendingNote: ATTACH_ACCEPTED_PENDING_NOTE,
+		expectOperationReference: true
+	};
+}
+
+export function deleteCreatedDiskOperation(
+	volumeId: string,
+	volumeName: string
+): OperationContext {
+	return {
+		action: 'DeleteVolume',
+		actionLabel: 'Delete created disk',
+		targetKind: 'volume',
+		targetId: volumeId,
+		targetLabel: volumeName,
+		pendingNote: DELETE_CREATED_DISK_PENDING_NOTE,
+		expectOperationReference: true
+	};
+}
 
 export interface AddDiskInput {
 	name: string;
@@ -97,10 +182,78 @@ export function filterUnattachedVolumesForNode(
 	);
 }
 
+function nonNegativeInt(value: unknown): number | null {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0
+		? Math.floor(value)
+		: null;
+}
+
+function positiveInt(value: unknown): number | null {
+	const n = nonNegativeInt(value);
+	return n !== null && n > 0 ? n : null;
+}
+
+function totalPagesFor(meta: PageMeta | undefined, itemCount: number): number {
+	const pageSize = positiveInt(meta?.page_size) ?? VOLUME_LIST_PAGE_SIZE;
+	const totalItems = nonNegativeInt(meta?.total_items) ?? itemCount;
+	const byItems = totalItems > 0 ? Math.ceil(totalItems / pageSize) : 1;
+	const declared = nonNegativeInt(meta?.total_pages) ?? 1;
+	return Math.max(1, declared, byItems);
+}
+
+/**
+ * Enumerate every volume page without silently truncating past page one.
+ * The page count is bounded so a runaway/malformed response fails loudly
+ * instead of issuing unbounded requests.
+ */
+export async function collectAllVolumePages(
+	fetchPage: (page: number) => Promise<ListVolumesResponse>,
+	maxPages = MAX_VOLUME_LIST_PAGES
+): Promise<VolumeListItem[]> {
+	const items: VolumeListItem[] = [];
+	let page = 1;
+	let totalPages = 1;
+	while (page <= totalPages) {
+		if (page > maxPages) throw new Error(VOLUME_LIST_TRUNCATED_ERROR);
+		const response = await fetchPage(page);
+		const pageItems = Array.isArray(response.items) ? response.items : [];
+		items.push(...pageItems);
+		totalPages = totalPagesFor(response.page, pageItems.length);
+		if (pageItems.length === 0) break;
+		page += 1;
+	}
+	return items;
+}
+
 export function formatAttachFailureMessage(
 	volumeName: string,
 	volumeId: string,
 	reason: string
 ): string {
 	return `Volume "${volumeName}" (${volumeId}) was created but not attached: ${reason}`;
+}
+
+export function formatAttachOutcomeUnknownMessage(volumeName: string, volumeId: string): string {
+	return `Volume "${volumeName}" (${volumeId}) was created; attach outcome unknown — reconcile before retrying.`;
+}
+
+export function formatAttachTerminalFailureMessage(
+	volumeName: string,
+	volumeId: string,
+	phase: string
+): string {
+	if (phase === 'terminal-cancelled') {
+		return `Volume "${volumeName}" (${volumeId}) was created, but the attach task was cancelled — reconcile before retrying.`;
+	}
+	return `Volume "${volumeName}" (${volumeId}) was created, but the attach task failed — review the cause before retrying.`;
+}
+
+export function formatAttachOutcomeMessage(
+	volumeName: string,
+	volumeId: string,
+	phase: string
+): string {
+	return phase === 'terminal-failure' || phase === 'terminal-cancelled'
+		? formatAttachTerminalFailureMessage(volumeName, volumeId, phase)
+		: formatAttachOutcomeUnknownMessage(volumeName, volumeId);
 }

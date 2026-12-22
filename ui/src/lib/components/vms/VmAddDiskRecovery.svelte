@@ -1,17 +1,31 @@
 <script lang="ts">
+	import OperationOutcomeNotice from './OperationOutcomeNotice.svelte';
+	import type { OperationOutcomeEntry } from '#lib/stores/operation-outcome.svelte.ts';
+
 	interface Props {
 		message: string;
 		error: string;
+		mode: 'failed' | 'unknown';
+		outcome?: OperationOutcomeEntry;
+		target?: string;
 	}
 
-	let { message, error }: Props = $props();
+	let { message, error, mode, outcome, target = '' }: Props = $props();
 </script>
 
-<div class="recovery" role="alert" data-testid="add-disk-recovery">
+<div class="recovery" role="alert" data-testid="add-disk-recovery" data-mode={mode}>
+	{#if outcome}
+		<OperationOutcomeNotice entry={outcome} fallbackTarget={target} />
+	{/if}
 	<p class="recovery-message">{message}</p>
 	<p class="recovery-note">
-		The volume exists and was not deleted automatically. Retry the attach, or delete the volume
-		explicitly if it is no longer wanted.
+		{#if mode === 'failed'}
+			The volume exists and was not deleted automatically. Retry the attach, or delete the volume
+			explicitly if it is no longer wanted.
+		{:else}
+			The volume exists and was not deleted automatically. Reconcile the attach task before
+			retrying; you may delete the created volume explicitly if it is no longer wanted.
+		{/if}
 	</p>
 	{#if error}
 		<p class="form-error" role="alert" data-testid="add-disk-recovery-error">{error}</p>
