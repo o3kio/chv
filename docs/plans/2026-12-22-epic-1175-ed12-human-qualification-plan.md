@@ -19,6 +19,7 @@ The handover says to "continue from branch codex/1175-enterprise-webui at 1f2d50
 
 Other facts:
 
+- `main` has a pre-existing broken link in `docs/plans/epics/cluster-1.0/E08-volume-migration.md` (to `nfs-shared-storage-spec.md`), so `check-docs-links.py docs/plans` fails no matter what you change. Check only the files you touched, as the commands in this plan do. Do not fix that link in this work.
 - `main` CI failed once after the merge (`82618dd1`, run `50893450396`) in the unrelated Rust test `cellhv-core-executor tests::volume_operations_serialize_by_volume`. Main is green again at `16edcdb4`. This is out of scope here; do not fix it in this work.
 - The worktree `/private/tmp/chv-phase-review-20261221` holds the old branch, 3 commits behind. **Do not edit it.**
 - The primary checkout `/Users/I761222/git/chv` (on `main`, 9 commits behind) has **untracked, user-owned** files in `docs/plans/`. **Do not add, move, overwrite or delete them.** Work only in a separate worktree (§2).
@@ -89,7 +90,7 @@ gh run list --workflow ci.yml --branch main --limit 1 --json databaseId,headSha,
 2. Edit `docs/evidence/webui-ux/evidence.md`:
    - Replace the sentence "The three skipped cases are the real-Rust-BFF journeys … run them in the dedicated real-BFF CI job." (in "Tested commit and reproduction") with a version that records the result: *"The three skipped cases are the real-Rust-BFF journeys gated on `REAL_BFF_BASE_URL` / `REAL_BFF_E2E_PASSWORD`. They ran in the dedicated CI job "Real-BFF E2E" on PR head `b69e9bba` (run 50889958507, job 157083341911): 3 passed (19.6 s), and passed again on main `16edcdb4` (run 50967840637). Scope: login, overview contract, invalid-credential fail-closed. This does not exercise the UX16 fixture surfaces, lifecycle mutations or server-side role authorization."*
    - Keep everything else unchanged.
-3. Validate: `python3 -B scripts/check-docs-links.py docs/evidence/webui-ux docs/plans && git diff --check`.
+3. Validate: `python3 -B scripts/check-docs-links.py docs/evidence/webui-ux docs/plans/2026-12-22-epic-1175-ed12-human-qualification-plan.md && git diff --check`.
 4. Run the commit keyword check (§6), then `git commit -m "docs(ui): link real-BFF CI evidence for epic 1175 qualification" -m "Refs #1187"`.
 
 **Done when:** the commit exists and the docs-links check passes. **Do not comment on issues yet.** That happens in WP6.
@@ -289,7 +290,7 @@ Commit `docs(ui): record ED12 operator session results` with `Refs #1187`, `Refs
    - "Verification notes and limitations", items 3–5: update them with the actual result or keep them pending.
    - Add a section "Manual qualification (ED12, #1187)" that links `manual/density-review.md`, `manual/keyboard-screen-reader.md` and `manual/operator-sessions.md`.
 2. Do **not** edit `results.json` by hand. It is machine-generated, and its `humanUsability` block stays as generated unless the runner is extended. Note this in the PR.
-3. Validate: `python3 -B scripts/check-docs-links.py docs/evidence/webui-ux docs/plans`, `git diff --check`, and `cd ui && npm run check && npm test`. If WP3 was committed, also run `npx playwright test tests/e2e/ux16-operator-session.spec.ts`. Run the full Playwright suite only if `ui/src` or shared e2e files changed (they should not).
+3. Validate: `python3 -B scripts/check-docs-links.py docs/evidence/webui-ux docs/plans/2026-12-22-epic-1175-ed12-human-qualification-plan.md`, `git diff --check`, and `cd ui && npm run check && npm test`. If WP3 was committed, also run `npx playwright test tests/e2e/ux16-operator-session.spec.ts`. Run the full Playwright suite only if `ui/src` or shared e2e files changed (they should not).
 4. Push and open a PR. **The PR body must use `Refs`, never closing keywords** (run §6 on the body file first):
 
    ```bash
