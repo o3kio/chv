@@ -82,8 +82,11 @@ pub async fn execute(
                 body["mode"] = json!(mode);
             }
             let resp = client.post("/v1/vms/mutate", &body).await?;
-            println!("Migration initiated for VM {vm_id} to node {target_node}.");
-            output::print_value(&resp, format);
+            output::print_status(
+                format,
+                format!("Migration initiated for VM {vm_id} to node {target_node}."),
+            );
+            output::print_value(&resp, format)?;
         }
         MigrateCommands::Status { migration_id } => {
             // #372 DP4b: the viewer-tier read route this command always
@@ -92,7 +95,7 @@ pub async fn execute(
             let resp = client
                 .get(&format!("/v1/migrations/{}", migration_id))
                 .await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         MigrateCommands::Cancel { migration_id } => {
             // #372 DP4: the real cancel route is the control plane's
@@ -110,8 +113,11 @@ pub async fn execute(
                     &json!({}),
                 )
                 .await?;
-            println!("Migration {migration_id} cancel requested.");
-            output::print_value(&resp, format);
+            output::print_status(
+                format,
+                format!("Migration {migration_id} cancel requested."),
+            );
+            output::print_value(&resp, format)?;
         }
         MigrateCommands::List => {
             // #372 DP4b: the viewer-tier list route; the items carry the
@@ -136,7 +142,7 @@ pub async fn execute(
                     "cancel_requested",
                 ],
                 format,
-            );
+            )?;
         }
     }
     Ok(())

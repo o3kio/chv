@@ -3,6 +3,7 @@ use serde_json::json;
 
 use crate::client::{BffClient, CliError};
 use crate::config;
+use crate::output::{self, OutputFormat};
 
 #[derive(Args)]
 pub struct LoginArgs {
@@ -15,9 +16,14 @@ pub struct LoginArgs {
     pub password: String,
 }
 
-pub async fn execute(client: &BffClient, args: LoginArgs) -> Result<(), CliError> {
+pub async fn execute(
+    client: &BffClient,
+    args: LoginArgs,
+    format: &OutputFormat,
+) -> Result<(), CliError> {
+    let username = args.username;
     let body = json!({
-        "username": args.username,
+        "username": &username,
         "password": args.password,
     });
 
@@ -34,6 +40,19 @@ pub async fn execute(client: &BffClient, args: LoginArgs) -> Result<(), CliError
 
     config::save_credentials(token).map_err(CliError::Io)?;
 
-    println!("Login successful. Token saved to ~/.config/chvctl/credentials");
+    output::print_status(
+        format,
+        "Login successful. Token saved to ~/.config/chvctl/credentials",
+    );
+    if format.is_machine() {
+        output::print_value(
+            &json!({
+                "status": "authenticated",
+                "username": username,
+                "credentials_saved": true,
+            }),
+            format,
+        )?;
+    }
     Ok(())
 }

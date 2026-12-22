@@ -2,12 +2,28 @@ use clap::Subcommand;
 use serde_json::{json, Value};
 
 use crate::client::{BffClient, CliError};
+use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
 pub enum VmCommands {
-    /// List all virtual machines
-    List,
+    /// List virtual machines (optionally filtered)
+    List {
+        /// Filter by power state (maps to BFF `filters.powerState`)
+        #[arg(long)]
+        state: Option<String>,
+        /// Filter by placement/observed node id (maps to BFF `filters.nodeId`)
+        #[arg(long)]
+        node: Option<String>,
+        /// Search VM id/name/node (maps to BFF `filters.query`)
+        #[arg(long)]
+        name: Option<String>,
+        /// Filter by VM label (not currently supported by the BFF VM list
+        /// filter contract; rejected locally rather than sent as an
+        /// unsupported filter)
+        #[arg(long)]
+        label: Option<String>,
+    },
     /// Get details of a specific VM
     Get {
         /// VM identifier
@@ -111,14 +127,73 @@ pub enum VmCommands {
     },
 }
 
+/// Build the BFF `/v1/vms` list request body using the exact filter keys the
+/// UI/BFF contract accepts (`query`, `powerState`, `health`, `nodeId`).
+/// `--label` is rejected locally because neither the BFF filter contract nor
+/// VM list items support labels yet; sending an invented key would only
+/// produce a 400.
+fn build_vm_list_body(
+    state: Option<String>,
+    node: Option<String>,
+    name: Option<String>,
+    label: Option<String>,
+) -> Result<Value, CliError> {
+    if let Some(label) = label {
+        let label = label.trim();
+        if !label.is_empty() {
+            return Err(CliError::Usage(format!(
+                "--label {label:?} is not supported: the BFF VM list filter \
+                 contract accepts query, powerState, health, and nodeId, and VM \
+                 list items expose no labels yet"
+            )));
+        }
+    }
+    let mut filters = serde_json::Map::new();
+    if let Some(state) = state
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        filters.insert("powerState".into(), json!(state));
+    }
+    if let Some(node) = node.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        if !node.eq_ignore_ascii_case("all") {
+            filters.insert("nodeId".into(), json!(node));
+        }
+    }
+    if let Some(name) = name.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        filters.insert("query".into(), json!(name));
+    }
+    let mut body = serde_json::Map::new();
+    if !filters.is_empty() {
+        body.insert("filters".into(), Value::Object(filters));
+    }
+    Ok(Value::Object(body))
+}
+
 pub async fn execute(
     client: &BffClient,
     command: VmCommands,
     format: &OutputFormat,
 ) -> Result<(), CliError> {
+    let confirmation = Confirmation::from_terminal(false);
+    execute_with_confirmation(client, command, format, &confirmation).await
+}
+
+pub async fn execute_with_confirmation(
+    client: &BffClient,
+    command: VmCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
     match command {
-        VmCommands::List => {
-            let resp = client.post("/v1/vms", &json!({})).await?;
+        VmCommands::List {
+            state,
+            node,
+            name,
+            label,
+        } => {
+            let body = build_vm_list_body(state, node, name, label)?;
+            let resp = client.post("/v1/vms", &body).await?;
             let items = resp
                 .get("items")
                 .and_then(|v| v.as_array())
@@ -128,13 +203,13 @@ pub async fn execute(
                 &items,
                 &["vm_id", "name", "power_state", "node_id", "cpu", "memory"],
                 format,
-            );
+            )?;
         }
         VmCommands::Get { vm_id } => {
             let resp = client
                 .post("/v1/vms/get", &json!({ "vm_id": vm_id }))
                 .await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VmCommands::Create {
             name,
@@ -244,31 +319,32 @@ pub async fn execute(
                 body["cloud_init_userdata"] = json!(resolve_cloud_init_userdata(&userdata)?);
             }
             let resp = client.post("/v1/vms/create", &body).await?;
-            println!("{}", create_acceptance_line(&name, &resp)?);
-            output::print_value(&resp, format);
+            output::print_status(format, create_acceptance_line(&name, &resp)?);
+            output::print_value(&resp, format)?;
         }
         VmCommands::Start { vm_id } => {
             let body = json!({ "vm_id": vm_id, "action": "start", "force": false });
             client.post("/v1/vms/mutate", &body).await?;
-            println!("VM {vm_id} starting.");
+            output::print_status(format, format!("VM {vm_id} starting."));
         }
         VmCommands::Stop { vm_id } => {
             let body = json!({ "vm_id": vm_id, "action": "stop", "force": false });
             client.post("/v1/vms/mutate", &body).await?;
-            println!("VM {vm_id} stopping.");
+            output::print_status(format, format!("VM {vm_id} stopping."));
         }
         VmCommands::Reboot { vm_id } => {
             // The BFF mutation contract accepts "restart" (mapped to the
             // reboot_vm RPC); "reboot" is rejected as an invalid action.
             let body = json!({ "vm_id": vm_id, "action": "restart", "force": false });
             client.post("/v1/vms/mutate", &body).await?;
-            println!("VM {vm_id} rebooting.");
+            output::print_status(format, format!("VM {vm_id} rebooting."));
         }
         VmCommands::Delete { vm_id } => {
+            confirmation.confirm("delete VM", &vm_id)?;
             let body = json!({ "vm_id": vm_id });
             let resp = client.post("/v1/vms/delete", &body).await?;
-            println!("{}", delete_acceptance_line(&vm_id, &resp)?);
-            output::print_value(&resp, format);
+            output::print_status(format, delete_acceptance_line(&vm_id, &resp)?);
+            output::print_value(&resp, format)?;
         }
         VmCommands::Migrate {
             vm_id,
@@ -283,7 +359,7 @@ pub async fn execute(
                 "pause_first": pause_first,
             });
             client.post("/v1/vms/mutate", &body).await?;
-            println!("VM {vm_id} migrating to node {to}.");
+            output::print_status(format, format!("VM {vm_id} migrating to node {to}."));
         }
         VmCommands::Resize { vm_id, cpu, memory } => {
             // Same field names as create: cpu_count / memory_bytes.
@@ -299,7 +375,7 @@ pub async fn execute(
                 body["memory_bytes"] = json!(parse_size_bytes(&m)?);
             }
             client.post("/v1/vms/resize", &body).await?;
-            println!("VM {vm_id} resized.");
+            output::print_status(format, format!("VM {vm_id} resized."));
         }
         VmCommands::Import { name, file } => {
             // The BFF import contract (`POST /v1/vms/import`, refs
@@ -319,8 +395,8 @@ pub async fn execute(
             let resp = client
                 .post_multipart("/v1/vms/import", &name, &file_name, bytes)
                 .await?;
-            println!("VM import initiated.");
-            output::print_value(&resp, format);
+            output::print_status(format, "VM import initiated.");
+            output::print_value(&resp, format)?;
         }
     }
     Ok(())
@@ -467,8 +543,8 @@ fn delete_acceptance_line(vm_id: &str, resp: &Value) -> Result<String, CliError>
 #[cfg(test)]
 mod tests {
     use super::{
-        create_acceptance_line, delete_acceptance_line, parse_size_bytes, read_import_file,
-        resolve_cloud_init_userdata, validate_storage_class,
+        build_vm_list_body, create_acceptance_line, delete_acceptance_line, parse_size_bytes,
+        read_import_file, resolve_cloud_init_userdata, validate_storage_class,
     };
 
     #[test]
@@ -673,6 +749,51 @@ mod tests {
         assert!(
             err.to_string().contains("was not accepted"),
             "an unaccepted delete must fail loudly: {err}"
+        );
+    }
+
+    #[test]
+    fn vm_list_filters_map_to_the_bff_contract_keys() {
+        let body = build_vm_list_body(
+            Some(" running ".to_string()),
+            Some(" n-1 ".to_string()),
+            Some(" web ".to_string()),
+            None,
+        )
+        .expect("valid filters build");
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "filters": {
+                    "powerState": "running",
+                    "nodeId": "n-1",
+                    "query": "web"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn vm_list_no_filters_keeps_the_existing_empty_body() {
+        let body = build_vm_list_body(
+            Some("".to_string()),
+            Some("all".to_string()),
+            Some("  ".to_string()),
+            None,
+        )
+        .expect("empty filters build");
+        assert_eq!(body, serde_json::json!({}));
+    }
+
+    #[test]
+    fn vm_list_label_filter_is_rejected_locally_not_invented() {
+        let err = build_vm_list_body(None, None, None, Some("tier=web".to_string()))
+            .expect_err("unsupported label filter is refused");
+        assert!(matches!(err, crate::client::CliError::Usage(_)));
+        assert!(err.to_string().contains("--label"), "{err}");
+        assert!(
+            err.to_string().contains("powerState"),
+            "the error names the actual BFF filter contract: {err}"
         );
     }
 }

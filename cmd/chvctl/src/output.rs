@@ -1,5 +1,7 @@
 use clap::ValueEnum;
 use serde_json::Value;
+
+use crate::client::CliError;
 use tabled::{settings::Style, Table, Tabled};
 
 #[derive(Debug, Clone, Default, ValueEnum)]
@@ -10,6 +12,12 @@ pub enum OutputFormat {
     Yaml,
 }
 
+impl OutputFormat {
+    pub fn is_machine(&self) -> bool {
+        matches!(self, OutputFormat::Json | OutputFormat::Yaml)
+    }
+}
+
 #[derive(Tabled)]
 struct GenericRow {
     #[tabled(rename = "KEY")]
@@ -18,19 +26,29 @@ struct GenericRow {
     value: String,
 }
 
-pub fn print_json(value: &Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_default()
-    );
+pub fn print_json(value: &Value) -> Result<(), CliError> {
+    let rendered = serde_json::to_string_pretty(value)
+        .map_err(|e| CliError::Parse(format!("failed to serialize JSON: {e}")))?;
+    println!("{rendered}");
+    Ok(())
 }
 
-pub fn print_value(value: &Value, format: &OutputFormat) {
+/// Serialize a value as a real YAML document using the workspace's
+/// `serde-saphyr` serializer.
+pub fn render_yaml(value: &Value) -> Result<String, String> {
+    serde_saphyr::to_string(value).map_err(|e| format!("failed to serialize YAML: {e}"))
+}
+
+/// Print a value in the selected output format. Serialization failures are
+/// returned to the caller so the process exits non-zero instead of printing
+/// an empty or partial document.
+pub fn print_value(value: &Value, format: &OutputFormat) -> Result<(), CliError> {
     match format {
         OutputFormat::Json => print_json(value),
         OutputFormat::Yaml => {
-            // Simple YAML-like output (no extra dependency)
-            print_yaml_like(value, 0);
+            let yaml = render_yaml(value).map_err(CliError::Parse)?;
+            println!("{}", yaml.trim_end_matches('\n'));
+            Ok(())
         }
         OutputFormat::Table => {
             if let Some(obj) = value.as_object() {
@@ -43,30 +61,41 @@ pub fn print_value(value: &Value, format: &OutputFormat) {
                     .collect();
                 let table = Table::new(rows).with(Style::modern()).to_string();
                 println!("{table}");
+                Ok(())
             } else {
-                print_json(value);
+                print_json(value)
             }
         }
     }
 }
 
-pub fn print_list(items: &[Value], columns: &[&str], format: &OutputFormat) {
+pub fn print_list(
+    items: &[Value],
+    columns: &[&str],
+    format: &OutputFormat,
+) -> Result<(), CliError> {
     match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(items).unwrap_or_default()
-            );
-        }
+        OutputFormat::Json => print_json(&Value::Array(items.to_vec())),
         OutputFormat::Yaml => {
-            for item in items {
-                print_yaml_like(item, 0);
-                println!("---");
-            }
+            let value = Value::Array(items.to_vec());
+            let yaml = render_yaml(&value).map_err(CliError::Parse)?;
+            println!("{}", yaml.trim_end_matches('\n'));
+            Ok(())
         }
         OutputFormat::Table => {
             print_table(items, columns);
+            Ok(())
         }
+    }
+}
+
+/// Print a human/status line. With `--output json|yaml`, status goes to
+/// stderr so stdout contains only the machine-readable document.
+pub fn print_status(format: &OutputFormat, message: impl AsRef<str>) {
+    if format.is_machine() {
+        eprintln!("{}", message.as_ref());
+    } else {
+        println!("{}", message.as_ref());
     }
 }
 
@@ -136,30 +165,38 @@ fn format_value(v: &Value) -> String {
     }
 }
 
-fn print_yaml_like(value: &Value, indent: usize) {
-    let prefix = " ".repeat(indent);
-    match value {
-        Value::Object(map) => {
-            for (k, v) in map {
-                match v {
-                    Value::Object(_) | Value::Array(_) => {
-                        println!("{prefix}{k}:");
-                        print_yaml_like(v, indent + 2);
-                    }
-                    _ => {
-                        println!("{prefix}{k}: {}", format_value(v));
-                    }
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                println!("{prefix}-");
-                print_yaml_like(item, indent + 2);
-            }
-        }
-        _ => {
-            println!("{prefix}{}", format_value(value));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn yaml_is_real_yaml_and_quotes_ambiguous_scalars() {
+        let value = json!({
+            "name": "vm: one",
+            "flag": "yes",
+            "nested": {"a": [1, 2, {"b": "true"}]},
+            "null": null,
+        });
+        let yaml = render_yaml(&value).expect("yaml renders");
+        let parsed: Value = serde_saphyr::from_str(&yaml).expect("yaml parses back");
+        assert_eq!(parsed, value, "yaml: {yaml}");
+    }
+
+    #[test]
+    fn list_yaml_is_one_document() {
+        let items = vec![json!({"vm_id": "vm-1"}), json!({"vm_id": "vm-2"})];
+        let value = Value::Array(items.clone());
+        let yaml = render_yaml(&value).expect("list yaml renders");
+        assert_eq!(yaml.matches("---").count(), 0, "yaml: {yaml}");
+        let parsed: Value = serde_saphyr::from_str(&yaml).expect("yaml parses back");
+        assert_eq!(parsed, Value::Array(items));
+    }
+
+    #[test]
+    fn machine_formats_route_status_to_stderr() {
+        assert!(OutputFormat::Json.is_machine());
+        assert!(OutputFormat::Yaml.is_machine());
+        assert!(!OutputFormat::Table.is_machine());
     }
 }
