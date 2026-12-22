@@ -12,6 +12,7 @@ vi.mock('#lib/api/client.ts', () => ({
 }));
 
 import { getVm } from '#lib/bff/vms.ts';
+import { liveState } from '#lib/stores/live-state.svelte.ts';
 
 function createUrl(tab?: string) {
 	const url = new URL('http://localhost/vms/vm-1');
@@ -113,5 +114,155 @@ describe('vm detail page load generation exposure', () => {
 			value: 'Not available',
 			subtext: 'No desired-state generation was reported by the control plane.'
 		});
+	});
+
+	it('classifies 5xx and network failures as transient while preserving the current tab', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(getVm).mockRejectedValueOnce(
+			Object.assign(new Error('unavailable'), { status: 503, code: 'UNAVAILABLE' })
+		);
+		const transient = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('metrics')
+		} as Parameters<typeof load>[0])) as any;
+		expect(transient.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'metrics',
+			errorMessage: 'unavailable',
+			errorKind: 'transient',
+			errorStatus: 503
+		});
+
+		vi.mocked(getVm).mockRejectedValueOnce(
+			Object.assign(new Error('network down'), { status: 0, code: 'NETWORK_ERROR' })
+		);
+		const network = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('events')
+		} as Parameters<typeof load>[0])) as any;
+		expect(network.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'events',
+			errorMessage: 'network down',
+			errorKind: 'transient',
+			errorStatus: 0
+		});
+		consoleError.mockRestore();
+	});
+
+	it('classifies 404 as not-found and other 4xx failures as definitive', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		vi.mocked(getVm).mockRejectedValueOnce(
+			Object.assign(new Error('not found'), { status: 404, code: 'NOT_FOUND' })
+		);
+		const notFound = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('configuration')
+		} as Parameters<typeof load>[0])) as any;
+		expect(notFound.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'configuration',
+			errorMessage: 'not found',
+			errorKind: 'not-found',
+			errorStatus: 404
+		});
+
+		vi.mocked(getVm).mockRejectedValueOnce(
+			Object.assign(new Error('bad request'), { status: 400, code: 'INVALID_ARGUMENT' })
+		);
+		const definitive = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('console')
+		} as Parameters<typeof load>[0])) as any;
+		expect(definitive.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'console',
+			errorMessage: 'bad request',
+			errorKind: 'definitive',
+			errorStatus: 400
+		});
+		consoleError.mockRestore();
+	});
+
+	it('classifies 408, 429, and non-4xx INVALID_RESPONSE as transient', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const transientCases = [
+			{ message: 'request timeout', status: 408, code: 'REQUEST_TIMEOUT', kind: 'transient' },
+			{ message: 'rate limited', status: 429, code: 'RATE_LIMITED', kind: 'transient' },
+			{ message: 'html response', status: 200, code: 'INVALID_RESPONSE', kind: 'transient' },
+			{ message: 'bad request body', status: 400, code: 'INVALID_RESPONSE', kind: 'definitive' }
+		];
+		for (const { message, status, code, kind } of transientCases) {
+			vi.mocked(getVm).mockRejectedValueOnce(Object.assign(new Error(message), { status, code }));
+			const result = (await load({
+				params: { id: 'vm-1' },
+				url: createUrl('summary')
+			} as Parameters<typeof load>[0])) as any;
+			expect(result.detail).toMatchObject({
+				state: 'error',
+				currentTab: 'summary',
+				errorMessage: message,
+				errorKind: kind,
+				errorStatus: status
+			});
+		}
+		consoleError.mockRestore();
+	});
+
+	it('classifies cache invalidation and supersession rejections as transient while preserving the tab', async () => {
+		const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+		let resolveVm!: (value: unknown) => void;
+		vi.mocked(getVm).mockReturnValueOnce(
+			new Promise((resolve) => {
+				resolveVm = resolve;
+			}) as any
+		);
+		const pendingLoad = load({
+			params: { id: 'vm-1' },
+			url: createUrl('metrics')
+		} as Parameters<typeof load>[0]);
+		await vi.waitFor(() => expect(getVm).toHaveBeenCalledTimes(1));
+		liveState.invalidateCache('vms:detail:vm-1');
+		resolveVm(vmResponse(7));
+		const invalidated = (await pendingLoad) as any;
+		expect(invalidated.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'metrics',
+			errorMessage: 'Request was invalidated before it settled',
+			errorKind: 'transient',
+			errorStatus: null
+		});
+
+		vi.mocked(getVm).mockRejectedValueOnce(
+			Object.assign(new Error('Request was superseded by a newer fetch for this key'), {
+				code: 'CACHE_SUPERSEDED'
+			})
+		);
+		const superseded = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('tasks')
+		} as Parameters<typeof load>[0])) as any;
+		expect(superseded.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'tasks',
+			errorMessage: 'Request was superseded by a newer fetch for this key',
+			errorKind: 'transient',
+			errorStatus: null
+		});
+
+		vi.mocked(getVm).mockRejectedValueOnce(
+			Object.assign(new Error('invalid request'), { status: 400, code: 'INVALID_ARGUMENT' })
+		);
+		const definitive = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('console')
+		} as Parameters<typeof load>[0])) as any;
+		expect(definitive.detail).toMatchObject({
+			state: 'error',
+			currentTab: 'console',
+			errorKind: 'definitive',
+			errorStatus: 400
+		});
+		consoleError.mockRestore();
 	});
 });
