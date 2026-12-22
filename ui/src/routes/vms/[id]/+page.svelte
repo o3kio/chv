@@ -24,7 +24,7 @@
 	import VmDetailTabContent from '#lib/components/vms/VmDetailTabContent.svelte';
 	import VmDetailRefreshNotice from '#lib/components/vms/VmDetailRefreshNotice.svelte';
 	import GuestAgentEnrollDialog from '#lib/components/monitoring/GuestAgentEnrollDialog.svelte';
-	import { actionPowerState, powerPresentation } from '#lib/webui/vm-detail-power.ts';
+	import { actionPowerState, isVmStarting, powerPresentation } from '#lib/webui/vm-detail-power.ts';
 	import { VmDetailDataController } from '#lib/webui/vm-detail-data.svelte.ts';
 	import { VmDetailRefreshController } from '#lib/webui/vm-detail-refresh.svelte.ts';
 
@@ -39,7 +39,8 @@
 	const pendingAction = $derived(vmRefresh.pendingAction);
 	const vmData = new VmDetailDataController(
 		() => detail.summary.vm_id,
-		() => detail.currentTab
+		() => detail.currentTab,
+		() => isVmStarting(detail.summary)
 	);
 	let role = $state<string | null>(null);
 	let roleResolved = $state(false);
@@ -54,7 +55,10 @@
 		role = readStoredRoleHint();
 		roleResolved = true;
 		vmRefresh.start();
-		return () => vmRefresh.destroy();
+		return () => {
+			vmRefresh.destroy();
+			vmData.destroy();
+		};
 	});
 
 	$effect(() => {
@@ -83,10 +87,6 @@
 			pendingAction
 		})
 	);
-
-	async function retryDetailLoad() {
-		await liveState.invalidateAndRefresh();
-	}
 
 	async function executeAction(action: DetailLifecycleAction): Promise<boolean> {
 		return vmRefresh.runPendingAction(action, () =>
@@ -154,7 +154,6 @@
 		}
 	}
 
-	const configProps = $derived(detail.configuration.map((c) => ({ ...c })));
 </script>
 
 <div class="inventory-page">
@@ -165,7 +164,7 @@
 			currentTab={detail.currentTab}
 			nodeId={detail.summary.node_id}
 			errorMessage={detail.errorMessage}
-			onRetry={retryDetailLoad}
+			onRetry={() => void liveState.invalidateAndRefresh()}
 		/>
 	{:else if detail.state === 'empty'}
 		<EmptyInfrastructureState
@@ -208,6 +207,7 @@
 					snapshots={vmData.snapshots}
 					snapshotsLoading={vmData.snapshotsLoading}
 					snapshotsError={vmData.snapshotsError}
+					onRefreshSnapshots={() => vmData.loadSnapshots()}
 					events={vmData.events}
 					eventsLoading={vmData.eventsLoading}
 					eventsError={vmData.eventsError}
@@ -217,7 +217,7 @@
 
 			<VmDetailSupportRail
 				nodeId={detail.summary.node_id}
-				{configProps}
+				configProps={detail.configuration.map((c) => ({ ...c }))}
 				open={supportRailOpen}
 				onToggle={() => (supportRailOpen = !supportRailOpen)}
 			/>

@@ -107,6 +107,70 @@ describe('mutateWithRefresh', () => {
 		expect(successSpy).toHaveBeenCalledWith('Created web-1 (vm-42)');
 	});
 
+	it('calls onSuccess only after the mutation refresh succeeds', async () => {
+		const order: string[] = [];
+		refreshSpy.mockImplementation(async () => {
+			order.push('refresh');
+		});
+		const onSuccess = vi.fn(async () => {
+			order.push('onSuccess');
+		});
+
+		const result = await mutateWithRefresh(
+			async () => {
+				order.push('mutate');
+				return { id: 'vm-1' };
+			},
+			{ patterns: ['vms:'], onSuccess }
+		);
+
+		expect(result).toEqual({ id: 'vm-1' });
+		expect(order).toEqual(['mutate', 'refresh', 'onSuccess']);
+		expect(onSuccess).toHaveBeenCalledWith({ id: 'vm-1' });
+	});
+
+	it('calls onSuccess after an accepted operation refresh succeeds', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const onSuccess = vi.fn();
+		const response = {
+			accepted: true,
+			task_id: 'op-create-1',
+			vm_id: 'vm-1',
+			summary: "Creating VM 'web-1'",
+			next_refresh_path: '/api/v1/tasks/op-create-1'
+		};
+
+		const result = await mutateWithRefresh(
+			async () => response,
+			{ patterns: ['vms:'], operation: createContext, onSuccess }
+		);
+
+		expect(onSuccess).toHaveBeenCalledWith(result);
+		expect(onSuccess).toHaveBeenCalledTimes(1);
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not call onSuccess when the mutation rejects or its refresh fails', async () => {
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const rejectedOnSuccess = vi.fn();
+
+		await expect(
+			mutateWithRefresh(async () => Promise.reject(new Error('nope')), {
+				onSuccess: rejectedOnSuccess
+			})
+		).rejects.toThrow('nope');
+		expect(rejectedOnSuccess).not.toHaveBeenCalled();
+
+		refreshSpy.mockRejectedValueOnce(new Error('inventory unavailable'));
+		const refreshFailedOnSuccess = vi.fn();
+		await mutateWithRefresh(async () => ({ id: 'vm-1' }), {
+			patterns: ['vms:'],
+			onSuccess: refreshFailedOnSuccess
+		});
+		expect(refreshFailedOnSuccess).not.toHaveBeenCalled();
+	});
+
 	it('does not call invalidateAndRefresh when skipRefresh is true', async () => {
 		const mutator = vi.fn().mockResolvedValue('ok');
 		const result = await mutateWithRefresh(mutator, { skipRefresh: true });

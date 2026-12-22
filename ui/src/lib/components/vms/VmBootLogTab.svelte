@@ -11,9 +11,12 @@
 </script>
 
 <SectionCard title="Serial Boot Sequence" icon={FileText}>
-	{#if bootLogLoading}
-		<p class="empty-hint">Streaming boot sequence records...</p>
+	{#if bootLogLoading && !bootLog}
+		<p class="empty-hint">Loading boot sequence records...</p>
 	{:else}
+		{#if bootLogLoading}
+			<p class="refresh-hint" role="status">Refreshing boot sequence records...</p>
+		{/if}
 		<pre class="boot-log">{bootLog}</pre>
 	{/if}
 </SectionCard>
@@ -24,6 +27,12 @@
 		color: var(--shell-text-muted);
 		text-align: center;
 		padding: 1rem 0;
+	}
+
+	.refresh-hint {
+		margin: 0 0 0.5rem;
+		font-size: var(--chv-text-xs);
+		color: var(--shell-text-muted);
 	}
 
 	.boot-log {

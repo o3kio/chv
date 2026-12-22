@@ -23,7 +23,7 @@ const PENDING_ALIASES: Record<string, InstanceActionId> = {
 	reboot: 'restart'
 };
 
-const ALL_ACTIONS: readonly InstanceActionId[] = [
+const ALL_ACTIONS: readonly Exclude<InstanceActionId, 'rename'>[] = [
 	'open',
 	'console',
 	'start',
@@ -31,7 +31,6 @@ const ALL_ACTIONS: readonly InstanceActionId[] = [
 	'restart',
 	'poweroff',
 	'migrate',
-	'rename',
 	'delete'
 ];
 
@@ -83,8 +82,10 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 	const stoppedLike = isStopped || isError;
 	const observedActive = isRunning || isPaused;
 
+	// Rename stays hidden until B2/B4 provides a real backend mutation; the
+	// disabled "Not yet supported" placeholder was removed in A6.
 	const defs: Record<
-		InstanceActionId,
+		Exclude<InstanceActionId, 'rename'>,
 		Omit<InstanceActionDefinition, 'enabled' | 'disabledReason'> & {
 			enabled: boolean;
 			disabledReason?: string;
@@ -152,15 +153,6 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 			placement: 'menu',
 			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
 		},
-		rename: {
-			id: 'rename',
-			label: 'Rename',
-			enabled: false,
-			dangerous: false,
-			requiresConfirmation: false,
-			placement: 'menu',
-			disabledReason: 'Not yet supported'
-		},
 		delete: {
 			id: 'delete',
 			label: 'Delete',
@@ -198,7 +190,6 @@ export function resolveInstanceActions(context: InstanceActionContext = {}): Ins
 
 	const roleReason = permissionReason(role, capabilities, context.roleResolved !== false);
 	for (const action of actions) {
-		if (action.id === 'rename') continue;
 		if (MUTATING_ACTIONS.has(action.id)) {
 			if (roleReason) {
 				action.enabled = false;

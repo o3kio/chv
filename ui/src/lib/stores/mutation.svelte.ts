@@ -33,6 +33,12 @@ export interface MutateOpts<T = unknown> {
 	skipOperationNormalization?: boolean;
 	/** Reject with a refresh-unknown outcome so callers retain form/navigation context. */
 	throwOnRefreshFailure?: boolean;
+	/**
+	 * Called only after the mutation has succeeded (or been accepted with a
+	 * reference) and its post-mutation refresh completed. Not called for
+	 * rejected, ambiguous, or stale-session outcomes.
+	 */
+	onSuccess?: (result: T) => void | Promise<void>;
 }
 
 export type MutationOutcomePhase =
@@ -433,10 +439,14 @@ export async function mutateWithRefresh<T>(
 				sessionEpoch
 			);
 			if (refresh.stale || isStale()) return result;
-			if (!refresh.refreshed && opts.throwOnRefreshFailure) {
-				throw refreshUnknownError(refresh.entry, context, normalized.operation.operationId);
+			if (!refresh.refreshed) {
+				if (opts.throwOnRefreshFailure) {
+					throw refreshUnknownError(refresh.entry, context, normalized.operation.operationId);
+				}
+				return result;
 			}
 		}
+		if (opts.onSuccess) await opts.onSuccess(result);
 		return result;
 	}
 
@@ -473,5 +483,6 @@ export async function mutateWithRefresh<T>(
 				: opts.successMessage;
 		toast.success(message);
 	}
+	if (opts.onSuccess) await opts.onSuccess(result);
 	return result;
 }

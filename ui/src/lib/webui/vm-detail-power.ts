@@ -122,3 +122,21 @@ export function actionPowerState(summary: ActionPowerStateSource): string {
 	if (observed) return observed;
 	return 'Unknown';
 }
+
+/**
+ * True while the VM is requested to run (or reports a starting/restarting
+ * state) but has not yet been observed running. Used to keep the boot-log poll
+ * active only during startup.
+ */
+export function isVmStarting(
+	summary: ActionPowerStateSource & { desired_power_state?: string | null }
+): boolean {
+	const power = summary.power_state?.trim().toLowerCase() ?? '';
+	const desired = summary.desired_power_state?.trim().toLowerCase() ?? '';
+	const observed = summary.observed_power_state?.trim().toLowerCase() ?? '';
+	const startingStates = ['starting', 'restarting', 'rebooting', 'booting'];
+	if (startingStates.includes(observed)) return true;
+	if (startingStates.includes(power)) return true;
+	if (startingStates.includes(desired)) return true;
+	return desired === 'running' && observed !== 'running' && observed !== 'paused';
+}

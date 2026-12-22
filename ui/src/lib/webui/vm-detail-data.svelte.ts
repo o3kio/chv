@@ -3,6 +3,7 @@ import { getStoredToken } from '#lib/api/client.ts';
 import { getVmBootLog, getVmConsoleUrl } from '#lib/bff/vms.ts';
 import { listVmEvents } from '#lib/bff/events.ts';
 import { listVmSnapshots } from '#lib/bff/snapshots.ts';
+import { VmBootLogController } from '#lib/webui/vm-boot-log.svelte.ts';
 import type { InfrastructureEvent, VmSnapshotItem } from '#lib/bff/types.ts';
 
 /**
@@ -20,8 +21,6 @@ export class VmDetailDataController {
 		typeof import('#lib/components/vms/VmConsole.svelte').default | null
 	>(null);
 	consoleLoading = $state(false);
-	bootLog = $state('');
-	bootLogLoading = $state(false);
 	snapshots = $state<VmSnapshotItem[]>([]);
 	snapshotsLoading = $state(false);
 	snapshotsError = $state<string | null>(null);
@@ -29,10 +28,29 @@ export class VmDetailDataController {
 	eventsLoading = $state(false);
 	eventsError = $state<string | null>(null);
 
+	private readonly bootLogController: VmBootLogController;
+
+	get bootLog() {
+		return this.bootLogController.content;
+	}
+
+	get bootLogLoading() {
+		return this.bootLogController.loading;
+	}
+
 	constructor(
 		private readonly getVmId: () => string,
-		private readonly getCurrentTab: () => string
+		private readonly getCurrentTab: () => string,
+		private readonly getVmStarting: () => boolean = () => false
 	) {
+		this.bootLogController = new VmBootLogController({
+			getVmId: () => this.getVmId(),
+			getCurrentTab: () => this.getCurrentTab(),
+			isVmStarting: () => this.getVmStarting(),
+			fetchBootLog: (vmId) =>
+				getVmBootLog(vmId, getStoredToken() ?? undefined)
+		});
+		if (browser) this.bootLogController.start();
 		$effect(() => {
 			if (this.getCurrentTab() === 'console' && this.getVmId()) {
 				void this.ensureVmConsole();
@@ -55,19 +73,11 @@ export class VmDetailDataController {
 		});
 
 		$effect(() => {
-			if (this.getCurrentTab() === 'boot-log' && this.getVmId()) {
-				this.bootLogLoading = true;
-				getVmBootLog(this.getVmId(), getStoredToken() ?? undefined)
-					.then((res) => {
-						this.bootLog = res.content || '(LOG_VACUUM)';
-					})
-					.catch(() => {
-						this.bootLog = '(LOG_FAILURE)';
-					})
-					.finally(() => {
-						this.bootLogLoading = false;
-					});
-			}
+			// Track all inputs so the poller re-evaluates on tab, VM, or power-state change.
+			this.getVmId();
+			this.getCurrentTab();
+			this.getVmStarting();
+			this.bootLogController.sync();
 		});
 
 		$effect(() => {
@@ -116,6 +126,10 @@ export class VmDetailDataController {
 		} finally {
 			this.snapshotsLoading = false;
 		}
+	}
+
+	destroy() {
+		this.bootLogController.destroy();
 	}
 
 	async refreshConsoleConnection() {

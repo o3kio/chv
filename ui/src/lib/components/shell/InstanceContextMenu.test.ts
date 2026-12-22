@@ -57,11 +57,11 @@ describe('InstanceContextMenu', () => {
 		expect(menu.id).toBe('instance-context-menu');
 		const open = screen.getByRole('menuitem', { name: 'Open' });
 		const start = screen.getByRole('menuitem', { name: /Start/ });
-		const rename = screen.getByRole('menuitem', { name: /Rename/ });
+		const migrate = screen.getByRole('menuitem', { name: /Migrate/ });
 		const deleteItem = screen.getByRole('menuitem', { name: /Delete/ });
 		expect(start.getAttribute('aria-disabled')).toBe('true');
 		expect(start.hasAttribute('disabled')).toBe(false);
-		expect(rename.getAttribute('aria-disabled')).toBe('true');
+		expect(screen.queryByRole('menuitem', { name: /Rename/ })).toBeNull();
 		await waitFor(() => expect(document.activeElement).toBe(open));
 
 		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
@@ -77,8 +77,7 @@ describe('InstanceContextMenu', () => {
 
 		await fireEvent.keyDown(menu, { key: 'End' });
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
-		expect(document.activeElement).toBe(rename);
-		await fireEvent.keyDown(rename, { key: 'Enter' });
+		expect(document.activeElement).toBe(migrate);
 		expect(onAction).not.toHaveBeenCalled();
 		expect(screen.getByRole('menu')).toBeTruthy();
 
@@ -113,12 +112,12 @@ describe('InstanceContextMenu', () => {
 		expect(document.activeElement).toBe(trigger);
 	});
 
-	it('ignores clicks on disabled actions', async () => {
+	it('ignores clicks on disabled actions and hides the rename placeholder', async () => {
 		const { component, onAction, onClose } = renderMenu();
 		component.openAt(10, 10, trigger);
 		await screen.findByRole('menu');
-		const rename = screen.getByRole('menuitem', { name: /Rename/ });
-		await fireEvent.click(rename);
+		const start = screen.getByRole('menuitem', { name: /Start/ });
+		await fireEvent.click(start);
 		expect(onAction).not.toHaveBeenCalled();
 		expect(onClose).not.toHaveBeenCalled();
 		expect(screen.getByRole('menu')).toBeTruthy();

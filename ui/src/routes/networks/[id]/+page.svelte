@@ -1,12 +1,11 @@
 <script lang="ts">
-	import Button from '#lib/components/primitives/Button.svelte';
 	import type { PageData } from './$types';
 	import ResourceDetailHeader from '#lib/components/shell/ResourceDetailHeader.svelte';
-	import ActionStrip from '#lib/components/shell/ActionStrip.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import DetailTabs from '#lib/components/shared/DetailTabs.svelte';
-	import { Shield, ShieldAlert, Activity, Info, Pencil } from 'lucide-svelte';
+	import { Info } from 'lucide-svelte';
 	import CreateNetworkModal from '#lib/components/networks/CreateNetworkModal.svelte';
+	import NetworkActions from '#lib/components/networks/NetworkActions.svelte';
 	import NetworkDetailContent from '#lib/components/networks/NetworkDetailContent.svelte';
 	import NetworkDetailAside from '#lib/components/networks/NetworkDetailAside.svelte';
 	import { networkExposureTone } from '#lib/webui/network-detail-view.ts';
@@ -34,27 +33,12 @@
 			description="Virtual network segment."
 		>
 			{#snippet actions()}
-				<ActionStrip>
-					{#if detail.exposure === 'public'}
-						<Button variant="secondary" size="sm" disabled title="Not available in this release">
-							<ShieldAlert size={14} />
-							Withdraw Exposure
-						</Button>
-					{:else}
-						<Button variant="secondary" size="sm" disabled title="Not available in this release">
-							<Shield size={14} />
-							Expose Publicly
-						</Button>
-					{/if}
-					<Button variant="secondary" size="sm" disabled title="Not available in this release">
-						<Activity size={14} />
-						Edit Policy
-					</Button>
-					<Button variant="secondary" size="sm" onclick={() => (showEditModal = true)}>
-						<Pencil size={14} />
-						Edit
-					</Button>
-				</ActionStrip>
+				<NetworkActions
+					networkId={detail.network_id}
+					networkName={detail.name}
+					exposure={detail.exposure}
+					onEdit={() => (showEditModal = true)}
+				/>
 			{/snippet}
 		</ResourceDetailHeader>
 
