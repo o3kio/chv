@@ -54,7 +54,7 @@ pub async fn execute_with_confirmation(
             // served it (#372 DP10/§2.7(a)); the BFF's keys are
             // image_id/name/size/status/os/version/usage_count/
             // last_updated.
-            output::print_list(&items, &["image_id", "name", "size", "status"], format);
+            output::print_list(&items, &["image_id", "name", "size", "status"], format)?;
         }
         ImageCommands::Import {
             name,
@@ -75,7 +75,7 @@ pub async fn execute_with_confirmation(
             });
             let resp = client.post("/v1/images/import", &body).await?;
             output::print_status(format, "Image import initiated.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         ImageCommands::Delete { image_id } => {
             confirmation.confirm("delete image", &image_id)?;

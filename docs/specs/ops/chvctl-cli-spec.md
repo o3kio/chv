@@ -41,8 +41,12 @@ spellings the binary never accepted.
 ### Nodes
 - `chvctl node list` — List compute nodes
 - `chvctl node get <node_id>` — Show node details
-- `chvctl node drain <node_id>` — Drain node (evacuate VMs; migrations are stop-the-world until #394 is proven)
-- `chvctl node maintenance <node_id> --enable` — Enter (`--enable`) or exit (omitted) maintenance mode
+- `chvctl node drain <node_id> [--allow-workload-stop]` — Drain node (block new placement; evacuate VMs; migrations are stop-the-world until #394 is proven). Running workloads are stopped only when `--allow-workload-stop` is explicitly passed.
+- `chvctl node maintenance <node_id> [--enable] [--force] [--reason <reason>]` — Enter (`--enable`) or exit (omitted) maintenance mode. On entry, `--force` permits entering maintenance with workloads still running and `--reason` is recorded on the request.
+- `chvctl node pause <node_id>` — Pause (cordon) a node's scheduling (`action = "pause_scheduling"`).
+- `chvctl node resume <node_id>` — Resume a node's scheduling (`action = "resume_scheduling"`).
+- `chvctl node remove <node_id> --reason <reason> [--allow-workload-stop]` — Admin-only node removal/tombstone; stops running workloads only with `--allow-workload-stop`. Destructive-action confirmation is required (typed node id on a TTY, or `--yes`).
+- `chvctl node revoke-certificate <node_id> --reason <reason> [--certificate-serial <serial>] [--expires-at <rfc3339>]` — Admin-only certificate revocation; defaults to the node's active serial, records the reason, and optionally prunes the denylist row after `--expires-at`. Destructive-action confirmation is required (typed node id on a TTY, or `--yes`).
 
 ### Volumes
 - `chvctl volume list` — List volumes
@@ -52,7 +56,10 @@ spellings the binary never accepted.
 - `chvctl volume delete <volume_id>` — Delete a standalone data volume. **Destructive and irreversible**: once the `DeleteVolume` task dispatches, the backing store on the node (the file or LV) is destroyed. While the task is in flight the volume is still listed as `Deleting`; once the task reaches terminal `Succeeded` the volume disappears from `chvctl volume list` and `POST /v1/volumes/get` returns 404, although its rows persist as a `'Deleting'` tombstone for task history and idempotent replay by a direct API caller that repeats the original `expected_generation`. `chvctl` re-reads `/v1/volumes/get` before every delete, so it does not replay: after a terminal failure the rerun sends the bumped generation and gets a 409 `CONFLICT`, and after success the get returns 404 so the rerun cannot send the delete. A terminally failed delete therefore stays visible for inspection/remediation, but rerunning `chvctl volume delete` does not dispatch again; an explicit retry path remains tracked in #522. The request is `POST /v1/volumes/delete` with the single `volume_id` (the `vm delete` body shape); the response carries the accepted `task_id` to feed `chvctl task watch` (which prints the journaled terminal-failure cause if the dispatch fails). Only standalone data volumes (`volume_kind = 'data'` — the `volume create` lineage and its clones) are deletable: a boot disk or VM-embedded volume rejects with a 400 naming the VM lifecycle. An attached volume rejects with a 400 naming the detach path (`POST /v1/volumes/mutate` with action `detach` first) — there is deliberately **no `--force` flag and no `--kind` override**. A volume with an in-flight operation rejects with a 409; a volume covered by an enabled backup schedule rejects with a 400 naming the schedule. On core-managed nodes delete is supported for detached standalone data volumes through the Core-journaled `DeleteVolume` operation (standalone `volume create` on core-managed nodes is supported only for backend class `local` raw data volumes; non-local classes remain refused/legacy-only, and VM-embedded disks remain undeletable). Successful deletion reclaims the backing store on the owning node and is irreversible; the tombstone rows remain for task history/idempotent replay.
 
 - `volume resize` is not implemented as a `chvctl` command. Standalone volume resize is available through the BFF route `POST /v1/volumes/mutate` with `action = "resize"`; on a core-managed node it is qualified only for detached local raw `data` volumes growth-only with a positive `expected_generation` (status **Open — local detached raw growth-only qualification**), while non-local classes and attached volumes remain legacy-only.
-- `chvctl volume force-reclaim-clone-target <volume_id> --confirm` — Admin-only repair for a clone target retained after a re-dispatched `CloneVolume` failure (#990). `--confirm` is required; without it the command refuses locally and explains the probe. After the `--confirm` gate, the command also requires destructive-action confirmation (`Type the name to confirm` on a TTY, or `--yes`). With it, the service asks the owning node's agent for a read-only artifact probe of the local carrier (`{volume_id}.img`) and any in-flight `.part` sibling: a published or in-flight artifact returns `409 CONFLICT` and removes nothing, and an unreachable probe returns `503 NODE_UNAVAILABLE` (retryable, nothing removed). Only a clean probe reaches the guarded `BEGIN IMMEDIATE` reclaim, which targets only local-carrier clone targets (a non-local class such as `nfs` is refused because its export locator is not recorded without a session), deletes the target `volumes` + `volume_desired_state` rows, and writes a `ReclaimCloneTarget` audit operation in the same transaction. The command prints the node, locator, probe facts, removed row id, and audit operation id. The probe is point-in-time: make the node quiescent and stop any replayable operation first
+- `chvctl volume force-reclaim-clone-target <volume_id> --confirm` — Admin-only repair for a clone target retained after a re-dispatched `CloneVolume` failure (#990). `--confirm` is required; without it the command refuses locally and explains the probe. After the `--confirm` gate, and before any POST, the command also requires destructive-action confirmation (`Type the name to confirm` on a TTY, or `--yes`). With it, the service asks the owning node's agent for a read-only artifact probe of the local carrier (`{volume_id}.img`) and any in-flight `.part` sibling: a published or in-flight artifact returns `409 CONFLICT` and removes nothing, and an unreachable probe returns `503 NODE_UNAVAILABLE` (retryable, nothing removed). Only a clean probe reaches the guarded `BEGIN IMMEDIATE` reclaim, which targets only local-carrier clone targets (a non-local class such as `nfs` is refused because its export locator is not recorded without a session), deletes the target `volumes` + `volume_desired_state` rows, and writes a `ReclaimCloneTarget` audit operation in the same transaction. The command prints the node, locator, probe facts, removed row id, and audit operation id. The probe is point-in-time: make the node quiescent and stop any replayable operation first
+- `chvctl volume force-release-lease <volume_id> --holder <node_id> --epoch <n> --confirm-holder <node_id> --reason <reason> --confirm force-release [--confirm-violation-reason <reason>]` — Admin-only reconciliation for a `suspect`/`fenced` NFS volume lease (D-CL1). The `--confirm` marker must be exactly `force-release` and `--confirm-holder` must repeat `--holder`; the server additionally requires `--confirm-violation-reason` to echo a `suspect` lease's reported `violation_reason`. A healthy `held` lease is refused. After these fail-closed marker checks the command also requires destructive-action confirmation (typed volume id on a TTY, or `--yes`), then calls `POST /admin/volumes/{volume_id}/lease/force-release` and records the reason as durable evidence.
+- `chvctl volume migrate <volume_id> [--to-class nfs] [--expected-generation <n>] [--export-ref <ref>] [--wait]` — Offline-migrate a local raw volume to the shared NFS class. Detach the volume first; the source stays authoritative until the destination copy verifies and commits, and attach/VM start are refused meanwhile. `--to-class` accepts only `nfs`. Omitted `--expected-generation` is read from `/v1/volumes/get`; omitted `--export-ref` is derived by matching the node's fresh mount identity. With `--wait`, the command polls `POST /v1/volumes/migration-status` by the accepted operation id until a terminal phase and exits non-zero on failure. In `json`/`yaml` output, `--wait` emits one combined document (`accepted` + final `status`) on stdout, with progress/status lines on stderr.
+- `chvctl volume migration-status <volume_id>` — Show the latest offline-migration status for a volume (real phase, bytes copied, digests, and any terminal error code/message).
 
 Volume show is not implemented. No pre-`volume create` volume is deletable (every volume created before the standalone-create surface is VM-embedded lineage with a NULL `volume_kind` — the legacy-residue sweep is tracked separately in #522's design §8).
 
@@ -168,7 +175,9 @@ stdout.
 The config file is `~/.config/chvctl/config.toml` on Linux (the platform
 config dir; `XDG_CONFIG_HOME` is honored). Profiles use
 `[profiles.<name>]` tables with optional `server_url`, `token`, and `ca_cert`
-keys. An unknown `--profile` is a local usage error.
+keys. An unknown `--profile` is a local usage error. A missing config file keeps
+the defaults; an unreadable or malformed TOML config is a startup error (exit
+non-zero with the parse/read error on stderr).
 
 The credentials written by `chvctl login` live under the same platform
 config dir (`~/.config/chvctl/credentials` on Linux; `XDG_CONFIG_HOME` is
@@ -180,12 +189,20 @@ bundle is a startup error. The custom roots supplement the compiled-in roots.
 
 ## Output Contract
 
-With `--output json` or `--output yaml`, stdout carries **only** the
+With `--output json` or `--output yaml`, stdout carries **only** one
 machine-readable document and all status/acceptance/progress/warning lines go to
 stderr; human `table` mode keeps status lines on stdout. YAML output is
 generated by `serde-saphyr` (the workspace YAML serializer family, pinned 2.x
 matching `chv-architecture-validate`; 3.x migration is tracked by #1024), not a
 hand-built formatter. A list is emitted as one YAML document.
+
+Machine-readable command results include: `login` emits
+`{"status":"authenticated","username":...,"credentials_saved":true}`; `version`
+emits one document with `client` and `server` objects (the server object reports
+`status: "available"` with build identity or `status: "unavailable"` with the
+reason/error); `volume migrate --wait` emits one combined `accepted`/`status`
+document. Serialization failures are returned as errors (non-zero exit), not
+swallowed.
 
 ## Destructive Confirmation
 

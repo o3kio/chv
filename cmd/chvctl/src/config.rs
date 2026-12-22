@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,7 @@ pub const ENV_SERVER: &str = "CHVCTL_SERVER";
 pub const ENV_TOKEN: &str = "CHVCTL_TOKEN";
 pub const ENV_CA_CERT: &str = "CHVCTL_CA_CERT";
 
-#[derive(Debug, Deserialize, Default, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Default, Clone, PartialEq, Eq)]
 pub struct Config {
     pub server_url: Option<String>,
     pub token: Option<String>,
@@ -21,7 +22,7 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
 }
 
-#[derive(Debug, Deserialize, Default, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Default, Clone, PartialEq, Eq)]
 pub struct Profile {
     pub server_url: Option<String>,
     pub token: Option<String>,
@@ -29,7 +30,7 @@ pub struct Profile {
 }
 
 /// Command-line overrides relevant to connection configuration.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct Overrides {
     pub server: Option<String>,
     pub token: Option<String>,
@@ -37,10 +38,47 @@ pub struct Overrides {
     pub profile: Option<String>,
 }
 
+/// Never render a token into logs/diagnostics/debug output.
+fn redacted_token(token: &Option<String>) -> Option<&'static str> {
+    token.as_ref().map(|_| "<redacted>")
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("server_url", &self.server_url)
+            .field("token", &redacted_token(&self.token))
+            .field("ca_cert", &self.ca_cert)
+            .field("profiles", &self.profiles)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Profile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Profile")
+            .field("server_url", &self.server_url)
+            .field("token", &redacted_token(&self.token))
+            .field("ca_cert", &self.ca_cert)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Overrides {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Overrides")
+            .field("server", &self.server)
+            .field("token", &redacted_token(&self.token))
+            .field("ca_cert", &self.ca_cert)
+            .field("profile", &self.profile)
+            .finish()
+    }
+}
+
 /// Resolved connection settings after applying precedence:
 /// CLI flag > environment variable > selected profile > top-level config >
 /// stored credentials (token only) > default server URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedConfig {
     pub server_url: String,
     /// True when no source configured the server URL and the backward-compatible
@@ -48,6 +86,17 @@ pub struct ResolvedConfig {
     pub server_url_defaulted: bool,
     pub token: Option<String>,
     pub ca_cert: Option<PathBuf>,
+}
+
+impl fmt::Debug for ResolvedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedConfig")
+            .field("server_url", &self.server_url)
+            .field("server_url_defaulted", &self.server_url_defaulted)
+            .field("token", &redacted_token(&self.token))
+            .field("ca_cert", &self.ca_cert)
+            .finish()
+    }
 }
 
 fn config_dir() -> PathBuf {
@@ -64,21 +113,32 @@ fn credentials_path() -> PathBuf {
     config_dir().join("credentials")
 }
 
-pub fn load() -> Config {
+/// Load the chvctl config file. A missing file keeps the historical default
+/// configuration; read and parse failures are surfaced as startup errors so a
+/// typo or unreadable file cannot silently fall back to the default server.
+pub fn load() -> Result<Config, CliError> {
     load_config_at(&config_path())
 }
 
-fn load_config_at(path: &Path) -> Config {
-    if !path.exists() {
-        return Config::default();
-    }
-
+fn load_config_at(path: &Path) -> Result<Config, CliError> {
     let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Config::default(),
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Config::default());
+        }
+        Err(error) => {
+            return Err(CliError::Io(format!(
+                "failed to read chvctl config {}: {error}",
+                path.display()
+            )));
+        }
     };
-
-    parse_config(&content).unwrap_or_default()
+    parse_config(&content).map_err(|error| {
+        CliError::Parse(format!(
+            "failed to parse chvctl config {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 fn parse_config(content: &str) -> Result<Config, toml::de::Error> {
@@ -364,5 +424,71 @@ server_url = "https://prod.example:8443"
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn missing_config_file_defaults_but_malformed_or_unreadable_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(
+            load_config_at(&missing).expect("missing config is default"),
+            Config::default()
+        );
+
+        let malformed = dir.path().join("malformed.toml");
+        fs::write(&malformed, "not = [valid toml").unwrap();
+        let error = load_config_at(&malformed).expect_err("malformed TOML must fail loudly");
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to parse chvctl config"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&malformed.display().to_string()),
+            "{message}"
+        );
+
+        // A directory is reliably unreadable as a file even when tests run as
+        // root (chmod 000 does not stop root), without platform-specific ACLs.
+        let unreadable = dir.path().join("config-dir");
+        fs::create_dir(&unreadable).unwrap();
+        let error = load_config_at(&unreadable).expect_err("unreadable config must fail loudly");
+        let message = error.to_string();
+        assert!(
+            message.contains("failed to read chvctl config"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_tokens_everywhere() {
+        let config = sample_config();
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("config-token"), "{rendered}");
+        assert!(!rendered.contains("staging-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+
+        let profile = config.profiles.get("staging").expect("staging profile");
+        let rendered = format!("{profile:?}");
+        assert!(!rendered.contains("staging-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+
+        let overrides = Overrides {
+            token: Some("cli-secret-token".to_string()),
+            ..Overrides::default()
+        };
+        let rendered = format!("{overrides:?}");
+        assert!(!rendered.contains("cli-secret-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+
+        let resolved = ResolvedConfig {
+            server_url: "https://example.invalid".to_string(),
+            server_url_defaulted: false,
+            token: Some("resolved-secret-token".to_string()),
+            ca_cert: None,
+        };
+        let rendered = format!("{resolved:?}");
+        assert!(!rendered.contains("resolved-secret-token"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

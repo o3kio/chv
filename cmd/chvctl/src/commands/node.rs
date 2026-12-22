@@ -108,13 +108,13 @@ pub async fn execute_with_confirmation(
                     "memory",
                 ],
                 format,
-            );
+            )?;
         }
         NodeCommands::Get { node_id } => {
             let resp = client
                 .post("/v1/nodes/get", &json!({ "node_id": node_id }))
                 .await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         NodeCommands::Drain {
             node_id,

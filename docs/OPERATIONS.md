@@ -161,7 +161,9 @@ Configuration precedence is CLI flag, environment variable, selected profile,
 top-level config, stored login credentials (token only), then the default
 server URL. If no server is configured, `chvctl` keeps the backward-compatible
 `http://localhost:8080` default and prints a hint to **stderr** (stdout remains
-machine-clean). Profile entries accept `server_url`, `token`, and `ca_cert`:
+machine-clean). A missing config file keeps these defaults; an unreadable or
+malformed config is a startup error. Profile entries accept `server_url`,
+`token`, and `ca_cert`:
 
 ```toml
 [profiles.staging]
@@ -200,7 +202,7 @@ required gates.
 | `chvctl completion` | `bash`, `zsh`, `fish` | Generate a shell completion script (local only; no server needed) |
 | `chvctl version` | — | Show version and build info |
 
-`chvctl vm list` supports `--state <running|stopped|paused|failed|created|deleted|unknown>`
+`chvctl vm list` supports `--state <running|stopped|paused|failed|created|deleted|crashed|unknown>`
 (maps to BFF `filters.powerState`), `--node <node_id>` (BFF `filters.nodeId`;
 `all`/empty omits the filter), and `--name <query>` (BFF `filters.query`
 substring search over VM id/name/node). `--label` is currently rejected

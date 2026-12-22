@@ -1,5 +1,7 @@
 use clap::ValueEnum;
 use serde_json::Value;
+
+use crate::client::CliError;
 use tabled::{settings::Style, Table, Tabled};
 
 #[derive(Debug, Clone, Default, ValueEnum)]
@@ -24,11 +26,11 @@ struct GenericRow {
     value: String,
 }
 
-pub fn print_json(value: &Value) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).unwrap_or_default()
-    );
+pub fn print_json(value: &Value) -> Result<(), CliError> {
+    let rendered = serde_json::to_string_pretty(value)
+        .map_err(|e| CliError::Parse(format!("failed to serialize JSON: {e}")))?;
+    println!("{rendered}");
+    Ok(())
 }
 
 /// Serialize a value as a real YAML document using the workspace's
@@ -37,14 +39,17 @@ pub fn render_yaml(value: &Value) -> Result<String, String> {
     serde_saphyr::to_string(value).map_err(|e| format!("failed to serialize YAML: {e}"))
 }
 
-/// Print a value in the selected output format.
-pub fn print_value(value: &Value, format: &OutputFormat) {
+/// Print a value in the selected output format. Serialization failures are
+/// returned to the caller so the process exits non-zero instead of printing
+/// an empty or partial document.
+pub fn print_value(value: &Value, format: &OutputFormat) -> Result<(), CliError> {
     match format {
         OutputFormat::Json => print_json(value),
-        OutputFormat::Yaml => match render_yaml(value) {
-            Ok(yaml) => println!("{}", yaml.trim_end_matches('\n')),
-            Err(e) => eprintln!("Error: {e}"),
-        },
+        OutputFormat::Yaml => {
+            let yaml = render_yaml(value).map_err(CliError::Parse)?;
+            println!("{}", yaml.trim_end_matches('\n'));
+            Ok(())
+        }
         OutputFormat::Table => {
             if let Some(obj) = value.as_object() {
                 let rows: Vec<GenericRow> = obj
@@ -56,30 +61,30 @@ pub fn print_value(value: &Value, format: &OutputFormat) {
                     .collect();
                 let table = Table::new(rows).with(Style::modern()).to_string();
                 println!("{table}");
+                Ok(())
             } else {
-                print_json(value);
+                print_json(value)
             }
         }
     }
 }
 
-pub fn print_list(items: &[Value], columns: &[&str], format: &OutputFormat) {
+pub fn print_list(
+    items: &[Value],
+    columns: &[&str],
+    format: &OutputFormat,
+) -> Result<(), CliError> {
     match format {
-        OutputFormat::Json => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(items).unwrap_or_default()
-            );
-        }
+        OutputFormat::Json => print_json(&Value::Array(items.to_vec())),
         OutputFormat::Yaml => {
             let value = Value::Array(items.to_vec());
-            match render_yaml(&value) {
-                Ok(yaml) => println!("{}", yaml.trim_end_matches('\n')),
-                Err(e) => eprintln!("Error: {e}"),
-            }
+            let yaml = render_yaml(&value).map_err(CliError::Parse)?;
+            println!("{}", yaml.trim_end_matches('\n'));
+            Ok(())
         }
         OutputFormat::Table => {
             print_table(items, columns);
+            Ok(())
         }
     }
 }

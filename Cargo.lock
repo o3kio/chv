@@ -1745,6 +1745,7 @@ dependencies = [
  "dirs",
  "jsonwebtoken",
  "libc",
+ "rcgen",
  "reqwest",
  "serde",
  "serde-saphyr",
@@ -1753,6 +1754,7 @@ dependencies = [
  "tabled",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
 ]
 

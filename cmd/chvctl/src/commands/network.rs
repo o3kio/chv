@@ -169,7 +169,7 @@ pub async fn execute_with_confirmation(
                     "role",
                 ],
                 format,
-            );
+            )?;
         }
         NetworkCommands::Create {
             name,
@@ -194,7 +194,7 @@ pub async fn execute_with_confirmation(
             );
             let resp = client.post("/v1/networks/create", &body).await?;
             output::print_status(format, "Network created.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         NetworkCommands::Update {
             network_id,
@@ -217,7 +217,7 @@ pub async fn execute_with_confirmation(
             );
             let resp = client.post("/v1/networks/update", &body).await?;
             output::print_status(format, "Network updated.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         NetworkCommands::Delete { network_id } => {
             confirmation.confirm("delete network", &network_id)?;

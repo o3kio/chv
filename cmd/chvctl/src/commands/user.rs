@@ -60,7 +60,7 @@ pub async fn execute_with_confirmation(
                 &items,
                 &["user_id", "username", "role", "created_at"],
                 format,
-            );
+            )?;
         }
         UserCommands::Create {
             username,
@@ -74,7 +74,7 @@ pub async fn execute_with_confirmation(
             });
             let resp = client.post("/v1/users/create", &body).await?;
             output::print_status(format, format!("User '{username}' created."));
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         UserCommands::Delete { user_id } => {
             confirmation.confirm("delete user", &user_id)?;

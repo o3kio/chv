@@ -62,7 +62,13 @@ async fn main() {
         ca_cert: cli.ca_cert.clone(),
         profile: cli.profile.clone(),
     };
-    let cfg = config::load();
+    let cfg = match config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
     let stored_credentials = config::load_credentials();
     let resolved = match config::resolve(
         &cfg,
@@ -115,7 +121,7 @@ async fn main() {
     }
 
     let result = match cli.command {
-        Commands::Login(args) => auth::execute(&client, args).await,
+        Commands::Login(args) => auth::execute(&client, args, &cli.output).await,
         Commands::Vm { command } => {
             vm::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
         }
@@ -137,35 +143,73 @@ async fn main() {
         }
         Commands::Migrate { command } => migrate::execute(&client, command, &cli.output).await,
         Commands::Health { command } => health::execute(&client, command, &cli.output).await,
-        Commands::Completion { shell } => {
-            print!("{}", completion::render(shell));
-            Ok(())
+        Commands::Completion { .. } => {
+            unreachable!("shell completion is rendered and returned before startup checks")
         }
         Commands::Version => {
-            println!(
-                "chvctl {} (commit {}, build {}, channel {})",
-                env!("CHV_VERSION"),
-                env!("CHV_GIT_SHA"),
-                env!("CHV_BUILD_DATE"),
-                env!("CHV_RELEASE_CHANNEL"),
-            );
-            match compat::fetch_server_build(&client, &client_info.api_schema).await {
-                Ok(Some(server)) => println!(
-                    "server: {} (commit {}, build {}, channel {}, api schema {})",
-                    server.version,
-                    server.commit,
-                    server.build_date,
-                    server.channel,
-                    server.api_schema,
-                ),
-                Ok(None) => println!(
-                    "server: unavailable (does not expose /api/{}/version (404); compatibility \
-                     cannot be verified — check the server URL and version)",
-                    client_info.api_schema,
-                ),
-                Err(e) => println!("server: unavailable ({e})"),
+            let server_result = compat::fetch_server_build(&client, &client_info.api_schema).await;
+            if cli.output.is_machine() {
+                let server_value = match &server_result {
+                    Ok(Some(server)) => serde_json::json!({
+                        "status": "available",
+                        "version": server.version,
+                        "commit": server.commit,
+                        "build_date": server.build_date,
+                        "channel": server.channel,
+                        "api_schema": server.api_schema,
+                    }),
+                    Ok(None) => serde_json::json!({
+                        "status": "unavailable",
+                        "api_schema_checked": client_info.api_schema,
+                        "reason": format!(
+                            "does not expose /api/{}/version (404); compatibility cannot be \
+                             verified — check the server URL and version",
+                            client_info.api_schema
+                        ),
+                    }),
+                    Err(e) => serde_json::json!({
+                        "status": "unavailable",
+                        "api_schema_checked": client_info.api_schema,
+                        "reason": e.to_string(),
+                    }),
+                };
+                let value = serde_json::json!({
+                    "client": {
+                        "version": env!("CHV_VERSION"),
+                        "commit": env!("CHV_GIT_SHA"),
+                        "build_date": env!("CHV_BUILD_DATE"),
+                        "channel": env!("CHV_RELEASE_CHANNEL"),
+                        "api_schema": client_info.api_schema,
+                    },
+                    "server": server_value,
+                });
+                chvctl::output::print_value(&value, &cli.output)
+            } else {
+                println!(
+                    "chvctl {} (commit {}, build {}, channel {})",
+                    env!("CHV_VERSION"),
+                    env!("CHV_GIT_SHA"),
+                    env!("CHV_BUILD_DATE"),
+                    env!("CHV_RELEASE_CHANNEL"),
+                );
+                match server_result {
+                    Ok(Some(server)) => println!(
+                        "server: {} (commit {}, build {}, channel {}, api schema {})",
+                        server.version,
+                        server.commit,
+                        server.build_date,
+                        server.channel,
+                        server.api_schema,
+                    ),
+                    Ok(None) => println!(
+                        "server: unavailable (does not expose /api/{}/version (404); compatibility \
+                         cannot be verified — check the server URL and version)",
+                        client_info.api_schema,
+                    ),
+                    Err(e) => println!("server: unavailable ({e})"),
+                }
+                Ok(())
             }
-            Ok(())
         }
     };
 

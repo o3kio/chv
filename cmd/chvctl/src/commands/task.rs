@@ -83,7 +83,7 @@ pub async fn execute(
                     "started_unix_ms",
                 ],
                 format,
-            );
+            )?;
         }
         TaskCommands::Watch { task_id, timeout } => {
             output::print_status(format, format!("Watching task {task_id}..."));
@@ -110,7 +110,7 @@ pub async fn execute(
                 output::print_status(format, format!("  Status: {status}"));
 
                 if status == "Succeeded" {
-                    output::print_value(&detail, format);
+                    output::print_value(&detail, format)?;
                     break;
                 }
                 if TERMINAL_STATUSES.contains(&status) {
@@ -121,7 +121,7 @@ pub async fn execute(
                     if let Some(cause) = failure_cause(&detail) {
                         output::print_status(format, format!("  Cause: {cause}"));
                     }
-                    output::print_value(&detail, format);
+                    output::print_value(&detail, format)?;
                     return Err(CliError::Task(format!(
                         "task {task_id} reached terminal status {status}"
                     )));

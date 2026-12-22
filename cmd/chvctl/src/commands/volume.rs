@@ -161,7 +161,7 @@ pub async fn execute_with_confirmation(
                     "attached_vm_name",
                 ],
                 format,
-            );
+            )?;
         }
         VolumeCommands::Create {
             name,
@@ -215,7 +215,7 @@ pub async fn execute_with_confirmation(
             // flag for them; attach is the mutate path's job.
             let resp = client.post("/v1/volumes/create", &body).await?;
             output::print_status(format, "Volume created successfully.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VolumeCommands::Snapshot { volume_id, name } => {
             // Field names are the BFF/proto contract (#372): the request
@@ -223,7 +223,7 @@ pub async fn execute_with_confirmation(
             let body = json!({ "volume_id": volume_id, "snapshot_name": name });
             let resp = client.post("/v1/volumes/snapshot", &body).await?;
             output::print_status(format, "Snapshot created.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VolumeCommands::Clone { volume_id, name } => {
             // Field names are the BFF/proto contract (#372): the clone
@@ -231,7 +231,7 @@ pub async fn execute_with_confirmation(
             let body = json!({ "source_volume_id": volume_id, "target_volume_id": name });
             let resp = client.post("/v1/volumes/clone", &body).await?;
             output::print_status(format, "Volume cloned.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VolumeCommands::ForceReclaimCloneTarget { volume_id, confirm } => {
             // #990: an audited operator repair, not a routine lifecycle
@@ -246,6 +246,7 @@ pub async fn execute_with_confirmation(
                         .to_string(),
                 ));
             }
+            confirmation.confirm("reclaim clone target", &volume_id)?;
             let resp = client
                 .post(
                     "/v1/volumes/reclaim-clone-target",
@@ -297,7 +298,7 @@ pub async fn execute_with_confirmation(
             );
             output::print_status(format, format!("  removed rows: {removed}"));
             output::print_status(format, format!("  audit operation: {reclaim_operation_id}"));
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VolumeCommands::Delete { volume_id } => {
             confirmation.confirm("delete volume", &volume_id)?;
@@ -341,7 +342,7 @@ pub async fn execute_with_confirmation(
             // DeleteVolume dispatch fails.
             let resp = client.post("/v1/volumes/delete", &body).await?;
             output::print_status(format, format!("Volume {volume_id} deleted."));
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VolumeCommands::ForceReleaseLease {
             volume_id,
@@ -392,7 +393,7 @@ pub async fn execute_with_confirmation(
                 format,
                 format!("Volume {volume_id} lease cleared by operator reconciliation."),
             );
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VolumeCommands::Migrate {
             volume_id,
@@ -459,9 +460,9 @@ pub async fn execute_with_confirmation(
                 format,
                 format!("Volume migration accepted for {volume_id} -> {to_class}."),
             );
-            output::print_value(&resp, format);
-
-            if wait {
+            if !wait {
+                output::print_value(&resp, format)?;
+            } else {
                 let mut last_phase = String::new();
                 let mut terminal_seen = false;
                 for _ in 0..3600 {
@@ -519,7 +520,10 @@ pub async fn execute_with_confirmation(
                             format,
                             format!("Volume {volume_id} migration completed; source retained."),
                         );
-                        output::print_value(&status, format);
+                        output::print_value(
+                            &json!({ "accepted": resp, "status": status }),
+                            format,
+                        )?;
                         break;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -539,7 +543,7 @@ pub async fn execute_with_confirmation(
                     &json!({ "volume_id": volume_id }),
                 )
                 .await?;
-            output::print_value(&status, format);
+            output::print_value(&status, format)?;
         }
     }
     Ok(())

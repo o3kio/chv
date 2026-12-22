@@ -24,15 +24,15 @@ pub async fn execute(
     match command {
         HealthCommands::Check => {
             let resp = client.get("/v1/health").await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         HealthCommands::Report { node_id } => {
             let resp = client.get(&format!("/v1/nodes/{}/health", node_id)).await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         HealthCommands::Cluster => {
             let resp = client.get("/v1/cluster/health").await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
     }
     Ok(())

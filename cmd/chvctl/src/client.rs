@@ -331,4 +331,108 @@ vDaQcZNSSQsg+/fPzIUgEfulgzV6qMI=
         BffClient::with_ca_cert("https://example.invalid".into(), None, Some(&path))
             .expect("valid PEM CA bundle builds a client");
     }
+
+    /// End-to-end loopback TLS handshake: a leaf certificate signed by a
+    /// throwaway CA is rejected by the default client but accepted once the
+    /// CA PEM is supplied through `with_ca_cert` (the `--ca-cert` /
+    /// `CHVCTL_CA_CERT` path).
+    #[tokio::test]
+    async fn custom_ca_loopback_tls_handshake_succeeds() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::TlsAcceptor;
+
+        #[allow(deprecated)]
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+
+        let ca_key = rcgen::KeyPair::generate().expect("CA key");
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "chvctl-loopback-ca");
+        let ca_cert = ca_params.self_signed(&ca_key).expect("self-signed CA");
+
+        let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+        let mut leaf_params = rcgen::CertificateParams::default();
+        leaf_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "127.0.0.1");
+        leaf_params.is_ca = rcgen::IsCa::NoCa;
+        leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        leaf_params
+            .subject_alt_names
+            .push(rcgen::SanType::IpAddress(
+                std::net::Ipv4Addr::LOCALHOST.into(),
+            ));
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &issuer)
+            .expect("signed leaf cert");
+
+        let cert_der: CertificateDer<'static> = leaf_cert.der().clone();
+        let key_der = PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der.into())
+            .expect("server TLS config");
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(server));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("loopback addr");
+        let handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.expect("accept connection");
+                let mut tls = match acceptor.accept(stream).await {
+                    Ok(tls) => tls,
+                    // The untrusted default client aborts the handshake with
+                    // an alert; nothing more to serve for that connection.
+                    Err(_) => continue,
+                };
+                let mut buf = [0u8; 2048];
+                let n = tls.read(&mut buf).await.expect("read request");
+                let request = String::from_utf8_lossy(&buf[..n]);
+                assert!(request.starts_with("GET /probe "), "{request}");
+                let body = "{\"status\":\"ok\"}";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tls.write_all(response.as_bytes())
+                    .await
+                    .expect("write response");
+                tls.shutdown().await.expect("close TLS stream");
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        std::fs::write(&ca_path, ca_cert.pem()).expect("write CA PEM");
+        let url = format!("https://127.0.0.1:{}", addr.port());
+
+        let trusted = BffClient::with_ca_cert(url.clone(), None, Some(&ca_path))
+            .expect("client with custom CA");
+        let value = trusted
+            .get("/probe")
+            .await
+            .expect("custom CA must verify the loopback server");
+        assert_eq!(value, serde_json::json!({"status": "ok"}));
+
+        let untrusted = BffClient::new(url, None);
+        let error = untrusted
+            .get("/probe")
+            .await
+            .expect_err("self-signed CA must not be trusted by default");
+        assert!(matches!(error, CliError::Http(_)), "{error:?}");
+        handle.await.expect("loopback server task");
+    }
 }

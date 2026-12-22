@@ -522,10 +522,17 @@ struct Harness {
     pool: sqlx::SqlitePool,
     jwt_secret: String,
     mutations: Arc<RecordingMutations>,
+    /// Number of requests the harness server has served at all — the
+    /// destructive-confirmation rows assert refusals send zero requests.
+    request_count: Arc<AtomicUsize>,
     /// Number of `POST /v1/tasks/get` requests the server has served —
     /// the `task watch` row's poll-hit assertion (design §2.5/DP6: the
     /// fixed command polls the single-task get route).
     task_polls: Arc<AtomicUsize>,
+    /// Every `POST /v1/vms` request payload the server has seen — the
+    /// `vm list --state --node --name` row's pin of the command's actual
+    /// filter wire contract.
+    vm_list_requests: Arc<Mutex<Vec<Value>>>,
     /// Every `POST /v1/vms/import` request the server has seen, as
     /// `(content-type, x-csrf-token)` — the `vm import` rows' pin of
     /// the command's own wire shape (#532): the multipart content type
@@ -581,17 +588,24 @@ impl Harness {
             chv_config::WebUiConfig::default(),
         );
 
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let requests = request_count.clone();
         let task_polls = Arc::new(AtomicUsize::new(0));
         let counter = task_polls.clone();
+        let vm_list_requests = Arc::new(Mutex::new(Vec::new()));
+        let list_recorder = vm_list_requests.clone();
         let import_requests = Arc::new(Mutex::new(Vec::new()));
         let recorder = import_requests.clone();
         let resize_exchanges = Arc::new(Mutex::new(Vec::new()));
         let exchanges = resize_exchanges.clone();
         let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let requests = requests.clone();
             let counter = counter.clone();
+            let list_recorder = list_recorder.clone();
             let recorder = recorder.clone();
             let exchanges = exchanges.clone();
             async move {
+                requests.fetch_add(1, Ordering::SeqCst);
                 if req.uri().path() == "/v1/tasks/get" {
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
@@ -608,6 +622,16 @@ impl Harness {
                         .unwrap_or("")
                         .to_string();
                     recorder.lock().unwrap().push((content_type, csrf));
+                }
+                if req.uri().path() == "/v1/vms" && req.method() == axum::http::Method::POST {
+                    let (parts, body) = req.into_parts();
+                    let request_bytes = axum::body::to_bytes(body, 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let payload = serde_json::from_slice(&request_bytes).unwrap_or(Value::Null);
+                    list_recorder.lock().unwrap().push(payload);
+                    let req = Request::from_parts(parts, axum::body::Body::from(request_bytes));
+                    return next.run(req).await;
                 }
                 if req.uri().path() != "/v1/vms/resize" {
                     return next.run(req).await;
@@ -647,12 +671,22 @@ impl Harness {
             pool,
             jwt_secret: "test-secret".to_string(),
             mutations,
+            request_count,
             task_polls,
+            vm_list_requests,
             import_requests,
             resize_exchanges,
             agent_runtime_dir,
             _runtime_dir: runtime_dir,
         }
+    }
+
+    fn request_count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
+    }
+
+    fn vm_list_requests(&self) -> Vec<Value> {
+        self.vm_list_requests.lock().unwrap().clone()
     }
 
     /// The `(content-type, x-csrf-token)` pairs of every
@@ -1241,6 +1275,7 @@ async fn login_row() {
             username: "loginuser".to_string(),
             password: "contract-login-password".to_string(),
         },
+        &OutputFormat::Json,
     )
     .await
     .expect("chvctl login against /api/v1/auth/login");
@@ -1313,6 +1348,44 @@ async fn vm_list_filters_row() {
     )
     .await
     .expect("filtered vm list against POST /v1/vms");
+
+    let requests = h.vm_list_requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "exactly one /v1/vms list request: {requests:?}"
+    );
+    assert_eq!(
+        requests[0]["filters"],
+        serde_json::json!({
+            "powerState": "running",
+            "nodeId": "n-1",
+            "query": "vm-1",
+        }),
+        "the CLI must send the BFF UI filter keys verbatim"
+    );
+
+    // The same request through the BFF returns only the matching VM, proving
+    // the filter keys are live server-side as well as correct on the wire.
+    let filtered = client
+        .post(
+            "/v1/vms",
+            &serde_json::json!({
+                "filters": { "powerState": "running", "nodeId": "n-1", "query": "vm-1" }
+            }),
+        )
+        .await
+        .expect("filter query through the harness server");
+    let items = filtered
+        .get("items")
+        .and_then(Value::as_array)
+        .expect("vm list response items");
+    assert_eq!(
+        items.len(),
+        1,
+        "filtered set must contain only vm-1: {items:?}"
+    );
+    assert_eq!(items[0]["vm_id"], "vm-1");
 }
 
 /// `--label` is surfaced as an explicit local usage error rather than an
@@ -1338,7 +1411,170 @@ async fn vm_list_label_filter_rejected_locally_row() {
     .await
     .expect_err("--label must be rejected locally");
     assert!(matches!(err, CliError::Usage(_)), "{err:?}");
-    assert!(err.to_string().contains("--label"), "{err}");
+    let message = err.to_string();
+    assert!(message.contains("--label"), "{message}");
+    for filter in ["query", "powerState", "health", "nodeId"] {
+        assert!(
+            message.contains(filter),
+            "the rejection must name the accepted BFF filter {filter}: {message}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ConfirmMode {
+    NonTty,
+    Wrong,
+    Match,
+    Yes,
+}
+
+impl ConfirmMode {
+    const ALL: [ConfirmMode; 4] = [
+        ConfirmMode::NonTty,
+        ConfirmMode::Wrong,
+        ConfirmMode::Match,
+        ConfirmMode::Yes,
+    ];
+
+    fn confirmation(self, target: &str) -> Confirmation {
+        match self {
+            ConfirmMode::NonTty => Confirmation::non_interactive(),
+            ConfirmMode::Wrong => Confirmation::scripted(false, format!("{target}-wrong\n")),
+            ConfirmMode::Match => Confirmation::scripted(false, format!("{target}\n")),
+            ConfirmMode::Yes => Confirmation::assume_yes(),
+        }
+    }
+
+    fn succeeded(self) -> bool {
+        matches!(self, ConfirmMode::Match | ConfirmMode::Yes)
+    }
+
+    fn assert_result(self, action: &str, result: Result<(), CliError>, harness: &Harness) {
+        match self {
+            ConfirmMode::NonTty => {
+                let err = result.expect_err("non-TTY without --yes must refuse");
+                assert!(
+                    matches!(err, CliError::Usage(_)),
+                    "{action}: expected Usage error, got {err:?}"
+                );
+                let message = err.to_string();
+                assert!(
+                    message.contains("requires a TTY") || message.contains("not a TTY"),
+                    "{action}: {message}"
+                );
+                assert!(message.contains("--yes"), "{action}: {message}");
+                assert_eq!(
+                    harness.request_count(),
+                    0,
+                    "{action}: refusal must not send any request"
+                );
+            }
+            ConfirmMode::Wrong => {
+                let err = result.expect_err("mismatched typed name must refuse");
+                assert!(
+                    matches!(err, CliError::Usage(_)),
+                    "{action}: expected Usage error, got {err:?}"
+                );
+                assert!(err.to_string().contains("did not match"), "{action}: {err}");
+                assert_eq!(
+                    harness.request_count(),
+                    0,
+                    "{action}: refusal must not send any request"
+                );
+            }
+            ConfirmMode::Match | ConfirmMode::Yes => {
+                result.unwrap_or_else(|e| panic!("{action}: {self:?} should succeed: {e}"));
+                assert!(
+                    harness.request_count() > 0,
+                    "{action}: confirmed command must reach the server"
+                );
+            }
+        }
+    }
+}
+
+/// Table-driven pin of every destructive command's confirmation action/target
+/// mapping used by main's preflight refusal, plus representative non-destructive
+/// commands that must not require confirmation.
+#[test]
+fn destructive_confirmation_targets_row() {
+    let cases = vec![
+        (
+            vec!["chvctl", "vm", "delete", "vm-1"],
+            Some(("delete VM", "vm-1")),
+        ),
+        (
+            vec!["chvctl", "volume", "delete", "vol-1"],
+            Some(("delete volume", "vol-1")),
+        ),
+        (
+            vec![
+                "chvctl",
+                "volume",
+                "force-reclaim-clone-target",
+                "vol-2",
+                "--confirm",
+            ],
+            Some(("reclaim clone target", "vol-2")),
+        ),
+        (
+            vec![
+                "chvctl",
+                "volume",
+                "force-release-lease",
+                "vol-3",
+                "--holder",
+                "n-1",
+                "--epoch",
+                "1",
+                "--confirm-holder",
+                "n-1",
+                "--reason",
+                "inspected",
+                "--confirm",
+                "force-release",
+            ],
+            Some(("clear lease on volume", "vol-3")),
+        ),
+        (
+            vec!["chvctl", "image", "delete", "img-1"],
+            Some(("delete image", "img-1")),
+        ),
+        (
+            vec!["chvctl", "network", "delete", "net-1"],
+            Some(("delete network", "net-1")),
+        ),
+        (
+            vec!["chvctl", "node", "remove", "n-1", "--reason", "retire"],
+            Some(("remove node", "n-1")),
+        ),
+        (
+            vec![
+                "chvctl",
+                "node",
+                "revoke-certificate",
+                "n-1",
+                "--reason",
+                "compromise",
+            ],
+            Some(("revoke node certificate", "n-1")),
+        ),
+        (
+            vec!["chvctl", "user", "delete", "u-victim"],
+            Some(("delete user", "u-victim")),
+        ),
+        (vec!["chvctl", "vm", "list"], None),
+        (vec!["chvctl", "volume", "migration-status", "vol-1"], None),
+        (vec!["chvctl", "version"], None),
+        (vec!["chvctl", "completion", "bash"], None),
+    ];
+    for (args, expected) in cases {
+        let cli = chvctl::cli::Cli::try_parse_from(&args)
+            .unwrap_or_else(|e| panic!("failed to parse {args:?}: {e}"));
+        let mapped = cli.command.destructive_confirmation_target();
+        assert_eq!(mapped, expected, "args {args:?}");
+    }
 }
 
 /// Destructive confirmation: non-TTY without `--yes` refuses before any
@@ -1393,6 +1629,271 @@ async fn destructive_confirmation_row() {
     )
     .await
     .expect("matching scripted confirmation deletes the VM");
+}
+
+/// Every destructive command path: non-TTY refusal (zero HTTP requests),
+/// mismatched typed name refusal (zero requests), matching scripted answer,
+/// and `--yes`, including the force-reclaim and force-release explicit gates.
+#[tokio::test]
+async fn destructive_confirmation_vm_delete_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        h.seed_vm_desired_state("vm-1").await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = vm::execute_with_confirmation(
+            &h.client(Some(token)),
+            vm::VmCommands::Delete {
+                vm_id: "vm-1".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vm-1"),
+        )
+        .await;
+        mode.assert_result("vm delete", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_volume_delete_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_data_volume("vol-del", None).await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = volume::execute_with_confirmation(
+            &h.client(Some(token)),
+            volume::VolumeCommands::Delete {
+                volume_id: "vol-del".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vol-del"),
+        )
+        .await;
+        mode.assert_result("volume delete", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_volume_force_reclaim_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        let token = h.seed_jwt_as("admin").await;
+        let result = volume::execute_with_confirmation(
+            &h.client(Some(token)),
+            volume::VolumeCommands::ForceReclaimCloneTarget {
+                volume_id: "vol-2".to_string(),
+                confirm: true,
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vol-2"),
+        )
+        .await;
+        mode.assert_result("volume force-reclaim-clone-target", result, &h);
+        if mode.succeeded() {
+            h.mutations.assert_recorded("reclaim_clone_target:vol-2");
+        } else {
+            assert!(h.mutations.calls().is_empty(), "{mode:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_volume_force_release_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_volume("vol-lease").await;
+        sqlx::query(
+            "INSERT INTO volume_lease \
+             (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+              acquired_unix_ms, renewed_unix_ms, expires_unix_ms, violation_reason) \
+             VALUES ('vol-lease', 'n-1', 1, 'fenced', 'op-lease-force', 'write', \
+                     1000, 1000, 31000, 'writer could not be fenced')",
+        )
+        .execute(&h.pool)
+        .await
+        .expect("seed fenced volume lease");
+        let token = h.seed_jwt_as("admin").await;
+        let result = volume::execute_with_confirmation(
+            &h.client(Some(token)),
+            volume::VolumeCommands::ForceReleaseLease {
+                volume_id: "vol-lease".to_string(),
+                holder: "n-1".to_string(),
+                epoch: 1,
+                confirm_holder: "n-1".to_string(),
+                confirm_violation_reason: None,
+                reason: "inspected export; holder confirmed stopped".to_string(),
+                confirm: "force-release".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("vol-lease"),
+        )
+        .await;
+        mode.assert_result("volume force-release-lease", result, &h);
+        if mode.succeeded() {
+            let released: Option<i64> = sqlx::query_scalar(
+                "SELECT released_unix_ms FROM volume_lease WHERE volume_id = 'vol-lease'",
+            )
+            .fetch_one(&h.pool)
+            .await
+            .expect("read released lease");
+            assert!(released.is_some(), "force-release must clear the lease");
+        }
+    }
+}
+
+#[tokio::test]
+async fn volume_force_release_lease_markers_fail_closed_before_confirmation() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_volume("vol-lease").await;
+    let token = h.seed_jwt_as("admin").await;
+    let client = h.client(Some(token));
+    let base = |confirm: &str, reason: &str, confirm_holder: &str| -> volume::VolumeCommands {
+        volume::VolumeCommands::ForceReleaseLease {
+            volume_id: "vol-lease".to_string(),
+            holder: "n-1".to_string(),
+            epoch: 1,
+            confirm_holder: confirm_holder.to_string(),
+            confirm_violation_reason: None,
+            reason: reason.to_string(),
+            confirm: confirm.to_string(),
+        }
+    };
+    for (label, expected) in [
+        ("wrong confirm marker", "--confirm must be exactly"),
+        ("blank reason", "--reason is required"),
+        ("holder mismatch", "--confirm-holder must repeat"),
+    ] {
+        for confirmation in [Confirmation::assume_yes(), Confirmation::non_interactive()] {
+            let command = match label {
+                "wrong confirm marker" => base("yes", "inspected", "n-1"),
+                "blank reason" => base("force-release", "   ", "n-1"),
+                "holder mismatch" => base("force-release", "inspected", "n-2"),
+                _ => unreachable!("fixed marker table"),
+            };
+            let err = volume::execute_with_confirmation(
+                &client,
+                command,
+                &OutputFormat::Json,
+                &confirmation,
+            )
+            .await
+            .expect_err("invalid marker must fail closed");
+            assert!(matches!(err, CliError::Usage(_)), "{label}: {err:?}");
+            let message = err.to_string();
+            assert!(message.contains(expected), "{label}: {message}");
+            assert!(
+                !message.contains("TTY"),
+                "{label}: marker checks must run before destructive confirmation: {message}"
+            );
+            assert_eq!(h.request_count(), 0, "{label}: no request may be sent");
+        }
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_image_delete_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_image("img-1").await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = image::execute_with_confirmation(
+            &h.client(Some(token)),
+            image::ImageCommands::Delete {
+                image_id: "img-1".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("img-1"),
+        )
+        .await;
+        mode.assert_result("image delete", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_network_delete_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_network("net-1").await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = network::execute_with_confirmation(
+            &h.client(Some(token)),
+            network::NetworkCommands::Delete {
+                network_id: "net-1".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("net-1"),
+        )
+        .await;
+        mode.assert_result("network delete", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_node_remove_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        let token = h.seed_jwt_as("admin").await;
+        let result = node::execute_with_confirmation(
+            &h.client(Some(token)),
+            node::NodeCommands::Remove {
+                node_id: "n-1".to_string(),
+                allow_workload_stop: true,
+                reason: "retire hardware".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("n-1"),
+        )
+        .await;
+        mode.assert_result("node remove", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_node_revoke_certificate_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node_with_serial("n-1", "0a3f7b2c").await;
+        let token = h.seed_jwt_as("admin").await;
+        let result = node::execute_with_confirmation(
+            &h.client(Some(token)),
+            node::NodeCommands::RevokeCertificate {
+                node_id: "n-1".to_string(),
+                certificate_serial: None,
+                reason: "host compromise".to_string(),
+                expires_at: None,
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("n-1"),
+        )
+        .await;
+        mode.assert_result("node revoke-certificate", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_user_delete_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_user("u-victim", "victim").await;
+        let token = h.seed_jwt_as("admin").await;
+        let result = user::execute_with_confirmation(
+            &h.client(Some(token)),
+            user::UserCommands::Delete {
+                user_id: "u-victim".to_string(),
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("u-victim"),
+        )
+        .await;
+        mode.assert_result("user delete", result, &h);
+    }
 }
 
 /// Binary-level stream contract: with `--output json|yaml`, stdout is only
@@ -1541,9 +2042,11 @@ async fn cli_profile_and_env_config_row() {
 }
 
 /// Shell completion is generated locally for bash/zsh/fish and never needs a
-/// server (the command bypasses config/TLS/compat startup).
+/// server (the command bypasses config/TLS/compat startup). Generated scripts
+/// are syntax-checked with each available shell (`bash -n`/`zsh -n`/`fish -n`).
 #[tokio::test]
 async fn cli_completion_command_row() {
+    let dir = tempfile::tempdir().expect("completion tempdir");
     for shell in ["bash", "zsh", "fish"] {
         let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
             .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-completion-test")
@@ -1565,6 +2068,390 @@ async fn cli_completion_command_row() {
             !String::from_utf8_lossy(&out.stderr).contains("Hint: no BFF server configured"),
             "{shell} completion must not touch server config"
         );
+
+        let script = dir.path().join(format!("completion.{shell}"));
+        std::fs::write(&script, &out.stdout).expect("write completion script");
+        let check = tokio::process::Command::new(shell)
+            .args(["-n", script.to_str().expect("utf-8 temp path")])
+            .output()
+            .await;
+        match check {
+            Ok(check) => assert!(
+                check.status.success(),
+                "{shell} -n rejected generated script: {}",
+                String::from_utf8_lossy(&check.stderr)
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Shell not installed on this runner; generation itself still
+                // passed above.
+            }
+            Err(error) => panic!("failed to spawn {shell} -n: {error}"),
+        }
+    }
+}
+
+/// Binary-level startup checks: malformed TOML is a loud startup error, a
+/// missing config preserves the default server with a stderr hint, and the
+/// hint never pollutes stdout.
+#[tokio::test]
+async fn cli_config_startup_errors_and_default_hint_row() {
+    let dir = tempfile::tempdir().expect("config tempdir");
+    std::fs::create_dir_all(dir.path().join("chvctl")).expect("config dir");
+    std::fs::write(dir.path().join("chvctl/config.toml"), "not = [valid toml\n")
+        .expect("write malformed config");
+
+    let malformed = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["--output", "json", "version"])
+        .output()
+        .await
+        .expect("run chvctl with malformed config");
+    assert!(
+        !malformed.status.success(),
+        "malformed config must fail startup; stdout: {}",
+        String::from_utf8_lossy(&malformed.stdout)
+    );
+    assert!(
+        malformed.stdout.is_empty(),
+        "startup errors must not print stdout"
+    );
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(
+        stderr.contains("failed to parse chvctl config"),
+        "stderr: {stderr}"
+    );
+
+    let empty = tempfile::tempdir().expect("empty config tempdir");
+    let defaulted = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", empty.path())
+        .env_remove("CHVCTL_SERVER")
+        .env_remove("CHVCTL_TOKEN")
+        .env_remove("CHVCTL_CA_CERT")
+        .args([
+            "--output",
+            "json",
+            "--ca-cert",
+            "/nonexistent/chvctl-review-ca.pem",
+            "version",
+        ])
+        .output()
+        .await
+        .expect("run chvctl unconfigured");
+    assert!(
+        !defaulted.status.success(),
+        "missing CA file must fail startup"
+    );
+    assert!(defaulted.stdout.is_empty(), "hint goes to stderr only");
+    let stderr = String::from_utf8_lossy(&defaulted.stderr);
+    assert!(
+        stderr.contains("Hint: no BFF server configured; using default"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("http://localhost:8080"), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("failed to parse chvctl config"),
+        "missing config must keep defaults: {stderr}"
+    );
+}
+
+/// Binary-level machine stdout for `login`: json/yaml emit exactly one
+/// structured document and the human status line goes to stderr.
+#[tokio::test]
+async fn cli_login_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        let hash = bcrypt::hash("binary-login-password", 12).expect("hash login password");
+        sqlx::query(
+            "INSERT INTO users (user_id, username, password_hash, role, must_change_password) \
+             VALUES ('u-login-binary', 'binarylogin', ?, 'viewer', 0)",
+        )
+        .bind(&hash)
+        .execute(&h.pool)
+        .await
+        .expect("seed binary login user");
+        let dir = tempfile::tempdir().expect("login config tempdir");
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", dir.path())
+            .args([
+                "--server",
+                &h.url,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "login",
+                "--username",
+                "binarylogin",
+                "--password",
+                "binary-login-password",
+            ])
+            .output()
+            .await
+            .expect("run chvctl login");
+        assert!(
+            out.status.success(),
+            "{output}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("login stdout is one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("login stdout is one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(
+            doc,
+            serde_json::json!({
+                "status": "authenticated",
+                "username": "binarylogin",
+                "credentials_saved": true,
+            }),
+            "{output}: {stdout}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Login successful"), "{output}: {stderr}");
+        let credentials = std::fs::read_to_string(dir.path().join("chvctl/credentials"))
+            .expect("credentials written");
+        assert!(!credentials.trim().is_empty());
+    }
+}
+
+/// Binary-level machine stdout for `version`: one document in json/yaml for
+/// both an available server and unavailable (404/transport error) branches.
+#[tokio::test]
+async fn cli_version_machine_stdout_row() {
+    let h = Harness::start().await;
+    for output in ["json", "yaml"] {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-version-test")
+            .args(["--server", &h.url, "--output", output, "version"])
+            .output()
+            .await
+            .expect("run chvctl version");
+        assert!(
+            out.status.success(),
+            "{output}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("version stdout is one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("version stdout is one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["client"]["api_schema"], "v1", "{output}: {stdout}");
+        assert_eq!(doc["server"]["status"], "available", "{output}: {stdout}");
+        assert!(doc["server"]["version"].is_string(), "{output}: {stdout}");
+        assert!(
+            doc["server"]["api_schema"].is_string(),
+            "{output}: {stdout}"
+        );
+    }
+
+    // 404 branch: a server that does not expose the version probe.
+    let app = axum::Router::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 404 listener");
+    let addr = listener.local_addr().expect("404 listener addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("404 test server");
+    });
+    let missing = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-version-test")
+        .args([
+            "--server",
+            &format!("http://{addr}"),
+            "--output",
+            "json",
+            "version",
+        ])
+        .output()
+        .await
+        .expect("run chvctl version against 404 server");
+    assert!(
+        missing.status.success(),
+        "version reports unavailable rather than failing: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&missing.stdout).expect("one JSON document");
+    assert_eq!(doc["server"]["status"], "unavailable");
+    assert!(
+        doc["server"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("404")),
+        "{doc}"
+    );
+
+    // Transport-error branch: a closed local port.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind closed port");
+    let closed_addr = closed.local_addr().expect("closed addr");
+    drop(closed);
+    let unreachable = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-version-test")
+        .args([
+            "--server",
+            &format!("http://{closed_addr}"),
+            "--output",
+            "yaml",
+            "version",
+        ])
+        .output()
+        .await
+        .expect("run chvctl version against closed port");
+    assert!(
+        unreachable.status.success(),
+        "version reports unavailable rather than failing: {}",
+        String::from_utf8_lossy(&unreachable.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&unreachable.stdout);
+    let doc: Value = serde_saphyr::from_str(&stdout).expect("one YAML document");
+    assert_eq!(doc["server"]["status"], "unavailable", "{stdout}");
+    assert!(
+        doc["server"]["reason"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty()),
+        "{doc}"
+    );
+}
+
+/// Binary-level machine stdout for `volume migrate --wait`: one combined
+/// accepted/status document in json/yaml, with all progress on stderr.
+#[tokio::test]
+async fn cli_volume_migrate_wait_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_volume("vol-migrate").await;
+        let token = h.seed_jwt_as("operator").await;
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-migrate-test")
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "volume",
+                "migrate",
+                "vol-migrate",
+                "--expected-generation",
+                "7",
+                "--export-ref",
+                "exp-shared",
+                "--wait",
+            ])
+            .output()
+            .await
+            .expect("run chvctl volume migrate --wait");
+        assert!(
+            out.status.success(),
+            "{output}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["accepted"]["task_id"], "op-vol-migrate", "{doc}");
+        assert_eq!(doc["accepted"]["volume_id"], "vol-migrate", "{doc}");
+        assert_eq!(doc["status"]["phase"], "completed", "{doc}");
+        assert_eq!(doc["status"]["terminal"], true, "{doc}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("WARNING: this is an OFFLINE volume migration"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Volume migration accepted"), "{stderr}");
+        assert!(stderr.contains("phase=completed"), "{stderr}");
+    }
+}
+
+/// Binary-level destructive confirmation refusal: every destructive command
+/// without a TTY and without `--yes` refuses before config load or any server
+/// connection, while stdout stays empty.
+#[tokio::test]
+async fn cli_destructive_non_tty_refuses_before_startup_row() {
+    let dir = tempfile::tempdir().expect("config tempdir");
+    std::fs::create_dir_all(dir.path().join("chvctl")).expect("config dir");
+    std::fs::write(dir.path().join("chvctl/config.toml"), "not = [valid toml\n")
+        .expect("write malformed config");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    let url = format!("http://{}", listener.local_addr().expect("listener addr"));
+
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["vm", "delete", "vm-1"],
+        vec!["volume", "delete", "vol-1"],
+        vec!["volume", "force-reclaim-clone-target", "vol-2", "--confirm"],
+        vec![
+            "volume",
+            "force-release-lease",
+            "vol-3",
+            "--holder",
+            "n-1",
+            "--epoch",
+            "1",
+            "--confirm-holder",
+            "n-1",
+            "--reason",
+            "inspected",
+            "--confirm",
+            "force-release",
+        ],
+        vec!["image", "delete", "img-1"],
+        vec!["network", "delete", "net-1"],
+        vec!["node", "remove", "n-1", "--reason", "retire"],
+        vec![
+            "node",
+            "revoke-certificate",
+            "n-1",
+            "--reason",
+            "compromise",
+        ],
+        vec!["user", "delete", "u-victim"],
+    ];
+    for command in commands {
+        let args = ["--server", url.as_str(), "--output", "json"];
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", dir.path())
+            .stdin(std::process::Stdio::null())
+            .args(args)
+            .args(&command)
+            .output()
+            .await
+            .unwrap_or_else(|e| panic!("run chvctl {command:?}: {e}"));
+        assert!(
+            !out.status.success(),
+            "{command:?} must refuse without TTY/--yes"
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{command:?}: refusal must not write stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("TTY"), "{command:?}: {stderr}");
+        assert!(stderr.contains("--yes"), "{command:?}: {stderr}");
+        assert!(
+            !stderr.contains("failed to parse chvctl config"),
+            "{command:?}: refusal must precede config load/startup: {stderr}"
+        );
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("{command:?}: refusal must not connect to server: {other:?}"),
+        }
     }
 }
 
@@ -3025,22 +3912,28 @@ async fn volume_force_reclaim_clone_target_row() {
     let token = h.seed_jwt_as("admin").await;
     let client = h.client(Some(token));
 
-    let refused = volume::execute(
+    let refused = volume::execute_with_confirmation(
         &client,
         volume::VolumeCommands::ForceReclaimCloneTarget {
             volume_id: "vol-2".to_string(),
             confirm: false,
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await;
     assert!(
         matches!(refused, Err(CliError::Usage(_))),
         "without --confirm the CLI must refuse before any request: {refused:?}"
     );
+    assert_eq!(
+        h.request_count(),
+        0,
+        "the unconfirmed invocation must not reach the BFF"
+    );
     assert!(
         h.mutations.calls().is_empty(),
-        "the unconfirmed invocation must not reach the BFF"
+        "the unconfirmed invocation must not reach the mutation service"
     );
 
     volume::execute_with_confirmation(

@@ -128,9 +128,10 @@ pub enum VmCommands {
 }
 
 /// Build the BFF `/v1/vms` list request body using the exact filter keys the
-/// UI/BFF contract accepts (`query`, `powerState`, `nodeId`). `--label` is
-/// rejected locally because neither the BFF filter contract nor VM list items
-/// support labels yet; sending an invented key would only produce a 400.
+/// UI/BFF contract accepts (`query`, `powerState`, `health`, `nodeId`).
+/// `--label` is rejected locally because neither the BFF filter contract nor
+/// VM list items support labels yet; sending an invented key would only
+/// produce a 400.
 fn build_vm_list_body(
     state: Option<String>,
     node: Option<String>,
@@ -142,8 +143,8 @@ fn build_vm_list_body(
         if !label.is_empty() {
             return Err(CliError::Usage(format!(
                 "--label {label:?} is not supported: the BFF VM list filter \
-                 contract accepts query, powerState, and nodeId, and VM list \
-                 items expose no labels yet"
+                 contract accepts query, powerState, health, and nodeId, and VM \
+                 list items expose no labels yet"
             )));
         }
     }
@@ -202,13 +203,13 @@ pub async fn execute_with_confirmation(
                 &items,
                 &["vm_id", "name", "power_state", "node_id", "cpu", "memory"],
                 format,
-            );
+            )?;
         }
         VmCommands::Get { vm_id } => {
             let resp = client
                 .post("/v1/vms/get", &json!({ "vm_id": vm_id }))
                 .await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VmCommands::Create {
             name,
@@ -319,7 +320,7 @@ pub async fn execute_with_confirmation(
             }
             let resp = client.post("/v1/vms/create", &body).await?;
             output::print_status(format, create_acceptance_line(&name, &resp)?);
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VmCommands::Start { vm_id } => {
             let body = json!({ "vm_id": vm_id, "action": "start", "force": false });
@@ -343,7 +344,7 @@ pub async fn execute_with_confirmation(
             let body = json!({ "vm_id": vm_id });
             let resp = client.post("/v1/vms/delete", &body).await?;
             output::print_status(format, delete_acceptance_line(&vm_id, &resp)?);
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         VmCommands::Migrate {
             vm_id,
@@ -395,7 +396,7 @@ pub async fn execute_with_confirmation(
                 .post_multipart("/v1/vms/import", &name, &file_name, bytes)
                 .await?;
             output::print_status(format, "VM import initiated.");
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
     }
     Ok(())
