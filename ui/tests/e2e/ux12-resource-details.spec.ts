@@ -495,8 +495,9 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(tabs.getByRole('link', { name: /Tasks/ })).toHaveAttribute('aria-current', 'page');
 		await expect(page.getByRole('heading', { name: 'Instance tasks' })).toBeVisible();
 
-		await tabs.getByRole('link', { name: 'Configuration' }).click();
-		await expect(page).toHaveURL(/\?tab=configuration$/);
+		await tabs.getByRole('link', { name: 'Hardware' }).click();
+		await expect(page).toHaveURL(/\?tab=hardware$/);
+		await expect(page.getByRole('heading', { name: 'Compute' })).toBeVisible();
 		await expect(page.getByRole('heading', { name: 'Instance configuration' })).toBeVisible();
 		const config = cardForHeading(page, 'Instance configuration');
 		await expect(config.getByRole('link', { name: 'node-1' })).toHaveAttribute(

@@ -48,6 +48,18 @@ describe('vm detail page load generation exposure', () => {
 		vi.mocked(getVm).mockReset();
 	});
 
+	it('maps the legacy configuration query alias to the Hardware tab', async () => {
+		vi.mocked(getVm).mockResolvedValue(vmResponse(7) as any);
+
+		const result = (await load({
+			params: { id: 'vm-1' },
+			url: createUrl('configuration')
+		} as Parameters<typeof load>[0])) as any;
+
+		expect(result.detail.currentTab).toBe('hardware');
+		expect(result.detail.sections).toContainEqual({ id: 'hardware', label: 'Hardware' });
+	});
+
 	it('carries desired_generation into the detail summary and configuration', async () => {
 		vi.mocked(getVm).mockResolvedValue(vmResponse(7) as any);
 
@@ -157,11 +169,11 @@ describe('vm detail page load generation exposure', () => {
 		);
 		const notFound = (await load({
 			params: { id: 'vm-1' },
-			url: createUrl('configuration')
+			url: createUrl('hardware')
 		} as Parameters<typeof load>[0])) as any;
 		expect(notFound.detail).toMatchObject({
 			state: 'error',
-			currentTab: 'configuration',
+			currentTab: 'hardware',
 			errorMessage: 'not found',
 			errorKind: 'not-found',
 			errorStatus: 404
