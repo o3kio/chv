@@ -387,6 +387,126 @@ async fn tasks_list_surfaces_the_terminal_cause() {
 }
 
 #[tokio::test]
+async fn tasks_list_terminal_within_filters_recent_terminal_operations_only() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    // Recent terminal row: included.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at, completed_at) \
+         VALUES ('op-recent-terminal', 'recent-terminal-op', 'vm', 'vm-1', 'CreateVm', 'Succeeded', \
+                 'u-ops', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 seconds'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed recent terminal operation");
+
+    // Old terminal row: excluded by the 60s completion window.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at, completed_at) \
+         VALUES ('op-old-terminal-window', 'old-terminal-window-op', 'vm', 'vm-1', 'CreateVm', 'Succeeded', \
+                 'u-ops', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-120 seconds'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed old terminal operation");
+
+    // Recent and old non-terminal rows: excluded even when recently updated.
+    for (operation_id, offset) in [
+        ("op-recent-nonterminal-window", "-5 seconds"),
+        ("op-old-nonterminal-window", "-120 seconds"),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, requested_at, created_at, updated_at) \
+             VALUES (?, ?, 'vm', 'vm-1', 'MigrateVm', 'Running', 'u-ops', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now', ?), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now', ?), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now', ?))",
+        )
+        .bind(operation_id)
+        .bind(format!("window-{operation_id}"))
+        .bind(offset)
+        .bind(offset)
+        .bind(offset)
+        .execute(&state.pool)
+        .await
+        .expect("seed non-terminal operation");
+    }
+
+    let (status, body) = post_json(
+        state.clone(),
+        "/v1/tasks",
+        Some(&token),
+        r#"{"sort":{"field":"finished_unix_ms","direction":"desc"},"filters":{"terminal_within":"60s"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["filters"]["applied"]["terminal_within"], "60s");
+    assert_eq!(
+        body["items"][0]["event_unix_ms"], body["items"][0]["finished_unix_ms"],
+        "list event_unix_ms must use the completion/update/request timestamp chain"
+    );
+    let ids: Vec<&str> = body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["op-recent-terminal"],
+        "only recent terminal operations may surface: {body}"
+    );
+
+    // The alias and bound duration parsing are canonicalized.
+    let (status, alias_body) = post_json(
+        state.clone(),
+        "/v1/tasks",
+        Some(&token),
+        r#"{"filters":{"terminalwithin":" 30S "}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{alias_body}");
+    assert_eq!(alias_body["filters"]["applied"]["terminal_within"], "30s");
+
+    for malformed in ["", "abc", "0s", "-5s", "86401s", "60ms"] {
+        let payload = serde_json::json!({"filters": {"terminal_within": malformed}});
+        let (status, error_body) = post_json(
+            state.clone(),
+            "/v1/tasks",
+            Some(&token),
+            &payload.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "terminal_within {malformed:?} should be rejected: {error_body}"
+        );
+        assert_eq!(error_body["code"], "BAD_REQUEST");
+        let message = error_body["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("terminal_within") && message.contains("60s"),
+            "error must name the filter and expected example: {error_body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn tasks_get_surfaces_the_terminal_cause() {
     let state = build_state().await;
     let token = seed_jwt(&state).await;
@@ -480,6 +600,263 @@ async fn tasks_stream_surfaces_the_terminal_cause() {
     let item = &payload["items"][0];
     assert_eq!(item["task_id"].as_str(), Some("op-sse"));
     assert_cause_surfaced(item);
+}
+
+/// Read SSE events until the next JSON data payload arrives.
+async fn next_sse_items<S, E>(stream: &mut S, buffer: &mut String) -> serde_json::Value
+where
+    S: tokio_stream::Stream<Item = Result<axum::body::Bytes, E>> + Unpin,
+    E: std::fmt::Debug,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        while let Some(index) = buffer.find("\n\n") {
+            let frame: String = buffer.drain(..index + 2).collect();
+            let payload = frame
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .find_map(|data| serde_json::from_str::<serde_json::Value>(data).ok());
+            if let Some(payload) = payload {
+                return payload;
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for an SSE data frame"
+        );
+        let chunk = tokio::time::timeout(remaining, stream.next())
+            .await
+            .expect("SSE data frame within 15s")
+            .expect("stream produced a frame")
+            .expect("frame is bytes");
+        buffer.push_str(std::str::from_utf8(&chunk).expect("utf8 chunk"));
+    }
+}
+
+/// A long-running operation whose request/update are older than the 30-second
+/// recent-activity window must still be streamed while non-terminal; after it
+/// transitions to a terminal status its updated_at enters the window and the
+/// terminal frame is delivered. Even when 100 old stuck non-terminal rows
+/// remain eligible, recency-of-update ordering keeps the target visible in the
+/// first frame and its terminal transition in the next frame. An old terminal
+/// operation stays excluded.
+#[tokio::test]
+async fn tasks_stream_keeps_long_running_operations_until_terminal() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at) \
+         VALUES ('op-long-running', 'long-running-op', 'vm', 'vm-1', 'MigrateVm', 'Running', \
+                 'u-ops', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-50 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-50 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-40 seconds'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed long-running operation");
+
+    // Enough old stuck non-terminal rows to fill the LIMIT 100 window on their
+    // own. Recency-of-update ordering must not let them starve the target.
+    for i in 0..100 {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, requested_at, created_at, updated_at) \
+             VALUES (?, ?, 'vm', 'vm-1', 'CreateVm', 'Running', 'u-ops', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'))",
+        )
+        .bind(format!("op-stuck-{i:03}"))
+        .bind(format!("stuck-op-{i:03}"))
+        .execute(&state.pool)
+        .await
+        .expect("seed stuck non-terminal operation");
+    }
+
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at, completed_at) \
+         VALUES ('op-old-terminal', 'old-terminal-op', 'vm', 'vm-1', 'CreateVm', 'Succeeded', \
+                 'u-ops', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed old terminal operation");
+
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/tasks/stream")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buffer = String::new();
+    let first = next_sse_items(&mut stream, &mut buffer).await;
+    let first_items = first["items"].as_array().expect("items array");
+    let first_ids: Vec<&str> = first_items
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    assert_eq!(
+        first_items.len(),
+        100,
+        "LIMIT 100 window is full with target plus stuck rows"
+    );
+    assert_eq!(
+        first_ids.first().copied(),
+        Some("op-long-running"),
+        "newest-updated operation must lead the frame: {first_ids:?}"
+    );
+    assert!(
+        !first_ids.contains(&"op-old-terminal"),
+        "old terminal operation must be excluded: {first_ids:?}"
+    );
+    let running = first_items
+        .iter()
+        .find(|item| item["task_id"].as_str() == Some("op-long-running"))
+        .expect("running item present");
+    assert_eq!(running["status"].as_str(), Some("Running"));
+    assert_no_cause(running, "op-long-running");
+
+    sqlx::query(
+        "UPDATE operations \
+         SET status = 'Succeeded', \
+             completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE operation_id = 'op-long-running'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("mark long-running operation succeeded");
+    // Force an exact same-second updated_at tie between the target and all 100
+    // stuck non-terminal rows. Without terminal-first tie ordering the target
+    // (`op-long-running`, lexicographically smaller) would sort after every
+    // `op-stuck-*` row by operation_id DESC and fall outside LIMIT 100.
+    sqlx::query(
+        "UPDATE operations \
+         SET updated_at = (SELECT updated_at FROM operations WHERE operation_id = 'op-long-running') \
+         WHERE operation_id LIKE 'op-stuck-%'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("tie stuck operation updated_at to target");
+
+    let next = next_sse_items(&mut stream, &mut buffer).await;
+    let next_items = next["items"].as_array().expect("items array");
+    let next_ids: Vec<&str> = next_items
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    assert_eq!(
+        next_ids.first().copied(),
+        Some("op-long-running"),
+        "same-second terminal tie must lead and stay inside LIMIT 100: {next_ids:?}"
+    );
+    let completed = next_items
+        .iter()
+        .find(|item| item["task_id"].as_str() == Some("op-long-running"))
+        .unwrap_or_else(|| panic!("terminal transition missing from frame: {next_items:?}"));
+    assert_eq!(completed["status"].as_str(), Some("Succeeded"));
+    assert_no_cause(completed, "op-long-running");
+    let completed_event_ms = completed["event_unix_ms"]
+        .as_i64()
+        .expect("event_unix_ms present");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(
+        completed_event_ms > now_ms - 30_000,
+        "terminal event timestamp must reflect completion/update time: {completed_event_ms} vs {now_ms}"
+    );
+    assert!(
+        !next_items
+            .iter()
+            .any(|item| item["task_id"].as_str() == Some("op-old-terminal")),
+        "old terminal operation must remain excluded"
+    );
+}
+
+#[tokio::test]
+async fn tasks_stream_orders_by_coalesced_updated_at_when_raw_updated_at_is_empty() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    // Recent terminal row whose raw updated_at is empty: WHERE eligibility and
+    // ORDER BY must both use the coalesced update/event timestamp.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at, completed_at) \
+         VALUES ('op-empty-updated', 'empty-updated-op', 'vm', 'vm-1', 'CreateVm', 'Succeeded', \
+                 'u-ops', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 '', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed empty-updated operation");
+
+    // Ordinary recent row whose non-empty raw updated_at is 10s older than the
+    // empty-updated row's completed_at; raw ORDER BY updated_at DESC would put
+    // the empty string last instead of first.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, requested_at, created_at, updated_at, completed_at) \
+         VALUES ('op-normal-updated', 'normal-updated-op', 'vm', 'vm-1', 'CreateVm', 'Succeeded', \
+                 'u-ops', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-60 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 seconds'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now','-10 seconds'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed normal-updated operation");
+
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/tasks/stream")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buffer = String::new();
+    let frame = next_sse_items(&mut stream, &mut buffer).await;
+    let ids: Vec<&str> = frame["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec!["op-empty-updated", "op-normal-updated"],
+        "coalesced ORDER BY must use completed_at when raw updated_at is empty: {frame}"
+    );
 }
 
 #[tokio::test]
@@ -714,4 +1091,167 @@ async fn overview_recent_tasks_surface_the_terminal_cause() {
     let tasks = body["recent_tasks"].as_array().expect("recent_tasks array");
     assert_eq!(tasks.len(), 1);
     assert_cause_surfaced(&tasks[0]);
+}
+
+#[tokio::test]
+async fn tasks_list_resource_kinds_filters_allowed_kinds_and_canonicalizes() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    for (operation_id, resource_kind, resource_id, operation_type) in [
+        ("op-kind-vm", " VM ", "vm-1", "CreateVm"),
+        ("op-kind-node", "node", "node-1", "DrainNode"),
+        ("op-kind-volume", "volume", "vol-1", "CreateVolume"),
+        ("op-kind-network", "network", "net-1", "CreateNetwork"),
+    ] {
+        seed_operation(
+            &state,
+            operation_id,
+            resource_kind,
+            resource_id,
+            operation_type,
+            "Running",
+            None,
+        )
+        .await;
+    }
+
+    let (status, body) = post_json(
+        state.clone(),
+        "/v1/tasks",
+        Some(&token),
+        r#"{"filters":{"resource_kinds":"vm,node"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["filters"]["applied"]["resource_kinds"], "vm,node");
+    let mut ids: Vec<&str> = body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["op-kind-node", "op-kind-vm"],
+        "resource_kinds must include vm+node only: {body}"
+    );
+
+    // Single-kind filter uses the same LOWER(TRIM(resource_kind)) predicate,
+    // matching the padded mixed-case vm row above.
+    let (status, single_body) = post_json(
+        state.clone(),
+        "/v1/tasks",
+        Some(&token),
+        r#"{"filters":{"resource_kind":"vm"}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{single_body}");
+    assert_eq!(single_body["filters"]["applied"]["resource_kind"], "vm");
+    let mut single_ids: Vec<&str> = single_body["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    single_ids.sort_unstable();
+    assert_eq!(
+        single_ids,
+        vec!["op-kind-vm"],
+        "resource_kind must trim/lowercase stored kinds: {single_body}"
+    );
+
+    // Tokens are trimmed/lowercased, duplicates collapse preserving order,
+    // and the alias echoes the canonical key.
+    let (status, normalized_body) = post_json(
+        state.clone(),
+        "/v1/tasks",
+        Some(&token),
+        r#"{"filters":{"resourcekinds":" NODE , vm , node "}}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{normalized_body}");
+    assert_eq!(
+        normalized_body["filters"]["applied"]["resource_kinds"],
+        "node,vm"
+    );
+
+    for malformed in ["", " ", "vm,", "vm,,node", "vm,image", "all", "VM2"] {
+        let payload = serde_json::json!({"filters": {"resource_kinds": malformed}});
+        let (status, error_body) = post_json(
+            state.clone(),
+            "/v1/tasks",
+            Some(&token),
+            &payload.to_string(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "resource_kinds {malformed:?} should be rejected: {error_body}"
+        );
+        assert_eq!(error_body["code"], "BAD_REQUEST");
+        let message = error_body["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("resource_kinds") && message.contains("vm, node, volume, network"),
+            "error must name the filter and allowed kinds: {error_body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tasks_stream_resource_kinds_filter_is_normalized_and_case_insensitive() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+
+    for (operation_id, resource_kind, resource_id, operation_type) in [
+        ("op-stream-kind-vm", " VM ", "vm-1", "CreateVm"),
+        ("op-stream-kind-node", "node", "node-1", "DrainNode"),
+        ("op-stream-kind-volume", "volume", "vol-1", "CreateVolume"),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              requested_by, requested_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'Running', 'u-ops', \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-5 seconds'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-5 seconds'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now','-5 seconds'))",
+        )
+        .bind(operation_id)
+        .bind(format!("stream-kind-{operation_id}"))
+        .bind(resource_kind)
+        .bind(resource_id)
+        .bind(operation_type)
+        .execute(&state.pool)
+        .await
+        .expect("seed stream kind operation");
+    }
+
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("GET")
+        .uri("/v1/tasks/stream?resource_kinds=%20VM%20%2C%20node%2Cvm%20")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut stream = resp.into_body().into_data_stream();
+    let mut buffer = String::new();
+    let frame = next_sse_items(&mut stream, &mut buffer).await;
+    let mut ids: Vec<&str> = frame["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .filter_map(|item| item["task_id"].as_str())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec!["op-stream-kind-node", "op-stream-kind-vm"],
+        "uppercase/whitespace/duplicate resource_kinds tokens must filter vm+node only: {frame}"
+    );
 }

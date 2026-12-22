@@ -134,12 +134,15 @@
 			return {
 				...task,
 				status: { label: statusMeta.label, tone: statusMeta.tone, domain: 'task' as const, value: task.status },
-				started: new Date(task.started_unix_ms).toLocaleString('en-US', {
-					month: 'short',
-					day: 'numeric',
-					hour: 'numeric',
-					minute: '2-digit'
-				})
+				started:
+					task.started_unix_ms !== null
+						? new Date(task.started_unix_ms).toLocaleString('en-US', {
+								month: 'short',
+								day: 'numeric',
+								hour: 'numeric',
+								minute: '2-digit'
+							})
+						: 'Not recorded'
 			};
 		})
 	);
@@ -220,7 +223,10 @@
 									<span>{row.actor}</span>
 								</div>
 							{:else if column.key === 'duration'}
-								<DurationLine startedMs={row.started_unix_ms} finishedMs={row.finished_unix_ms} />
+								<DurationLine
+									startedMs={row.started_unix_ms ?? 0}
+									finishedMs={row.finished_unix_ms ?? undefined}
+								/>
 							{:else if typeof (row as any)[column.key] === 'object' && (row as any)[column.key]?.tone}
 								<StatusBadge
 									label={(row as any)[column.key].label}

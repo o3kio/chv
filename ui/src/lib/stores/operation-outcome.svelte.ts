@@ -73,8 +73,8 @@ export interface TerminalTaskLike {
 	resource_id?: string;
 	error_code?: string | null;
 	error_message?: string | null;
-	finished_unix_ms?: number;
-	event_unix_ms?: number;
+	finished_unix_ms?: number | null;
+	event_unix_ms?: number | null;
 }
 
 export interface RefreshScope {

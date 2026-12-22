@@ -1,6 +1,7 @@
 import { browser } from '$app/env';
 import { clearToken, isLoggedIn } from '#lib/api/client.ts';
 import { FRESHNESS_POLICY } from '#lib/webui/freshness.ts';
+import { TASK_RESOURCE_KINDS } from '#lib/webui/tasks-load.ts';
 import {
 	isTerminalOutcomeState,
 	normalizeRecordedStatus
@@ -17,21 +18,66 @@ export interface TaskUpdate {
 	summary: string;
 	resource_kind: string;
 	resource_id: string;
-	event_unix_ms: number;
+	event_unix_ms?: number | null;
+	finished_unix_ms?: number | null;
+	started_unix_ms?: number | null;
 	error_code?: string | null;
 	error_message?: string | null;
 }
 
 export type TaskStreamTransport = 'none' | 'sse' | 'polling';
 
+/**
+ * Defence-in-depth poll cadence while the SSE stream is open: detects a
+ * terminal transition that the SSE tick missed without downgrading the
+ * reported transport from `sse`.
+ */
+const SSE_SAFETY_POLL_INTERVAL_MS = 30_000;
+/** Server-relative completion window for the SSE safety poll. */
+const SSE_SAFETY_TERMINAL_WINDOW = '60s';
+// Defence-in-depth alongside SSE/fallback polling: page 1 alone can miss >50
+// recent terminal rows in the 60s safety window even after server-side
+// resource-kind scoping, so this poll must not be the sole delivery path.
+// Reuse the task-list vocabulary: these are the four real operation resource
+// kinds accepted by BFF task list filters; UI-only watch tokens such as
+// `image` have no server filter.
+const SUPPORTED_TASK_RESOURCE_KINDS: ReadonlySet<string> = new Set(TASK_RESOURCE_KINDS);
+const MAX_DELIVERED_OCCURRENCES = 500;
+const MAX_TRACKED_EVENT_TIMES = 500;
+
+/** Trim/lowercase/dedupe watched resource kinds once, preserving order. */
+function normalizeResourceKinds(kinds?: string[]): string[] {
+	if (!kinds) return [];
+	const seen = new Set<string>();
+	const normalized: string[] = [];
+	for (const rawKind of kinds) {
+		const kind = rawKind.trim().toLowerCase();
+		if (!kind || seen.has(kind)) continue;
+		seen.add(kind);
+		normalized.push(kind);
+	}
+	return normalized;
+}
+
 export class TaskStreamStore {
 	private abortCtrl: AbortController | null = null;
 	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-	// Map of task_id -> first-seen timestamp (ms). TTL-bounded so reconnects
-	// do not silently drop events that re-arrive after the window expires.
-	private seen = new Map<string, number>();
+	// Session-scoped bounded dedupe keyed by terminal occurrence
+	// (`task_id` + fingerprint: status + occurrence timestamp + failure cause).
+	// Applied uniformly to SSE, fallback polling, and safety polls. Each
+	// occurrence is remembered independently, so a reused operation_id can
+	// deliver A then B while a delayed/repeated A is still suppressed instead of
+	// regressing. Bounded FIFO Set with oldest eviction; suppressed duplicates
+	// do not refresh insertion order (only newly delivered occurrences are
+	// added). Residual: same-second same-status same-error reuse still produces
+	// the same occurrence key because server timestamps have 1s resolution.
+	private deliveredOccurrences = new Set<string>();
+	// Bounded per-task latest delivered numeric event timestamp used to drop
+	// out-of-order stale occurrences that arrive before their own key was seen.
+	private latestEventTimes = new Map<string, number>();
 	private pollTimer: ReturnType<typeof setInterval> | null = null;
 	private pollIntervalMs = FRESHNESS_POLICY.poll.taskFallbackMs;
+	private safetyPollTimer: ReturnType<typeof setInterval> | null = null;
 	// Incremented on session clear so an old SSE reader or in-flight polling
 	// response can never deliver account data into a new session.
 	private sessionGeneration = 0;
@@ -53,31 +99,110 @@ export class TaskStreamStore {
 	private reconnectDelay = 1000;
 	private readonly initialReconnectDelay = 1000;
 	private readonly maxReconnectDelay = 30000;
-	private readonly SEEN_TTL_MS = 60_000;
 
 	private isCurrentSession(generation: number): boolean {
 		return generation === this.sessionGeneration;
 	}
 
-	private pruneSeen(): void {
-		const cutoff = Date.now() - this.SEEN_TTL_MS;
-		for (const [id, ts] of this.seen) {
-			if (ts < cutoff) this.seen.delete(id);
+	private occurrenceKey(taskId: string, fingerprint: string): string {
+		return `${taskId}\u0000${fingerprint}`;
+	}
+
+	private rememberDeliveredOccurrence(key: string): void {
+		this.deliveredOccurrences.add(key);
+		while (this.deliveredOccurrences.size > MAX_DELIVERED_OCCURRENCES) {
+			const oldest = this.deliveredOccurrences.values().next().value;
+			if (oldest === undefined) break;
+			this.deliveredOccurrences.delete(oldest);
 		}
+	}
+
+	private rememberLatestEventTime(taskId: string, eventTime: number): void {
+		this.latestEventTimes.delete(taskId);
+		this.latestEventTimes.set(taskId, eventTime);
+		while (this.latestEventTimes.size > MAX_TRACKED_EVENT_TIMES) {
+			const oldest = this.latestEventTimes.keys().next().value;
+			if (oldest === undefined) break;
+			this.latestEventTimes.delete(oldest);
+		}
+	}
+
+	private numericEventTime(item: TaskUpdate): number | null {
+		const eventTime =
+			item.event_unix_ms ?? item.finished_unix_ms ?? item.started_unix_ms;
+		return typeof eventTime === 'number' && Number.isFinite(eventTime) ? eventTime : null;
+	}
+
+	private terminalFingerprint(item: TaskUpdate): string {
+		// Never fall back to Date.now(): missing timestamps must stay stable
+		// across repeated deliveries of the same row. Include the cause so a
+		// same-second reused operation_id with a different error is distinct.
+		// Residual: server timestamps have 1s resolution, so the same
+		// operation_id terminalizing to the same status with the same error
+		// fields within the same second can still collide; a monotonic event
+		// token would be required for a full guarantee.
+		const eventTime =
+			item.event_unix_ms ?? item.finished_unix_ms ?? item.started_unix_ms ?? '';
+		const errorCode = item.error_code ?? '';
+		const errorMessage = item.error_message ?? '';
+		return `${item.status}\u0000${eventTime}\u0000${errorCode}\u0000${errorMessage}`;
+	}
+
+	private matchesWatchedScope(item: TaskUpdate): boolean {
+		const watched = this.lastResourceKinds;
+		if (!watched || watched.length === 0) return true;
+		const itemKind = (item.resource_kind ?? '').trim().toLowerCase();
+		if (!itemKind) return false;
+		return watched.includes(itemKind);
+	}
+
+	private taskListRequestBody(safety: boolean): Record<string, unknown> {
+		const filters: Record<string, string> = {};
+		if (safety) filters.terminal_within = SSE_SAFETY_TERMINAL_WINDOW;
+		// The list API filters only the four real operation resource kinds
+		// (vm/node/volume/network). UI-only watch tokens such as `image` cannot
+		// be server-filtered: if any watched kind is outside that set, omit both
+		// kind filters and rely on client-side matchesWatchedScope over the
+		// returned rows. If every watched kind is supported, narrow server-side.
+		const watched = this.lastResourceKinds ?? [];
+		const allWatchedSupported =
+			watched.length > 0 &&
+			watched.every((kind) => SUPPORTED_TASK_RESOURCE_KINDS.has(kind));
+		if (allWatchedSupported) {
+			if (watched.length === 1) {
+				filters.resource_kind = watched[0];
+			} else {
+				filters.resource_kinds = watched.join(',');
+			}
+		}
+		const body: Record<string, unknown> = {
+			page: 1,
+			page_size: 50,
+			sort: { field: 'finished_unix_ms', direction: 'desc' }
+		};
+		if (Object.keys(filters).length > 0) body.filters = filters;
+		return body;
 	}
 
 	private processTerminalItems(
 		items: TaskUpdate[],
-		source: 'SSE' | 'polling',
+		source: 'SSE' | 'polling' | 'safety',
 		generation = this.sessionGeneration
 	): void {
 		if (!this.isCurrentSession(generation)) return;
-		this.pruneSeen();
 		for (const item of items) {
 			if (!this.isCurrentSession(generation)) return;
+			if (!this.matchesWatchedScope(item)) continue;
 			if (!isTerminalOutcomeState(normalizeRecordedStatus(item.status))) continue;
-			if (this.seen.has(item.task_id)) continue;
-			this.seen.set(item.task_id, Date.now());
+			const eventTime = this.numericEventTime(item);
+			if (eventTime !== null) {
+				const latest = this.latestEventTimes.get(item.task_id);
+				if (latest !== undefined && eventTime < latest) continue;
+			}
+			const key = this.occurrenceKey(item.task_id, this.terminalFingerprint(item));
+			if (this.deliveredOccurrences.has(key)) continue;
+			this.rememberDeliveredOccurrence(key);
+			if (eventTime !== null) this.rememberLatestEventTime(item.task_id, eventTime);
 			try {
 				this.onTaskCompleted?.(item);
 			} catch (cbErr) {
@@ -101,6 +226,7 @@ export class TaskStreamStore {
 		this.status = 'error';
 		this.transport = 'none';
 		this.stopPollingFallback();
+		this.stopSafetyPolling();
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
@@ -117,6 +243,14 @@ export class TaskStreamStore {
 	}
 
 	async pollOnce(): Promise<void> {
+		await this.pollTaskList(false);
+	}
+
+	private async pollSafety(): Promise<void> {
+		await this.pollTaskList(true);
+	}
+
+	private async pollTaskList(safety: boolean): Promise<void> {
 		if (this.authExpired || !isLoggedIn()) return;
 		const generation = this.sessionGeneration;
 		try {
@@ -124,9 +258,9 @@ export class TaskStreamStore {
 				method: 'POST',
 				credentials: 'include',
 				headers: {
-					'Content-Type': 'application/json',
+					'Content-Type': 'application/json'
 				},
-				body: JSON.stringify({ page: 1, page_size: 50 }),
+				body: JSON.stringify(this.taskListRequestBody(safety))
 			});
 			if (!this.isCurrentSession(generation)) return;
 			if (this.authExpired) return;
@@ -150,11 +284,14 @@ export class TaskStreamStore {
 				resource_kind: item.resource_kind ?? '',
 				resource_id: item.resource_id ?? '',
 				event_unix_ms:
-					item.event_unix_ms ?? item.finished_unix_ms ?? item.started_unix_ms ?? Date.now(),
+					item.event_unix_ms ??
+					item.finished_unix_ms ??
+					item.started_unix_ms ??
+					undefined,
 				error_code: item.error_code ?? null,
 				error_message: item.error_message ?? null
 			}));
-			this.processTerminalItems(items, 'polling', generation);
+			this.processTerminalItems(items, safety ? 'safety' : 'polling', generation);
 			this.lastPollSuccessAt = Date.now();
 			this.pollError = null;
 		} catch (err) {
@@ -170,6 +307,9 @@ export class TaskStreamStore {
 
 	startPollingFallback(intervalMs = FRESHNESS_POLICY.poll.taskFallbackMs) {
 		if (this.authExpired) return;
+		// The faster fallback poll owns the transport while active; never run
+		// the slower SSE safety poll alongside it.
+		this.stopSafetyPolling();
 		// Idempotent for repeated failure/recovery calls with the same cadence.
 		if (this.pollTimer && this.pollIntervalMs === intervalMs) {
 			this.transport = 'polling';
@@ -192,6 +332,32 @@ export class TaskStreamStore {
 		if (this.pollTimer) {
 			clearInterval(this.pollTimer);
 			this.pollTimer = null;
+		}
+	}
+
+	private startSafetyPolling() {
+		if (this.authExpired || this.safetyPollTimer) return;
+		const timerGeneration = this.sessionGeneration;
+		this.safetyPollTimer = setInterval(() => {
+			if (!this.isCurrentSession(timerGeneration)) {
+				this.stopSafetyPolling();
+				return;
+			}
+			if (this.authExpired) {
+				this.stopSafetyPolling();
+				return;
+			}
+			// Safety polls are terminal-only, server-window bounded, and
+			// persistently deduped, so overlap with SSE delivery is harmless
+			// and historical rows cannot replay indefinitely.
+			void this.pollSafety();
+		}, SSE_SAFETY_POLL_INTERVAL_MS);
+	}
+
+	private stopSafetyPolling() {
+		if (this.safetyPollTimer) {
+			clearInterval(this.safetyPollTimer);
+			this.safetyPollTimer = null;
 		}
 	}
 
@@ -222,9 +388,10 @@ export class TaskStreamStore {
 
 		// Keep any fallback poll running while we attempt to re-open the stream;
 		// only a successful SSE open replaces it.
+		const normalizedKinds = normalizeResourceKinds(resourceKinds);
 		const url = new URL('/v1/tasks/stream', window.location.origin);
-		if (resourceKinds && resourceKinds.length > 0) {
-			url.searchParams.set('resource_kinds', resourceKinds.join(','));
+		if (normalizedKinds.length > 0) {
+			url.searchParams.set('resource_kinds', normalizedKinds.join(','));
 		}
 
 		const abortCtrl = new AbortController();
@@ -237,9 +404,9 @@ export class TaskStreamStore {
 			const res = await fetch(url.toString(), {
 				credentials: 'include',
 				headers: {
-					Accept: 'text/event-stream',
+					Accept: 'text/event-stream'
 				},
-				signal: abortCtrl.signal,
+				signal: abortCtrl.signal
 			});
 			if (!isCurrentConnection()) return;
 
@@ -260,6 +427,7 @@ export class TaskStreamStore {
 			this.transport = 'sse';
 			this.lastSseOpenedAt = Date.now();
 			this.reconnectDelay = this.initialReconnectDelay;
+			this.startSafetyPolling();
 
 			const reader = res.body.getReader();
 			const decoder = new TextDecoder();
@@ -305,7 +473,7 @@ export class TaskStreamStore {
 			this.status = 'idle';
 			this.transport = 'none';
 			this.startPollingFallback();
-			this.scheduleReconnect(resourceKinds, generation);
+			this.scheduleReconnect(normalizedKinds, generation);
 		} catch (err) {
 			if (!isCurrentConnection()) return;
 			if ((err as Error).name === 'AbortError') {
@@ -315,7 +483,7 @@ export class TaskStreamStore {
 			this.status = 'error';
 			this.transport = 'none';
 			this.startPollingFallback();
-			this.scheduleReconnect(resourceKinds, generation);
+			this.scheduleReconnect(normalizedKinds, generation);
 		}
 	}
 
@@ -324,20 +492,22 @@ export class TaskStreamStore {
 		// Avoid stacking a second stream when already connected/connecting.
 		if (this.status === 'connecting' || this.status === 'open') return;
 		this.desiredConnection = true;
-		this.lastResourceKinds = resourceKinds ? [...resourceKinds] : undefined;
+		const normalizedKinds = normalizeResourceKinds(resourceKinds);
+		this.lastResourceKinds = normalizedKinds.length > 0 ? normalizedKinds : undefined;
 		this.teardownConnection();
 		if (!isLoggedIn()) {
 			this.startPollingFallback();
 			return;
 		}
-		await this.openStream(resourceKinds);
+		await this.openStream(normalizedKinds);
 	}
 
 	private teardownConnection() {
-		// Reset reconnect backoff, but retain the TTL-bounded dedupe map so
-		// SSE/poll/reconnect cannot deliver the same terminal event twice.
+		// Reset reconnect backoff, but retain the bounded occurrence dedupe set
+		// so SSE/poll/reconnect cannot deliver the same terminal event twice.
 		this.reconnectDelay = this.initialReconnectDelay;
 		this.stopPollingFallback();
+		this.stopSafetyPolling();
 		if (this.reconnectTimer) {
 			clearTimeout(this.reconnectTimer);
 			this.reconnectTimer = null;
@@ -352,6 +522,9 @@ export class TaskStreamStore {
 	disconnect() {
 		this.desiredConnection = false;
 		this.lastResourceKinds = undefined;
+		// Invalidate any in-flight safety/fallback poll or SSE reader so a
+		// response resolving after disconnect cannot deliver into this store.
+		this.sessionGeneration += 1;
 		this.teardownConnection();
 	}
 
@@ -365,14 +538,17 @@ export class TaskStreamStore {
 	resetSession(options?: Pick<SessionResetOptions, 'sessionTerminated'>) {
 		const terminating = isSessionTerminatingReset(options);
 		const shouldRestart = !terminating && this.desiredConnection;
-		const resourceKinds = this.lastResourceKinds ? [...this.lastResourceKinds] : undefined;
+		const resourceKinds = this.lastResourceKinds
+			? [...this.lastResourceKinds]
+			: undefined;
 		if (terminating) {
 			this.desiredConnection = false;
 			this.lastResourceKinds = undefined;
 		}
 		this.sessionGeneration += 1;
 		this.teardownConnection();
-		this.seen.clear();
+		this.deliveredOccurrences.clear();
+		this.latestEventTimes.clear();
 		if (shouldRestart) {
 			void this.connect(resourceKinds);
 		}
@@ -380,7 +556,8 @@ export class TaskStreamStore {
 
 	/** Test/operator helper: intentionally allow a previously seen task to re-notify. */
 	resetDeduplication() {
-		this.seen.clear();
+		this.deliveredOccurrences.clear();
+		this.latestEventTimes.clear();
 	}
 }
 

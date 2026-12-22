@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::response::sse::{Event, Sse};
@@ -8,6 +9,8 @@ use serde_json::{json, Value};
 use tokio::time::interval;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
+
+use chv_controlplane_types::{OperationStatus, ResourceKind};
 
 use crate::handlers::list_query::{
     normalize_query_filter, normalize_token_filter, order_by_clause, parse_filters, parse_page,
@@ -70,6 +73,91 @@ fn task_status_filter_expected() -> String {
         .join(", ")
 }
 
+/// Complete shared control-plane `OperationStatus` vocabulary. Terminal and
+/// non-terminal SQL status lists are derived from this single slice and
+/// `OperationStatus::is_terminal()` so the two cannot drift apart.
+const ALL_TASK_STATUSES: &[OperationStatus] = &[
+    OperationStatus::Pending,
+    OperationStatus::Accepted,
+    OperationStatus::Running,
+    OperationStatus::RetryPending,
+    OperationStatus::Succeeded,
+    OperationStatus::Failed,
+    OperationStatus::Rejected,
+    OperationStatus::Cancelled,
+    OperationStatus::Stale,
+    OperationStatus::Conflict,
+    OperationStatus::AwaitingOperatorInput,
+];
+
+fn task_statuses_sql<'a>(statuses: impl Iterator<Item = &'a OperationStatus>) -> String {
+    statuses
+        .map(|status| format!("'{}'", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn non_terminal_task_statuses_sql() -> String {
+    task_statuses_sql(
+        ALL_TASK_STATUSES
+            .iter()
+            .filter(|status| !status.is_terminal()),
+    )
+}
+
+fn terminal_task_statuses_sql() -> String {
+    task_statuses_sql(
+        ALL_TASK_STATUSES
+            .iter()
+            .filter(|status| status.is_terminal()),
+    )
+}
+
+/// Static SQL vocabularies, formatted once rather than on every SSE tick.
+static NON_TERMINAL_TASK_STATUSES_SQL: LazyLock<String> =
+    LazyLock::new(non_terminal_task_statuses_sql);
+static TERMINAL_TASK_STATUSES_SQL: LazyLock<String> = LazyLock::new(terminal_task_statuses_sql);
+
+/// Parse an SSE safety-poll `terminal_within` duration token (`60s`, or a bare
+/// number of seconds), bounded to one day.
+fn parse_terminal_within_seconds(raw: &str) -> Option<u32> {
+    let token = raw.trim();
+    let digits = token
+        .strip_suffix('s')
+        .or_else(|| token.strip_suffix('S'))
+        .unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let seconds: u32 = digits.parse().ok()?;
+    (1..=86_400).contains(&seconds).then_some(seconds)
+}
+
+/// Operation resource-kind vocabulary accepted by task filters, derived from
+/// the shared control-plane enum so the accepted set cannot drift from the
+/// domain vocabulary. Kept in one place so the single-kind and comma-separated
+/// list filters validate alike.
+const TASK_RESOURCE_KINDS: &[ResourceKind] = &[
+    ResourceKind::Vm,
+    ResourceKind::Node,
+    ResourceKind::Volume,
+    ResourceKind::Network,
+];
+
+fn task_resource_kinds_expected() -> String {
+    TASK_RESOURCE_KINDS
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn is_task_resource_kind(token: &str) -> bool {
+    TASK_RESOURCE_KINDS
+        .iter()
+        .any(|kind| kind.as_str() == token)
+}
+
 pub async fn list_tasks(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -109,17 +197,37 @@ pub async fn list_tasks(
             }
             "resource_kind" | "resourcekind" => {
                 if let Some(token) = normalize_token_filter(raw_value) {
-                    match token.as_str() {
-                        "vm" | "node" | "volume" | "network" => bindings.push(token.clone()),
-                        _ => {
-                            return Err(BffError::BadRequest(format!(
-                                "invalid task resource_kind filter '{raw_value}': expected one of vm, node, volume, network"
-                            )))
-                        }
+                    if !is_task_resource_kind(&token) {
+                        return Err(BffError::BadRequest(format!(
+                            "invalid task resource_kind filter '{raw_value}': expected one of {}",
+                            task_resource_kinds_expected()
+                        )));
                     }
-                    where_sql.push_str(" AND LOWER(resource_kind) = ?");
+                    bindings.push(token.clone());
+                    where_sql.push_str(" AND LOWER(TRIM(resource_kind)) = ?");
                     applied.insert("resource_kind".to_string(), token);
                 }
+            }
+            "resource_kinds" | "resourcekinds" => {
+                let mut kinds: Vec<String> = Vec::new();
+                for part in raw_value.split(',') {
+                    let token = part.trim().to_ascii_lowercase();
+                    if token.is_empty() || !is_task_resource_kind(&token) {
+                        return Err(BffError::BadRequest(format!(
+                            "invalid task resource_kinds filter '{raw_value}': expected comma-separated kinds from {}",
+                            task_resource_kinds_expected()
+                        )));
+                    }
+                    if !kinds.contains(&token) {
+                        kinds.push(token);
+                    }
+                }
+                let placeholders = vec!["?"; kinds.len()].join(", ");
+                where_sql.push_str(&format!(" AND LOWER(TRIM(resource_kind)) IN ({placeholders})"));
+                for kind in &kinds {
+                    bindings.push(kind.clone());
+                }
+                applied.insert("resource_kinds".to_string(), kinds.join(","));
             }
             "query" => {
                 if let Some(query) = normalize_query_filter(raw_value) {
@@ -161,9 +269,10 @@ pub async fn list_tasks(
                             );
                         }
                         "active" => {
-                            where_sql.push_str(
-                                " AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending', 'AwaitingOperatorInput')",
-                            );
+                            where_sql.push_str(&format!(
+                                " AND status IN ({})",
+                                NON_TERMINAL_TASK_STATUSES_SQL.as_str()
+                            ));
                         }
                         _ => {
                             return Err(BffError::BadRequest(format!(
@@ -174,9 +283,22 @@ pub async fn list_tasks(
                     applied.insert("window".to_string(), token);
                 }
             }
+            "terminal_within" | "terminalwithin" => {
+                let Some(seconds) = parse_terminal_within_seconds(raw_value) else {
+                    return Err(BffError::BadRequest(format!(
+                        "invalid task terminal_within filter '{raw_value}': expected seconds in 1..=86400, e.g. 60s"
+                    )));
+                };
+                bindings.push(format!("-{seconds} seconds"));
+                where_sql.push_str(&format!(
+                    " AND status IN ({}) AND COALESCE(NULLIF(completed_at, ''), NULLIF(updated_at, ''), '') > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?)",
+                    TERMINAL_TASK_STATUSES_SQL.as_str()
+                ));
+                applied.insert("terminal_within".to_string(), format!("{seconds}s"));
+            }
             _ => {
                 return Err(BffError::BadRequest(format!(
-                    "unsupported task filter '{raw_key}': supported filters are status, resource_kind, query, window"
+                    "unsupported task filter '{raw_key}': supported filters are status, resource_kind, resource_kinds, query, window, terminal_within"
                 )))
             }
         }
@@ -194,6 +316,7 @@ pub async fn list_tasks(
             requested_by AS actor,
             CAST(strftime('%s', requested_at) AS INTEGER) * 1000 AS started_unix_ms,
             CAST(strftime('%s', completed_at) AS INTEGER) * 1000 AS finished_unix_ms,
+            CAST(strftime('%s', COALESCE(NULLIF(completed_at, ''), NULLIF(updated_at, ''), NULLIF(requested_at, ''))) AS INTEGER) * 1000 AS event_unix_ms,
             error_code,
             error_message
         FROM operations"#;
@@ -234,6 +357,7 @@ pub async fn list_tasks(
                 "actor": r.actor.unwrap_or_default(),
                 "started_unix_ms": r.started_unix_ms,
                 "finished_unix_ms": r.finished_unix_ms,
+                "event_unix_ms": r.event_unix_ms,
                 // #502: the terminal-failure cause the fast-fail work
                 // (#498/#500) journals — NULL until a failure records
                 // it, passed through verbatim (never fabricated, never
@@ -349,6 +473,7 @@ pub async fn get_task(
             requested_by AS actor,
             CAST(strftime('%s', requested_at) AS INTEGER) * 1000 AS started_unix_ms,
             CAST(strftime('%s', completed_at) AS INTEGER) * 1000 AS finished_unix_ms,
+            CAST(strftime('%s', COALESCE(NULLIF(completed_at, ''), NULLIF(updated_at, ''), NULLIF(requested_at, ''))) AS INTEGER) * 1000 AS event_unix_ms,
             error_code,
             error_message
         FROM operations
@@ -371,6 +496,7 @@ pub async fn get_task(
                 "actor": r.actor.unwrap_or_default(),
                 "started_unix_ms": r.started_unix_ms,
                 "finished_unix_ms": r.finished_unix_ms,
+                "event_unix_ms": r.event_unix_ms,
                 // #502: same two keys as the list items — the item
                 // shape here is byte-identical to list_tasks' by
                 // design (#372 DP6), so the terminal-failure cause
@@ -381,6 +507,30 @@ pub async fn get_task(
         }))),
         None => Err(BffError::NotFound(format!("task {} not found", task_id))),
     }
+}
+
+/// Maximum distinct normalized `resource_kinds` tokens accepted by the SSE
+/// stream query. This bounds generated SQL placeholders while still allowing
+/// arbitrary UI watch tokens such as `image` (which simply have no operation
+/// rows server-side). Tokens beyond the cap are ignored in query order.
+const MAX_STREAM_RESOURCE_KINDS: usize = 32;
+
+fn normalize_stream_resource_kinds(raw: Option<&str>) -> Vec<String> {
+    let mut kinds: Vec<String> = Vec::new();
+    let Some(raw) = raw else {
+        return kinds;
+    };
+    for part in raw.split(',') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() || kinds.contains(&token) {
+            continue;
+        }
+        if kinds.len() >= MAX_STREAM_RESOURCE_KINDS {
+            break;
+        }
+        kinds.push(token);
+    }
+    kinds
 }
 
 pub async fn stream_tasks(
@@ -398,24 +548,19 @@ pub async fn stream_tasks(
                 .collect()
         })
         .unwrap_or_default();
-    let resource_kinds_filter: Vec<String> = params
-        .get("resource_kinds")
-        .map(|s| {
-            s.split(',')
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let resource_kinds_filter =
+        normalize_stream_resource_kinds(params.get("resource_kinds").map(String::as_str));
 
     let tick_interval = interval(Duration::from_secs(3));
+    let non_terminal_statuses = NON_TERMINAL_TASK_STATUSES_SQL.as_str();
+    let terminal_statuses = TERMINAL_TASK_STATUSES_SQL.as_str();
     let stream = IntervalStream::new(tick_interval).then(move |_tick| {
         let pool = pool.clone();
         let ids = resource_ids_filter.clone();
         let kinds = resource_kinds_filter.clone();
 
         async move {
-            let mut sql = String::from(
+            let mut sql = format!(
                 r#"
                 SELECT
                     operation_id AS task_id,
@@ -423,11 +568,14 @@ pub async fn stream_tasks(
                     operation_type AS summary,
                     resource_kind,
                     resource_id,
-                    CAST(strftime('%s', requested_at) AS INTEGER) * 1000 AS event_unix_ms,
+                    CAST(strftime('%s', COALESCE(NULLIF(completed_at, ''), NULLIF(updated_at, ''), NULLIF(requested_at, ''))) AS INTEGER) * 1000 AS event_unix_ms,
                     error_code,
                     error_message
                 FROM operations
-                WHERE requested_at > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 seconds')
+                WHERE (
+                    COALESCE(NULLIF(updated_at, ''), NULLIF(completed_at, ''), '') > strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-30 seconds')
+                    OR status IN ({non_terminal_statuses})
+                )
                 "#,
             );
 
@@ -444,7 +592,7 @@ pub async fn stream_tasks(
 
             if !kinds.is_empty() {
                 let offset = ids.len();
-                sql.push_str(" AND resource_kind IN (");
+                sql.push_str(" AND LOWER(TRIM(resource_kind)) IN (");
                 for (i, _kind) in kinds.iter().enumerate() {
                     if i > 0 {
                         sql.push(',');
@@ -454,7 +602,17 @@ pub async fn stream_tasks(
                 sql.push(')');
             }
 
-            sql.push_str(" ORDER BY requested_at DESC LIMIT 100");
+            // Order by the same coalesced update/event timestamp used by
+            // WHERE so rows with empty raw updated_at but recent completed_at or
+            // requested_at stay ordered consistently. Within the same second,
+            // terminal rows sort ahead of non-terminal rows so same-second
+            // transitions are not pushed out; operation_id breaks remaining
+            // ties deterministically. Residual: more than 100 eligible rows
+            // can still omit older rows and non-terminal operations; the UI
+            // safety poll only covers missed terminal transitions.
+            sql.push_str(&format!(
+                " ORDER BY COALESCE(NULLIF(updated_at, ''), NULLIF(completed_at, ''), NULLIF(requested_at, '')) DESC, CASE WHEN status IN ({terminal_statuses}) THEN 0 ELSE 1 END, operation_id DESC LIMIT 100"
+            ));
 
             let mut query = sqlx::query_as::<_, TaskStreamRow>(sqlx::AssertSqlSafe(sql.as_str()));
             for id in &ids {
@@ -520,6 +678,145 @@ struct TaskRow {
     actor: Option<String>,
     started_unix_ms: Option<i64>,
     finished_unix_ms: Option<i64>,
+    event_unix_ms: Option<i64>,
     error_code: Option<String>,
     error_message: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sql_statuses(sql: &str) -> Vec<&str> {
+        sql.split(", ")
+            .map(|status| status.trim_matches('\''))
+            .collect()
+    }
+
+    /// Independently enumerated from the `OperationStatus` enum so the
+    /// production `ALL_TASK_STATUSES` slice cannot silently drift from the
+    /// control-plane vocabulary.
+    const EXPECTED_TASK_STATUSES: &[OperationStatus] = &[
+        OperationStatus::Pending,
+        OperationStatus::Accepted,
+        OperationStatus::Running,
+        OperationStatus::RetryPending,
+        OperationStatus::Succeeded,
+        OperationStatus::Failed,
+        OperationStatus::Rejected,
+        OperationStatus::Cancelled,
+        OperationStatus::Stale,
+        OperationStatus::Conflict,
+        OperationStatus::AwaitingOperatorInput,
+    ];
+
+    const EXPECTED_NON_TERMINAL_TASK_STATUSES: &[&str] = &[
+        "Pending",
+        "Accepted",
+        "Running",
+        "RetryPending",
+        "AwaitingOperatorInput",
+    ];
+    const EXPECTED_TERMINAL_TASK_STATUSES: &[&str] = &[
+        "Succeeded",
+        "Failed",
+        "Rejected",
+        "Cancelled",
+        "Stale",
+        "Conflict",
+    ];
+
+    /// Exhaustive match over `OperationStatus`: adding a new enum variant makes
+    /// this test module fail to compile until the vocabulary is reviewed here.
+    fn assert_operation_status_exhaustive(status: OperationStatus) {
+        match status {
+            OperationStatus::Pending
+            | OperationStatus::Accepted
+            | OperationStatus::Running
+            | OperationStatus::RetryPending
+            | OperationStatus::Succeeded
+            | OperationStatus::Failed
+            | OperationStatus::Rejected
+            | OperationStatus::Cancelled
+            | OperationStatus::Stale
+            | OperationStatus::Conflict
+            | OperationStatus::AwaitingOperatorInput => {}
+        }
+    }
+
+    #[test]
+    fn task_status_sql_matches_operation_status_vocabulary() {
+        for status in EXPECTED_TASK_STATUSES {
+            assert_operation_status_exhaustive(*status);
+        }
+        assert_eq!(ALL_TASK_STATUSES, EXPECTED_TASK_STATUSES);
+        assert_eq!(
+            sql_statuses(&non_terminal_task_statuses_sql()).as_slice(),
+            EXPECTED_NON_TERMINAL_TASK_STATUSES
+        );
+        assert_eq!(
+            sql_statuses(&terminal_task_statuses_sql()).as_slice(),
+            EXPECTED_TERMINAL_TASK_STATUSES
+        );
+        assert_eq!(
+            sql_statuses(&NON_TERMINAL_TASK_STATUSES_SQL).as_slice(),
+            EXPECTED_NON_TERMINAL_TASK_STATUSES
+        );
+        assert_eq!(
+            sql_statuses(&TERMINAL_TASK_STATUSES_SQL).as_slice(),
+            EXPECTED_TERMINAL_TASK_STATUSES
+        );
+    }
+
+    #[test]
+    fn task_resource_kinds_derive_from_control_plane_vocabulary() {
+        assert_eq!(
+            TASK_RESOURCE_KINDS
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>(),
+            vec!["vm", "node", "volume", "network"]
+        );
+        assert_eq!(task_resource_kinds_expected(), "vm, node, volume, network");
+        assert!(is_task_resource_kind("vm"));
+        assert!(!is_task_resource_kind("image"));
+    }
+
+    #[test]
+    fn stream_resource_kinds_normalizes_dedupes_and_caps_placeholders() {
+        assert_eq!(
+            normalize_stream_resource_kinds(Some(" VM , node ,vm , , image ")),
+            vec!["vm", "node", "image"]
+        );
+        assert!(normalize_stream_resource_kinds(None).is_empty());
+
+        let mut raw = String::new();
+        for index in 0..40 {
+            if !raw.is_empty() {
+                raw.push(',');
+            }
+            raw.push_str(&format!(" K{index} "));
+        }
+        let capped = normalize_stream_resource_kinds(Some(&raw));
+        assert_eq!(capped.len(), MAX_STREAM_RESOURCE_KINDS);
+        assert_eq!(capped.first().map(String::as_str), Some("k0"));
+        assert_eq!(capped.last().map(String::as_str), Some("k31"));
+    }
+
+    #[test]
+    fn terminal_within_seconds_parses_bounded_tokens() {
+        assert_eq!(parse_terminal_within_seconds("60s"), Some(60));
+        assert_eq!(parse_terminal_within_seconds(" 1S "), Some(1));
+        assert_eq!(parse_terminal_within_seconds("86400s"), Some(86_400));
+        assert_eq!(parse_terminal_within_seconds("30"), Some(30));
+        for malformed in [
+            "", "0s", "0", "-5s", "86401s", "60ms", "1.5s", "abc", "+60s",
+        ] {
+            assert_eq!(
+                parse_terminal_within_seconds(malformed),
+                None,
+                "malformed token {malformed:?} must be rejected"
+            );
+        }
+    }
 }
