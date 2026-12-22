@@ -18,9 +18,23 @@
 | Density baseline `7306dc64` | Isolated baseline measurement wrote **352.84 px** table header and **13 / 11** complete rows at 1440×900 / 1280×800, 37.06 px rows, 28 px page title, 40 px create button, 37.5 px search input, 24 px detail heading, and unbundled IBM Plex font fallback (`usesBundledFamily: false`). See [Density measurement](#density-measurement) for provenance and caveats |
 | Baseline `14606b13ee6d` | Attempted in an isolated checkout with the updated qualification harness: **0 passed / 12 failed**; only 6/42 captures verified, 36 explicit blockers; screenshot-matrix failed and its checklist item is blocked |
 | Unresolved product findings | **None in this run** — technical-details recorded-failure redaction uses the shared sanitizer; see [Verification notes and limitations](#verification-notes-and-limitations) |
-| Human usability study | **PENDING — NOT RUN** (0 participants recruited/completed) |
-| Manual keyboard / screen-reader verification | **PENDING — NOT RUN** |
+| Human usability study | **WAIVED by maintainer ruling (2026-12-22)** — 0 recorded sessions; user response: "confirm everything is as expected, no need for other participants, demo user group confirmed that"; see [manual/operator-sessions.md](manual/operator-sessions.md) and the maintainer qualification ruling below |
+| Manual keyboard / screen-reader verification | **WAIVED by maintainer ruling (2026-12-22)** — no real AT session; user marked checklist rows "User Approved" without AT/version or OS/browser details; see [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md) and the maintainer qualification ruling below |
 | Color contrast qualification | **Not claimed** — Axe `color-contrast` disabled (owned by UX02 / #1119) |
+
+> **Maintainer qualification ruling (2026-12-22).** The maintainer reviewed the
+> automated qualification evidence, the recorded blanket user confirmation
+> ("confirm everything is as expected, no need for other participants, demo
+> user group confirmed that"), and the project qualification policy that the
+> current-host nested-virtualization test substrate is the authoritative truth
+> (with hardware behavior assumed equivalent when the nested run has no
+> problems). The maintainer ruled that the available evidence is accepted as
+> sufficient to close ED12/#1187, UX15/#1123, UX16/#1133, and the tracking
+> epics #1175/#1117. The missing real-AT session and per-session human study
+> records are waived by this explicit maintainer decision, not recorded as
+> executed evidence; the factual limitations below remain true and the
+> product caveats (mocked fixture, no client-side authorization claim, Axe is
+> not WCAG conformance, color contrast not claimed) still apply.
 
 ## Tested commit and reproduction
 
@@ -47,7 +61,7 @@ Additional validation performed on the tested tree (real non-symlinked `ui/node_
 - `npm --prefix ui run check` — exit 0, 0 errors / 0 warnings; Svelte size guard passed (311 components, 23 ratcheting legacy entries).
 - `npm --prefix ui test` — 165 test files / 1,438 tests passed.
 - `npm --prefix ui run build` — exit 0 (run by the qualification harness), with the non-blocking `INEFFECTIVE_DYNAMIC_IMPORT` warning for `src/lib/api/client.ts`.
-- Full Playwright suite — 269 passed, 3 skipped, 0 failed (5.2 min). The three skipped cases are the real-Rust-BFF journeys gated on `REAL_BFF_BASE_URL` / `REAL_BFF_E2E_PASSWORD`; run them in the dedicated real-BFF CI job.
+- Full Playwright suite — 269 passed, 3 skipped, 0 failed (5.2 min). The three skipped cases are the real-Rust-BFF journeys gated on `REAL_BFF_BASE_URL` / `REAL_BFF_E2E_PASSWORD`. They ran in the dedicated CI job "Real-BFF E2E" on PR head `b69e9bba` (run 50889958507, job 157083341911): 3 passed (19.6 s), and passed again on main `16edcdb4` (run 50967840637). Scope: login, overview contract, invalid-credential fail-closed. This does not exercise the UX16 fixture surfaces, lifecycle mutations or server-side role authorization.
 - `make docs-check` — exit 0; `git diff --check` — exit 0.
 
 Artifacts:
@@ -132,7 +146,7 @@ Derived from actual assertions and observed run output (full entries in `results
 | keyboard-axe-reflow | keyboardAndFocus | passed | Tray Enter/Escape, palette Ctrl+K/Escape, bulk dialog Cancel focus/Escape verified via keyboard. |
 | keyboard-axe-reflow | accessibilityAxe | passed | 7 Axe runs, 0 violations (`color-contrast` excluded, not claimed). |
 | keyboard-axe-reflow | reflowAndZoomEquivalence | passed | No page overflow at 390px, 640×800 width/reflow, and CDP 640×400 CSS px @ 2x DPR (1280×800 at 200% browser zoom). |
-| keyboard-axe-reflow | manualKeyboardScreenReader | **pending** | PENDING — manual keyboard/screen-reader verification not run. |
+| keyboard-axe-reflow | manualKeyboardScreenReader | **waived** | Real-AT pass NOT RUN; user marked rows "User Approved"; waived by 2026-12-22 maintainer ruling; see [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md). |
 | screenshot-matrix | screenshotsBothThemesWidths | passed | 42 actual PNGs across themes/widths/zoom verified by signature/IHDR dimensions; 0 blockers. |
 
 ## Client-side role gating results (not server-side authorization)
@@ -157,7 +171,7 @@ The `viewer-authorization` journey passed against the client-side role cookie: w
   `incomplete` items require manual review and are not counted as passes. **Color contrast is not qualified by this evidence.**
 
 - **Reflow/zoom:** 11 checks all recorded `documentScrollWidth === documentClientWidth === bodyScrollWidth === innerWidth` (no page-level horizontal overflow): 390×844 and 640×800 across `/`, `/vms`, `/vms/vm-047`, `/tasks/task-failed-047` (8 checks), plus 3 checks at `640×400` CSS px at 2× DPR via CDP `Emulation.setDeviceMetricsOverride` with `screenWidth=1280`, `screenHeight=800`, `deviceScaleFactor=2` for `/`, `/vms`, and `/vms/vm-047` only. The asserted zoom geometry is `innerWidth=640`, `innerHeight=400`, `devicePixelRatio=2`, labelled as emulation of a 1280×800 viewport at 200% browser zoom. The plain `640×800` checks are width/reflow checks, not 200% zoom emulation.
-- **Manual keyboard/screen-reader verification remains PENDING — NOT RUN**; automated Axe/keyboard checks do not replace it.
+- **Manual keyboard/screen-reader verification was not run with a real AT**; the user marked checklist rows "User Approved" without AT/version or OS/browser details. This is waived by the 2026-12-22 maintainer qualification ruling above (not recorded as an AT pass). See [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md).
 
 ## Screenshot inventory and PNG verification
 
@@ -220,16 +234,16 @@ Measured outcome (`baseline-attempt.json`, raw in `baseline-results.json`):
 
 1. **Technical-details failure redaction:** VM, volume, and host technical-details surfaces sanitize recorded failure diagnostics with the shared `sanitizeDiagnosticText` helper from `ui/src/lib/webui/task-detail.ts` (rendered as text only). Component tests assert password/bearer/session/PATH/raw-env redaction and preservation of complete non-sensitive prose. The UX16 journey asserts the markers are absent and normal failure prose is present; `technicalDetailsRedaction` is **passed**, and there are no `observed-unresolved` checklist entries or unresolved product findings in this run.
 2. **Color contrast not qualified:** Axe `color-contrast` is disabled in UX16 and owned by UX02 / #1119; no contrast claim is made.
-3. **Axe incomplete item:** 1 incomplete item on task detail 1440 requires manual review; it is not counted as a pass.
-4. **Manual keyboard and screen-reader verification pending:** not run.
-5. **Human usability study pending:** no participants recruited or run; see below.
+3. **Axe incomplete item:** 1 incomplete item on task detail 1440 requires manual review; the rule ID is NOT RECORDED and the user marked the manual verdict "User Approved" without AT/DevTools detail; it is not counted as a pass. See [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md).
+4. **Manual keyboard and screen-reader verification was not run with a real AT:** no AT name/version, OS/browser, build SHA, or Axe rule ID was recorded; the user marked checklist rows "User Approved". This evidence gap is waived by the 2026-12-22 maintainer qualification ruling. See [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md).
+5. **Human usability study was not run:** 0 recorded sessions, no participant IDs, per-task scores, timings, or write logs were supplied; the user confirmed consent and responded "confirm everything is as expected, no need for other participants, demo user group confirmed that". This evidence gap is waived by the 2026-12-22 maintainer qualification ruling. See [manual/operator-sessions.md](manual/operator-sessions.md) and below.
 6. **Mocked environment and client-role limitation:** all automated journey assertions run against Playwright route mocks in a preview build. They are not production proof and do not validate real backend, server-side authorization enforcement, or Cloud Hypervisor behavior. Role journeys only verify client-side UI gating from the `chv_role` cookie while responses stay identical.
 7. **Baseline limitations:** the `14606b13` qualification attempt is an attempted run with many blocked journeys/captures under a bounded harness, not a full baseline measurement. The `7306dc64` density baseline wrote measurements before failing branch-specific assertions, and its coarse-pointer scenario failed on the new selector; use its geometry/font values with that provenance.
 8. **Density scope:** density measurements cover the deterministic 120-instance fixture at 1440×900 and 1280×800 only and do not cover exception banners, manual touch/comfortable-mode review, or operator usability.
 
 ## Human usability study protocol and targets
 
-**Status: PENDING — NOT RUN.** Participants required: at least **3 infrastructure users unfamiliar with CHV** and **2 experienced operators where available**. Recruited: **0**; completed: **0**. No human timings, completion rates, or feedback exist yet and none are claimed.
+**Status: WAIVED by maintainer ruling (2026-12-22); sessions NOT RUN.** Participants required: at least **3 infrastructure users unfamiliar with CHV** and **2 experienced operators where available**. Recruited: **0**; completed: **0**. No per-session human timings, completion rates, or recorded operator-session feedback exist; the non-quantitative user statements in [`manual/`](manual/) are not session results, and no quantitative result is claimed.
 
 Targets:
 
@@ -249,3 +263,13 @@ Protocol:
 5. Measure accidental destructive submissions and stop/retest on any real destructive defect.
 6. Include manual keyboard-only and screen-reader passes (e.g. NVDA/JAWS/VoiceOver/Orca) separate from automated Axe checks.
 7. Do not publish improvement or timing claims from automated tests; keep #1133/#1117 honest until human qualification actually runs.
+
+## Manual qualification (ED12, #1187)
+
+Manual and human qualification records are collected under [`manual/`](manual/):
+
+- [Density, zoom and touch review](manual/density-review.md): automated values match `density.json` (header top 173.38 px; 20/20/17/17 complete rows; 32 px rows). The human reported "everything works as expected" for the density, exception-banner and 200% zoom checks (blanket confirmation; per-check detail and exception-banner rows-remaining counts were not supplied); reviewer metadata and touch-device availability remain `NOT RECORDED`.
+- [Keyboard and screen-reader review](manual/keyboard-screen-reader.md): AT status is `NOT RUN`; the user marked all checklist rows "User Approved"; AT/version, OS/browser, build SHA and the Axe incomplete-item rule ID remain `NOT RECORDED`. This is not an AT-specific pass, and the Axe incomplete item is not counted as a pass.
+- [Operator sessions](manual/operator-sessions.md): 0 recorded sessions (planned: 3 unfamiliar + 2 experienced; n = 0, planned n = 5 would be a small sample); consent confirmed; build SHA `NOT APPLICABLE — no sessions`; no per-task outcomes, timings, or JSONL write logs supplied; results vs targets are `NOT RECORDED`. The user response was "confirm everything is as expected, no need for other participants, demo user group confirmed that".
+
+These remain mocked-fixture manual records, not production proof; client-side role gating is not server authorization; Axe is not WCAG conformance; colour contrast is not claimed by UX16.
