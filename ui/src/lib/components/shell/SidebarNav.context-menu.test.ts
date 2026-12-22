@@ -130,6 +130,37 @@ describe('SidebarNav instance context menu', () => {
 		expect(document.activeElement).toBe(trigger);
 	});
 
+	it('keeps Power Off after the More actions separator in the sidebar context menu', async () => {
+		render(SidebarNav);
+		const trigger = await screen.findByRole('button', {
+			name: 'Actions for instance web-server'
+		});
+		await fireEvent.click(trigger);
+		const menu = await screen.findByRole('menu', { name: 'Actions for instance web-server' });
+		const ids = Array.from(menu.querySelectorAll<HTMLElement>('[role="menuitem"]')).map(
+			(item) => item.dataset.actionId
+		);
+		expect(ids).toEqual([
+			'open',
+			'console',
+			'start',
+			'pause',
+			'restart',
+			'shutdown',
+			'poweroff',
+			'migrate',
+			'rename',
+			'delete'
+		]);
+		const separator = menu.querySelector('[role="separator"]');
+		const powerOff = menu.querySelector<HTMLElement>('[role="menuitem"][data-action-id="poweroff"]');
+		expect(separator).toBeTruthy();
+		expect(powerOff).toBeTruthy();
+		expect(
+			separator!.compareDocumentPosition(powerOff!) & Node.DOCUMENT_POSITION_FOLLOWING
+		).toBeTruthy();
+	});
+
 	it('only exposes aria-controls on the trigger whose menu is open', async () => {
 		const second = { ...vm('running'), id: 'vm-2', name: 'db-server' };
 		liveState.vms = [vm('running'), second];

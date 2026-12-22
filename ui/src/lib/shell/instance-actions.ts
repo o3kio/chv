@@ -163,7 +163,7 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 			enabled: observedActive || isError,
 			dangerous: true,
 			requiresConfirmation: true,
-			placement: 'toolbar',
+			placement: 'menu',
 			disabledReason: isUnknown ? NOT_OBSERVED : isStopped ? STOPPED_REASON : undefined
 		},
 		migrate: {

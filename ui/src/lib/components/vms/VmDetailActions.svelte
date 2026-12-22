@@ -35,6 +35,7 @@
 		'restart',
 		'shutdown'
 	];
+	const MORE_ACTION_ORDER: readonly InstanceActionId[] = ['migrate', 'rename', 'delete'];
 
 	const powerActions = $derived(
 		POWER_ACTION_ORDER.map((id) => actions.find((action) => action.id === id)).filter(
@@ -43,7 +44,11 @@
 	);
 	const consoleAction = $derived(actions.find((action) => action.id === 'console'));
 	const powerOffAction = $derived(actions.find((action) => action.id === 'poweroff'));
-	const rareActions = $derived(actions.filter((action) => action.placement === 'menu'));
+	const rareActions = $derived(
+		MORE_ACTION_ORDER.map((id) => actions.find((action) => action.id === id)).filter(
+			(action): action is InstanceActionDefinition => Boolean(action)
+		)
+	);
 
 	function closeMore(restoreFocus = false) {
 		if (!moreOpen) return;

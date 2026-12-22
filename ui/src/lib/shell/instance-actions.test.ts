@@ -140,10 +140,10 @@ describe('buildInstanceActions', () => {
 			'delete'
 		]);
 		const map = byId(actions);
-		for (const id of ['open', 'console', 'start', 'pause', 'restart', 'shutdown', 'poweroff'] as const) {
+		for (const id of ['open', 'console', 'start', 'pause', 'restart', 'shutdown'] as const) {
 			expect(map.get(id)?.placement).toBe('toolbar');
 		}
-		for (const id of ['migrate', 'rename', 'delete'] as const) {
+		for (const id of ['poweroff', 'migrate', 'rename', 'delete'] as const) {
 			expect(map.get(id)?.placement).toBe('menu');
 		}
 	});
