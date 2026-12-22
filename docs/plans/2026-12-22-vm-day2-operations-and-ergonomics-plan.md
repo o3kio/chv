@@ -314,3 +314,40 @@ and is then opened as a separate PR from current `origin/main`.
    evidence and stated known limitations. Do not merge in this batch unless
    separately instructed.
 5. Append §5 execution rows when each WP completes.
+
+## 7. Next execution batch plan (2026-12-22, follow-up batch)
+
+This batch lands the remaining independent low-risk work unlocked by the first
+batch: the Hardware → Disks UI, the C1 CLI slice that does not depend on B1/B3,
+and the B4 live-compute design ADR. The high-risk Core track (B1 step 1, B2,
+B3 step 1, C1b) remains a separate sequential track after this batch.
+
+### Scope for this batch
+
+| WP | Issue | Branch / worktree | Primary scope | Validation |
+|---|---|---|---|---|
+| A5 | #1198 | `feat/day2-a5-instance-disks` / `/root/chv-a5` | Hardware → Disks lists attachments; Add disk creates then attaches as two tracked operations with explicit partial-failure recovery (no auto-delete); Attach existing picker filtered to same-node unattached volumes; Detach confirmation; Resize shown disabled while attached with the truthful reason and volume-page link; Vitest payload/partial-failure tests and mocked-BFF e2e | UI check (size guard), Vitest, build, relevant Playwright e2e |
+| C1a | #1205 (slice) | `feat/day2-c1a-cli-vm-changes` / `/root/chv-c1a` | chvctl only: `vm disk list/add/attach/detach`, `volume attach/detach/resize`, `vm snapshot list/create/restore/delete`, `vm console` (WebSocket serial with Ctrl-] detach), `vm boot-log [--follow]`, `vm restart` alias; `--wait`/timeout + truthful accepted output on mutations, destructive confirmation wiring; update CLI docs/command tables and contract tests. Exclude NIC verbs (B1) and attached-disk resize (B3); no new YAML crate | targeted `cargo fmt/check/test/clippy -p chvctl`, workspace checks needed by shared manifests, docs checks |
+| B4 | #1204 | `feat/day2-b4-live-compute-adr` / `/root/chv-b4` | Design-only ADR-052 for live CPU/memory: create-time `max_vcpus` and memory hotplug reservation defaults, UI wording/capability truthfulness, stopped-only behavior for VMs without reservation, qualification/lab gate, retirement row 7 and ADR index linkage; no implementation or capability claim | `python3 scripts/check-adr-identifiers.py` plus docs link/reference checks |
+
+### Deferred to the high-risk track
+
+- **B1 #1201 step 1**, **B2 #1202**, **B3 #1203 step 1**, and **C1b** (NIC and
+  attached disk resize verbs) remain separate PRs with Core/retirement-matrix
+  review, additive migration pinning, and high-risk disclosure where required.
+- **B1 step 2** and **B3 step 2** remain gated on nested-KVM lab evidence.
+
+### Execution and review gates
+
+1. Each WP runs in its own worktree based on current `origin/main`; subagents
+   implement independently without touching generated `gen/rust` or unrelated
+   files.
+2. Run the validation above and record exact commands/results; fix failures
+   before review.
+3. Run a read-only review loop on each branch covering correctness, scope,
+   hard-rule compliance, accessibility/truthfulness, payload/route contracts,
+   and test quality; fix findings and re-review until clean.
+4. Run the forbidden-closing-keyword grep from §2 before commit/PR; use
+   `Refs #N` only.
+5. Open one PR per WP after review is clean; do not merge without separate
+   instruction. Append §5 rows when PRs are opened.
