@@ -100,7 +100,7 @@ export interface InvalidateOpts {
 }
 
 class LiveState {
-	private readonly taskPatternMap: Record<string, string> = {
+	private readonly taskPatternMap: Record<string, string | string[]> = {
 		CreateVm: 'vms:',
 		StartVm: 'vms:',
 		PauseVm: 'vms:',
@@ -131,8 +131,10 @@ class LiveState {
 		CreateVolume: 'volumes:',
 		DeleteVolume: 'volumes:',
 		ResizeVolume: 'volumes:',
-		AttachVolume: 'volumes:',
-		DetachVolume: 'volumes:',
+		// Attach/detach changes the VM's shown disk set (desired state is
+		// optimistic until the task settles, and is reverted if it fails).
+		AttachVolume: ['volumes:', 'vms:'],
+		DetachVolume: ['volumes:', 'vms:'],
 		ImportImage: 'images:',
 		DeleteImage: 'images:',
 		CreateVmTemplate: 'templates:',
@@ -150,11 +152,12 @@ class LiveState {
 		vmtemplate: 'templates:',
 	};
 
-	private patternForTask(task: TaskUpdate): string | undefined {
+	private patternsForTask(task: TaskUpdate): string[] | undefined {
 		const byOperation = this.taskPatternMap[task.summary];
-		if (byOperation) return byOperation;
+		if (byOperation) return Array.isArray(byOperation) ? byOperation : [byOperation];
 		const kind = task.resource_kind?.trim().toLowerCase();
-		return kind ? this.resourceKindPatternMap[kind] : undefined;
+		const pattern = kind ? this.resourceKindPatternMap[kind] : undefined;
+		return pattern ? [pattern] : undefined;
 	}
 
 	private handleTaskCompleted(task: TaskUpdate) {
@@ -164,15 +167,15 @@ class LiveState {
 		// duplicate SSE/poll/reconnect events are ignored there too.
 		operationOutcomes.recordTerminalTask(task);
 		if (operationOutcomes.epoch !== sessionEpoch) return;
-		const pattern = this.patternForTask(task);
-		if (!pattern) return;
+		const patterns = this.patternsForTask(task);
+		if (!patterns) return;
 		const refreshOpts = {
-			patterns: [pattern],
+			patterns,
 			sidebar: true,
 			detailId: task.resource_id
 		};
 		const refreshScope = {
-			patterns: [pattern],
+			patterns,
 			sidebar: true,
 			...(task.resource_id ? { detailId: task.resource_id } : {})
 		};

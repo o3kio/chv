@@ -4,6 +4,7 @@
 	import { Activity } from 'lucide-svelte';
 	import type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 	import VmComputeSection from './VmComputeSection.svelte';
+	import VmDisksSection from './VmDisksSection.svelte';
 
 	interface Props {
 		detail: VmDetailModel;
@@ -38,6 +39,13 @@
 	powerState={detail.summary.power_state}
 	powerStateSource={detail.summary.power_state_source ?? null}
 	desiredGeneration={detail.summary.desired_generation}
+/>
+
+<VmDisksSection
+	vmId={detail.summary.vm_id}
+	vmName={detail.summary.name}
+	nodeId={detail.summary.node_id}
+	volumes={detail.summary.attached_volumes ?? []}
 />
 
 <SectionCard title="Instance configuration" icon={Activity}>

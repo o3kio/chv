@@ -1,0 +1,323 @@
+// Disk action payloads and truthful copy for Hardware -> Disks (#1198).
+//
+// The BFF creates standalone volumes only (`POST /v1/volumes/create`) and
+// attaches them separately (`POST /v1/volumes/mutate` with action 'attach').
+// Keeping the payload builders here pins both contracts in Vitest, mirroring
+// the sibling volume-create / volume-delete helpers.
+import type {
+	CreateVolumeRequest,
+	ListVolumesResponse,
+	MutateVolumeRequest,
+	PageMeta,
+	VolumeListItem
+} from '#lib/bff/types.ts';
+import {
+	buildCreateVolumePayload,
+	validateVolumeCreateInput,
+	type VolumeCreateFieldErrors
+} from './volume-create.ts';
+import type { OperationContext, OperationOutcomePhase } from './operation-outcome.ts';
+
+export const DISK_RESIZE_DISABLED_REASON =
+	'Resize requires a detached local raw volume (online resize pending B3)';
+
+export const MISSING_NODE_ERROR =
+	'Placement node is required; the instance has no host placement.';
+
+export const ATTACH_ACCEPTED_PENDING_NOTE =
+	'Attach is accepted; the guest gains the disk only when the task completes (optimistic desired state may show it immediately).';
+
+export const DETACH_ACCEPTED_PENDING_NOTE =
+	'Detach is accepted; the guest loses the disk only when the task completes (optimistic desired state may hide it immediately).';
+
+export const CREATE_DISK_PENDING_NOTE =
+	'The disk is created standalone, then attached as a second tracked operation.';
+
+export const CREATE_MISSING_VOLUME_ID_MESSAGE =
+	'The volume create was accepted but the response did not include a volume ID — inspect task history and the Volumes list before creating another disk.';
+
+export const DELETE_CREATED_DISK_PENDING_NOTE =
+	'Deleting the unattached volume removes its backing store on the node only when the task completes.';
+
+export const VOLUME_LIST_PAGE_SIZE = 200;
+export const MAX_VOLUME_LIST_PAGES = 50;
+export const VOLUME_LIST_TRUNCATED_ERROR =
+	'Volume list is too large to enumerate safely; open the Volumes page or narrow the selection instead.';
+
+export type AddDiskRecoveryMode = 'failed' | 'unknown' | 'success';
+
+export type AddDiskRecovery = {
+	volumeId: string;
+	name: string;
+	message: string;
+	mode: AddDiskRecoveryMode;
+};
+
+export type AddDiskFooterMode = 'form' | 'outcome' | 'failed' | 'unknown';
+
+export function addDiskFooterMode(
+	recoveryMode: AddDiskRecoveryMode | null,
+	hasOutcome: boolean,
+	outcomeLocked: boolean
+): AddDiskFooterMode {
+	if (!recoveryMode) return hasOutcome || outcomeLocked ? 'outcome' : 'form';
+	if (recoveryMode === 'failed') return 'failed';
+	if (recoveryMode === 'unknown') return 'unknown';
+	return 'outcome';
+}
+
+/**
+ * Derive recovery copy/actions from the current operation outcome so button
+ * and wording stay truthful after reconciliation or SSE advances the task.
+ */
+export function resolveAddDiskRecovery(
+	recovery: AddDiskRecovery,
+	outcomePhase?: OperationOutcomePhase | null
+): AddDiskRecovery {
+	if (!outcomePhase) return recovery;
+	if (outcomePhase === 'terminal-success') {
+		return {
+			...recovery,
+			mode: 'success',
+			message: formatAttachSuccessMessage(recovery.name, recovery.volumeId)
+		};
+	}
+	if (outcomePhase === 'terminal-failure') {
+		return {
+			...recovery,
+			mode: 'failed',
+			message: formatAttachTerminalFailureMessage(
+				recovery.name,
+				recovery.volumeId,
+				outcomePhase
+			)
+		};
+	}
+	if (outcomePhase === 'terminal-cancelled') {
+		return {
+			...recovery,
+			mode: 'unknown',
+			message: formatAttachTerminalFailureMessage(
+				recovery.name,
+				recovery.volumeId,
+				outcomePhase
+			)
+		};
+	}
+	return {
+		...recovery,
+		mode: 'unknown',
+		message: formatAttachOutcomeUnknownMessage(recovery.name, recovery.volumeId)
+	};
+}
+
+export function attachDiskRecovery(
+	volumeId: string,
+	volumeName: string,
+	outcomePhase: string
+): AddDiskRecovery {
+	return {
+		volumeId,
+		name: volumeName,
+		mode: outcomePhase === 'terminal-failure' ? 'failed' : 'unknown',
+		message: formatAttachOutcomeMessage(volumeName, volumeId, outcomePhase)
+	};
+}
+
+export function createDiskOperation(volumeName: string): OperationContext {
+	return {
+		action: 'CreateVolume',
+		actionLabel: 'Create disk',
+		targetKind: 'volume',
+		targetLabel: volumeName,
+		pendingNote: CREATE_DISK_PENDING_NOTE,
+		expectOperationReference: true
+	};
+}
+
+export function attachDiskOperation(
+	volumeId: string,
+	volumeName: string,
+	actionLabel = 'Attach disk'
+): OperationContext {
+	return {
+		action: 'AttachVolume',
+		actionLabel,
+		targetKind: 'volume',
+		targetId: volumeId,
+		targetLabel: volumeName,
+		pendingNote: ATTACH_ACCEPTED_PENDING_NOTE,
+		expectOperationReference: true
+	};
+}
+
+export function deleteCreatedDiskOperation(
+	volumeId: string,
+	volumeName: string
+): OperationContext {
+	return {
+		action: 'DeleteVolume',
+		actionLabel: 'Delete created disk',
+		targetKind: 'volume',
+		targetId: volumeId,
+		targetLabel: volumeName,
+		pendingNote: DELETE_CREATED_DISK_PENDING_NOTE,
+		expectOperationReference: true
+	};
+}
+
+export interface AddDiskInput {
+	name: string;
+	nodeId: string;
+	sizeGib: number;
+	storageClass: string;
+}
+
+export type AddDiskValidation =
+	| { ok: true; payload: CreateVolumeRequest; errors: VolumeCreateFieldErrors }
+	| { ok: false; errors: VolumeCreateFieldErrors };
+
+/** Suggest a valid display name for a new disk from the instance identity. */
+export function suggestDiskName(vmName: string, vmId: string): string {
+	const raw = (vmName.trim() || vmId.trim() || 'instance').replace(/[^A-Za-z0-9._-]+/g, '-');
+	const trimmed = raw.replace(/^-+|-+$/g, '') || 'instance';
+	const suffix = '-disk';
+	const base = trimmed.slice(0, 64 - suffix.length);
+	return `${base}${suffix}`;
+}
+
+/** Validate and build the create-volume payload; the VM's node fails closed. */
+export function validateAddDiskInput(input: AddDiskInput): AddDiskValidation {
+	const errors: VolumeCreateFieldErrors = validateVolumeCreateInput({
+		name: input.name,
+		nodeId: input.nodeId,
+		sizeGib: input.sizeGib,
+		storageClass: input.storageClass
+	});
+	if (input.nodeId.trim() === '') {
+		errors.nodeId = MISSING_NODE_ERROR;
+	}
+	if (Object.keys(errors).length > 0) {
+		return { ok: false, errors };
+	}
+	return {
+		ok: true,
+		errors,
+		payload: buildCreateVolumePayload({
+			name: input.name,
+			nodeId: input.nodeId,
+			sizeGib: input.sizeGib,
+			storageClass: input.storageClass
+		})
+	};
+}
+
+export function buildAttachVolumePayload(volumeId: string, vmId: string): MutateVolumeRequest {
+	return {
+		volume_id: volumeId.trim(),
+		action: 'attach',
+		force: false,
+		vm_id: vmId.trim()
+	};
+}
+
+export function buildDetachVolumePayload(volumeId: string, vmId: string): MutateVolumeRequest {
+	return {
+		volume_id: volumeId.trim(),
+		action: 'detach',
+		force: false,
+		vm_id: vmId.trim()
+	};
+}
+
+/** Unattached volumes that share the instance's placement node. */
+export function filterUnattachedVolumesForNode(
+	items: VolumeListItem[],
+	nodeId: string
+): VolumeListItem[] {
+	const node = nodeId.trim();
+	if (!node) return [];
+	return items.filter(
+		(item) => (item.node_id ?? '').trim() === node && (item.attached_vm_id ?? '').trim() === ''
+	);
+}
+
+function nonNegativeInt(value: unknown): number | null {
+	return typeof value === 'number' && Number.isFinite(value) && value >= 0
+		? Math.floor(value)
+		: null;
+}
+
+function positiveInt(value: unknown): number | null {
+	const n = nonNegativeInt(value);
+	return n !== null && n > 0 ? n : null;
+}
+
+function totalPagesFor(meta: PageMeta | undefined, itemCount: number): number {
+	const pageSize = positiveInt(meta?.page_size) ?? VOLUME_LIST_PAGE_SIZE;
+	const totalItems = nonNegativeInt(meta?.total_items) ?? itemCount;
+	const byItems = totalItems > 0 ? Math.ceil(totalItems / pageSize) : 1;
+	const declared = nonNegativeInt(meta?.total_pages) ?? 1;
+	return Math.max(1, declared, byItems);
+}
+
+/**
+ * Enumerate every volume page without silently truncating past page one.
+ * The page count is bounded so a runaway/malformed response fails loudly
+ * instead of issuing unbounded requests.
+ */
+export async function collectAllVolumePages(
+	fetchPage: (page: number) => Promise<ListVolumesResponse>,
+	maxPages = MAX_VOLUME_LIST_PAGES
+): Promise<VolumeListItem[]> {
+	const items: VolumeListItem[] = [];
+	let page = 1;
+	let totalPages = 1;
+	while (page <= totalPages) {
+		if (page > maxPages) throw new Error(VOLUME_LIST_TRUNCATED_ERROR);
+		const response = await fetchPage(page);
+		const pageItems = Array.isArray(response.items) ? response.items : [];
+		items.push(...pageItems);
+		totalPages = totalPagesFor(response.page, pageItems.length);
+		if (pageItems.length === 0) break;
+		page += 1;
+	}
+	return items;
+}
+
+export function formatAttachFailureMessage(
+	volumeName: string,
+	volumeId: string,
+	reason: string
+): string {
+	return `Volume "${volumeName}" (${volumeId}) was created but not attached: ${reason}`;
+}
+
+export function formatAttachOutcomeUnknownMessage(volumeName: string, volumeId: string): string {
+	return `Volume "${volumeName}" (${volumeId}) was created; attach outcome unknown — reconcile before retrying.`;
+}
+
+export function formatAttachSuccessMessage(volumeName: string, volumeId: string): string {
+	return `Volume "${volumeName}" (${volumeId}) was created and attached.`;
+}
+
+export function formatAttachTerminalFailureMessage(
+	volumeName: string,
+	volumeId: string,
+	phase: string
+): string {
+	if (phase === 'terminal-cancelled') {
+		return `Volume "${volumeName}" (${volumeId}) was created, but the attach task was cancelled — reconcile before retrying.`;
+	}
+	return `Volume "${volumeName}" (${volumeId}) was created, but the attach task failed — review the cause before retrying.`;
+}
+
+export function formatAttachOutcomeMessage(
+	volumeName: string,
+	volumeId: string,
+	phase: string
+): string {
+	return phase === 'terminal-failure' || phase === 'terminal-cancelled'
+		? formatAttachTerminalFailureMessage(volumeName, volumeId, phase)
+		: formatAttachOutcomeUnknownMessage(volumeName, volumeId);
+}

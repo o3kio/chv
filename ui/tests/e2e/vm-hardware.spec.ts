@@ -268,6 +268,107 @@ test.describe('VM Hardware tab', () => {
 		await expect(compute.getByText('1.0 GiB')).toBeVisible();
 	});
 
+	test('add disk creates then attaches in order and refreshes the Disks list', async ({ page }) => {
+		const detail = { summary: { ...baseSummary(), attached_volumes: [] as unknown[] } };
+		const calls: Array<{ kind: string; payload: Record<string, unknown> }> = [];
+		let detailGets = 0;
+
+		await page.route('**/v1/vms/get', async (route) => {
+			detailGets += 1;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(detail)
+			});
+		});
+		await page.route('**/v1/volumes/create', async (route) => {
+			const body = route.request().postDataJSON() as Record<string, unknown>;
+			calls.push({ kind: 'create', payload: body });
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					accepted: true,
+					task_id: 'task-create-disk',
+					volume_id: 'vol-added-1',
+					summary: "Creating volume 'data-disk'",
+					next_refresh_path: '/api/v1/tasks/task-create-disk'
+				})
+			});
+		});
+		await page.route('**/v1/volumes/mutate', async (route) => {
+			const body = route.request().postDataJSON() as Record<string, unknown>;
+			calls.push({ kind: 'mutate', payload: body });
+			detail.summary.attached_volumes = [
+				{
+					volume_id: 'vol-added-1',
+					name: 'data-disk',
+					size: '20 GiB',
+					device_name: 'vdb',
+					read_only: false,
+					health: 'healthy'
+				}
+			];
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					accepted: true,
+					task_id: 'task-attach-disk',
+					volume_id: 'vol-added-1',
+					summary: 'Attaching volume vol-added-1'
+				})
+			});
+		});
+
+		await gotoHardware(page);
+		const disks = page.getByRole('heading', { name: 'Disks' }).locator('xpath=ancestor::section[1]');
+		await expect(disks.getByText('No disks are attached to this instance.')).toBeVisible();
+
+		await disks.getByTestId('disk-add').click();
+		const dialog = page.getByRole('dialog', { name: 'Add disk' });
+		await expect(dialog).toBeVisible();
+		const nodeInput = dialog.getByLabel(/Placement node/);
+		await expect(nodeInput).toHaveValue('node-1');
+		await expect(nodeInput).toHaveAttribute('readonly', '');
+		await dialog.getByLabel(/Name/).fill('data-disk');
+		await dialog.getByLabel(/Size \(GiB\)/).fill('20');
+		await dialog.getByLabel(/Storage class/).selectOption('local');
+		await dialog.getByRole('button', { name: 'Add disk' }).click();
+
+		await expect.poll(() => calls.length).toBe(2);
+		expect(calls).toEqual([
+			{
+				kind: 'create',
+				payload: {
+					name: 'data-disk',
+					node_id: 'node-1',
+					capacity_bytes: 20 * 1024 ** 3,
+					storage_class: 'local'
+				}
+			},
+			{
+				kind: 'mutate',
+				payload: {
+					volume_id: 'vol-added-1',
+					action: 'attach',
+					force: false,
+					vm_id: 'vm-1'
+				}
+			}
+		]);
+		await expect(dialog).toHaveCount(0);
+		await expect(disks.getByRole('link', { name: 'data-disk', exact: true })).toHaveAttribute(
+			'href',
+			'/volumes/vol-added-1'
+		);
+		await expect(disks.getByText('20 GiB')).toBeVisible();
+		expect(detailGets).toBeGreaterThanOrEqual(3);
+		await expect(disks.getByTestId('disk-resize-reason')).toContainText(
+			'Resize requires a detached local raw volume (online resize pending B3)'
+		);
+	});
+
 	test('a running VM shows the disabled edit reason and cannot open the dialog', async ({
 		page
 	}) => {
