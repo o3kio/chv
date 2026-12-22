@@ -199,6 +199,7 @@ use chv_webui_bff::mutations::{MutationService, ReclaimCloneTargetResponse};
 use chv_webui_bff::{AppState, BffError};
 use chvctl::client::{BffClient, CliError};
 use chvctl::commands::{auth, health, image, migrate, network, node, task, user, vm, volume};
+use chvctl::confirmation::Confirmation;
 use chvctl::output::OutputFormat;
 use clap::Parser as _;
 use serde_json::Value;
@@ -1267,15 +1268,304 @@ async fn vm_list_row() {
     let token = h.seed_jwt_as("operator").await;
     let client = h.client(Some(token));
 
-    vm::execute(&client, vm::VmCommands::List, &OutputFormat::Json)
-        .await
-        .expect("chvctl vm list against POST /v1/vms");
+    vm::execute(
+        &client,
+        vm::VmCommands::List {
+            state: None,
+            node: None,
+            name: None,
+            label: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm list against POST /v1/vms");
 
     let items = list_items(&client, "/v1/vms").await;
     assert_columns_present(
         &items,
         &["vm_id", "name", "power_state", "node_id", "cpu", "memory"],
     );
+}
+
+/// `chvctl vm list --state --node --name` — maps to the BFF/UI filter
+/// contract keys (`powerState`, `nodeId`, `query`) and returns accepted rows.
+#[tokio::test]
+async fn vm_list_filters_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm("vm-2").await;
+    h.seed_vm_desired_state("vm-2").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::List {
+            state: Some("running".to_string()),
+            node: Some("n-1".to_string()),
+            name: Some("vm-1".to_string()),
+            label: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("filtered vm list against POST /v1/vms");
+}
+
+/// `--label` is surfaced as an explicit local usage error rather than an
+/// invented BFF filter key (the BFF VM list contract has no label filter).
+#[tokio::test]
+async fn vm_list_label_filter_rejected_locally_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = vm::execute(
+        &client,
+        vm::VmCommands::List {
+            state: None,
+            node: None,
+            name: None,
+            label: Some("tier=web".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("--label must be rejected locally");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    assert!(err.to_string().contains("--label"), "{err}");
+}
+
+/// Destructive confirmation: non-TTY without `--yes` refuses before any
+/// request; a scripted TTY answer must match the target name; `--yes` skips.
+#[tokio::test]
+async fn destructive_confirmation_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let refused = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Delete {
+            vm_id: "vm-1".to_string(),
+        },
+        &OutputFormat::Json,
+        &Confirmation::non_interactive(),
+    )
+    .await
+    .expect_err("non-TTY without --yes must refuse");
+    assert!(matches!(refused, CliError::Usage(_)), "{refused:?}");
+    assert!(refused.to_string().contains("--yes"), "{refused}");
+    let still_active: String =
+        sqlx::query_scalar("SELECT desired_status FROM vm_desired_state WHERE vm_id = 'vm-1'")
+            .fetch_one(&h.pool)
+            .await
+            .expect("desired state still present");
+    assert_eq!(still_active, "Active", "refusal must not send a delete");
+
+    let wrong = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Delete {
+            vm_id: "vm-1".to_string(),
+        },
+        &OutputFormat::Json,
+        &Confirmation::scripted(false, "vm-2\n"),
+    )
+    .await
+    .expect_err("mismatched typed name must refuse");
+    assert!(wrong.to_string().contains("did not match"), "{wrong}");
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Delete {
+            vm_id: "vm-1".to_string(),
+        },
+        &OutputFormat::Json,
+        &Confirmation::scripted(false, "vm-1\n"),
+    )
+    .await
+    .expect("matching scripted confirmation deletes the VM");
+}
+
+/// Binary-level stream contract: with `--output json|yaml`, stdout is only
+/// the machine document while status lines go to stderr. Also checks that
+/// configured server/profiles do not print the unconfigured default hint.
+#[tokio::test]
+async fn cli_machine_output_streams_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let started = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &token,
+            "--output",
+            "json",
+            "--allow-version-mismatch",
+            "vm",
+            "start",
+            "vm-1",
+        ])
+        .output()
+        .await
+        .expect("run chvctl vm start");
+    assert!(
+        started.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&started.stdout);
+    assert!(
+        stdout.trim().is_empty(),
+        "status must not pollute JSON stdout: {stdout:?}"
+    );
+    let stderr = String::from_utf8_lossy(&started.stderr);
+    assert!(stderr.contains("VM vm-1 starting."), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("Hint: no BFF server configured"),
+        "{stderr}"
+    );
+
+    let listed = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &token,
+            "--output",
+            "yaml",
+            "--allow-version-mismatch",
+            "vm",
+            "list",
+        ])
+        .output()
+        .await
+        .expect("run chvctl vm list --output yaml");
+    assert!(
+        listed.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    let parsed: Value = serde_saphyr::from_str(&stdout).expect("stdout is valid YAML");
+    assert!(
+        parsed.as_array().is_some_and(|items| !items.is_empty()),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    assert!(
+        !stderr.contains("Hint: no BFF server configured"),
+        "{stderr}"
+    );
+}
+
+/// Profile config and env precedence are visible to the real binary without
+/// touching process-global test environment: a profile supplies server/token
+/// and CHVCTL_SERVER overrides a deliberately wrong profile server URL.
+#[tokio::test]
+async fn cli_profile_and_env_config_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let dir = tempfile::tempdir().expect("config tempdir");
+    std::fs::create_dir_all(dir.path().join("chvctl")).expect("config dir");
+    std::fs::write(
+        dir.path().join("chvctl/config.toml"),
+        format!(
+            "[profiles.broken]\nserver_url = \"http://127.0.0.1:1\"\ntoken = \"wrong\"\n\n[profiles.good]\nserver_url = \"{}\"\ntoken = \"{}\"\n",
+            h.url, token
+        ),
+    )
+    .expect("write config");
+
+    let via_profile = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args([
+            "--profile",
+            "good",
+            "--output",
+            "json",
+            "--allow-version-mismatch",
+            "vm",
+            "list",
+        ])
+        .output()
+        .await
+        .expect("run chvctl with profile");
+    assert!(
+        via_profile.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&via_profile.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&via_profile.stdout);
+    let parsed: Value = serde_json::from_str(&stdout).expect("valid JSON stdout");
+    assert!(parsed.as_array().is_some_and(|items| !items.is_empty()));
+    assert!(
+        !String::from_utf8_lossy(&via_profile.stderr).contains("Hint: no BFF server configured")
+    );
+
+    let via_env = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("CHVCTL_SERVER", &h.url)
+        .env("CHVCTL_TOKEN", &token)
+        .args([
+            "--profile",
+            "broken",
+            "--output",
+            "json",
+            "--allow-version-mismatch",
+            "vm",
+            "list",
+        ])
+        .output()
+        .await
+        .expect("run chvctl with env overrides");
+    assert!(
+        via_env.status.success(),
+        "env vars must override the selected profile; stderr: {}",
+        String::from_utf8_lossy(&via_env.stderr)
+    );
+}
+
+/// Shell completion is generated locally for bash/zsh/fish and never needs a
+/// server (the command bypasses config/TLS/compat startup).
+#[tokio::test]
+async fn cli_completion_command_row() {
+    for shell in ["bash", "zsh", "fish"] {
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-completion-test")
+            .args(["completion", shell])
+            .output()
+            .await
+            .expect("run chvctl completion");
+        assert!(
+            out.status.success(),
+            "{shell}: stderr {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("vm"),
+            "{shell} completion missing vm: {stdout}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("Hint: no BFF server configured"),
+            "{shell} completion must not touch server config"
+        );
+    }
 }
 
 /// `chvctl vm get <id>` — GREEN.
@@ -1315,9 +1605,18 @@ async fn vm_generation_exposure_row() {
     let token = h.seed_jwt_as("viewer").await;
     let client = h.client(Some(token));
 
-    vm::execute(&client, vm::VmCommands::List, &OutputFormat::Json)
-        .await
-        .expect("chvctl vm list succeeds with generation exposure");
+    vm::execute(
+        &client,
+        vm::VmCommands::List {
+            state: None,
+            node: None,
+            name: None,
+            label: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm list succeeds with generation exposure");
     let items = list_items(&client, "/v1/vms").await;
     let generated = items
         .iter()
@@ -1748,12 +2047,13 @@ async fn vm_delete_row() {
     h.seed_vm_desired_state("vm-1").await;
     let token = h.seed_jwt_as("operator").await;
 
-    vm::execute(
+    vm::execute_with_confirmation(
         &h.client(Some(token)),
         vm::VmCommands::Delete {
             vm_id: "vm-1".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect("chvctl vm delete against POST /v1/vms/delete");
@@ -2515,7 +2815,7 @@ async fn node_remove_row() {
     let h = Harness::start().await;
     let token = h.seed_jwt_as("admin").await;
 
-    node::execute(
+    node::execute_with_confirmation(
         &h.client(Some(token)),
         node::NodeCommands::Remove {
             node_id: "n-1".to_string(),
@@ -2523,6 +2823,7 @@ async fn node_remove_row() {
             reason: "retire hardware".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect("chvctl node remove against POST /v1/nodes/mutate");
@@ -2548,12 +2849,22 @@ async fn node_revoke_certificate_row() {
         expires_at: None,
     };
 
-    node::execute(&client, command(), &OutputFormat::Json)
-        .await
-        .expect("chvctl node revoke-certificate against POST /v1/nodes/revoke-certificate");
-    node::execute(&client, command(), &OutputFormat::Json)
-        .await
-        .expect("repeat revocation must be idempotent");
+    node::execute_with_confirmation(
+        &client,
+        command(),
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl node revoke-certificate against POST /v1/nodes/revoke-certificate");
+    node::execute_with_confirmation(
+        &client,
+        command(),
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("repeat revocation must be idempotent");
 
     let repo = chv_controlplane_store::CertificateRevocationRepository::new(h.pool.clone());
     let rows = repo.list_for_node("n-1").await.unwrap();
@@ -2614,12 +2925,13 @@ async fn image_delete_row() {
     h.seed_image("img-1").await;
     let token = h.seed_jwt_as("operator").await;
 
-    image::execute(
+    image::execute_with_confirmation(
         &h.client(Some(token)),
         image::ImageCommands::Delete {
             image_id: "img-1".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect("chvctl image delete against POST /v1/images/delete");
@@ -2731,13 +3043,14 @@ async fn volume_force_reclaim_clone_target_row() {
         "the unconfirmed invocation must not reach the BFF"
     );
 
-    volume::execute(
+    volume::execute_with_confirmation(
         &client,
         volume::VolumeCommands::ForceReclaimCloneTarget {
             volume_id: "vol-2".to_string(),
             confirm: true,
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect(
@@ -3040,12 +3353,13 @@ async fn volume_delete_row() {
     let token = h.seed_jwt_as("operator").await;
     let client = h.client(Some(token));
 
-    volume::execute(
+    volume::execute_with_confirmation(
         &client,
         volume::VolumeCommands::Delete {
             volume_id: "vol-del".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect("chvctl volume delete against POST /v1/volumes/delete");
@@ -3256,12 +3570,13 @@ async fn volume_delete_attached_rejection_row() {
     h.seed_data_volume("vol-att", Some("vm-1")).await;
     let token = h.seed_jwt_as("operator").await;
 
-    let result = volume::execute(
+    let result = volume::execute_with_confirmation(
         &h.client(Some(token)),
         volume::VolumeCommands::Delete {
             volume_id: "vol-att".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await;
     match &result {
@@ -3332,12 +3647,13 @@ async fn volume_delete_in_flight_rejection_row() {
     .await;
     let token = h.seed_jwt_as("operator").await;
 
-    let result = volume::execute(
+    let result = volume::execute_with_confirmation(
         &h.client(Some(token)),
         volume::VolumeCommands::Delete {
             volume_id: "vol-inflight".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await;
     match &result {
@@ -3884,12 +4200,13 @@ async fn network_delete_row() {
     h.seed_network("net-1").await;
     let token = h.seed_jwt_as("operator").await;
 
-    network::execute(
+    network::execute_with_confirmation(
         &h.client(Some(token)),
         network::NetworkCommands::Delete {
             network_id: "net-1".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect("chvctl network delete against POST /v1/networks/delete");
@@ -4122,12 +4439,13 @@ async fn user_delete_row() {
     let token = h.seed_jwt_as("admin").await;
     let client = h.client(Some(token));
 
-    user::execute(
+    user::execute_with_confirmation(
         &client,
         user::UserCommands::Delete {
             user_id: "u-victim".to_string(),
         },
         &OutputFormat::Json,
+        &Confirmation::assume_yes(),
     )
     .await
     .expect("chvctl user delete against POST /v1/users/delete");

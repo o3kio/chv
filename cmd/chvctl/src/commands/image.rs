@@ -2,6 +2,7 @@ use clap::Subcommand;
 use serde_json::json;
 
 use crate::client::{BffClient, CliError};
+use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
@@ -30,6 +31,16 @@ pub async fn execute(
     client: &BffClient,
     command: ImageCommands,
     format: &OutputFormat,
+) -> Result<(), CliError> {
+    let confirmation = Confirmation::from_terminal(false);
+    execute_with_confirmation(client, command, format, &confirmation).await
+}
+
+pub async fn execute_with_confirmation(
+    client: &BffClient,
+    command: ImageCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
 ) -> Result<(), CliError> {
     match command {
         ImageCommands::List => {
@@ -63,13 +74,14 @@ pub async fn execute(
                 "format": img_format,
             });
             let resp = client.post("/v1/images/import", &body).await?;
-            println!("Image import initiated.");
+            output::print_status(format, "Image import initiated.");
             output::print_value(&resp, format);
         }
         ImageCommands::Delete { image_id } => {
+            confirmation.confirm("delete image", &image_id)?;
             let body = json!({ "image_id": image_id });
             client.post("/v1/images/delete", &body).await?;
-            println!("Image {image_id} deleted.");
+            output::print_status(format, format!("Image {image_id} deleted."));
         }
     }
     Ok(())

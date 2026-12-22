@@ -2,6 +2,7 @@ use clap::Subcommand;
 use serde_json::json;
 
 use crate::client::{BffClient, CliError};
+use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
@@ -35,6 +36,16 @@ pub async fn execute(
     command: UserCommands,
     format: &OutputFormat,
 ) -> Result<(), CliError> {
+    let confirmation = Confirmation::from_terminal(false);
+    execute_with_confirmation(client, command, format, &confirmation).await
+}
+
+pub async fn execute_with_confirmation(
+    client: &BffClient,
+    command: UserCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
     match command {
         UserCommands::List => {
             let resp = client.post("/v1/users", &json!({})).await?;
@@ -62,15 +73,16 @@ pub async fn execute(
                 "role": role,
             });
             let resp = client.post("/v1/users/create", &body).await?;
-            println!("User '{username}' created.");
+            output::print_status(format, format!("User '{username}' created."));
             output::print_value(&resp, format);
         }
         UserCommands::Delete { user_id } => {
+            confirmation.confirm("delete user", &user_id)?;
             // The BFF's delete_user requires `user_id` (self-delete guard
             // on the JWT `sub`); `username` was read by nothing (#372 DP2).
             let body = json!({ "user_id": user_id });
             client.post("/v1/users/delete", &body).await?;
-            println!("User '{user_id}' deleted.");
+            output::print_status(format, format!("User '{user_id}' deleted."));
         }
     }
     Ok(())

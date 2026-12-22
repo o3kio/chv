@@ -82,7 +82,10 @@ pub async fn execute(
                 body["mode"] = json!(mode);
             }
             let resp = client.post("/v1/vms/mutate", &body).await?;
-            println!("Migration initiated for VM {vm_id} to node {target_node}.");
+            output::print_status(
+                format,
+                format!("Migration initiated for VM {vm_id} to node {target_node}."),
+            );
             output::print_value(&resp, format);
         }
         MigrateCommands::Status { migration_id } => {
@@ -110,7 +113,10 @@ pub async fn execute(
                     &json!({}),
                 )
                 .await?;
-            println!("Migration {migration_id} cancel requested.");
+            output::print_status(
+                format,
+                format!("Migration {migration_id} cancel requested."),
+            );
             output::print_value(&resp, format);
         }
         MigrateCommands::List => {

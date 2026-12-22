@@ -86,7 +86,7 @@ pub async fn execute(
             );
         }
         TaskCommands::Watch { task_id, timeout } => {
-            println!("Watching task {task_id}...");
+            output::print_status(format, format!("Watching task {task_id}..."));
             let deadline = Instant::now() + Duration::from_secs(timeout);
             loop {
                 // Single-task get route (#372 DP6): the old code polled
@@ -107,7 +107,7 @@ pub async fn execute(
                     .and_then(|s| s.as_str())
                     .unwrap_or("unknown");
 
-                println!("  Status: {status}");
+                output::print_status(format, format!("  Status: {status}"));
 
                 if status == "Succeeded" {
                     output::print_value(&detail, format);
@@ -119,7 +119,7 @@ pub async fn execute(
                     // refusal text, printed before the full detail and
                     // the non-zero exit (which is unchanged).
                     if let Some(cause) = failure_cause(&detail) {
-                        println!("  Cause: {cause}");
+                        output::print_status(format, format!("  Cause: {cause}"));
                     }
                     output::print_value(&detail, format);
                     return Err(CliError::Task(format!(

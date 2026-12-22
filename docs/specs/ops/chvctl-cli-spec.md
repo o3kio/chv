@@ -27,7 +27,7 @@ spellings the binary never accepted.
 - `chvctl login --username <username> --password <password>` — authenticate against the control-plane API-only token endpoint (`POST /api/v1/auth/login`) and store the token locally. The browser login (`POST /v1/auth/login`) deliberately returns no token (#660): it sets an HttpOnly session cookie instead, so `chvctl` must use the `/api/v1` surface.
 
 ### Virtual Machines
-- `chvctl vm list` — List all VMs. Table columns are unchanged; JSON/YAML output carries each API item's additive read-only `desired_generation` (`0` when no desired-state row exists).
+- `chvctl vm list [--state <power_state>] [--node <node_id>] [--name <query>] [--label <k=v>]` — List all VMs. Table columns are unchanged; JSON/YAML output carries each API item's additive read-only `desired_generation` (`0` when no desired-state row exists). `--state` maps to the BFF/UI filter key `filters.powerState`, `--node` maps to `filters.nodeId` (`all`/empty omits it), and `--name` maps to `filters.query` (the BFF substring search over VM id/name/node). `--label` is currently rejected locally with a usage error because the BFF VM list filter contract accepts only `query`, `powerState`, `health`, and `nodeId`, and VM rows expose no labels yet; chvctl does not invent an unsupported server filter.
 - `chvctl vm get <vm_id>` — Show VM details. JSON/YAML output carries the VM summary's additive read-only `desired_generation` (`0` when no desired-state row exists), which is the control-plane generation fence used by Core-managed snapshot restore; there is no `chvctl` restore command.
 - `chvctl vm create <name> [--cpu <n>] [--memory <size>] [--image <ref>] [--network <id>] [--node <node_id>] [--storage-class <local|iscsi|ceph|lvm>] [--disk-size-gb <n>] [--cloud-init <userdata|@file>]` — Create a new VM. `--memory` takes a size string ("512M", "2G"); `--node` overrides default placement; `--storage-class` is validated against the same vocabulary the BFF enforces (the create is rejected if the node does not offer the class); `--cloud-init` takes the userdata inline or reads it from a file with the `@file` form. `--disk-size-gb` is a capacity request: `size_bytes` is `disk_size_gb × 1024^3` and must be at least the selected image's materialized size (raw on-disk length or qcow2 virtual size), so the minimum whole-GiB value is `ceil(materialized_bytes / 1024^3)`. Only the 1..=65536 GiB range is checked synchronously; an undersized value is accepted and then refused by the agent during dispatch with an in-band `CreateVm Failed` / `INVALID_ARGUMENT` instead of creating a VM that can never boot
 - `chvctl vm start <vm_id>` — Start a VM
@@ -52,7 +52,7 @@ spellings the binary never accepted.
 - `chvctl volume delete <volume_id>` — Delete a standalone data volume. **Destructive and irreversible**: once the `DeleteVolume` task dispatches, the backing store on the node (the file or LV) is destroyed. While the task is in flight the volume is still listed as `Deleting`; once the task reaches terminal `Succeeded` the volume disappears from `chvctl volume list` and `POST /v1/volumes/get` returns 404, although its rows persist as a `'Deleting'` tombstone for task history and idempotent replay by a direct API caller that repeats the original `expected_generation`. `chvctl` re-reads `/v1/volumes/get` before every delete, so it does not replay: after a terminal failure the rerun sends the bumped generation and gets a 409 `CONFLICT`, and after success the get returns 404 so the rerun cannot send the delete. A terminally failed delete therefore stays visible for inspection/remediation, but rerunning `chvctl volume delete` does not dispatch again; an explicit retry path remains tracked in #522. The request is `POST /v1/volumes/delete` with the single `volume_id` (the `vm delete` body shape); the response carries the accepted `task_id` to feed `chvctl task watch` (which prints the journaled terminal-failure cause if the dispatch fails). Only standalone data volumes (`volume_kind = 'data'` — the `volume create` lineage and its clones) are deletable: a boot disk or VM-embedded volume rejects with a 400 naming the VM lifecycle. An attached volume rejects with a 400 naming the detach path (`POST /v1/volumes/mutate` with action `detach` first) — there is deliberately **no `--force` flag and no `--kind` override**. A volume with an in-flight operation rejects with a 409; a volume covered by an enabled backup schedule rejects with a 400 naming the schedule. On core-managed nodes delete is supported for detached standalone data volumes through the Core-journaled `DeleteVolume` operation (standalone `volume create` on core-managed nodes is supported only for backend class `local` raw data volumes; non-local classes remain refused/legacy-only, and VM-embedded disks remain undeletable). Successful deletion reclaims the backing store on the owning node and is irreversible; the tombstone rows remain for task history/idempotent replay.
 
 - `volume resize` is not implemented as a `chvctl` command. Standalone volume resize is available through the BFF route `POST /v1/volumes/mutate` with `action = "resize"`; on a core-managed node it is qualified only for detached local raw `data` volumes growth-only with a positive `expected_generation` (status **Open — local detached raw growth-only qualification**), while non-local classes and attached volumes remain legacy-only.
-- `chvctl volume force-reclaim-clone-target <volume_id> --confirm` — Admin-only repair for a clone target retained after a re-dispatched `CloneVolume` failure (#990). `--confirm` is required; without it the command refuses locally and explains the probe. With it, the service asks the owning node's agent for a read-only artifact probe of the local carrier (`{volume_id}.img`) and any in-flight `.part` sibling: a published or in-flight artifact returns `409 CONFLICT` and removes nothing, and an unreachable probe returns `503 NODE_UNAVAILABLE` (retryable, nothing removed). Only a clean probe reaches the guarded `BEGIN IMMEDIATE` reclaim, which targets only local-carrier clone targets (a non-local class such as `nfs` is refused because its export locator is not recorded without a session), deletes the target `volumes` + `volume_desired_state` rows, and writes a `ReclaimCloneTarget` audit operation in the same transaction. The command prints the node, locator, probe facts, removed row id, and audit operation id. The probe is point-in-time: make the node quiescent and stop any replayable operation first
+- `chvctl volume force-reclaim-clone-target <volume_id> --confirm` — Admin-only repair for a clone target retained after a re-dispatched `CloneVolume` failure (#990). `--confirm` is required; without it the command refuses locally and explains the probe. After the `--confirm` gate, the command also requires destructive-action confirmation (`Type the name to confirm` on a TTY, or `--yes`). With it, the service asks the owning node's agent for a read-only artifact probe of the local carrier (`{volume_id}.img`) and any in-flight `.part` sibling: a published or in-flight artifact returns `409 CONFLICT` and removes nothing, and an unreachable probe returns `503 NODE_UNAVAILABLE` (retryable, nothing removed). Only a clean probe reaches the guarded `BEGIN IMMEDIATE` reclaim, which targets only local-carrier clone targets (a non-local class such as `nfs` is refused because its export locator is not recorded without a session), deletes the target `volumes` + `volume_desired_state` rows, and writes a `ReclaimCloneTarget` audit operation in the same transaction. The command prints the node, locator, probe facts, removed row id, and audit operation id. The probe is point-in-time: make the node quiescent and stop any replayable operation first
 
 Volume show is not implemented. No pre-`volume create` volume is deletable (every volume created before the standalone-create surface is VM-embedded lineage with a NULL `volume_kind` — the legacy-residue sweep is tracked separately in #522's design §8).
 
@@ -93,6 +93,9 @@ records it.
 - `chvctl health check` — Quick control-plane health check
 - `chvctl health report <node_id>` — Per-node health report
 - `chvctl health cluster` — Cluster-wide health summary
+
+### Completion
+- `chvctl completion bash|zsh|fish` — Generate a shell completion script on stdout. Completion is local-only: it does not load server configuration, build a TLS client, or probe the control plane. It uses `clap_complete` (permissively licensed, registry-sourced, consistent with `deny.toml`).
 
 ### Version
 - `chvctl version` — Show CLI version, git commit, build date, and release channel
@@ -143,21 +146,63 @@ The subcommand names, arguments, and output conventions are unchanged —
 only the routes behind them. There was never a working invocation to
 lose (every subcommand 404'd from introduction).
 
-## Global Flags
+## Configuration and Global Flags
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--server` | `http://localhost:8080` | BFF server URL |
-| `--token` | (from `~/.config/chvctl/credentials`) | Auth token override |
+| `--server` | `http://localhost:8080` | BFF server URL (env: `CHVCTL_SERVER`) |
+| `--token` | (from credentials) | Auth token override (env: `CHVCTL_TOKEN`) |
+| `--profile` | — | Named profile from `[profiles.<name>]` in the config file |
+| `--ca-cert` | — | Extra PEM CA bundle for the BFF TLS connection (env: `CHVCTL_CA_CERT`) |
 | `--output` | `table` | Output format: `table`, `json`, `yaml` |
+| `--yes` | off | Skip destructive-action name confirmation (required non-interactively) |
+| `--allow-version-mismatch` | off | Override the build/schema handshake refusal (`#856`) |
 
-The credentials written by `chvctl login` live under the platform config
-dir (`~/.config/chvctl/credentials` on Linux; `XDG_CONFIG_HOME` is
+Connection configuration resolves in this order: CLI flag, environment
+variable (`CHVCTL_SERVER`, `CHVCTL_TOKEN`, `CHVCTL_CA_CERT`), selected profile,
+top-level config, stored credentials (token only), then the default server URL.
+The backward-compatible default remains `http://localhost:8080`; when no source
+configured a server, the binary prints a hint to stderr rather than polluting
+stdout.
+
+The config file is `~/.config/chvctl/config.toml` on Linux (the platform
+config dir; `XDG_CONFIG_HOME` is honored). Profiles use
+`[profiles.<name>]` tables with optional `server_url`, `token`, and `ca_cert`
+keys. An unknown `--profile` is a local usage error.
+
+The credentials written by `chvctl login` live under the same platform
+config dir (`~/.config/chvctl/credentials` on Linux; `XDG_CONFIG_HOME` is
 honored), not `~/.chv/`.
+
+`--ca-cert` (or `CHVCTL_CA_CERT`) reads a PEM certificate bundle and adds its
+roots to the reqwest/rustls client builder; a missing, empty, or malformed
+bundle is a startup error. The custom roots supplement the compiled-in roots.
+
+## Output Contract
+
+With `--output json` or `--output yaml`, stdout carries **only** the
+machine-readable document and all status/acceptance/progress/warning lines go to
+stderr; human `table` mode keeps status lines on stdout. YAML output is
+generated by `serde-saphyr` (the workspace YAML serializer family, pinned 2.x
+matching `chv-architecture-validate`; 3.x migration is tracked by #1024), not a
+hand-built formatter. A list is emitted as one YAML document.
+
+## Destructive Confirmation
+
+Destructive commands (`vm delete`, `volume delete`, `volume
+force-reclaim-clone-target`, `volume force-release-lease`, `image delete`,
+`network delete`, `node remove`, `node revoke-certificate`, `user delete`)
+require the operator to type the target name when prompted (`Type the name to
+confirm`). Prompts are written to stderr. `--yes` skips the prompt. Without a
+TTY and without `--yes`, the CLI refuses locally with a usage error before any
+network/compatibility probe or request. The existing explicit gates on
+`volume force-reclaim-clone-target --confirm` and `volume force-release-lease`
+remain required even with `--yes`.
 
 ## Safety Requirements
 - local access only unless a future remote operator model is explicitly defined
-- mutations must surface confirmation, policy check result, and operation ID
+- destructive commands require typed-name confirmation on a TTY, or explicit `--yes`; non-TTY without `--yes` refuses locally
+- mutations must surface acceptance/operation context (status on stderr for json/yaml), policy check result, and operation ID
 - failures must map to stable error codes
 - `resize` and `delete` operations enforce quota checks and ownership validation
 - `drain` operations require `Operator` or `Admin` role

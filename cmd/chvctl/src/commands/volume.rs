@@ -3,6 +3,7 @@ use serde_json::json;
 
 use super::vm::{parse_size_bytes, validate_storage_class};
 use crate::client::{BffClient, CliError};
+use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
@@ -129,6 +130,16 @@ pub async fn execute(
     command: VolumeCommands,
     format: &OutputFormat,
 ) -> Result<(), CliError> {
+    let confirmation = Confirmation::from_terminal(false);
+    execute_with_confirmation(client, command, format, &confirmation).await
+}
+
+pub async fn execute_with_confirmation(
+    client: &BffClient,
+    command: VolumeCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
     match command {
         VolumeCommands::List => {
             let resp = client.post("/v1/volumes", &json!({})).await?;
@@ -203,7 +214,7 @@ pub async fn execute(
             // rejects both with a loud 400 (DP4), and chvctl has no
             // flag for them; attach is the mutate path's job.
             let resp = client.post("/v1/volumes/create", &body).await?;
-            println!("Volume created successfully.");
+            output::print_status(format, "Volume created successfully.");
             output::print_value(&resp, format);
         }
         VolumeCommands::Snapshot { volume_id, name } => {
@@ -211,7 +222,7 @@ pub async fn execute(
             // is rejected without a snapshot_name.
             let body = json!({ "volume_id": volume_id, "snapshot_name": name });
             let resp = client.post("/v1/volumes/snapshot", &body).await?;
-            println!("Snapshot created.");
+            output::print_status(format, "Snapshot created.");
             output::print_value(&resp, format);
         }
         VolumeCommands::Clone { volume_id, name } => {
@@ -219,7 +230,7 @@ pub async fn execute(
             // target is a full volume id, not a display name.
             let body = json!({ "source_volume_id": volume_id, "target_volume_id": name });
             let resp = client.post("/v1/volumes/clone", &body).await?;
-            println!("Volume cloned.");
+            output::print_status(format, "Volume cloned.");
             output::print_value(&resp, format);
         }
         VolumeCommands::ForceReclaimCloneTarget { volume_id, confirm } => {
@@ -275,17 +286,21 @@ pub async fn execute(
                         .join(",")
                 })
                 .unwrap_or_default();
-            println!("Reclaimed clone target {volume_id}.");
-            println!("  node: {node_id}");
-            println!("  locator: {locator}");
-            println!(
-                "  probe: exists={exists} part_in_flight={part_in_flight} size_bytes={size_bytes}"
+            output::print_status(format, format!("Reclaimed clone target {volume_id}."));
+            output::print_status(format, format!("  node: {node_id}"));
+            output::print_status(format, format!("  locator: {locator}"));
+            output::print_status(
+                format,
+                format!(
+                    "  probe: exists={exists} part_in_flight={part_in_flight} size_bytes={size_bytes}"
+                ),
             );
-            println!("  removed rows: {removed}");
-            println!("  audit operation: {reclaim_operation_id}");
+            output::print_status(format, format!("  removed rows: {removed}"));
+            output::print_status(format, format!("  audit operation: {reclaim_operation_id}"));
             output::print_value(&resp, format);
         }
         VolumeCommands::Delete { volume_id } => {
+            confirmation.confirm("delete volume", &volume_id)?;
             // #522 DP11: the wire contract is POST /v1/volumes/delete
             // with the `volume_id` field — the verb-POST
             // convention of `vms/delete`, the same body shape as
@@ -325,7 +340,7 @@ pub async fn execute(
             // journaled terminal-failure cause (#530) if the
             // DeleteVolume dispatch fails.
             let resp = client.post("/v1/volumes/delete", &body).await?;
-            println!("Volume {volume_id} deleted.");
+            output::print_status(format, format!("Volume {volume_id} deleted."));
             output::print_value(&resp, format);
         }
         VolumeCommands::ForceReleaseLease {
@@ -356,6 +371,7 @@ pub async fn execute(
                     "--confirm-holder must repeat --holder exactly".to_string(),
                 ));
             }
+            confirmation.confirm("clear lease on volume", &volume_id)?;
             let mut body = json!({
                 "holder_node_id": holder,
                 "epoch": epoch,
@@ -372,7 +388,10 @@ pub async fn execute(
                     &body,
                 )
                 .await?;
-            println!("Volume {volume_id} lease cleared by operator reconciliation.");
+            output::print_status(
+                format,
+                format!("Volume {volume_id} lease cleared by operator reconciliation."),
+            );
             output::print_value(&resp, format);
         }
         VolumeCommands::Migrate {
@@ -413,10 +432,11 @@ pub async fn execute(
 
             // The downtime disclosure is deliberate (epic §10): an operator
             // must never infer zero-downtime from this verb.
-            println!(
+            output::print_status(
+                format,
                 "WARNING: this is an OFFLINE volume migration. The volume must be \
                  detached and stays offline for the whole copy; attach/VM start are \
-                 refused until it verifies and commits."
+                 refused until it verifies and commits.",
             );
             let mut body = json!({
                 "volume_id": volume_id,
@@ -435,7 +455,10 @@ pub async fn execute(
                 .get("task_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            println!("Volume migration accepted for {volume_id} -> {to_class}.");
+            output::print_status(
+                format,
+                format!("Volume migration accepted for {volume_id} -> {to_class}."),
+            );
             output::print_value(&resp, format);
 
             if wait {
@@ -467,7 +490,10 @@ pub async fn execute(
                         .and_then(|v| v.as_f64())
                         .unwrap_or(0.0);
                     if phase != last_phase || phase == "copying" || phase == "verifying" {
-                        println!("phase={phase} progress={copied}/{total} ({percent:.1}%)");
+                        output::print_status(
+                            format,
+                            format!("phase={phase} progress={copied}/{total} ({percent:.1}%)"),
+                        );
                         last_phase = phase.clone();
                     }
                     let terminal = status
@@ -489,7 +515,10 @@ pub async fn execute(
                                 "volume {volume_id} migration ended {phase}: {code}: {message}"
                             )));
                         }
-                        println!("Volume {volume_id} migration completed; source retained.");
+                        output::print_status(
+                            format,
+                            format!("Volume {volume_id} migration completed; source retained."),
+                        );
                         output::print_value(&status, format);
                         break;
                     }

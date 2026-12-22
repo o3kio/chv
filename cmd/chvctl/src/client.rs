@@ -53,11 +53,12 @@ pub struct BffClient {
 }
 
 impl BffClient {
-    #[allow(
-        clippy::expect_used,
-        reason = "BffClient is constructed once at CLI startup; TLS client initialization failure is fatal"
-    )]
+    /// Construct a client using the platform/compiled-in TLS roots.
     pub fn new(base_url: String, token: Option<String>) -> Self {
+        #[allow(
+            clippy::expect_used,
+            reason = "the infallible default client is used by library callers/tests; the CLI uses with_ca_cert and surfaces startup errors"
+        )]
         let http = Client::builder()
             .build()
             .expect("failed to build HTTP client");
@@ -67,6 +68,46 @@ impl BffClient {
             token,
             http,
         }
+    }
+
+    /// Construct a client with an optional additional PEM CA bundle
+    /// (`--ca-cert` / `CHVCTL_CA_CERT`). The custom roots supplement the
+    /// compiled-in roots; a missing, empty, or malformed bundle is a startup
+    /// error instead of a silently ignored flag.
+    pub fn with_ca_cert(
+        base_url: String,
+        token: Option<String>,
+        ca_cert: Option<&std::path::Path>,
+    ) -> Result<Self, CliError> {
+        let mut builder = Client::builder();
+        if let Some(path) = ca_cert {
+            let pem = std::fs::read(path).map_err(|e| {
+                CliError::Io(format!(
+                    "failed to read CA certificate {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| {
+                CliError::Usage(format!("invalid CA certificate {}: {e}", path.display()))
+            })?;
+            if certs.is_empty() {
+                return Err(CliError::Usage(format!(
+                    "CA certificate {} contains no PEM certificates",
+                    path.display()
+                )));
+            }
+            for cert in certs {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
+            .build()
+            .map_err(|e| CliError::Http(format!("failed to build HTTP client: {e}")))?;
+        Ok(Self {
+            base_url,
+            token,
+            http,
+        })
     }
 
     fn url(&self, path: &str) -> String {
@@ -207,5 +248,87 @@ impl BffClient {
             .await
             .map_err(|e| CliError::Http(e.to_string()))?;
         self.handle_response(resp).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Self-signed test certificate generated solely for parser/TLS-builder
+    // tests; it is never used to trust a real server.
+    const TEST_CERT_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDEzCCAfugAwIBAgIUC4BUhlY08Efvgz5oIurlGNbx1ncwDQYJKoZIhvcNAQEL
+BQAwGTEXMBUGA1UEAwwOY2h2Y3RsLXRlc3QtY2EwHhcNMjYxMjIyMjAwNjAyWhcN
+MzYxMjE5MjAwNjAyWjAZMRcwFQYDVQQDDA5jaHZjdGwtdGVzdC1jYTCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBALeq/uJcbivhHAtuNr2fNy65y+2EyMBb
+GylSstd5JcSsRfHv77ZX+JSFAmFlcBdXIgeGZj604Ibn/5YXEk05ljAs/fkKDdKP
+mV/AVwHZD4XoNVk1pV64PHeiG71xkNyGTfqyAazal9i40bPgyAuHPn3qRy4bNwfg
+CfPwoZzPR45HkZeH1P2oAoMR9fnVkgPwxHkIsZkk4an+6a4S7pTIqPvqd9DM8doe
+auBPiOVlenw6tRVLT99vTAoaOMWYIU0z8ddLxNsC08ZpKNOYIEjlDbRVDQuNJpRT
+S31+19KKX8E21AqTXR4hdKcoxzcicwwFIEjMwkxkAWPki2J3kamzRi8CAwEAAaNT
+MFEwHQYDVR0OBBYEFELf8eEykif/PncKyD0Kd02YVpwlMB8GA1UdIwQYMBaAFELf
+8eEykif/PncKyD0Kd02YVpwlMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL
+BQADggEBAJz6oqY6m1N3MhzsW0VjC5B9xCaGBOBIOivNHXrE1wLxsb2TM0v6yQiG
+P9pukOftHgooRJEOUQ55CelDQtMXwcW8QQE2ot8VO8LJlFIqIBxumHwp6R4zrfbh
+mjDvSRJyrFJ6Z0KVPZFmXZ7emBRKpAoL4zukvtOWAfn4g7ndNl66DRnyafZgxlDo
+COA00AY+bNR32xLFOUqTFiHSMaihkZWce0pWr9TC6bK4tIDN6WGKKi5P2PLTzmIY
+GISnB3kW8d+ZPQUSOHvN8kHFDLSZst+tRuLYiatQSIxkmAj4frYp78f0TthPDmor
+vDaQcZNSSQsg+/fPzIUgEfulgzV6qMI=
+-----END CERTIFICATE-----
+"#;
+
+    #[test]
+    fn no_ca_cert_uses_default_client() {
+        BffClient::with_ca_cert("http://127.0.0.1:1".into(), None, None)
+            .expect("default client builds");
+    }
+
+    #[test]
+    fn missing_ca_cert_is_a_loud_io_error() {
+        let path = std::path::Path::new("/nonexistent/chvctl/ca.pem");
+        let err = BffClient::with_ca_cert("https://example.invalid".into(), None, Some(path))
+            .err()
+            .expect("missing CA file fails");
+        assert!(err.to_string().contains("failed to read CA certificate"));
+        assert!(err.to_string().contains("/nonexistent/chvctl/ca.pem"));
+    }
+
+    #[test]
+    fn malformed_ca_bundle_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ca.pem");
+        std::fs::write(
+            &path,
+            b"-----BEGIN CERTIFICATE-----\nnot-valid-base64\n-----END CERTIFICATE-----\n",
+        )
+        .expect("write");
+        let err = BffClient::with_ca_cert("https://example.invalid".into(), None, Some(&path))
+            .err()
+            .expect("malformed CA file fails");
+        assert!(err.to_string().contains("invalid CA certificate"), "{err}");
+    }
+
+    #[test]
+    fn empty_ca_bundle_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("empty.pem");
+        std::fs::write(&path, b"").expect("write");
+        let err = BffClient::with_ca_cert("https://example.invalid".into(), None, Some(&path))
+            .err()
+            .expect("empty CA file fails");
+        assert!(
+            err.to_string().contains("contains no PEM certificates"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn valid_pem_ca_bundle_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ca.pem");
+        std::fs::write(&path, TEST_CERT_PEM).expect("write");
+        BffClient::with_ca_cert("https://example.invalid".into(), None, Some(&path))
+            .expect("valid PEM CA bundle builds a client");
     }
 }
