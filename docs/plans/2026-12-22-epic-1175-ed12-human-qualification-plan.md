@@ -425,3 +425,4 @@ If it prints STOP, rewrite the wording as `Refs #N` before you proceed.
 | Date | WP | Outcome | Commit / issue | Notes |
 |---|---|---|---|---|
 | 2026-12-22 | plan | Plan created from verified state (§0) | this commit | No issue status changed; real-BFF and density already done |
+| 2026-12-22 | WP1 | State matched §0; real-BFF CI result linked in `evidence.md` | this commit | #1175/#1187/#1117/#1123/#1133 open; #1176–#1186 closed; main run 50967840637 passed; job 157083341911 log: 3 passed (19.6s) |

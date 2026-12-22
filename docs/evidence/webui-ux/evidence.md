@@ -47,7 +47,7 @@ Additional validation performed on the tested tree (real non-symlinked `ui/node_
 - `npm --prefix ui run check` — exit 0, 0 errors / 0 warnings; Svelte size guard passed (311 components, 23 ratcheting legacy entries).
 - `npm --prefix ui test` — 165 test files / 1,438 tests passed.
 - `npm --prefix ui run build` — exit 0 (run by the qualification harness), with the non-blocking `INEFFECTIVE_DYNAMIC_IMPORT` warning for `src/lib/api/client.ts`.
-- Full Playwright suite — 269 passed, 3 skipped, 0 failed (5.2 min). The three skipped cases are the real-Rust-BFF journeys gated on `REAL_BFF_BASE_URL` / `REAL_BFF_E2E_PASSWORD`; run them in the dedicated real-BFF CI job.
+- Full Playwright suite — 269 passed, 3 skipped, 0 failed (5.2 min). The three skipped cases are the real-Rust-BFF journeys gated on `REAL_BFF_BASE_URL` / `REAL_BFF_E2E_PASSWORD`. They ran in the dedicated CI job "Real-BFF E2E" on PR head `b69e9bba` (run 50889958507, job 157083341911): 3 passed (19.6 s), and passed again on main `16edcdb4` (run 50967840637). Scope: login, overview contract, invalid-credential fail-closed. This does not exercise the UX16 fixture surfaces, lifecycle mutations or server-side role authorization.
 - `make docs-check` — exit 0; `git diff --check` — exit 0.
 
 Artifacts:
