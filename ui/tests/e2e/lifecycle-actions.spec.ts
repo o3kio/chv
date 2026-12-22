@@ -64,17 +64,75 @@ async function baseMocks(
 	});
 }
 
-async function captureMutation(page: Page, pattern: string, response: unknown) {
+async function captureMutation(
+	page: Page,
+	pattern: string,
+	response: unknown,
+	options: {
+		delayMs?: number;
+		gate?: Promise<void>;
+		responseFor?: (body: Record<string, unknown>, index: number) => unknown;
+		onResponse?: (body: Record<string, unknown>, index: number) => void;
+	} = {}
+) {
 	const bodies: Array<Record<string, unknown>> = [];
 	await page.route(pattern, async (route) => {
-		bodies.push(route.request().postDataJSON() as Record<string, unknown>);
+		const body = route.request().postDataJSON() as Record<string, unknown>;
+		const index = bodies.length;
+		bodies.push(body);
+		if (options.gate) await options.gate;
+		if (options.delayMs && options.delayMs > 0) {
+			await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+		}
+		const resolvedResponse = options.responseFor ? options.responseFor(body, index) : response;
 		await route.fulfill({
 			status: 200,
 			contentType: 'application/json',
-			body: JSON.stringify(response)
+			body: JSON.stringify(resolvedResponse)
 		});
+		options.onResponse?.(body, index);
 	});
 	return bodies;
+}
+
+async function mockTerminalTaskStream(page: Page) {
+	await mockApiResponse(page, '**/v1/tasks', {
+		items: [],
+		page: { page: 1, page_size: 50, total_items: 0 },
+		filters: { applied: {} }
+	});
+	// Each SSE connection waits for the next event instead of replaying a
+	// completed response on every reconnect; once an event is delivered the
+	// mock stream stays pending rather than churning reconnect requests.
+	let queuedBody: string | null = null;
+	const waiting: Array<(body: string) => void> = [];
+	const nextBody = () => {
+		if (queuedBody !== null) {
+			const body = queuedBody;
+			queuedBody = null;
+			return Promise.resolve(body);
+		}
+		return new Promise<string>((resolve) => waiting.push(resolve));
+	};
+	await page.route(/\/v1\/tasks\/stream/, async (route) => {
+		const body = await nextBody();
+		await route.fulfill({
+			status: 200,
+			headers: {
+				'content-type': 'text/event-stream',
+				'cache-control': 'no-cache'
+			},
+			body
+		});
+	});
+	return {
+		pushTerminal(task: Record<string, unknown>) {
+			const body = `data: ${JSON.stringify({ items: [task] })}\n\n`;
+			const resolve = waiting.shift();
+			if (resolve) resolve(body);
+			else queuedBody = body;
+		}
+	};
 }
 
 async function loginAsRole(page: Page, role: string) {
@@ -82,6 +140,17 @@ async function loginAsRole(page: Page, role: string) {
 		{ name: 'chv_logged_in', value: '1', domain: 'localhost', path: '/', sameSite: 'Strict' },
 		{ name: 'chv_role', value: role, domain: 'localhost', path: '/', sameSite: 'Strict' }
 	]);
+}
+
+async function flushPageTasks(page: Page) {
+	await page.evaluate(
+		() =>
+			new Promise<void>((resolve) => {
+				const channel = new MessageChannel();
+				channel.port1.onmessage = () => resolve();
+				channel.port2.postMessage(null);
+			})
+	);
 }
 
 test.describe('Lifecycle action confirmations and copy', () => {
@@ -242,6 +311,195 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		expect(mutations[0]).toMatchObject({ vm_id: 'vm-1', action: 'start', force: false });
 	});
 
+	test('Start pending follows observed Running through controller polling within 5s without reloading', async ({
+		page
+	}) => {
+		const stoppedDetail = vmDetail({
+			power_state: 'Stopped',
+			desired_power_state: 'Stopped',
+			observed_power_state: 'Stopped'
+		});
+		const runningDetail = vmDetail({
+			power_state: 'Running',
+			desired_power_state: 'Running',
+			observed_power_state: 'Running'
+		});
+		let currentDetail: unknown = stoppedDetail;
+		interface ApiActivity {
+			kind: 'list' | 'get';
+			state?: 'stopped' | 'running';
+			listsCompleted: number;
+		}
+		const apiActivity: ApiActivity[] = [];
+		let listRequests = 0;
+		let completedLists = 0;
+		let getRequests = 0;
+		let completedGets = 0;
+		// Control browser timers so the 10 s AppShell inventory poll and the 2 s
+		// detail controller cadence are deterministic instead of racing.
+		await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+		await baseMocks(page, { detail: stoppedDetail });
+		// Register after baseMocks so this inventory route takes precedence and can
+		// expose list completion to distinguish deferred detail reload timing.
+		await page.route('**/v1/vms', async (route) => {
+			listRequests += 1;
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(mockVms)
+			});
+			completedLists += 1;
+			apiActivity.push({ kind: 'list', listsCompleted: completedLists });
+		});
+		await page.route('**/v1/vms/get', async (route) => {
+			// Snapshot before flipping the fixture so an intercepted request
+			// consistently serves the state that was current when it started.
+			const detail = currentDetail;
+			getRequests += 1;
+			const state = detail === stoppedDetail ? 'stopped' : 'running';
+			apiActivity.push({ kind: 'get', state, listsCompleted: completedLists });
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(detail)
+			});
+			completedGets += 1;
+		});
+		let completedMutations = 0;
+		let releaseMutation!: () => void;
+		const mutationGate = new Promise<void>((resolve) => {
+			releaseMutation = resolve;
+		});
+		const mutations = await captureMutation(
+			page,
+			'**/v1/vms/mutate',
+			{
+				accepted: true,
+				task_id: 'task-start-transition-1',
+				vm_id: 'vm-1',
+				summary: 'Start accepted'
+			},
+			{
+				// Hold acceptance past the controller's first 2 s poll so that poll
+				// cannot be attributed to a mutation-triggered refresh.
+				gate: mutationGate,
+				onResponse: () => {
+					completedMutations += 1;
+				}
+			}
+		);
+
+		await page.goto('/vms/vm-1');
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
+		const start = actions.locator('[data-action-id="start"]');
+		const shutdown = actions.locator('[data-action-id="shutdown"]');
+		const restart = actions.locator('[data-action-id="restart"]');
+		await expect(start).toBeEnabled();
+		await expect(shutdown).toBeDisabled();
+		await expect(restart).toBeDisabled();
+		// Let initial inventory and detail loads settle before counting, then
+		// pause fake time so no background poll fires unexpectedly.
+		await expect
+			.poll(() => completedLists >= 1 && completedGets >= 1, { timeout: 2_000 })
+			.toBe(true);
+		await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1);
+		apiActivity.length = 0;
+		listRequests = 0;
+		completedLists = 0;
+		getRequests = 0;
+		completedGets = 0;
+
+		let navigations = 0;
+		page.on('framenavigated', (frame) => {
+			if (frame === page.mainFrame()) navigations += 1;
+		});
+		const navigationsBefore = navigations;
+
+		await start.click();
+		await expect.poll(() => mutations.length).toBe(1);
+		expect(mutations[0]).toMatchObject({ vm_id: 'vm-1', action: 'start', force: false });
+		await expect(start).toBeDisabled();
+
+		// First controller poll fires 2 s after the action begins while the
+		// mutation response is still held: one detail get, no inventory refresh,
+		// and the fixture is still Stopped.
+		await page.clock.runFor(2_000);
+		await expect.poll(() => getRequests, { timeout: 3_000 }).toBe(1);
+		expect(completedMutations).toBe(0);
+		expect(listRequests).toBe(0);
+		expect(completedLists).toBe(0);
+		expect(apiActivity.filter((entry) => entry.kind === 'get')).toEqual([
+			{ kind: 'get', state: 'stopped', listsCompleted: 0 }
+		]);
+		await expect(start).toBeDisabled();
+
+		// Mutation acceptance triggers the immediate inventory + detail refresh.
+		releaseMutation();
+		await expect.poll(() => completedMutations, { timeout: 2_000 }).toBe(1);
+		await expect.poll(() => listRequests, { timeout: 3_000 }).toBeGreaterThanOrEqual(1);
+		const listsBeforeDeferred = listRequests;
+		await expect
+			.poll(
+				() =>
+					apiActivity.filter(
+						(entry) =>
+							entry.kind === 'get' &&
+							entry.listsCompleted >= 1 &&
+							entry.state === 'stopped'
+					).length,
+				{ timeout: 3_000 }
+			)
+			.toBeGreaterThanOrEqual(1);
+		// Wait for the immediate refresh promise to settle so the deferred timer
+		// is registered before advancing fake time.
+		await expect.poll(() => getRequests - completedGets, { timeout: 2_000 }).toBe(0);
+		await flushPageTasks(page);
+
+		// The deferred mutation refresh runs after 2 s of browser time and starts
+		// a second inventory refresh plus a route detail reload; the pending
+		// controller poll also fires at the same 2 s cadence.
+		const getsBeforeDeferred = getRequests;
+		await page.clock.runFor(2_000);
+		await expect.poll(() => listRequests, { timeout: 2_000 }).toBeGreaterThan(listsBeforeDeferred);
+		await expect
+			.poll(() => getRequests, { timeout: 3_000 })
+			.toBeGreaterThanOrEqual(getsBeforeDeferred + 2);
+		await expect.poll(() => getRequests - completedGets, { timeout: 2_000 }).toBe(0);
+		await flushPageTasks(page);
+		expect(
+			apiActivity.filter((entry) => entry.kind === 'get').every((entry) => entry.state === 'stopped')
+		).toBe(true);
+		await expect(start).toBeDisabled();
+		await expect(shutdown).toBeDisabled();
+		await expect(restart).toBeDisabled();
+
+		// No mutation refresh remains pending. Flip to Running; the next 2 s
+		// controller poll must request Running and drive the UI transition within
+		// 5 s without a page reload or another mutation.
+		const getsBeforeFlip = getRequests;
+		const flipStartedAt = Date.now();
+		currentDetail = runningDetail;
+		await page.clock.runFor(2_000);
+		await expect
+			.poll(() => getRequests, { timeout: 3_000 })
+			.toBeGreaterThan(getsBeforeFlip);
+		await expect
+			.poll(() => apiActivity.some((entry) => entry.kind === 'get' && entry.state === 'running'), {
+				timeout: 3_000
+			})
+			.toBe(true);
+		const remainingBudget = Math.max(1_000, 5_000 - (Date.now() - flipStartedAt));
+		await expect(shutdown).toBeEnabled({ timeout: remainingBudget });
+		await expect(restart).toBeEnabled({ timeout: remainingBudget });
+		await expect(start).toBeDisabled();
+		expect(Date.now() - flipStartedAt).toBeLessThanOrEqual(5_000);
+		expect(mutations.length).toBe(1);
+		expect(completedMutations).toBe(1);
+		expect(navigations).toBe(navigationsBefore);
+	});
 
 	test('observed power source with no observation never renders as Running on list, detail, or host table', async ({
 		page
@@ -414,25 +672,59 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 	test('graceful Shutdown and forced Power Off send distinct stop semantics', async ({ page }) => {
 		await baseMocks(page);
-		const mutations = await captureMutation(page, '**/v1/vms/mutate', {
-			accepted: true,
-			task_id: 'task-mutate-1',
-			vm_id: 'vm-1',
-			summary: 'VM mutation accepted'
-		});
+		const stream = await mockTerminalTaskStream(page);
+		let completedMutations = 0;
+		const mutationResponses = [
+			{
+				accepted: true,
+				task_id: 'task-mutate-1',
+				vm_id: 'vm-1',
+				summary: 'VM mutation accepted'
+			},
+			{
+				accepted: true,
+				task_id: 'task-mutate-2',
+				vm_id: 'vm-1',
+				summary: 'VM mutation accepted'
+			}
+		];
+		const mutations = await captureMutation(
+			page,
+			'**/v1/vms/mutate',
+			mutationResponses[0],
+			{
+				responseFor: (_body, index) => mutationResponses[Math.min(index, 1)],
+				onResponse: () => {
+					completedMutations += 1;
+				}
+			}
+		);
 
 		await page.goto('/vms/vm-1');
 		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
 
 		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
 		const shutdown = actions.locator('[data-action-id="shutdown"]');
+		const restart = actions.locator('[data-action-id="restart"]');
 		await expect(shutdown).toBeEnabled();
 		await shutdown.click();
 		await expect.poll(() => mutations.length).toBe(1);
+		await expect.poll(() => completedMutations).toBe(1);
 		expect(mutations[0]).toMatchObject({
 			vm_id: 'vm-1',
 			action: 'stop',
 			force: false
+		});
+		await expect(shutdown).toBeDisabled();
+		await expect(restart).toBeDisabled();
+
+		stream.pushTerminal({
+			task_id: 'task-mutate-1',
+			status: 'Succeeded',
+			summary: 'StopVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			event_unix_ms: Date.now()
 		});
 		await expect(shutdown).toBeEnabled();
 
@@ -455,6 +747,22 @@ test.describe('Lifecycle action confirmations and copy', () => {
 			action: 'stop',
 			force: true
 		});
+		// The second mutation has its own task id; the first task's terminal
+		// success must not satisfy it.
+		await expect.poll(() => completedMutations).toBe(2);
+		await expect(shutdown).toBeDisabled();
+		await expect(restart).toBeDisabled();
+
+		stream.pushTerminal({
+			task_id: 'task-mutate-2',
+			status: 'Succeeded',
+			summary: 'StopVm',
+			resource_kind: 'vm',
+			resource_id: 'vm-1',
+			event_unix_ms: Date.now()
+		});
+		await expect(shutdown).toBeEnabled();
+		await expect(restart).toBeEnabled();
 	});
 
 	test('migration modal shows stop-the-world downtime, docs link, target constraints, and sends pause-first', async ({

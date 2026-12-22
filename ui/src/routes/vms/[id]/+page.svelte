@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page as appPage } from '$app/state';
 	import type { PageData } from './$types';
@@ -7,9 +7,10 @@
 	import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
 	import {
 		deleteVmFromDetail,
-		executeVmLifecycleAction,
+		executeVmLifecycleActionDetailed,
 		migrateVmFromDetail,
-		readStoredRoleHint
+		readStoredRoleHint,
+		type DetailLifecycleAction
 	} from '#lib/webui/vm-detail-actions.ts';
 	import { clearMigrateQuery } from '#lib/webui/vm-detail-migration.ts';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
@@ -21,20 +22,27 @@
 	import VmMigrateModal from '#lib/components/vms/VmMigrateModal.svelte';
 	import VmDetailHeader from '#lib/components/vms/VmDetailHeader.svelte';
 	import VmDetailTabContent from '#lib/components/vms/VmDetailTabContent.svelte';
+	import VmDetailRefreshNotice from '#lib/components/vms/VmDetailRefreshNotice.svelte';
 	import GuestAgentEnrollDialog from '#lib/components/monitoring/GuestAgentEnrollDialog.svelte';
 	import { actionPowerState, powerPresentation } from '#lib/webui/vm-detail-power.ts';
 	import { VmDetailDataController } from '#lib/webui/vm-detail-data.svelte.ts';
+	import { VmDetailRefreshController } from '#lib/webui/vm-detail-refresh.svelte.ts';
 
 	let { data }: { data: PageData } = $props();
 
-	const detail = $derived(data.detail);
+	const vmRefresh = new VmDetailRefreshController({
+		getVmId: () => data.requestedVmId || data.detail.summary.vm_id,
+		getCurrentTab: () => data.detail.currentTab,
+		initialDetail: untrack(() => data.detail)
+	});
+	const detail = $derived(vmRefresh.detail);
+	const pendingAction = $derived(vmRefresh.pendingAction);
 	const vmData = new VmDetailDataController(
 		() => detail.summary.vm_id,
 		() => detail.currentTab
 	);
 	let role = $state<string | null>(null);
 	let roleResolved = $state(false);
-	let pendingAction = $state<string | null>(null);
 	let supportRailOpen = $state(false);
 	let deleteDialogOpen = $state(false);
 	let poweroffDialogOpen = $state(false);
@@ -45,12 +53,24 @@
 	onMount(() => {
 		role = readStoredRoleHint();
 		roleResolved = true;
+		vmRefresh.start();
+		return () => vmRefresh.destroy();
 	});
 
 	$effect(() => {
 		if (appPage.url.searchParams.get('migrate') === '1') {
 			migrateModalOpen = true;
 		}
+	});
+
+	$effect(() => {
+		const incoming = data.detail;
+		const requestedVmId = data.requestedVmId;
+		untrack(() => vmRefresh.syncIncomingDetail(incoming, requestedVmId));
+	});
+
+	$effect(() => {
+		vmRefresh.reconcilePending();
 	});
 
 	const powerDisplay = $derived(powerPresentation(detail.summary));
@@ -68,21 +88,10 @@
 		await liveState.invalidateAndRefresh();
 	}
 
-	async function executeAction(action: string): Promise<boolean> {
-		if (pendingAction) return false;
-		if (action !== 'start' && action !== 'shutdown' && action !== 'restart' && action !== 'poweroff') {
-			return false;
-		}
-		pendingAction = action;
-		try {
-			return await executeVmLifecycleAction(
-				detail.summary.vm_id,
-				detail.summary.name,
-				action
-			);
-		} finally {
-			pendingAction = null;
-		}
+	async function executeAction(action: DetailLifecycleAction): Promise<boolean> {
+		return vmRefresh.runPendingAction(action, () =>
+			executeVmLifecycleActionDetailed(detail.summary.vm_id, detail.summary.name, action)
+		);
 	}
 
 	async function handleAction(actionId: string) {
@@ -113,15 +122,12 @@
 	}
 
 	async function handleDeleteConfirm(): Promise<boolean> {
-		if (pendingAction || migrateSubmitting) return false;
-		pendingAction = 'delete';
-		try {
-			const ok = await deleteVmFromDetail(detail.summary.vm_id, detail.summary.name);
-			if (ok) deleteDialogOpen = false;
-			return ok;
-		} finally {
-			pendingAction = null;
-		}
+		if (migrateSubmitting) return false;
+		const ok = await vmRefresh.runTransientAction('delete', () =>
+			deleteVmFromDetail(detail.summary.vm_id, detail.summary.name)
+		);
+		if (ok) deleteDialogOpen = false;
+		return ok;
 	}
 
 	async function handlePowerOffConfirm(): Promise<boolean> {
@@ -136,16 +142,15 @@
 	}
 
 	async function executeMigrate(targetNodeId: string) {
-		if (migrateSubmitting || pendingAction) return;
+		if (migrateSubmitting) return;
 		migrateSubmitting = true;
-		pendingAction = 'migrate';
 		try {
-			if (await migrateVmFromDetail(detail.summary.vm_id, detail.summary.name, targetNodeId)) {
-				await closeMigrateModal();
-			}
+			const ok = await vmRefresh.runTransientAction('migrate', () =>
+				migrateVmFromDetail(detail.summary.vm_id, detail.summary.name, targetNodeId)
+			);
+			if (ok) await closeMigrateModal();
 		} finally {
 			migrateSubmitting = false;
-			pendingAction = null;
 		}
 	}
 
@@ -181,6 +186,8 @@
 			instanceActions={actions}
 			onAction={handleAction}
 		/>
+
+		<VmDetailRefreshNotice notice={vmRefresh.notice} />
 
 		<div class="tabs-area">
 			<DetailTabs tabs={detail.sections} currentId={detail.currentTab} />

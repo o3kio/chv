@@ -1,7 +1,12 @@
 import { getStoredRole, getStoredToken } from '#lib/api/client.ts';
 import { deleteVm, mutateVm } from '#lib/bff/vms.ts';
-import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+import {
+	isMutationOutcomeError,
+	mutateWithRefresh,
+	type MutationOutcomePhase
+} from '#lib/stores/mutation.svelte.ts';
 import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
+import { normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
 
 export type DetailLifecycleAction = 'start' | 'shutdown' | 'restart' | 'poweroff';
 
@@ -10,16 +15,22 @@ export function readStoredRoleHint(): string | null {
 	return getStoredRole();
 }
 
-export async function executeVmLifecycleAction(
+export interface VmLifecycleActionResult {
+	ok: boolean;
+	taskId: string | null;
+	outcomePhase: MutationOutcomePhase | null;
+}
+
+export async function executeVmLifecycleActionDetailed(
 	vmId: string,
 	vmName: string,
 	action: DetailLifecycleAction
-): Promise<boolean> {
+): Promise<VmLifecycleActionResult> {
 	const token = getStoredToken() ?? undefined;
 	const apiAction = action === 'shutdown' || action === 'poweroff' ? 'stop' : action;
 	const isForce = action === 'poweroff';
 	try {
-		await mutateWithRefresh(
+		const result = await mutateWithRefresh(
 			() => mutateVm({ vm_id: vmId, action: apiAction, force: isForce }, token),
 			{
 				patterns: ['vms:'],
@@ -30,11 +41,24 @@ export async function executeVmLifecycleAction(
 				operation: vmOperationContext(action, { id: vmId, name: vmName })
 			}
 		);
-		return true;
-	} catch {
+		const normalized = normalizeMutationResponse(result);
+		const taskId = normalized.operation?.operationId ?? null;
+		return { ok: true, taskId, outcomePhase: null };
+	} catch (err) {
 		// Error already toasted by mutateWithRefresh
-		return false;
+		if (isMutationOutcomeError(err)) {
+			return { ok: false, taskId: err.operationId ?? null, outcomePhase: err.outcomePhase };
+		}
+		return { ok: false, taskId: null, outcomePhase: null };
 	}
+}
+
+export async function executeVmLifecycleAction(
+	vmId: string,
+	vmName: string,
+	action: DetailLifecycleAction
+): Promise<boolean> {
+	return (await executeVmLifecycleActionDetailed(vmId, vmName, action)).ok;
 }
 
 export async function deleteVmFromDetail(vmId: string, vmName: string): Promise<boolean> {

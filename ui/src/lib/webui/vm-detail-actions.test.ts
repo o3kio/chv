@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { migrateVmFromDetail } from './vm-detail-actions.ts';
-import { mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+	executeVmLifecycleActionDetailed,
+	migrateVmFromDetail
+} from './vm-detail-actions.ts';
+import { isMutationOutcomeError, mutateWithRefresh } from '#lib/stores/mutation.svelte.ts';
 import { mutateVm } from '#lib/bff/vms.ts';
 
 vi.mock('#lib/stores/mutation.svelte.ts', () => ({
-	mutateWithRefresh: vi.fn()
+	mutateWithRefresh: vi.fn(),
+	isMutationOutcomeError: vi.fn(() => false)
 }));
 vi.mock('#lib/bff/vms.ts', () => ({
 	deleteVm: vi.fn(),
@@ -16,8 +20,12 @@ vi.mock('#lib/api/client.ts', () => ({
 }));
 
 describe('vm detail operations', () => {
+	beforeEach(() => {
+		vi.mocked(isMutationOutcomeError).mockReturnValue(false);
+	});
+
 	afterEach(() => {
-		vi.clearAllMocks();
+		vi.resetAllMocks();
 	});
 
 	it('retains the instance name as the migration outcome target label', async () => {
@@ -55,5 +63,67 @@ describe('vm detail operations', () => {
 				})
 			})
 		);
+	});
+
+	it('maps an accepted lifecycle task_id into the detailed result', async () => {
+		vi.mocked(mutateWithRefresh).mockImplementation(async (fn) => {
+			await fn();
+			return { accepted: true, task_id: ' task-start-1 ' } as never;
+		});
+
+		await expect(executeVmLifecycleActionDetailed('vm-1', 'web-server', 'start')).resolves.toEqual(
+			{ ok: true, taskId: 'task-start-1', outcomePhase: null }
+		);
+		expect(mutateVm).toHaveBeenCalledWith(
+			{ vm_id: 'vm-1', action: 'start', force: false },
+			'token'
+		);
+	});
+
+	it('maps the legacy operation_id alias from accepted lifecycle results', async () => {
+		vi.mocked(mutateWithRefresh).mockImplementation(async (fn) => {
+			await fn();
+			return { accepted: true, operation_id: ' op-shutdown-1 ' } as never;
+		});
+
+		await expect(
+			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'shutdown')
+		).resolves.toEqual({ ok: true, taskId: 'op-shutdown-1', outcomePhase: null });
+		expect(mutateVm).toHaveBeenCalledWith(
+			{ vm_id: 'vm-1', action: 'stop', force: false },
+			'token'
+		);
+	});
+
+	it('maps a mutation outcome failure with an operation id', async () => {
+		vi.mocked(isMutationOutcomeError).mockReturnValue(true);
+		vi.mocked(mutateWithRefresh).mockRejectedValue({
+			operationId: 'op-restart-1',
+			outcomePhase: 'ambiguous',
+			message: 'accepted but unknown'
+		});
+
+		await expect(
+			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'restart')
+		).resolves.toEqual({ ok: false, taskId: 'op-restart-1', outcomePhase: 'ambiguous' });
+	});
+
+	it('maps a mutation outcome failure without an operation id', async () => {
+		vi.mocked(isMutationOutcomeError).mockReturnValue(true);
+		vi.mocked(mutateWithRefresh).mockRejectedValue({
+			operationId: null,
+			outcomePhase: 'refresh-unknown',
+			message: 'refresh failed'
+		});
+
+		await expect(
+			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'start')
+		).resolves.toEqual({ ok: false, taskId: null, outcomePhase: 'refresh-unknown' });
+
+		vi.mocked(isMutationOutcomeError).mockReturnValue(false);
+		vi.mocked(mutateWithRefresh).mockRejectedValue(new Error('plain failure'));
+		await expect(
+			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'start')
+		).resolves.toEqual({ ok: false, taskId: null, outcomePhase: null });
 	});
 });

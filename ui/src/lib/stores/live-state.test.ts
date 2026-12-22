@@ -59,6 +59,563 @@ describe('liveState', () => {
 		expect(fetcher).toHaveBeenCalledTimes(1);
 	});
 
+	it('keeps the newer cachedFetch result when an older overlapping fetch settles last', async () => {
+		let resolveOld!: (value: unknown) => void;
+		const oldFetcher = vi.fn(
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				})
+		);
+		const oldPromise = liveState.cachedFetch('vms:detail:vm-1', oldFetcher, 60_000, {
+			force: true
+		});
+		const newer = { summary: { observed_power_state: 'Running' } };
+		const newerFetcher = vi.fn().mockResolvedValue(newer);
+		await expect(
+			liveState.cachedFetch('vms:detail:vm-1', newerFetcher, 60_000, { force: true })
+		).resolves.toEqual(newer);
+
+		resolveOld({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldPromise).resolves.toEqual(newer);
+		expect(liveState.cacheStates['vms:detail:vm-1']).toMatchObject({
+			stale: false,
+			fallback: false,
+			failed: false
+		});
+
+		const unusedFetcher = vi.fn().mockResolvedValue({ summary: { observed_power_state: 'Other' } });
+		await expect(
+			liveState.cachedFetch('vms:detail:vm-1', unusedFetcher, 60_000)
+		).resolves.toEqual(newer);
+		expect(unusedFetcher).not.toHaveBeenCalled();
+	});
+
+	it('does not let an older failed fetch overwrite a newer success for the same key', async () => {
+		let rejectOld!: (reason: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			'vms:detail:vm-2',
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectOld = reject;
+				}),
+			60_000,
+			{ force: true }
+		);
+		const newer = { summary: { observed_power_state: 'Running' } };
+		await expect(
+			liveState.cachedFetch('vms:detail:vm-2', () => Promise.resolve(newer), 60_000, {
+				force: true
+			})
+		).resolves.toEqual(newer);
+
+		rejectOld(new Error('older failure'));
+		await expect(oldPromise).resolves.toEqual(newer);
+		expect(liveState.cacheStates['vms:detail:vm-2']).toMatchObject({
+			stale: false,
+			fallback: false,
+			failed: false
+		});
+	});
+
+	it('clears settlement ordering and error state on single-key invalidation', async () => {
+		const internals = liveState as unknown as {
+			cacheSettlementSeq: Map<string, number>;
+			cacheSettlementErrors: Map<string, unknown>;
+		};
+		const orderKey = 'vms:detail:invalidate-order';
+		let rejectOld!: (reason?: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			orderKey,
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectOld = reject;
+				}),
+			60_000,
+			{ force: true }
+		);
+		const newer = { summary: { observed_power_state: 'Running' } };
+		await expect(
+			liveState.cachedFetch(orderKey, () => Promise.resolve(newer), 60_000, {
+				force: true
+			})
+		).resolves.toEqual(newer);
+		rejectOld(new Error('older failure'));
+		await expect(oldPromise).resolves.toEqual(newer);
+		expect(internals.cacheSettlementSeq.has(orderKey)).toBe(true);
+
+		const failedKey = 'vms:detail:invalidate-failed';
+		await expect(
+			liveState.cachedFetch(failedKey, () => Promise.reject(new Error('first failure')), 60_000, {
+				force: true
+			})
+		).rejects.toThrow('first failure');
+		expect(internals.cacheSettlementSeq.has(failedKey)).toBe(true);
+		expect(internals.cacheSettlementErrors.has(failedKey)).toBe(true);
+
+		liveState.invalidateCache(orderKey);
+		liveState.invalidateCache(failedKey);
+		expect(internals.cacheSettlementSeq.has(orderKey)).toBe(false);
+		expect(internals.cacheSettlementSeq.has(failedKey)).toBe(false);
+		expect(internals.cacheSettlementErrors.has(failedKey)).toBe(false);
+
+		const freshOrder = vi.fn().mockResolvedValue({ summary: { observed_power_state: 'Stopped' } });
+		await expect(liveState.cachedFetch(orderKey, freshOrder, 60_000)).resolves.toEqual({
+			summary: { observed_power_state: 'Stopped' }
+		});
+		const freshFailed = vi.fn().mockResolvedValue({ summary: { observed_power_state: 'Stopped' } });
+		await expect(liveState.cachedFetch(failedKey, freshFailed, 60_000)).resolves.toEqual({
+			summary: { observed_power_state: 'Stopped' }
+		});
+		expect(freshOrder).toHaveBeenCalledTimes(1);
+		expect(freshFailed).toHaveBeenCalledTimes(1);
+	});
+
+	it('clears matching settlement ordering and error state on pattern invalidation', async () => {
+		const internals = liveState as unknown as {
+			cacheSettlementSeq: Map<string, number>;
+			cacheSettlementErrors: Map<string, unknown>;
+		};
+		const vmsKeys = ['vms:detail:invalidate-p1', 'vms:detail:invalidate-p2'];
+		const nodeKey = 'nodes:detail:invalidate-p3';
+		for (const key of [...vmsKeys, nodeKey]) {
+			await expect(
+				liveState.cachedFetch(key, () => Promise.reject(new Error(`failure ${key}`)), 60_000, {
+					force: true
+				})
+			).rejects.toThrow(`failure ${key}`);
+			expect(internals.cacheSettlementSeq.has(key)).toBe(true);
+			expect(internals.cacheSettlementErrors.has(key)).toBe(true);
+		}
+
+		liveState.invalidateCachePattern('vms:');
+		for (const key of vmsKeys) {
+			expect(internals.cacheSettlementSeq.has(key)).toBe(false);
+			expect(internals.cacheSettlementErrors.has(key)).toBe(false);
+		}
+		expect(internals.cacheSettlementSeq.has(nodeKey)).toBe(true);
+		expect(internals.cacheSettlementErrors.has(nodeKey)).toBe(true);
+
+		const freshFetcher = vi.fn().mockResolvedValue({ data: 'fresh' });
+		for (const key of vmsKeys) {
+			await expect(liveState.cachedFetch(key, freshFetcher, 60_000)).resolves.toEqual({
+				data: 'fresh'
+			});
+		}
+		expect(freshFetcher).toHaveBeenCalledTimes(2);
+	});
+
+	it('discards an in-flight cachedFetch on single-key invalidation without repopulating cache state', async () => {
+		const key = 'vms:detail:invalidate-inflight';
+		const internals = liveState as unknown as {
+			cache: Map<string, { data: unknown }>;
+		};
+		let resolveOld!: (value: unknown) => void;
+		const oldFetcher = vi.fn(
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				})
+		);
+		const oldPromise = liveState.cachedFetch(key, oldFetcher, 60_000, { force: true });
+		expect(oldFetcher).toHaveBeenCalledTimes(1);
+		expect(liveState.cacheStates[key]).toMatchObject({ inFlightCount: 1 });
+
+		liveState.invalidateCache(key);
+		expect(liveState.cacheStates[key]).toBeUndefined();
+		expect(internals.cache.has(key)).toBe(false);
+
+		resolveOld({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldPromise).rejects.toThrow(/invalidated/i);
+		expect(liveState.cacheStates[key]).toBeUndefined();
+		expect(internals.cache.has(key)).toBe(false);
+
+		const fresh = { summary: { observed_power_state: 'Running' } };
+		const freshFetcher = vi.fn().mockResolvedValue(fresh);
+		await expect(liveState.cachedFetch(key, freshFetcher, 60_000)).resolves.toEqual(fresh);
+		expect(freshFetcher).toHaveBeenCalledTimes(1);
+		expect(liveState.cacheStates[key]).toMatchObject({
+			failed: false,
+			stale: false,
+			inFlightCount: 0
+		});
+	});
+
+	it('discards in-flight cachedFetch requests on pattern invalidation while preserving unrelated keys', async () => {
+		const key = 'vms:detail:invalidate-inflight-pattern';
+		const unrelatedKey = 'nodes:detail:invalidate-inflight-keep';
+		const internals = liveState as unknown as {
+			cache: Map<string, { data: unknown }>;
+		};
+		const unrelatedData = { data: 'keep' };
+		await liveState.cachedFetch(unrelatedKey, () => Promise.resolve(unrelatedData), 60_000);
+
+		let resolveOld!: (value: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			key,
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCachePattern('vms:');
+		expect(liveState.cacheStates[key]).toBeUndefined();
+		expect(internals.cache.has(key)).toBe(false);
+		expect(internals.cache.has(unrelatedKey)).toBe(true);
+
+		resolveOld({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldPromise).rejects.toThrow(/invalidated/i);
+		expect(liveState.cacheStates[key]).toBeUndefined();
+		expect(internals.cache.has(key)).toBe(false);
+		expect(internals.cache.get(unrelatedKey)?.data).toEqual(unrelatedData);
+		expect(liveState.cacheStates[unrelatedKey]).toMatchObject({
+			failed: false,
+			inFlightCount: 0
+		});
+
+		const fresh = { summary: { observed_power_state: 'Running' } };
+		const freshFetcher = vi.fn().mockResolvedValue(fresh);
+		await expect(liveState.cachedFetch(key, freshFetcher, 60_000)).resolves.toEqual(fresh);
+		expect(freshFetcher).toHaveBeenCalledTimes(1);
+
+		const unrelatedFetcher = vi.fn().mockResolvedValue({ data: 'changed' });
+		await expect(
+			liveState.cachedFetch(unrelatedKey, unrelatedFetcher, 60_000)
+		).resolves.toEqual(unrelatedData);
+		expect(unrelatedFetcher).not.toHaveBeenCalled();
+	});
+
+	it('refetches detail after mutation-like invalidation when an old request settles during unrelated work', async () => {
+		const detailKey = 'vms:detail:vm-mutation';
+		const unrelatedKey = 'nodes:list:vm-mutation-keep';
+		const internals = liveState as unknown as {
+			cache: Map<string, { data: unknown }>;
+		};
+		const unrelatedData = { items: ['unchanged'] };
+		await liveState.cachedFetch(unrelatedKey, () => Promise.resolve(unrelatedData), 60_000);
+
+		let resolveOld!: (value: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			detailKey,
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+
+		// mutateWithRefresh invalidates vms: and the detail key, then awaits
+		// inventory work before route refresh reloads the detail.
+		liveState.invalidateCachePattern('vms:');
+		liveState.invalidateCache(detailKey);
+		let releaseUnrelated!: () => void;
+		const unrelatedWork = new Promise<void>((resolve) => {
+			releaseUnrelated = resolve;
+		});
+		const awaitedUnrelated = (async () => {
+			resolveOld({ summary: { observed_power_state: 'Stopped' } });
+			await unrelatedWork;
+		})();
+		await expect(oldPromise).rejects.toThrow(/invalidated/i);
+		expect(internals.cache.has(detailKey)).toBe(false);
+		expect(liveState.cacheStates[detailKey]).toBeUndefined();
+		releaseUnrelated();
+		await awaitedUnrelated;
+
+		const postMutation = { summary: { observed_power_state: 'Running' } };
+		const freshFetcher = vi.fn().mockResolvedValue(postMutation);
+		await expect(
+			liveState.cachedFetch(detailKey, freshFetcher, 60_000)
+		).resolves.toEqual(postMutation);
+		expect(freshFetcher).toHaveBeenCalledTimes(1);
+		expect(internals.cache.get(detailKey)?.data).toEqual(postMutation);
+
+		const unrelatedFetcher = vi.fn().mockResolvedValue({ items: ['changed'] });
+		await expect(
+			liveState.cachedFetch(unrelatedKey, unrelatedFetcher, 60_000)
+		).resolves.toEqual(unrelatedData);
+		expect(unrelatedFetcher).not.toHaveBeenCalled();
+	});
+
+	it('does not let discarded invalidated requests clear newer post-invalidation cache or errors', async () => {
+		const successKey = 'vms:detail:invalidate-newer-success';
+		const errorKey = 'vms:detail:invalidate-newer-error';
+		const internals = liveState as unknown as {
+			cacheSettlementErrors: Map<string, unknown>;
+		};
+
+		let resolveOldSuccess!: (value: unknown) => void;
+		const oldSuccess = liveState.cachedFetch(
+			successKey,
+			() =>
+				new Promise((resolve) => {
+					resolveOldSuccess = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCache(successKey);
+		const newer = { summary: { observed_power_state: 'Running' } };
+		await expect(
+			liveState.cachedFetch(successKey, () => Promise.resolve(newer), 60_000, { force: true })
+		).resolves.toEqual(newer);
+		resolveOldSuccess({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldSuccess).resolves.toEqual(newer);
+		expect(liveState.cacheStates[successKey]).toMatchObject({
+			failed: false,
+			stale: false,
+			fallback: false
+		});
+
+		let rejectOldFailure!: (reason: unknown) => void;
+		const oldFailure = liveState.cachedFetch(
+			errorKey,
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectOldFailure = reject;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCache(errorKey);
+		await expect(
+			liveState.cachedFetch(
+				errorKey,
+				() => Promise.reject(new Error('new failure')),
+				60_000,
+				{ force: true }
+			)
+		).rejects.toThrow('new failure');
+		rejectOldFailure(new Error('old failure'));
+		await expect(oldFailure).rejects.toThrow('new failure');
+		expect(liveState.cacheStates[errorKey]).toMatchObject({
+			failed: true,
+			lastError: 'new failure'
+		});
+		expect(internals.cacheSettlementErrors.has(errorKey)).toBe(true);
+	});
+
+	it('attaches distinguishable codes to invalidation and supersession rejections', async () => {
+		const internals = liveState as unknown as {
+			cacheInFlightRequests: Map<string, Map<number, number>>;
+			cacheSettlementSeq: Map<string, number>;
+		};
+
+		const invalidatedKey = 'vms:detail:code-invalidated';
+		let resolveInvalidated!: (value: unknown) => void;
+		const invalidated = liveState.cachedFetch(
+			invalidatedKey,
+			() =>
+				new Promise((resolve) => {
+					resolveInvalidated = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCache(invalidatedKey);
+		resolveInvalidated({ summary: { observed_power_state: 'Stopped' } });
+		await expect(invalidated).rejects.toMatchObject({
+			code: 'CACHE_INVALIDATED',
+			message: /invalidated/i
+		});
+
+		const invalidatedFailureKey = 'vms:detail:code-invalidated-failure';
+		const originalError = new Error('old network failure');
+		let rejectInvalidatedFailure!: (reason: unknown) => void;
+		const invalidatedFailure = liveState.cachedFetch(
+			invalidatedFailureKey,
+			() =>
+				new Promise((_resolve, reject) => {
+					rejectInvalidatedFailure = reject;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCache(invalidatedFailureKey);
+		rejectInvalidatedFailure(originalError);
+		const invalidatedFailureErr = await invalidatedFailure.catch((error) => error);
+		expect(invalidatedFailureErr).toMatchObject({
+			code: 'CACHE_INVALIDATED',
+			message: /invalidated/i
+		});
+		expect((invalidatedFailureErr as Error & { cause?: unknown }).cause).toBe(originalError);
+
+		const supersededKey = 'vms:detail:code-superseded';
+		let resolveSuperseded!: (value: unknown) => void;
+		const superseded = liveState.cachedFetch(
+			supersededKey,
+			() =>
+				new Promise((resolve) => {
+					resolveSuperseded = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		const [supersededRequestId] = [
+			...internals.cacheInFlightRequests.get(supersededKey)!.keys()
+		];
+		internals.cacheSettlementSeq.set(supersededKey, supersededRequestId + 1);
+		resolveSuperseded({ summary: { observed_power_state: 'Stopped' } });
+		await expect(superseded).rejects.toMatchObject({
+			code: 'CACHE_SUPERSEDED',
+			message: /superseded/i
+		});
+
+		const newerErrorKey = 'vms:detail:code-newer-error';
+		let resolveOld!: (value: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			newerErrorKey,
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		const newerError = Object.assign(new Error('newer not found'), {
+			status: 404,
+			code: 'NOT_FOUND'
+		});
+		const newerCaught = await liveState
+			.cachedFetch(newerErrorKey, () => Promise.reject(newerError), 60_000, { force: true })
+			.catch((error) => error);
+		expect(newerCaught).toBe(newerError);
+		resolveOld({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldPromise).rejects.toBe(newerError);
+	});
+
+	it('prunes invalidation epochs after in-flight requests settle and drops idle epochs on clearCache', async () => {
+		const internals = liveState as unknown as {
+			cacheInvalidationEpochs: Map<string, number>;
+		};
+		const key = 'vms:detail:epoch-pending';
+		let resolveOld!: (value: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			key,
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCache(key);
+		expect(internals.cacheInvalidationEpochs.has(key)).toBe(true);
+
+		let resolveNew!: (value: unknown) => void;
+		const newPromise = liveState.cachedFetch(
+			key,
+			() =>
+				new Promise((resolve) => {
+					resolveNew = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		resolveOld({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldPromise).rejects.toMatchObject({ code: 'CACHE_INVALIDATED' });
+		expect(internals.cacheInvalidationEpochs.has(key)).toBe(true);
+
+		resolveNew({ summary: { observed_power_state: 'Running' } });
+		await expect(newPromise).resolves.toEqual({
+			summary: { observed_power_state: 'Running' }
+		});
+		expect(internals.cacheInvalidationEpochs.has(key)).toBe(false);
+
+		for (let i = 0; i < 50; i += 1) {
+			liveState.invalidateCache(`vms:detail:epoch-idle-${i}`);
+		}
+		expect(internals.cacheInvalidationEpochs.size).toBe(0);
+
+		const clearKey = 'vms:detail:epoch-clear';
+		let resolveClear!: (value: unknown) => void;
+		const clearPromise = liveState.cachedFetch(
+			clearKey,
+			() =>
+				new Promise((resolve) => {
+					resolveClear = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		liveState.invalidateCache(clearKey);
+		internals.cacheInvalidationEpochs.set('nodes:detail:epoch-idle-clear', 999);
+		liveState.clearCache();
+		expect(internals.cacheInvalidationEpochs.has('nodes:detail:epoch-idle-clear')).toBe(false);
+		expect(internals.cacheInvalidationEpochs.has(clearKey)).toBe(true);
+
+		resolveClear({ summary: { observed_power_state: 'Stopped' } });
+		await expect(clearPromise).rejects.toMatchObject({
+			name: 'StaleSessionError',
+			code: 'STALE_SESSION'
+		});
+		expect(internals.cacheInvalidationEpochs.has(clearKey)).toBe(false);
+	});
+
+	it('prunes settlement bookkeeping for obsolete failed keys without losing newer pending or cached state', async () => {
+		const internals = liveState as unknown as {
+			cacheSettlementSeq: Map<string, number>;
+			cacheSettlementErrors: Map<string, unknown>;
+		};
+		liveState.setActiveRouteKey('nodes:list:prune-active', '/nodes');
+		const deadKeys: string[] = [];
+		for (let i = 0; i < 25; i += 1) {
+			const key = `nodes:list:prune-dead-${i}`;
+			deadKeys.push(key);
+			await expect(
+				liveState.cachedFetch(key, () => Promise.reject(new Error(`fail ${i}`)), 60_000, {
+					force: true
+				})
+			).rejects.toThrow(`fail ${i}`);
+		}
+		expect(internals.cacheSettlementSeq.size).toBe(25);
+		expect(internals.cacheSettlementErrors.size).toBe(25);
+		liveState.setActiveRouteKey('nodes:list:prune-next', '/nodes');
+		for (const key of deadKeys) {
+			expect(liveState.cacheStates[key]).toBeUndefined();
+			expect(internals.cacheSettlementSeq.has(key)).toBe(false);
+			expect(internals.cacheSettlementErrors.has(key)).toBe(false);
+		}
+		expect(internals.cacheSettlementSeq.size).toBe(0);
+		expect(internals.cacheSettlementErrors.size).toBe(0);
+
+		const newerKey = 'vms:detail:settlement-newer-pending';
+		let resolveOld!: (value: unknown) => void;
+		const oldPromise = liveState.cachedFetch(
+			newerKey,
+			() =>
+				new Promise((resolve) => {
+					resolveOld = resolve;
+				}),
+			60_000,
+			{ force: true }
+		);
+		const newerError = Object.assign(new Error('newer failure'), {
+			status: 404,
+			code: 'NOT_FOUND'
+		});
+		const newerCaught = await liveState
+			.cachedFetch(newerKey, () => Promise.reject(newerError), 60_000, { force: true })
+			.catch((error) => error);
+		expect(newerCaught).toBe(newerError);
+		liveState.setActiveRouteKey('vms:detail:settlement-other', '/vms');
+		expect(internals.cacheSettlementSeq.has(newerKey)).toBe(true);
+		expect(internals.cacheSettlementErrors.get(newerKey)).toBe(newerError);
+		resolveOld({ summary: { observed_power_state: 'Stopped' } });
+		await expect(oldPromise).rejects.toBe(newerError);
+		expect(internals.cacheSettlementErrors.get(newerKey)).toBe(newerError);
+
+		const cachedKey = 'nodes:detail:settlement-cached';
+		await liveState.cachedFetch(cachedKey, () => Promise.resolve({ ok: 1 }), 60_000);
+		expect(internals.cacheSettlementSeq.has(cachedKey)).toBe(true);
+		liveState.setActiveRouteKey('nodes:detail:settlement-cached-other', '/nodes');
+		expect(internals.cacheSettlementSeq.has(cachedKey)).toBe(true);
+		expect(liveState.cacheStates[cachedKey]).toBeDefined();
+	});
+
 	it('invalidates cache by pattern', async () => {
 		const fetcher = vi.fn().mockResolvedValue({ data: 1 });
 		await liveState.cachedFetch('vms:list', fetcher);

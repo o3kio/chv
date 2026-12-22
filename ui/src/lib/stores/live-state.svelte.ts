@@ -56,6 +56,31 @@ function finiteCount(value: unknown): number | null {
 		: null;
 }
 
+function createCacheSettlementError(
+	message: string,
+	code: 'CACHE_INVALIDATED' | 'CACHE_SUPERSEDED',
+	cause?: unknown
+): Error {
+	const error = new Error(message) as Error & { code: string; cause?: unknown };
+	error.code = code;
+	if (cause !== undefined) error.cause = cause;
+	return error;
+}
+
+function cacheInvalidatedError(cause?: unknown): Error {
+	const base = 'Request was invalidated before it settled';
+	const message =
+		cause instanceof Error && cause.message ? `${base}: ${cause.message}` : base;
+	return createCacheSettlementError(message, 'CACHE_INVALIDATED', cause);
+}
+
+function cacheSupersededError(cause?: unknown): Error {
+	const base = 'Request was superseded by a newer fetch for this key';
+	const message =
+		cause instanceof Error && cause.message ? `${base}: ${cause.message}` : base;
+	return createCacheSettlementError(message, 'CACHE_SUPERSEDED', cause);
+}
+
 export class StaleSessionError extends Error {
 	readonly code = 'STALE_SESSION';
 
@@ -521,7 +546,22 @@ class LiveState {
 	private cacheEpoch = 0;
 	private forcedRefreshKeys = new Set<string>();
 	private cacheRequestSeq = 0;
-	private cacheRequestIds = new Map<string, Set<number>>();
+	/**
+	 * In-flight requests per key: request id -> invalidation epoch captured at
+	 * request start. Entries are retained across invalidation/clear until the
+	 * request settles so epoch bookkeeping can be pruned safely.
+	 */
+	private cacheInFlightRequests = new Map<string, Map<number, number>>();
+	/** Highest settled request sequence per key; governs out-of-order response writes. */
+	private cacheSettlementSeq = new Map<string, number>();
+	private cacheSettlementErrors = new Map<string, unknown>();
+	/**
+	 * Per-key invalidation generation captured when a request begins. Bumped on
+	 * single-key/pattern invalidation and global cache clear so older in-flight
+	 * requests cannot repopulate or mutate cache state after invalidation.
+	 */
+	private cacheInvalidationSeq = 0;
+	private cacheInvalidationEpochs = new Map<string, number>();
 	private activeRoutePath: string | null = null;
 	/**
 	 * Exact cache key currently loaded by the active route. List keys include
@@ -596,29 +636,48 @@ class LiveState {
 		};
 	}
 
-	private beginCacheRequest(key: string): number {
-		const requestId = ++this.cacheRequestSeq;
-		let requests = this.cacheRequestIds.get(key);
-		if (!requests) {
-			requests = new Set<number>();
-			this.cacheRequestIds.set(key, requests);
+	private hasInFlightCacheRequest(key: string): boolean {
+		return (this.cacheInFlightRequests.get(key)?.size ?? 0) > 0;
+	}
+
+	private activeCacheRequestCount(key: string): number {
+		const requests = this.cacheInFlightRequests.get(key);
+		if (!requests) return 0;
+		const epoch = this.cacheInvalidationEpoch(key);
+		let count = 0;
+		for (const requestEpoch of requests.values()) {
+			if (requestEpoch === epoch) count += 1;
 		}
-		requests.add(requestId);
+		return count;
+	}
+
+	private removeCacheRequestTracking(key: string, requestId: number): boolean {
+		const requests = this.cacheInFlightRequests.get(key);
+		if (!requests || !requests.delete(requestId)) return false;
+		if (requests.size === 0) this.cacheInFlightRequests.delete(key);
+		return true;
+	}
+
+	private beginCacheRequest(key: string, invalidationEpoch: number): number {
+		const requestId = ++this.cacheRequestSeq;
+		let requests = this.cacheInFlightRequests.get(key);
+		if (!requests) {
+			requests = new Map<number, number>();
+			this.cacheInFlightRequests.set(key, requests);
+		}
+		requests.set(requestId, invalidationEpoch);
 		this.updateCacheState(key, {
 			lastAttemptAt: Date.now(),
-			inFlightCount: requests.size
+			inFlightCount: this.activeCacheRequestCount(key)
 		});
 		return requestId;
 	}
 
 	private endCacheRequest(key: string, requestId: number) {
-		const requests = this.cacheRequestIds.get(key);
-		// clearCache() discarded all request ids from the previous session, so a
-		// late settlement from that request is a no-op for the new cache.
-		if (!requests || !requests.delete(requestId)) return;
-		if (requests.size === 0) this.cacheRequestIds.delete(key);
-		if (requests.size > 0 || this.cacheStates[key]) {
-			this.updateCacheState(key, { inFlightCount: requests.size });
+		if (!this.removeCacheRequestTracking(key, requestId)) return;
+		const activeCount = this.activeCacheRequestCount(key);
+		if (activeCount > 0 || this.cacheStates[key]) {
+			this.updateCacheState(key, { inFlightCount: activeCount });
 		}
 	}
 
@@ -700,6 +759,36 @@ class LiveState {
 			}
 		}
 		if (changed) this.cacheStates = next;
+		this.pruneCacheBookkeeping();
+	}
+
+	/**
+	 * Drop per-key bookkeeping that no longer protects any in-flight request or
+	 * cache entry. Epoch entries are retained while any request for the key is
+	 * in flight (including requests from older epochs); settlement entries are
+	 * retained while a request is in flight, cached data exists, or cache state
+	 * (including an active-route failure) still exists.
+	 */
+	private pruneCacheBookkeeping() {
+		for (const key of [...this.cacheInvalidationEpochs.keys()]) {
+			if (!this.hasInFlightCacheRequest(key)) {
+				this.cacheInvalidationEpochs.delete(key);
+			}
+		}
+		const settlementKeys = new Set<string>([
+			...this.cacheSettlementSeq.keys(),
+			...this.cacheSettlementErrors.keys()
+		]);
+		for (const key of settlementKeys) {
+			if (
+				!this.hasInFlightCacheRequest(key) &&
+				!this.cache.has(key) &&
+				!this.cacheStates[key]
+			) {
+				this.cacheSettlementSeq.delete(key);
+				this.cacheSettlementErrors.delete(key);
+			}
+		}
 	}
 
 	/**
@@ -756,6 +845,52 @@ class LiveState {
 		return error instanceof StaleSessionError;
 	}
 
+	private cacheInvalidationEpoch(key: string): number {
+		return this.cacheInvalidationEpochs.get(key) ?? 0;
+	}
+
+	private bumpCacheInvalidation(key: string): void {
+		this.cacheInvalidationEpochs.set(key, ++this.cacheInvalidationSeq);
+	}
+
+	private isCacheRequestInvalidated(key: string, requestEpoch: number): boolean {
+		return this.cacheInvalidationEpoch(key) !== requestEpoch;
+	}
+
+	private collectMatchingCacheKeys(prefix: string): string[] {
+		const keys = new Set<string>();
+		for (const k of this.cache.keys()) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of this.cacheInFlightRequests.keys()) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of Object.keys(this.cacheStates)) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of this.forcedRefreshKeys) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of this.obsoleteInFlightKeys) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of this.cacheSettlementSeq.keys()) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of this.cacheSettlementErrors.keys()) if (k.startsWith(prefix)) keys.add(k);
+		for (const k of this.cacheInvalidationEpochs.keys()) if (k.startsWith(prefix)) keys.add(k);
+		return [...keys];
+	}
+
+	private discardCacheRequestTracking(key: string, requestId: number): void {
+		this.removeCacheRequestTracking(key, requestId);
+	}
+
+	private isSupersededCacheSettlement(key: string, requestId: number): boolean {
+		const latestSettled = this.cacheSettlementSeq.get(key) ?? 0;
+		return requestId < latestSettled;
+	}
+
+	private settleCacheRequest(key: string, requestId: number): void {
+		const latestSettled = this.cacheSettlementSeq.get(key) ?? 0;
+		if (requestId > latestSettled) this.cacheSettlementSeq.set(key, requestId);
+	}
+
+	private latestSettledCacheValue<T>(key: string, fallbackError: unknown): T {
+		const cached = this.cache.get(key) as { data: T } | undefined;
+		if (cached) return cached.data;
+		if (this.cacheSettlementErrors.has(key)) throw this.cacheSettlementErrors.get(key);
+		throw fallbackError;
+	}
+
 	async cachedFetch<T>(
 		key: string,
 		fetcher: () => Promise<T>,
@@ -774,9 +909,103 @@ class LiveState {
 		const degraded = Boolean(priorState?.failed || priorState?.fallback || priorState?.stale);
 		if (entry && this.isCacheFresh(entry) && !forced && !degraded) return entry.data;
 
-		const requestId = this.beginCacheRequest(key);
+		const invalidationEpoch = this.cacheInvalidationEpoch(key);
+		const requestId = this.beginCacheRequest(key, invalidationEpoch);
 		try {
-			const data = await fetcher();
+			let fetchResult: { ok: true; value: T } | { ok: false; error: unknown };
+			try {
+				fetchResult = { ok: true, value: await fetcher() };
+			} catch (error) {
+				fetchResult = { ok: false, error };
+			}
+			if (!fetchResult.ok) {
+				const err = fetchResult.error;
+				if (this.isStaleSessionError(err)) throw err;
+				// Session epoch changes take precedence over auth-expired handling:
+				// an old-session settlement must reject as stale before any cache-state
+				// mutation, including stale/fallback/failed failure records.
+				if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
+					throw this.staleSessionError();
+				}
+				if (this.isCacheRequestInvalidated(key, invalidationEpoch)) {
+					// An invalidated request may still establish auth expiry, matching
+					// superseded settlement behavior, but must not write cache state or
+					// stale fallback data from before invalidation. Return a newer
+					// post-invalidation cached value/error unchanged if one settled;
+					// otherwise reject with a coded invalidation error preserving this
+					// request's original error as its cause.
+					if (this.authExpired || isAuthExpiryError(err)) {
+						if (!this.authExpired) this.markAuthExpired();
+						throw isAuthExpiryError(err) ? err : this.authExpiredError();
+					}
+					return this.latestSettledCacheValue<T>(key, cacheInvalidatedError(err));
+				}
+				if (this.isSupersededCacheSettlement(key, requestId)) {
+					if (this.authExpired || isAuthExpiryError(err)) {
+						if (!this.authExpired) this.markAuthExpired();
+						throw isAuthExpiryError(err) ? err : this.authExpiredError();
+					}
+					return this.latestSettledCacheValue<T>(key, cacheSupersededError(err));
+				}
+				this.settleCacheRequest(key, requestId);
+				this.cacheSettlementErrors.set(key, err);
+				const now = Date.now();
+				const message = err instanceof Error ? err.message : 'Request failed';
+				if (this.authExpired) {
+					// Never serve cached protected data after session expiry, even if
+					// the request failed while another surface established the 401.
+					const authErr = isAuthExpiryError(err) ? err : this.authExpiredError();
+					this.updateCacheState(key, {
+						lastAttemptAt: now,
+						lastErrorAt: now,
+						lastError: message,
+						stale: true,
+						fallback: false,
+						failed: true
+					});
+					throw authErr;
+				}
+				if (isAuthExpiryError(err)) {
+					this.markAuthExpired();
+				}
+				if (this.authExpired) {
+					const authErr = isAuthExpiryError(err) ? err : this.authExpiredError();
+					this.updateCacheState(key, {
+						lastAttemptAt: now,
+						lastErrorAt: now,
+						lastError: message,
+						stale: true,
+						fallback: false,
+						failed: true
+					});
+					throw authErr;
+				}
+				if (entry) {
+					// TODO: integrate structured logger instead of console
+					// eslint-disable-next-line no-console
+					console.warn(`[liveState] fetch error for key "${key}", returning stale data`, err);
+					this.updateCacheState(key, {
+						lastSuccessAt: entry.timestamp,
+						lastAttemptAt: now,
+						lastErrorAt: now,
+						lastError: message,
+						stale: true,
+						fallback: true,
+						failed: true
+					});
+					return entry.data;
+				}
+				this.updateCacheState(key, {
+					lastAttemptAt: now,
+					lastErrorAt: now,
+					lastError: message,
+					stale: true,
+					fallback: false,
+					failed: true
+				});
+				throw err;
+			}
+
 			// Check session epoch before auth-expired handling: a request that
 			// began in an old session must reject as stale without entering the
 			// auth-expired failure path or mutating cache state.
@@ -784,6 +1013,18 @@ class LiveState {
 				throw this.staleSessionError();
 			}
 			if (this.authExpired) throw this.authExpiredError();
+			if (this.isCacheRequestInvalidated(key, invalidationEpoch)) {
+				// Return newer post-invalidation data/error unchanged if one settled;
+				// otherwise reject with a coded invalidation error rather than
+				// writing stale data.
+				return this.latestSettledCacheValue<T>(key, cacheInvalidatedError());
+			}
+			if (this.isSupersededCacheSettlement(key, requestId)) {
+				return this.latestSettledCacheValue<T>(key, cacheSupersededError());
+			}
+			this.settleCacheRequest(key, requestId);
+			this.cacheSettlementErrors.delete(key);
+			const data = fetchResult.value;
 			const now = Date.now();
 			this.cache.set(key, { data, timestamp: now, ttl: ttlMs ?? this.LIST_TTL });
 			// Recovery is per key: a success clears only this key's failure/fallback
@@ -799,108 +1040,56 @@ class LiveState {
 			});
 			this.pruneObsoleteCacheStates();
 			return data;
-		} catch (err) {
-			if (this.isStaleSessionError(err)) throw err;
-			// Session epoch changes take precedence over auth-expired handling:
-			// an old-session settlement must reject as stale before any cache-state
-			// mutation, including stale/fallback/failed failure records.
-			if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
-				throw this.staleSessionError();
-			}
-			const now = Date.now();
-			const message = err instanceof Error ? err.message : 'Request failed';
-			if (this.authExpired) {
-				// Never serve cached protected data after session expiry, even if
-				// the request failed while another surface established the 401.
-				const authErr = isAuthExpiryError(err) ? err : this.authExpiredError();
-				this.updateCacheState(key, {
-					lastAttemptAt: now,
-					lastErrorAt: now,
-					lastError: message,
-					stale: true,
-					fallback: false,
-					failed: true
-				});
-				throw authErr;
-			}
-			if (isAuthExpiryError(err)) {
-				this.markAuthExpired();
-			}
-			if (this.authExpired) {
-				const authErr = isAuthExpiryError(err) ? err : this.authExpiredError();
-				this.updateCacheState(key, {
-					lastAttemptAt: now,
-					lastErrorAt: now,
-					lastError: message,
-					stale: true,
-					fallback: false,
-					failed: true
-				});
-				throw authErr;
-			}
-			if (entry) {
-				// TODO: integrate structured logger instead of console
-				// eslint-disable-next-line no-console
-				console.warn(`[liveState] fetch error for key "${key}", returning stale data`, err);
-				this.updateCacheState(key, {
-					lastSuccessAt: entry.timestamp,
-					lastAttemptAt: now,
-					lastErrorAt: now,
-					lastError: message,
-					stale: true,
-					fallback: true,
-					failed: true
-				});
-				return entry.data;
-			}
-			this.updateCacheState(key, {
-				lastAttemptAt: now,
-				lastErrorAt: now,
-				lastError: message,
-				stale: true,
-				fallback: false,
-				failed: true
-			});
-			throw err;
 		} finally {
-			this.endCacheRequest(key, requestId);
-			if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
-				// A request from an old session must not leave behind an empty
-				// placeholder cache state that external reader surfaces treat as
-				// current-session state. Only remove a neutral placeholder so a
-				// new-session request/failure for the same key is preserved.
-				const state = this.cacheStates[key];
-				if (
-					!this.cache.has(key) &&
-					state &&
-					state.inFlightCount === 0 &&
-					!state.failed &&
-					!state.fallback &&
-					!state.stale &&
-					state.lastSuccessAt === null
-				) {
-					const next = { ...this.cacheStates };
-					delete next[key];
-					this.cacheStates = next;
+			if (this.isCacheRequestInvalidated(key, invalidationEpoch)) {
+				// Invalidation already dropped this request's cache state; only remove
+				// tracking without re-creating cache state or touching newer requests.
+				this.discardCacheRequestTracking(key, requestId);
+			} else {
+				this.endCacheRequest(key, requestId);
+				if (cacheEpoch !== this.cacheEpoch || authEpoch !== this.authEpochValue) {
+					// A request from an old session must not leave behind an empty
+					// placeholder cache state that external reader surfaces treat as
+					// current-session state. Only remove a neutral placeholder so a
+					// new-session request/failure for the same key is preserved.
+					const state = this.cacheStates[key];
+					if (
+						!this.cache.has(key) &&
+						state &&
+						state.inFlightCount === 0 &&
+						!state.failed &&
+						!state.fallback &&
+						!state.stale &&
+						state.lastSuccessAt === null
+					) {
+						const next = { ...this.cacheStates };
+						delete next[key];
+						this.cacheStates = next;
+					}
+				}
+				// An obsolete key whose request just settled must not keep its dead
+				// failure record pinning the global stale indicator until some
+				// unrelated fetch happens to prune it.
+				if (this.obsoleteInFlightKeys.has(key)) {
+					if ((this.cacheStates[key]?.inFlightCount ?? 0) === 0) {
+						this.obsoleteInFlightKeys.delete(key);
+					}
+					this.pruneObsoleteCacheStates();
 				}
 			}
-			// An obsolete key whose request just settled must not keep its dead
-			// failure record pinning the global stale indicator until some
-			// unrelated fetch happens to prune it.
-			if (this.obsoleteInFlightKeys.has(key)) {
-				if ((this.cacheStates[key]?.inFlightCount ?? 0) === 0) {
-					this.obsoleteInFlightKeys.delete(key);
-				}
-				this.pruneObsoleteCacheStates();
-			}
+			this.pruneCacheBookkeeping();
 		}
 	}
 
-	invalidateCache(key: string) {
-		if (!browser) return;
+	private invalidateCacheKeyState(key: string): void {
 		this.cache.delete(key);
 		this.forcedRefreshKeys.delete(key);
 		this.obsoleteInFlightKeys.delete(key);
+		// Keep in-flight request epochs tracked until those requests settle; the
+		// epoch bump below ensures they are discarded rather than repopulating.
+		this.cacheSettlementSeq.delete(key);
+		this.cacheSettlementErrors.delete(key);
+		this.bumpCacheInvalidation(key);
 		if (key in this.cacheStates) {
 			const next = { ...this.cacheStates };
 			delete next[key];
@@ -908,30 +1097,36 @@ class LiveState {
 		}
 	}
 
+	invalidateCache(key: string) {
+		if (!browser) return;
+		this.invalidateCacheKeyState(key);
+		this.pruneCacheBookkeeping();
+	}
+
 	invalidateCachePattern(prefix: string) {
 		if (!browser) return;
-		for (const k of [...this.cache.keys()]) {
-			if (k.startsWith(prefix)) this.cache.delete(k);
+		const matchingKeys = this.collectMatchingCacheKeys(prefix);
+		for (const key of matchingKeys) {
+			this.invalidateCacheKeyState(key);
 		}
-		for (const k of [...this.obsoleteInFlightKeys]) {
-			if (k.startsWith(prefix)) this.obsoleteInFlightKeys.delete(k);
-		}
-		let changed = false;
-		const next = { ...this.cacheStates };
-		for (const k of Object.keys(next)) {
-			if (k.startsWith(prefix)) {
-				delete next[k];
-				changed = true;
-			}
-		}
-		if (changed) this.cacheStates = next;
+		this.pruneCacheBookkeeping();
 	}
 
 	clearCache() {
 		this.cacheEpoch += 1;
+		const inFlightKeys = new Set(this.cacheInFlightRequests.keys());
+		for (const key of [...this.cacheInvalidationEpochs.keys()]) {
+			if (!inFlightKeys.has(key)) {
+				this.cacheInvalidationEpochs.delete(key);
+			}
+		}
+		for (const key of inFlightKeys) {
+			this.bumpCacheInvalidation(key);
+		}
 		this.cache.clear();
 		this.forcedRefreshKeys.clear();
-		this.cacheRequestIds.clear();
+		this.cacheSettlementSeq.clear();
+		this.cacheSettlementErrors.clear();
 		this.obsoleteInFlightKeys.clear();
 		this.cacheStates = {};
 	}
