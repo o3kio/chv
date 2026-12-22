@@ -2,6 +2,7 @@ use clap::Subcommand;
 use serde_json::{json, Map, Value};
 
 use crate::client::{BffClient, CliError};
+use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
@@ -129,6 +130,16 @@ pub async fn execute(
     command: NetworkCommands,
     format: &OutputFormat,
 ) -> Result<(), CliError> {
+    let confirmation = Confirmation::from_terminal(false);
+    execute_with_confirmation(client, command, format, &confirmation).await
+}
+
+pub async fn execute_with_confirmation(
+    client: &BffClient,
+    command: NetworkCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
     match command {
         NetworkCommands::List => {
             let resp = client.post("/v1/networks", &json!({})).await?;
@@ -158,7 +169,7 @@ pub async fn execute(
                     "role",
                 ],
                 format,
-            );
+            )?;
         }
         NetworkCommands::Create {
             name,
@@ -182,8 +193,8 @@ pub async fn execute(
                 ),
             );
             let resp = client.post("/v1/networks/create", &body).await?;
-            println!("Network created.");
-            output::print_value(&resp, format);
+            output::print_status(format, "Network created.");
+            output::print_value(&resp, format)?;
         }
         NetworkCommands::Update {
             network_id,
@@ -205,13 +216,14 @@ pub async fn execute(
                 ),
             );
             let resp = client.post("/v1/networks/update", &body).await?;
-            println!("Network updated.");
-            output::print_value(&resp, format);
+            output::print_status(format, "Network updated.");
+            output::print_value(&resp, format)?;
         }
         NetworkCommands::Delete { network_id } => {
+            confirmation.confirm("delete network", &network_id)?;
             let body = json!({ "network_id": network_id });
             client.post("/v1/networks/delete", &body).await?;
-            println!("Network {network_id} deleted.");
+            output::print_status(format, format!("Network {network_id} deleted."));
         }
     }
     Ok(())

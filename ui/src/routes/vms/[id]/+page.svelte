@@ -6,11 +6,8 @@
 	import { liveState } from '#lib/stores/live-state.svelte.ts';
 	import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
 	import {
-		deleteVmFromDetail,
-		executeVmLifecycleActionDetailed,
-		migrateVmFromDetail,
-		readStoredRoleHint,
-		type DetailLifecycleAction
+		deleteVmFromDetail, executeVmLifecycleActionDetailed, migrateVmFromDetail,
+		readStoredRoleHint, type DetailLifecycleAction
 	} from '#lib/webui/vm-detail-actions.ts';
 	import { clearMigrateQuery } from '#lib/webui/vm-detail-migration.ts';
 	import EmptyInfrastructureState from '#lib/components/shell/EmptyInfrastructureState.svelte';
@@ -105,6 +102,8 @@
 				await goto(`/vms/${vm_id}?tab=console`);
 				break;
 			case 'start':
+			case 'pause':
+			case 'resume':
 			case 'shutdown':
 			case 'restart':
 				await executeAction(actionId);

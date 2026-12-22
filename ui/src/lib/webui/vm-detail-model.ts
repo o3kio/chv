@@ -88,7 +88,7 @@ export function buildSections(
 	const taskCount = summary?.recent_tasks?.length ?? 0;
 	return [
 		{ id: 'summary', label: 'Summary' },
-		{ id: 'configuration', label: 'Configuration' },
+		{ id: 'hardware', label: 'Hardware' },
 		{ id: 'console', label: 'Console' },
 		{ id: 'boot-log', label: 'Boot log' },
 		{ id: 'metrics', label: 'Monitoring' },

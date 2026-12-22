@@ -149,25 +149,67 @@ journalctl -u chv-nwd -f
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--server` | `http://localhost:8080` | BFF server URL |
-| `--token` | (from `~/.chv/credentials`) | Auth token override |
+| `--server` | `http://localhost:8080` | BFF server URL (env: `CHVCTL_SERVER`) |
+| `--token` | stored credentials | Auth token override (env: `CHVCTL_TOKEN`) |
+| `--profile` | — | Named profile from `[profiles.<name>]` in `~/.config/chvctl/config.toml` (XDG config dir honored) |
+| `--ca-cert` | — | Extra PEM CA bundle for the BFF TLS connection (env: `CHVCTL_CA_CERT`) |
 | `--output` | `table` | Output format: `table`, `json`, `yaml` |
+| `--yes` | off | Skip destructive-action name confirmation (required when stdin is not a TTY) |
+| `--allow-version-mismatch` | off | Continue when the control plane reports a different major API schema |
+
+Configuration precedence is CLI flag, environment variable, selected profile,
+top-level config, stored login credentials (token only), then the default
+server URL. If no server is configured, `chvctl` keeps the backward-compatible
+`http://localhost:8080` default and prints a hint to **stderr** (stdout remains
+machine-clean). A missing config file keeps these defaults; an unreadable or
+malformed config is a startup error. Profile entries accept `server_url`,
+`token`, and `ca_cert`:
+
+```toml
+[profiles.staging]
+server_url = "https://bff.staging.example:8443"
+token = "..."            # or use CHVCTL_TOKEN / credentials
+ca_cert = "/etc/chv/staging-ca.pem"
+```
+
+With `--output json` or `--output yaml`, stdout contains only the machine
+document (YAML is emitted by a real serializer); progress, acceptance, and
+warning lines go to stderr. Human/`table` mode keeps status lines on stdout.
+
+Destructive commands (`vm delete`, `volume delete`, `volume
+force-reclaim-clone-target`, `volume force-release-lease`, `image delete`,
+`network delete`, `node remove`, `node revoke-certificate`, `user delete`)
+prompt `Type the name to confirm` on a TTY and require the target name to be
+typed exactly; the prompt goes to stderr. `--yes` skips the prompt. Without a
+TTY and without `--yes`, they refuse locally before sending a request. That
+pre-startup refusal can supersede the volume force-reclaim/force-release
+`--confirm` marker checks; no request is sent either way. The markers remain
+additional required gates on TTY/`--yes` invocations.
 
 ### Commands
 
 | Command | Subcommands | Description |
 |---------|-------------|-------------|
 | `chvctl login` | — | Authenticate and store token |
-| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot`, `delete`, `migrate`, `resize` | VM lifecycle management |
-| `chvctl node` | `list`, `get`, `drain`, `maintenance` | Node operations |
+| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot`, `delete`, `migrate`, `resize`, `import` | VM lifecycle management |
+| `chvctl node` | `list`, `get`, `drain`, `maintenance`, `pause`, `resume`, `remove`, `revoke-certificate` | Node operations |
 | `chvctl image` | `list`, `import`, `delete` | Disk image management |
-| `chvctl volume` | `list`, `snapshot`, `clone` | Storage volumes |
-| `chvctl network` | `list`, `create`, `delete` | Network management |
+| `chvctl volume` | `list`, `create`, `snapshot`, `clone`, `delete`, `force-reclaim-clone-target`, `force-release-lease`, `migrate`, `migration-status` | Storage volumes |
+| `chvctl network` | `list`, `create`, `update`, `delete` | Network management |
 | `chvctl task` | `list`, `watch` | Task/operation inspection |
 | `chvctl user` | `list`, `create`, `delete` | User management (admin) |
 | `chvctl migrate` | `start`, `status`, `cancel`, `list` | Live migration control (start via the vm-mutate path; cancel is admin-tier; status/list on the viewer-tier migration read routes — #372) |
 | `chvctl health` | `check`, `report`, `cluster` | Cluster health |
+| `chvctl completion` | `bash`, `zsh`, `fish` | Generate a shell completion script (local only; no server needed) |
 | `chvctl version` | — | Show version and build info |
+
+`chvctl vm list` supports `--state <running|stopped|paused|failed|created|deleted|crashed|unknown>`
+(maps to BFF `filters.powerState`), `--node <node_id>` (BFF `filters.nodeId`;
+`all`/empty omits the filter), and `--name <query>` (BFF `filters.query`
+substring search over VM id/name/node). `--label` is currently rejected
+locally with a usage error: the BFF VM list filter contract accepts only
+`query`, `powerState`, `health`, and `nodeId`, and VM list rows do not expose
+labels yet, so the CLI does not invent an unsupported server filter.
 
 > **Removed groups:** the `chvctl storage` and `chvctl backup` command
 > groups were removed (#372) — every subcommand 404'd against routes
@@ -188,6 +230,16 @@ journalctl -u chv-nwd -f
 ```bash
 # List VMs
 chvctl vm list
+chvctl vm list --state running --node <NODE_ID> --name web
+
+# Use a named profile and extra CA bundle
+chvctl --profile staging --ca-cert /etc/chv/staging-ca.pem vm list --output json
+
+# Delete a VM non-interactively (normally prompts for the target name)
+chvctl vm delete <VM_ID> --yes
+
+# Generate completions
+chvctl completion bash > /etc/bash_completion.d/chvctl
 
 # Show node details
 chvctl node get <NODE_ID>

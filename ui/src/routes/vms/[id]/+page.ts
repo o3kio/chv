@@ -12,9 +12,10 @@ import { resolveDetailTab } from '#lib/webui/detail-presentation.ts';
 
 export type { VmDetailModel } from '#lib/webui/vm-detail-model.ts';
 
-const VALID_TABS = ['summary', 'configuration', 'console', 'boot-log', 'metrics', 'tasks', 'events', 'snapshots'] as const;
+const VALID_TABS = ['summary', 'hardware', 'console', 'boot-log', 'metrics', 'tasks', 'events', 'snapshots'] as const;
 
 function resolveTab(tab: string | null): string {
+	if (tab?.trim() === 'configuration') return 'hardware';
 	return resolveDetailTab(tab, VALID_TABS);
 }
 

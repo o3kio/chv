@@ -3,94 +3,15 @@
     reason = "chvctl is a CLI; stdout is its user-facing output (ADR-009)"
 )]
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
+use chvctl::cli::{Cli, Commands};
 use chvctl::client;
 use chvctl::commands::{auth, health, image, migrate, network, node, task, user, vm, volume};
 use chvctl::compat;
+use chvctl::completion;
 use chvctl::config;
-use chvctl::output::OutputFormat;
-
-#[derive(Parser)]
-#[command(
-    name = "chvctl",
-    version,
-    about = "CLI for managing the CHV hypervisor platform"
-)]
-struct Cli {
-    /// BFF server URL (default: http://localhost:8080 or from config)
-    #[arg(long, global = true)]
-    server: Option<String>,
-
-    /// Auth token (overrides stored credential)
-    #[arg(long, global = true)]
-    token: Option<String>,
-
-    /// Output format: table (default), json, yaml
-    #[arg(long, global = true, default_value = "table")]
-    output: OutputFormat,
-
-    /// Allow talking to a control plane with a different major API schema
-    /// (normally refused by the build handshake, #856)
-    #[arg(long, global = true)]
-    allow_version_mismatch: bool,
-
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Authenticate and store token
-    Login(auth::LoginArgs),
-    /// Manage virtual machines
-    Vm {
-        #[command(subcommand)]
-        command: vm::VmCommands,
-    },
-    /// Manage compute nodes
-    Node {
-        #[command(subcommand)]
-        command: node::NodeCommands,
-    },
-    /// Manage disk images
-    Image {
-        #[command(subcommand)]
-        command: image::ImageCommands,
-    },
-    /// Manage storage volumes
-    Volume {
-        #[command(subcommand)]
-        command: volume::VolumeCommands,
-    },
-    /// Manage networks
-    Network {
-        #[command(subcommand)]
-        command: network::NetworkCommands,
-    },
-    /// Manage tasks/operations
-    Task {
-        #[command(subcommand)]
-        command: task::TaskCommands,
-    },
-    /// Manage users (admin only)
-    User {
-        #[command(subcommand)]
-        command: user::UserCommands,
-    },
-    /// Manage live migrations
-    Migrate {
-        #[command(subcommand)]
-        command: migrate::MigrateCommands,
-    },
-    /// Health checks
-    Health {
-        #[command(subcommand)]
-        command: health::HealthCommands,
-    },
-    /// Show version info
-    Version,
-}
+use chvctl::confirmation::Confirmation;
 
 /// Restore the OS-default `SIGPIPE` disposition.
 ///
@@ -120,16 +41,67 @@ async fn main() {
 
     let cli = Cli::parse();
 
-    let cfg = config::load();
+    // Shell completion is local-only: do not load connection config, build a
+    // TLS client, or probe the control plane.
+    if let Commands::Completion { shell } = &cli.command {
+        print!("{}", completion::render(*shell));
+        return;
+    }
 
-    let server_url = cli
-        .server
-        .or(cfg.server_url.clone())
-        .unwrap_or_else(|| "http://localhost:8080".to_string());
+    let confirmation = Confirmation::from_terminal(cli.yes);
+    if let Some((action, target)) = cli.command.destructive_confirmation_target() {
+        if let Err(e) = confirmation.ensure_prompt_available(action, target) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
 
-    let token = cli.token.or_else(config::load_credentials);
+    let overrides = config::Overrides {
+        server: cli.server.clone(),
+        token: cli.token.clone(),
+        ca_cert: cli.ca_cert.clone(),
+        profile: cli.profile.clone(),
+    };
+    let cfg = match config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
+    let stored_credentials = config::load_credentials();
+    let resolved = match config::resolve(
+        &cfg,
+        overrides,
+        |name| std::env::var(name).ok(),
+        stored_credentials,
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    let client = client::BffClient::new(server_url, token);
+    if resolved.server_url_defaulted {
+        eprintln!(
+            "Hint: no BFF server configured; using default {}. Set --server, \
+             CHVCTL_SERVER, or a [profiles.<name>] config entry.",
+            config::DEFAULT_SERVER_URL
+        );
+    }
+
+    let client = match client::BffClient::with_ca_cert(
+        resolved.server_url,
+        resolved.token,
+        resolved.ca_cert.as_deref(),
+    ) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    };
 
     let client_info = chv_common::build_info::BuildInfo::new(
         env!("CHV_VERSION"),
@@ -149,41 +121,95 @@ async fn main() {
     }
 
     let result = match cli.command {
-        Commands::Login(args) => auth::execute(&client, args).await,
-        Commands::Vm { command } => vm::execute(&client, command, &cli.output).await,
-        Commands::Node { command } => node::execute(&client, command, &cli.output).await,
-        Commands::Image { command } => image::execute(&client, command, &cli.output).await,
-        Commands::Volume { command } => volume::execute(&client, command, &cli.output).await,
-        Commands::Network { command } => network::execute(&client, command, &cli.output).await,
+        Commands::Login(args) => auth::execute(&client, args, &cli.output).await,
+        Commands::Vm { command } => {
+            vm::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
+        }
+        Commands::Node { command } => {
+            node::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
+        }
+        Commands::Image { command } => {
+            image::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
+        }
+        Commands::Volume { command } => {
+            volume::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
+        }
+        Commands::Network { command } => {
+            network::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
+        }
         Commands::Task { command } => task::execute(&client, command, &cli.output).await,
-        Commands::User { command } => user::execute(&client, command, &cli.output).await,
+        Commands::User { command } => {
+            user::execute_with_confirmation(&client, command, &cli.output, &confirmation).await
+        }
         Commands::Migrate { command } => migrate::execute(&client, command, &cli.output).await,
         Commands::Health { command } => health::execute(&client, command, &cli.output).await,
+        Commands::Completion { .. } => {
+            unreachable!("shell completion is rendered and returned before startup checks")
+        }
         Commands::Version => {
-            println!(
-                "chvctl {} (commit {}, build {}, channel {})",
-                env!("CHV_VERSION"),
-                env!("CHV_GIT_SHA"),
-                env!("CHV_BUILD_DATE"),
-                env!("CHV_RELEASE_CHANNEL"),
-            );
-            match compat::fetch_server_build(&client, &client_info.api_schema).await {
-                Ok(Some(server)) => println!(
-                    "server: {} (commit {}, build {}, channel {}, api schema {})",
-                    server.version,
-                    server.commit,
-                    server.build_date,
-                    server.channel,
-                    server.api_schema,
-                ),
-                Ok(None) => println!(
-                    "server: unavailable (does not expose /api/{}/version (404); compatibility \
-                     cannot be verified — check the server URL and version)",
-                    client_info.api_schema,
-                ),
-                Err(e) => println!("server: unavailable ({e})"),
+            let server_result = compat::fetch_server_build(&client, &client_info.api_schema).await;
+            if cli.output.is_machine() {
+                let server_value = match &server_result {
+                    Ok(Some(server)) => serde_json::json!({
+                        "status": "available",
+                        "version": server.version,
+                        "commit": server.commit,
+                        "build_date": server.build_date,
+                        "channel": server.channel,
+                        "api_schema": server.api_schema,
+                    }),
+                    Ok(None) => serde_json::json!({
+                        "status": "unavailable",
+                        "api_schema_checked": client_info.api_schema,
+                        "reason": format!(
+                            "does not expose /api/{}/version (404); compatibility cannot be \
+                             verified — check the server URL and version",
+                            client_info.api_schema
+                        ),
+                    }),
+                    Err(e) => serde_json::json!({
+                        "status": "unavailable",
+                        "api_schema_checked": client_info.api_schema,
+                        "reason": e.to_string(),
+                    }),
+                };
+                let value = serde_json::json!({
+                    "client": {
+                        "version": env!("CHV_VERSION"),
+                        "commit": env!("CHV_GIT_SHA"),
+                        "build_date": env!("CHV_BUILD_DATE"),
+                        "channel": env!("CHV_RELEASE_CHANNEL"),
+                        "api_schema": client_info.api_schema,
+                    },
+                    "server": server_value,
+                });
+                chvctl::output::print_value(&value, &cli.output)
+            } else {
+                println!(
+                    "chvctl {} (commit {}, build {}, channel {})",
+                    env!("CHV_VERSION"),
+                    env!("CHV_GIT_SHA"),
+                    env!("CHV_BUILD_DATE"),
+                    env!("CHV_RELEASE_CHANNEL"),
+                );
+                match server_result {
+                    Ok(Some(server)) => println!(
+                        "server: {} (commit {}, build {}, channel {}, api schema {})",
+                        server.version,
+                        server.commit,
+                        server.build_date,
+                        server.channel,
+                        server.api_schema,
+                    ),
+                    Ok(None) => println!(
+                        "server: unavailable (does not expose /api/{}/version (404); compatibility \
+                         cannot be verified — check the server URL and version)",
+                        client_info.api_schema,
+                    ),
+                    Err(e) => println!("server: unavailable ({e})"),
+                }
+                Ok(())
             }
-            Ok(())
         }
     };
 

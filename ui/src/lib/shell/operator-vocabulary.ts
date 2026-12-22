@@ -145,6 +145,8 @@ export const METRIC_LABELS = {
 export const ACTION_LABELS = {
 	createInstance: 'Create instance',
 	startInstance: 'Start instance',
+	pauseInstance: 'Pause instance',
+	resumeInstance: 'Resume instance',
 	shutdownInstance: 'Shutdown instance',
 	powerOffInstance: 'Power off instance',
 	restartInstance: 'Restart instance',

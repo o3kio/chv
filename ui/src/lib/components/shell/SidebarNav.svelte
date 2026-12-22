@@ -131,6 +131,8 @@
 				goto(`/vms/${inst.id}?tab=console`);
 				break;
 			case 'start':
+			case 'pause':
+			case 'resume':
 			case 'shutdown':
 			case 'restart':
 				executeLifecycleAction(inst, actionId);
@@ -149,7 +151,15 @@
 
 	async function executeLifecycleAction(inst: InstanceTreeItem, action: string) {
 		if (pendingAction) return;
-		if (action !== 'start' && action !== 'shutdown' && action !== 'restart') return;
+		if (
+			action !== 'start' &&
+			action !== 'pause' &&
+			action !== 'resume' &&
+			action !== 'shutdown' &&
+			action !== 'restart'
+		) {
+			return;
+		}
 		pendingAction = action;
 		try {
 			await executeSidebarLifecycleAction(inst, action);

@@ -10,8 +10,8 @@
 	import VmTasksTab from '#lib/components/vms/VmTasksTab.svelte';
 	import VmBootLogTab from '#lib/components/vms/VmBootLogTab.svelte';
 	import VmDetailSummaryTab from '#lib/components/vms/VmDetailSummaryTab.svelte';
+	import VmHardwareTab from '#lib/components/vms/VmHardwareTab.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
-	import PropertyGrid from '#lib/components/shell/PropertyGrid.svelte';
 	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
 	import { Activity } from 'lucide-svelte';
 	import { reportedPowerLabel } from '#lib/webui/vm-detail-power.ts';
@@ -59,18 +59,6 @@
 		onEnroll
 	}: Props = $props();
 
-	const configProperties = $derived(
-		detail.configuration.map((item) => {
-			if (item.label === 'Instance ID') {
-				return detail.summary.vm_id ? { ...item, copyLabel: 'Instance ID' } : { ...item };
-			}
-			if (item.label === 'Host ID' && detail.summary.node_id) {
-				return { ...item, href: `/nodes/${detail.summary.node_id}`, copyLabel: 'Host ID' };
-			}
-			return { ...item };
-		})
-	);
-
 	const recentTaskTimeline = $derived(
 		detail.recent_tasks.map((task) => ({ ...task, tone: taskStatusTone(task.status) }))
 	);
@@ -101,10 +89,8 @@
 	/>
 {:else if detail.currentTab === 'events'}
 	<VmTasksTab {eventsLoading} {eventsError} {events} />
-{:else if detail.currentTab === 'configuration'}
-	<SectionCard title="Instance configuration" icon={Activity}>
-		<PropertyGrid properties={configProperties} columns={2} />
-	</SectionCard>
+{:else if detail.currentTab === 'hardware'}
+	<VmHardwareTab {detail} />
 {:else if detail.currentTab === 'tasks'}
 	<SectionCard title="Instance tasks" icon={Activity}>
 		<TaskTimeline tasks={recentTaskTimeline} />

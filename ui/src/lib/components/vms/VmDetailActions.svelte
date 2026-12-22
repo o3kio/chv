@@ -1,17 +1,9 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import type { InstanceActionDefinition } from '#lib/api/types.ts';
+	import type { InstanceActionDefinition, InstanceActionId } from '#lib/api/types.ts';
 	import { focusFirstMenuItem, handleMenuNavigation } from '#lib/components/shared/menu-keyboard.ts';
-	import {
-		Play,
-		Power,
-		RotateCcw,
-		Terminal,
-		Zap,
-		ArrowRightLeft,
-		Trash2,
-		MoreHorizontal
-	} from 'lucide-svelte';
+	import { ArrowRightLeft, MoreHorizontal, Trash2 } from 'lucide-svelte';
+	import VmDetailPowerButton from './VmDetailPowerButton.svelte';
 
 	interface Props {
 		actions: InstanceActionDefinition[];
@@ -26,21 +18,31 @@
 	let menuElement = $state<HTMLDivElement | null>(null);
 	let triggerElement = $state<HTMLButtonElement | null>(null);
 
-	const iconMap: Record<string, typeof Play> = {
-		console: Terminal,
-		start: Play,
-		shutdown: Power,
-		restart: RotateCcw,
-		poweroff: Zap,
+	const iconMap: Record<string, typeof MoreHorizontal> = {
 		migrate: ArrowRightLeft,
 		delete: Trash2
 	};
+	const POWER_ACTION_ORDER: readonly InstanceActionId[] = [
+		'start',
+		'pause',
+		'resume',
+		'restart',
+		'shutdown'
+	];
+	const MORE_ACTION_ORDER: readonly InstanceActionId[] = ['migrate', 'delete'];
 
-	const commonActions = $derived(
-		actions.filter((action) => action.placement === 'toolbar' && action.id !== 'open')
+	const powerActions = $derived(
+		POWER_ACTION_ORDER.map((id) => actions.find((action) => action.id === id)).filter(
+			(action): action is InstanceActionDefinition => Boolean(action)
+		)
 	);
-	const rareActions = $derived(actions.filter((action) => action.placement === 'menu'));
-	const disabledCommon = $derived(commonActions.filter((action) => !action.enabled));
+	const consoleAction = $derived(actions.find((action) => action.id === 'console'));
+	const powerOffAction = $derived(actions.find((action) => action.id === 'poweroff'));
+	const rareActions = $derived(
+		MORE_ACTION_ORDER.map((id) => actions.find((action) => action.id === id)).filter(
+			(action): action is InstanceActionDefinition => Boolean(action)
+		)
+	);
 
 	function closeMore(restoreFocus = false) {
 		if (!moreOpen) return;
@@ -82,30 +84,30 @@
 <svelte:window onclick={handleWindowClick} onkeydown={handleKeydown} />
 
 <div class="header-actions">
-	<div class="common-actions" role="group" aria-label="Instance actions">
-		{#each commonActions as action (action.id)}
-			{@const Icon = iconMap[action.id]}
-			<button
-				type="button"
-				data-action-id={action.id}
-				class="action-button"
-				class:action-button--primary={action.id === 'start' && action.enabled}
-				disabled={!action.enabled}
-				title={action.disabledReason ?? action.label}
-				onclick={() => handleAction(action)}
-			>
-				{#if Icon}<Icon size={13} aria-hidden="true" />{/if}
-				<span>{action.label}</span>
-			</button>
+	<div class="power-controls" role="group" aria-label="Power controls">
+		{#each powerActions as action (action.id)}
+			<VmDetailPowerButton {action} {onAction} />
 		{/each}
 	</div>
 
+	{#if consoleAction}
+		<VmDetailPowerButton action={consoleAction} {onAction} />
+	{/if}
+
+	{#if powerOffAction}
+		<span class="action-separator" aria-hidden="true"></span>
+		<VmDetailPowerButton action={powerOffAction} {onAction} danger />
+	{/if}
+
 	{#if rareActions.length > 0}
+		<span class="action-separator" aria-hidden="true"></span>
 		<div class="more-wrap" bind:this={menuRef}>
 			<button
 				bind:this={triggerElement}
 				type="button"
 				class="action-button more-button"
+				aria-label="More actions"
+				title="More actions"
 				aria-haspopup="menu"
 				aria-expanded={moreOpen}
 				aria-controls={moreOpen ? 'vm-detail-actions-menu' : undefined}
@@ -117,8 +119,7 @@
 					}
 				}}
 			>
-				<MoreHorizontal size={13} aria-hidden="true" />
-				<span>More actions</span>
+				<MoreHorizontal size={16} strokeWidth={1.75} aria-hidden="true" />
 			</button>
 			{#if moreOpen}
 				<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -159,16 +160,6 @@
 	{/if}
 </div>
 
-{#if disabledCommon.length > 0}
-	<div class="action-hints" role="status" aria-live="polite">
-		{#each disabledCommon as action (action.id)}
-			<span class="action-hint">
-				<strong>{action.label}:</strong> {action.disabledReason}
-			</span>
-		{/each}
-	</div>
-{/if}
-
 <style>
 	.header-actions {
 		display: flex;
@@ -177,46 +168,62 @@
 		align-items: center;
 		justify-content: flex-end;
 	}
-	.common-actions {
-		display: flex;
-		flex-wrap: wrap;
-		gap: 0.25rem;
-		align-items: center;
-	}
-	.action-button {
+	.power-controls {
 		display: inline-flex;
 		align-items: center;
-		gap: 0.35rem;
-		min-height: 1.9rem;
-		padding: 0 0.65rem;
+	}
+	.power-controls :global(.tooltip-root .action-button) {
+		border-radius: 0;
+	}
+	.power-controls :global(.tooltip-root:not(:first-child) .action-button) {
+		border-inline-start-width: 0;
+	}
+	.power-controls :global(.tooltip-root:first-child .action-button) {
+		border-start-start-radius: var(--radius-xs);
+		border-end-start-radius: var(--radius-xs);
+	}
+	.power-controls :global(.tooltip-root:last-child .action-button) {
+		border-start-end-radius: var(--radius-xs);
+		border-end-end-radius: var(--radius-xs);
+	}
+	.action-separator {
+		inline-size: 1px;
+		block-size: 18px;
+		flex: none;
+		background: var(--shell-line);
+	}
+	.more-wrap {
+		position: relative;
+		display: inline-flex;
+	}
+	.more-button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		inline-size: 28px;
+		block-size: 28px;
+		min-inline-size: 28px;
+		min-block-size: 28px;
+		padding: 0;
 		border: 1px solid var(--shell-line);
 		border-radius: var(--radius-xs);
 		background: var(--shell-surface);
 		color: var(--shell-text-secondary);
-		font-size: var(--chv-text-xs);
-		font-weight: 600;
 		cursor: pointer;
-		transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+		transition:
+			background-color var(--duration-fast) var(--ease-default),
+			border-color var(--duration-fast) var(--ease-default),
+			color var(--duration-fast) var(--ease-default);
 	}
-	.action-button:hover:not(:disabled) {
+	.more-button:hover {
 		border-color: var(--shell-accent);
 		background: var(--shell-accent-soft);
 		color: var(--shell-text);
 	}
-	.action-button:disabled {
-		cursor: not-allowed;
-		opacity: 0.5;
+	.more-button:focus-visible {
+		outline: 2px solid var(--shell-accent);
+		outline-offset: 2px;
 	}
-	.action-button--primary {
-		background: var(--shell-accent);
-		border-color: var(--shell-accent);
-		color: var(--color-sidebar-text-active, #ffffff);
-	}
-	.action-button--primary:hover:not(:disabled) {
-		background: var(--color-primary-active);
-		color: var(--color-sidebar-text-active, #ffffff);
-	}
-	.more-wrap { position: relative; }
 	.more-button[aria-expanded='true'] {
 		border-color: var(--shell-accent);
 		background: var(--shell-accent-soft);
@@ -265,33 +272,17 @@
 		margin-top: 0.15rem;
 	}
 	.menu-item-body {
-		display: flex;
-		flex-direction: column;
-		gap: 0.1rem;
-		min-width: 0;
-		flex: 1;
+		display: flex; flex-direction: column; gap: 0.1rem; min-width: 0; flex: 1;
 	}
 	.menu-item-reason {
-		font-size: var(--chv-text-xs);
-		color: var(--shell-text-muted);
-		white-space: normal;
-	}
-	.action-hints {
-		display: flex;
-		flex-wrap: wrap;
-		justify-content: flex-end;
-		gap: 0.25rem 0.75rem;
-		margin-top: 0.3rem;
-	}
-	.action-hint {
-		font-size: var(--chv-text-xs);
-		color: var(--shell-text-muted);
-	}
-	@media (max-width: 720px) {
-		.action-hints { justify-content: flex-start; }
+		font-size: var(--chv-text-xs); color: var(--shell-text-muted); white-space: normal;
 	}
 	@media (pointer: coarse) {
-		.action-button { min-width: var(--control-height-comfortable); min-height: var(--control-height-comfortable); }
+		.more-button {
+			inline-size: var(--control-height-comfortable); block-size: var(--control-height-comfortable);
+			min-inline-size: var(--control-height-comfortable); min-block-size: var(--control-height-comfortable);
+		}
 		.menu-item { min-height: var(--control-height-comfortable); }
 	}
+	@media (prefers-reduced-motion: reduce) { .more-button { transition: none; } }
 </style>

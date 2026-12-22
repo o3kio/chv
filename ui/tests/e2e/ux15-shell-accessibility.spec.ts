@@ -536,6 +536,60 @@ test.describe('UX15 shell and dialogs', () => {
 		await expect(page.locator('[inert]')).toHaveCount(0);
 	});
 
+	test('VM detail power toolbar is icon-only, exposes accessible names and tooltips, and keeps disabled controls focusable', async ({
+		page
+	}) => {
+		await installBaseMocks(page);
+		await gotoReady(page, '/vms/vm-1');
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+
+		const group = page.getByRole('group', { name: 'Power controls' });
+		await expect(group).toBeVisible();
+		const buttons = group.getByRole('button');
+		await expect(buttons).toHaveCount(4);
+		expect(await buttons.evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label')))).toEqual([
+			'Start',
+			'Pause',
+			'Restart',
+			'Shutdown'
+		]);
+		expect(await buttons.evaluateAll((nodes) => nodes.map((node) => node.textContent?.trim() ?? ''))).toEqual([
+			'',
+			'',
+			'',
+			''
+		]);
+
+		const start = group.getByRole('button', { name: 'Start', exact: true });
+		await expect(start).toHaveAttribute('aria-disabled', 'true');
+		await expect(start).toHaveAttribute('aria-pressed', 'true');
+		await start.focus();
+		await expect(start).toBeFocused();
+		const describedBy = await start.getAttribute('aria-describedby');
+		expect(describedBy).toBeTruthy();
+		await expect(page.locator(`#${describedBy}`)).toHaveClass(/tooltip-open/);
+		await expect(page.locator(`#${describedBy}`)).toContainText('Start — Already running');
+
+		const pause = group.getByRole('button', { name: 'Pause', exact: true });
+		await expect(pause).toHaveAttribute('aria-disabled', 'false');
+		await expect(group.getByRole('button', { name: 'Console', exact: true })).toHaveCount(0);
+		const consoleButton = page.getByRole('button', { name: 'Console', exact: true });
+		await expect(consoleButton).toHaveAttribute('aria-disabled', 'false');
+		await expect(group.getByRole('button', { name: 'Power Off', exact: true })).toHaveCount(0);
+		const powerOff = page.getByRole('button', { name: 'Power Off', exact: true });
+		await expect(powerOff).toHaveClass(/action-button--danger/);
+		await expect(powerOff).toHaveAttribute('aria-disabled', 'false');
+
+		await page.getByRole('button', { name: 'More actions' }).click();
+		const menu = page.getByRole('menu', { name: /More actions for web-server/ });
+		await expect(menu.getByRole('menuitem', { name: /Migrate/ })).toBeVisible();
+		await expect(menu.getByRole('menuitem', { name: /Rename/ })).toHaveCount(0);
+		await expect(menu.getByRole('menuitem', { name: /Delete/ })).toBeVisible();
+		await expect(menu.getByRole('menuitem', { name: /Power Off/ })).toHaveCount(0);
+		await page.keyboard.press('Escape');
+		await expect(menu).toHaveCount(0);
+	});
+
 	test('task view exposes a keyboard-scrollable contained table, working filter disclosure, and passes axe', async ({
 		page
 	}) => {

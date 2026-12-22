@@ -556,8 +556,9 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(tabs.getByRole('link', { name: /Tasks/ })).toHaveAttribute('aria-current', 'page');
 		await expect(page.getByRole('heading', { name: 'Instance tasks' })).toBeVisible();
 
-		await tabs.getByRole('link', { name: 'Configuration' }).click();
-		await expect(page).toHaveURL(/\?tab=configuration$/);
+		await tabs.getByRole('link', { name: 'Hardware' }).click();
+		await expect(page).toHaveURL(/\?tab=hardware$/);
+		await expect(page.getByRole('heading', { name: 'Compute' })).toBeVisible();
 		await expect(page.getByRole('heading', { name: 'Instance configuration' })).toBeVisible();
 		const config = cardForHeading(page, 'Instance configuration');
 		await expect(config.getByRole('link', { name: 'node-1' })).toHaveAttribute(
@@ -631,8 +632,8 @@ test.describe('UX12 consistent resource details and relationships', () => {
 			'href',
 			'/volumes/vol-missing'
 		);
-		await expect(page.getByText('Not observed').first()).toBeVisible();
-		await expect(page.getByText('Not available').first()).toBeVisible();
+		await expect(page.getByText('Not observed', { exact: true }).first()).toBeVisible();
+		await expect(page.getByText('Not available', { exact: true }).first()).toBeVisible();
 
 		const vmRail = page.locator('aside.support-area');
 		await vmRail.getByRole('button', { name: 'Expand details' }).click();

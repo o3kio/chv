@@ -271,9 +271,11 @@ export type InstanceActionId =
   | 'open'
   | 'console'
   | 'start'
+  | 'pause'
+  | 'resume'
+  | 'restart'
   | 'shutdown'
   | 'poweroff'
-  | 'restart'
   | 'migrate'
   | 'delete';
 
@@ -307,6 +309,10 @@ export interface InstanceActionDefinition {
   /** Common actions are exposed inline; dangerous/rare actions live in a menu. */
   placement: InstanceActionPlacement;
   disabledReason?: string;
+  /** The observed state matches this action's state (for example Start while Running). */
+  active?: boolean;
+  /** This action is the in-flight pending operation. */
+  pending?: boolean;
 }
 
 export interface InstanceTreeItem {

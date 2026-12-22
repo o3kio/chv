@@ -13,8 +13,11 @@
     reason = "chvctl is a CLI; stdout is its user-facing output (ADR-009)"
 )]
 
+pub mod cli;
 pub mod client;
 pub mod commands;
 pub mod compat;
+pub mod completion;
 pub mod config;
+pub mod confirmation;
 pub mod output;

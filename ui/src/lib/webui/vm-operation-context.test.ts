@@ -6,6 +6,8 @@ describe('vm operation context vocabulary', () => {
 		const labels: Record<string, string> = {
 			delete: 'Delete instance',
 			start: 'Start instance',
+			pause: 'Pause instance',
+			resume: 'Resume instance',
 			stop: 'Shutdown instance',
 			shutdown: 'Shutdown instance',
 			poweroff: 'Power off instance',

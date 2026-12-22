@@ -83,11 +83,11 @@ pub async fn execute(
                     "started_unix_ms",
                 ],
                 format,
-            );
+            )?;
         }
         TaskCommands::Watch { task_id, timeout } => {
-            println!("Watching task {task_id}...");
-            let deadline = Instant::now() + Duration::from_secs(timeout);
+            let deadline = super::timeout_deadline(timeout)?;
+            output::print_status(format, format!("Watching task {task_id}..."));
             loop {
                 // Single-task get route (#372 DP6): the old code polled
                 // POST /v1/tasks with a `task_id` key the list handler
@@ -107,10 +107,10 @@ pub async fn execute(
                     .and_then(|s| s.as_str())
                     .unwrap_or("unknown");
 
-                println!("  Status: {status}");
+                output::print_status(format, format!("  Status: {status}"));
 
                 if status == "Succeeded" {
-                    output::print_value(&detail, format);
+                    output::print_value(&detail, format)?;
                     break;
                 }
                 if TERMINAL_STATUSES.contains(&status) {
@@ -119,9 +119,9 @@ pub async fn execute(
                     // refusal text, printed before the full detail and
                     // the non-zero exit (which is unchanged).
                     if let Some(cause) = failure_cause(&detail) {
-                        println!("  Cause: {cause}");
+                        output::print_status(format, format!("  Cause: {cause}"));
                     }
-                    output::print_value(&detail, format);
+                    output::print_value(&detail, format)?;
                     return Err(CliError::Task(format!(
                         "task {task_id} reached terminal status {status}"
                     )));

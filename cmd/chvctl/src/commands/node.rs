@@ -2,6 +2,7 @@ use clap::Subcommand;
 use serde_json::json;
 
 use crate::client::{BffClient, CliError};
+use crate::confirmation::Confirmation;
 use crate::output::{self, OutputFormat};
 
 #[derive(Subcommand)]
@@ -77,6 +78,16 @@ pub async fn execute(
     command: NodeCommands,
     format: &OutputFormat,
 ) -> Result<(), CliError> {
+    let confirmation = Confirmation::from_terminal(false);
+    execute_with_confirmation(client, command, format, &confirmation).await
+}
+
+pub async fn execute_with_confirmation(
+    client: &BffClient,
+    command: NodeCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
     match command {
         NodeCommands::List => {
             let resp = client.post("/v1/nodes", &json!({})).await?;
@@ -97,13 +108,13 @@ pub async fn execute(
                     "memory",
                 ],
                 format,
-            );
+            )?;
         }
         NodeCommands::Get { node_id } => {
             let resp = client
                 .post("/v1/nodes/get", &json!({ "node_id": node_id }))
                 .await?;
-            output::print_value(&resp, format);
+            output::print_value(&resp, format)?;
         }
         NodeCommands::Drain {
             node_id,
@@ -115,7 +126,7 @@ pub async fn execute(
                 "allow_workload_stop": allow_workload_stop,
             });
             client.post("/v1/nodes/mutate", &body).await?;
-            println!("Node {node_id} draining.");
+            output::print_status(format, format!("Node {node_id} draining."));
         }
         NodeCommands::Maintenance {
             node_id,
@@ -137,26 +148,27 @@ pub async fn execute(
             }
             client.post("/v1/nodes/mutate", &body).await?;
             if enable {
-                println!("Node {node_id} entering maintenance mode.");
+                output::print_status(format, format!("Node {node_id} entering maintenance mode."));
             } else {
-                println!("Node {node_id} exiting maintenance mode.");
+                output::print_status(format, format!("Node {node_id} exiting maintenance mode."));
             }
         }
         NodeCommands::Pause { node_id } => {
             let body = json!({ "node_id": node_id, "action": "pause_scheduling" });
             client.post("/v1/nodes/mutate", &body).await?;
-            println!("Node {node_id} scheduling paused.");
+            output::print_status(format, format!("Node {node_id} scheduling paused."));
         }
         NodeCommands::Resume { node_id } => {
             let body = json!({ "node_id": node_id, "action": "resume_scheduling" });
             client.post("/v1/nodes/mutate", &body).await?;
-            println!("Node {node_id} scheduling resumed.");
+            output::print_status(format, format!("Node {node_id} scheduling resumed."));
         }
         NodeCommands::Remove {
             node_id,
             allow_workload_stop,
             reason,
         } => {
+            confirmation.confirm("remove node", &node_id)?;
             let body = json!({
                 "node_id": node_id,
                 "action": "remove",
@@ -164,7 +176,7 @@ pub async fn execute(
                 "reason": reason,
             });
             client.post("/v1/nodes/mutate", &body).await?;
-            println!("Node {node_id} removed.");
+            output::print_status(format, format!("Node {node_id} removed."));
         }
         NodeCommands::RevokeCertificate {
             node_id,
@@ -172,6 +184,7 @@ pub async fn execute(
             reason,
             expires_at,
         } => {
+            confirmation.confirm("revoke node certificate", &node_id)?;
             let mut body = json!({ "node_id": node_id, "reason": reason });
             if let Some(serial) = certificate_serial {
                 body["certificate_serial"] = json!(serial);
@@ -203,14 +216,20 @@ pub async fn execute(
                 .and_then(|value| value.as_bool())
                 .unwrap_or(false);
             if already {
-                println!(
-                    "Certificate serial(s) {serials} for node {node_id} were already revoked."
+                output::print_status(
+                    format,
+                    format!(
+                        "Certificate serial(s) {serials} for node {node_id} were already revoked."
+                    ),
                 );
             } else {
-                println!(
-                    "Revoked certificate serial(s) {serials} for node {node_id}. \
-                     The node must re-enroll with a fresh bootstrap token before it can \
-                     authenticate or rotate again."
+                output::print_status(
+                    format,
+                    format!(
+                        "Revoked certificate serial(s) {serials} for node {node_id}. \
+                         The node must re-enroll with a fresh bootstrap token before it can \
+                         authenticate or rotate again."
+                    ),
                 );
             }
         }

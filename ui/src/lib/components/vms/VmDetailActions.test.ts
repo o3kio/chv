@@ -1,4 +1,4 @@
-import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/svelte';
+import { render, screen, cleanup, fireEvent, waitFor, within } from '@testing-library/svelte';
 import { describe, expect, it, afterEach, vi } from 'vitest';
 import VmDetailActions from './VmDetailActions.svelte';
 import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
@@ -17,62 +17,147 @@ describe('VmDetailActions', () => {
 		return { onAction, actions };
 	}
 
-	it('renders labeled common actions and shows visible disabled reasons', () => {
+	async function expectTooltip(button: HTMLElement, expected: string) {
+		const descriptionId = button.getAttribute('aria-describedby');
+		expect(descriptionId).toBeTruthy();
+		const tooltip = document.getElementById(descriptionId!);
+		expect(tooltip?.textContent).toBe(expected);
+		await fireEvent.focusIn(button);
+		expect(tooltip?.classList.contains('tooltip-open')).toBe(true);
+	}
+
+	it('renders an icon-only segmented Power controls group with accessible names and state', async () => {
 		renderActions({ status: 'running', role: 'admin' });
-		expect(screen.getByRole('button', { name: /^Start$/ })).toBeTruthy();
-		expect((screen.getByRole('button', { name: /^Start$/ }) as HTMLButtonElement).disabled).toBe(true);
-		expect(screen.getByText(/Start:/)).toBeTruthy();
-		expect(screen.getByText(/Already running/)).toBeTruthy();
-		expect(screen.getByRole('button', { name: /^Shutdown$/ })).toBeTruthy();
-		expect(screen.getByRole('button', { name: /^Restart$/ })).toBeTruthy();
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		const buttons = within(group).getAllByRole('button');
+		expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
+			'Start',
+			'Pause',
+			'Restart',
+			'Shutdown'
+		]);
+		for (const button of buttons) {
+			expect(button.textContent?.trim()).toBe('');
+			expect(button.querySelector('span:not(.power-button__spinner)')).toBeNull();
+		}
+
+		const consoleButton = screen.getByRole('button', { name: 'Console' });
+		const powerOff = screen.getByRole('button', { name: 'Power Off' });
+		expect(group.contains(consoleButton)).toBe(false);
+		expect(group.contains(powerOff)).toBe(false);
+		expect(powerOff.className).toContain('action-button--danger');
+		expect(screen.queryByRole('menuitem', { name: /Power Off/ })).toBeNull();
+
+		const start = within(group).getByRole('button', { name: 'Start' });
+		expect(start.getAttribute('aria-disabled')).toBe('true');
+		expect(start.hasAttribute('disabled')).toBe(false);
+		expect(start.getAttribute('aria-pressed')).toBe('true');
+		expect(start.className).toContain('action-button--active');
+		await expectTooltip(start, 'Start — Already running');
+
+		const pause = within(group).getByRole('button', { name: 'Pause' });
+		expect(pause.getAttribute('aria-disabled')).toBe('false');
+		expect(pause.getAttribute('aria-pressed')).toBeNull();
+		await expectTooltip(pause, 'Pause');
 	});
 
-	it('places dangerous and rare actions in the More actions menu', async () => {
+	it('toggles the single Pause/Resume control with observed paused state', async () => {
+		const { onAction } = renderActions({ status: 'paused', role: 'admin' });
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		expect(within(group).getAllByRole('button').map((button) => button.getAttribute('aria-label'))).toEqual([
+			'Start',
+			'Resume',
+			'Restart',
+			'Shutdown'
+		]);
+		expect(within(group).queryByRole('button', { name: 'Pause' })).toBeNull();
+		const resume = within(group).getByRole('button', { name: 'Resume' });
+		expect(resume.getAttribute('aria-disabled')).toBe('false');
+		await fireEvent.click(resume);
+		expect(onAction).toHaveBeenCalledWith('resume');
+	});
+
+	it('suppresses pointer and keyboard activation of aria-disabled controls while keeping them focusable', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
-		await fireEvent.click(screen.getByRole('button', { name: /More actions/i }));
-		expect(screen.getByRole('menuitem', { name: /Power Off/i })).toBeTruthy();
-		expect(screen.getByRole('menuitem', { name: /Migrate/i })).toBeTruthy();
-		expect(screen.getByRole('menuitem', { name: /Delete/i })).toBeTruthy();
-		expect(screen.queryByRole('menuitem', { name: /Rename/i })).toBeNull();
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		const start = within(group).getByRole('button', { name: 'Start' });
+		start.focus();
+		expect(document.activeElement).toBe(start);
+		await fireEvent.click(start);
+		await fireEvent.keyDown(start, { key: 'Enter' });
+		await fireEvent.keyDown(start, { key: ' ' });
+		expect(onAction).not.toHaveBeenCalled();
+
+		await fireEvent.click(within(group).getByRole('button', { name: 'Pause' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Console' }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Power Off' }));
+		expect(onAction.mock.calls.map(([id]) => id)).toEqual(['pause', 'console', 'poweroff']);
+	});
+
+	it('shows the name and truthful disabled reason in the shared tooltip on keyboard focus', async () => {
+		renderActions({ status: 'unknown', role: 'admin' });
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		const start = within(group).getByRole('button', { name: 'Start' });
+		expect(start.getAttribute('aria-disabled')).toBe('false');
+		const pause = within(group).getByRole('button', { name: 'Pause' });
+		expect(pause.getAttribute('aria-disabled')).toBe('true');
+		await expectTooltip(pause, 'Pause — Power state not observed');
+		const shutdown = within(group).getByRole('button', { name: 'Shutdown' });
+		await expectTooltip(shutdown, 'Shutdown — Power state not observed');
+		await expectTooltip(screen.getByRole('button', { name: 'Console' }), 'Console — Power state not observed');
+		await expectTooltip(screen.getByRole('button', { name: 'Power Off' }), 'Power Off — Power state not observed');
+	});
+
+	it('shows a pending spinner on only the in-flight action button', async () => {
+		renderActions({ status: 'running', role: 'admin', pendingAction: 'shutdown' });
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		const shutdown = within(group).getByRole('button', { name: 'Shutdown' });
+		expect(shutdown.getAttribute('aria-disabled')).toBe('true');
+		expect(shutdown.hasAttribute('disabled')).toBe(false);
+		expect(shutdown.getAttribute('data-pending')).toBe('true');
+		expect(shutdown.querySelector('[data-spinner]')).toBeTruthy();
+		await expectTooltip(shutdown, 'Shutdown — Shutdown in progress');
+		for (const button of within(group).getAllByRole('button')) {
+			if (button === shutdown) continue;
+			expect(button.getAttribute('aria-disabled')).toBe('true');
+			expect(button.querySelector('[data-spinner]')).toBeNull();
+		}
+		expect(screen.getByRole('button', { name: 'Console' }).getAttribute('aria-disabled')).toBe('true');
+	});
+
+	it('requires operator or admin role and tooltips the shared role reason', async () => {
+		renderActions({ status: 'running', role: 'viewer' });
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		const shutdown = within(group).getByRole('button', { name: 'Shutdown' });
+		expect(shutdown.getAttribute('aria-disabled')).toBe('true');
+		expect(shutdown.hasAttribute('disabled')).toBe(false);
+		await expectTooltip(shutdown, 'Shutdown — Requires operator or admin role');
+	});
+
+	it('keeps only Migrate and Delete in More actions', async () => {
+		const { onAction } = renderActions({ status: 'running', role: 'admin' });
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		expect(screen.queryByRole('menuitem', { name: /Power Off/ })).toBeNull();
+		expect(screen.queryByRole('menuitem', { name: /Rename/ })).toBeNull();
 		expect(screen.queryByText('Not yet supported')).toBeNull();
-		await fireEvent.click(screen.getByRole('menuitem', { name: /Delete/i }));
+		expect(screen.getByRole('menuitem', { name: /Migrate/ })).toBeTruthy();
+		expect(screen.getByRole('menuitem', { name: /Delete/ })).toBeTruthy();
+		await fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
 		expect(onAction).toHaveBeenCalledWith('delete');
 	});
 
-	it('shows conservative reasons for unobserved power state while keeping Start and Delete available', async () => {
+	it('shows conservative unobserved reasons while keeping Start and Delete available', async () => {
 		renderActions({ status: 'unknown', role: 'admin' });
-		expect((screen.getByRole('button', { name: /^Start$/ }) as HTMLButtonElement).disabled).toBe(false);
-		expect((screen.getByRole('button', { name: /^Shutdown$/ }) as HTMLButtonElement).disabled).toBe(true);
-		expect(screen.getAllByText(/Power state not observed/).length).toBeGreaterThan(0);
-		await fireEvent.click(screen.getByRole('button', { name: /More actions/i }));
-		expect((screen.getByRole('menuitem', { name: /Delete/i }) as HTMLButtonElement).disabled).toBe(false);
-		const poweroff = screen.getByRole('menuitem', { name: /Power Off/i }) as HTMLButtonElement;
-		expect(poweroff.getAttribute('aria-disabled')).toBe('true');
-		const migrate = screen.getByRole('menuitem', { name: /Migrate/i }) as HTMLButtonElement;
-		expect(migrate.getAttribute('aria-disabled')).toBe('true');
-	});
-
-	it('disables every action and explains why while an action is pending', async () => {
-		renderActions({ status: 'running', role: 'admin', pendingAction: 'shutdown' });
-		for (const name of [/^Console$/, /^Start$/, /^Shutdown$/, /^Restart$/]) {
-			expect((screen.getByRole('button', { name }) as HTMLButtonElement).disabled).toBe(true);
-		}
-		expect(screen.getByText(/Shutdown in progress/)).toBeTruthy();
-		expect(screen.getAllByText(/Wait for shutdown to finish/).length).toBeGreaterThan(0);
-		await fireEvent.click(screen.getByRole('button', { name: /More actions/i }));
-		const deleteItem = screen.getByRole('menuitem', { name: /Delete/i }) as HTMLButtonElement;
-		expect(deleteItem.getAttribute('aria-disabled')).toBe('true');
-	});
-
-	it('requires operator or admin role for mutations and shows the role reason', async () => {
-		renderActions({ status: 'running', role: 'viewer' });
-		expect((screen.getByRole('button', { name: /^Shutdown$/ }) as HTMLButtonElement).disabled).toBe(true);
-		expect(screen.getAllByText(/Requires operator or admin role/).length).toBeGreaterThan(0);
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		expect(within(group).getByRole('button', { name: 'Start' }).getAttribute('aria-disabled')).toBe('false');
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		expect(screen.getByRole('menuitem', { name: /Delete/ }).getAttribute('aria-disabled')).toBe('false');
+		expect(screen.getByRole('menuitem', { name: /Migrate/ }).getAttribute('aria-disabled')).toBe('true');
 	});
 
 	it('focuses the first item on open and supports arrow, Home/End navigation', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
-		const trigger = screen.getByRole('button', { name: /More actions/i });
+		const trigger = screen.getByRole('button', { name: 'More actions' });
 		expect(trigger.getAttribute('aria-controls')).toBeNull();
 		expect(trigger.getAttribute('aria-expanded')).toBe('false');
 		await fireEvent.click(trigger);
@@ -81,13 +166,10 @@ describe('VmDetailActions', () => {
 		expect(menu.id).toBe('vm-detail-actions-menu');
 		expect(trigger.getAttribute('aria-controls')).toBe('vm-detail-actions-menu');
 
-		const powerOff = screen.getByRole('menuitem', { name: /Power Off/ });
 		const migrate = screen.getByRole('menuitem', { name: /Migrate/ });
 		const deleteItem = screen.getByRole('menuitem', { name: /Delete/ });
-		await waitFor(() => expect(document.activeElement).toBe(powerOff));
+		await waitFor(() => expect(document.activeElement).toBe(migrate));
 
-		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
-		expect(document.activeElement).toBe(migrate);
 		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
 		expect(document.activeElement).toBe(deleteItem);
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
@@ -95,19 +177,17 @@ describe('VmDetailActions', () => {
 		await fireEvent.keyDown(menu, { key: 'End' });
 		expect(document.activeElement).toBe(deleteItem);
 		await fireEvent.keyDown(menu, { key: 'Home' });
-		expect(document.activeElement).toBe(powerOff);
+		expect(document.activeElement).toBe(migrate);
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
 		expect(document.activeElement).toBe(deleteItem);
-		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
-		expect(document.activeElement).toBe(powerOff);
 		expect(onAction).not.toHaveBeenCalled();
 	});
 
 	it('closes on Escape and Tab, restores focus to the More actions trigger, and lets Tab advance natively', async () => {
 		renderActions({ status: 'running', role: 'admin' });
-		const trigger = screen.getByRole('button', { name: /More actions/i });
+		const trigger = screen.getByRole('button', { name: 'More actions' });
 		await fireEvent.click(trigger);
-		const first = screen.getByRole('menuitem', { name: /Power Off/ });
+		const first = screen.getByRole('menuitem', { name: /Migrate/ });
 		await waitFor(() => expect(document.activeElement).toBe(first));
 
 		await fireEvent.keyDown(first, { key: 'Escape' });
@@ -116,8 +196,8 @@ describe('VmDetailActions', () => {
 		expect(document.activeElement).toBe(trigger);
 
 		await fireEvent.click(trigger);
-		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Power Off/ })));
-		const tabAllowed = await fireEvent.keyDown(screen.getByRole('menuitem', { name: /Power Off/ }), {
+		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Migrate/ })));
+		const tabAllowed = await fireEvent.keyDown(screen.getByRole('menuitem', { name: /Migrate/ }), {
 			key: 'Tab'
 		});
 		expect(tabAllowed).toBe(true);
@@ -127,10 +207,10 @@ describe('VmDetailActions', () => {
 
 	it('activates a focused menu item with the keyboard and returns focus to the trigger', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
-		const trigger = screen.getByRole('button', { name: /More actions/i });
+		const trigger = screen.getByRole('button', { name: 'More actions' });
 		await fireEvent.click(trigger);
 		const menu = screen.getByRole('menu');
-		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Power Off/ })));
+		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: /Migrate/ })));
 		await fireEvent.keyDown(menu, { key: 'End' });
 		const deleteItem = screen.getByRole('menuitem', { name: /Delete/ });
 		expect(document.activeElement).toBe(deleteItem);
@@ -140,10 +220,12 @@ describe('VmDetailActions', () => {
 		expect(document.activeElement).toBe(trigger);
 	});
 
-	it('shows a neutral checking reason instead of sign-in text while the role hint is unresolved', () => {
+	it('shows a neutral checking reason instead of sign-in text while the role hint is unresolved', async () => {
 		renderActions({ status: 'running', role: null, roleResolved: false });
-		expect(screen.getAllByText(/Checking permissions/).length).toBeGreaterThan(0);
+		const group = screen.getByRole('group', { name: 'Power controls' });
+		const shutdown = within(group).getByRole('button', { name: 'Shutdown' });
+		expect(shutdown.getAttribute('aria-disabled')).toBe('true');
+		await expectTooltip(shutdown, 'Shutdown — Checking permissions...');
 		expect(screen.queryByText(/sign in again/i)).toBeNull();
-		expect((screen.getByRole('button', { name: /^Shutdown$/ }) as HTMLButtonElement).disabled).toBe(true);
 	});
 });
