@@ -25,13 +25,22 @@
 - VM lifecycle actions
 - service supervision intents
 - observed state and telemetry reports
-  - *deviation (core-managed mode):* VM telemetry currently reports the
-    desired state as `runtime_status` with `health_status: "Unknown"`
-    (observed power state is not yet reported). Consumers must not treat
-    `runtime_status` as an observation while health is `Unknown`.
-    Observed power-state reporting is planned follow-up work. The BFF now
+  - *core-managed VM telemetry:* the agent reports the Core/desired
+    projection as `runtime_status` with `health_status: "Unknown"` and sends
+    a separate additive `observed_power_state` only from a real hypervisor
+    observation (`vm.info`): `Running`, `Paused`, `Stopped` for `Shutdown`,
+    and `Created` for other non-running states. The field is left empty when
+    the probe is unavailable or the VM has a `Failed`/`Pending` create
+    authority; health stays honestly `Unknown` when unmeasured. Successful
+    Core-managed lifecycle effects and periodic adapter observations persist
+    the observed power state to Core's `vms.observed_power_state` through
+    `AuthorityHandle::persist_observed_vm_state` (log-and-continue when
+    persistence fails; a failed probe never overwrites persisted state). The
+    control plane stores empty/`unknown` as SQL NULL. Consumers qualify
+    authority `Failed`/`Pending` first, then explicit observed power, then
+    legacy health-based observation, then the desired projection; the BFF
     surfaces desired versus observed VM power state separately and never
-    labels the Core projection as observed (#799); a Core-journal
+    labels the Core projection as observed (#799). A Core-journal
     `runtime_status="Failed"` remains a real authority signal.
   - *network observed state (core-managed mode):* the agent reports network
     observed state from `nwd`'s authoritative namespace topology

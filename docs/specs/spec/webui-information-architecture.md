@@ -167,8 +167,11 @@ behave unchanged. Opening a form never submits it or changes server state.
 Decision-critical consequences (downtime, public exposure, data retention, data
 loss, irreversible deletion) must never be hidden behind progressive
 disclosure. Desired state and observed state stay distinct (#799): a control
-plane projection is never presented as an observation, and unobserved power
-state remains `unknown`.
+plane projection is never presented as an observation. Explicit
+`observed_power_state` wins after authority `Failed`/`Pending`; without one,
+legacy health-qualified state applies, and otherwise power state remains
+`unknown`. Header/detail/list/sidebar/console/actions share that qualified
+status, and Start/Run is disabled when the VM is observed Running.
 
 ## Overview page
 Shows data-backed fields reported by the overview endpoint:

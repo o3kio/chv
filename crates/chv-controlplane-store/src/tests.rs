@@ -243,6 +243,7 @@ async fn test_telemetry_no_fabrication() {
         observed_generation: Generation::new(1),
         runtime_status: "running".into(),
         health_status: None,
+        observed_power_state: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -1617,6 +1618,7 @@ async fn test_telemetry_missing_parent_node() {
         observed_generation: Generation::new(1),
         runtime_status: "running".into(),
         health_status: None,
+        observed_power_state: None,
         node_id: Some(node_id.clone()), // NON-EXISTENT
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -1662,6 +1664,7 @@ async fn missing_vm_row_is_reported_as_vm_not_found() {
         observed_generation: Generation::new(1),
         runtime_status: "running".into(),
         health_status: None,
+        observed_power_state: None,
         node_id: Some(node_id.clone()), // PRESENT node, MISSING vm
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -1976,6 +1979,7 @@ async fn test_upsert_vm_rejects_stale_lower_generation() {
         observed_generation: Generation::new(8),
         runtime_status: "Stopped".into(),
         health_status: None,
+        observed_power_state: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -2024,6 +2028,7 @@ async fn test_upsert_vm_equal_generation_still_refreshes_status() {
         observed_generation: Generation::new(9),
         runtime_status: "Running".into(),
         health_status: Some("unknown".into()),
+        observed_power_state: None,
         node_id: None,
         cloud_hypervisor_pid: None,
         api_socket_path: None,
@@ -2043,6 +2048,76 @@ async fn test_upsert_vm_equal_generation_still_refreshes_status() {
     assert_eq!(
         runtime, "Running",
         "an equal-generation report still refreshes the runtime status"
+    );
+}
+
+#[tokio::test]
+async fn test_upsert_vm_observed_power_state_roundtrips_and_clears_explicit_observation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = ObservedStateRepository::new(pool.clone());
+    let vm_id = ResourceId::new("vm-observed-power").unwrap();
+
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, 'vm')")
+        .bind(vm_id.as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let input = |generation: u64, runtime: &str, observed: Option<&str>| VmObservedStateInput {
+        vm_id: vm_id.clone(),
+        observed_generation: Generation::new(generation),
+        runtime_status: runtime.into(),
+        health_status: Some("Unknown".into()),
+        observed_power_state: observed.map(str::to_string),
+        node_id: None,
+        cloud_hypervisor_pid: None,
+        api_socket_path: None,
+        last_error: None,
+        last_transition_unix_ms: None,
+        observed_unix_ms: 2_000,
+    };
+
+    repo.upsert_vm(&input(2, "Running", Some("Running")))
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some("Running"),
+        "an explicit observation is stored separately from desired runtime_status/health"
+    );
+
+    repo.upsert_vm(&input(1, "Stopped", Some("Stopped")))
+        .await
+        .unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some("Running"),
+        "a stale generation must not rewind explicit observed power"
+    );
+
+    repo.upsert_vm(&input(3, "Running", None)).await.unwrap();
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT observed_power_state FROM vm_observed_state WHERE vm_id = $1")
+            .bind(vm_id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored, None,
+        "a newer report without an observation clears the explicit field rather than guessing"
     );
 }
 

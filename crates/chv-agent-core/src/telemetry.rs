@@ -58,6 +58,7 @@ impl TelemetryReporter {
             disk_bytes_written: 0,
             net_bytes_rx: 0,
             net_bytes_tx: 0,
+            observed_power_state: String::new(),
         }
     }
 

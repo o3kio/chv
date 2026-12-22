@@ -336,6 +336,29 @@ async fn seed_observed_state(
     .expect("seed vm_observed_state");
 }
 
+/// Seed an observed row with an explicit node-observed power state.
+async fn seed_observed_state_with_power(
+    state: &AppState,
+    vm_id: &str,
+    runtime_status: &str,
+    health_status: &str,
+    observed_power_state: &str,
+) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status, \
+          observed_power_state) \
+         VALUES (?, 0, ?, 'n-1', NULL, ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .bind(health_status)
+    .bind(observed_power_state)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state with observed_power_state");
+}
+
 /// Seed an observed row whose `health_status` is SQL `NULL`.
 async fn seed_observed_state_null_health(state: &AppState, vm_id: &str, runtime_status: &str) {
     sqlx::query(
@@ -428,6 +451,62 @@ async fn seed_fixture(state: &AppState) {
 
     // neither desired nor observed state: source must be `unknown`.
     seed_vm_bare(state, "vm-bare").await;
+
+    // Core-managed real observation: explicit observed power is independent
+    // of health (which remains honestly Unknown when unmeasured).
+    seed_vm(state, "vm-explicit-running", "Stopped").await;
+    seed_observed_state_with_power(
+        state,
+        "vm-explicit-running",
+        "Running",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm(state, "vm-explicit-stopped", "Running").await;
+    seed_observed_state_with_power(
+        state,
+        "vm-explicit-stopped",
+        "Running",
+        "unknown",
+        "Stopped",
+    )
+    .await;
+
+    // Empty/`unknown` explicit observations are absence, not an observed
+    // state: fall back to a real legacy health observation or desired.
+    seed_vm(state, "vm-explicit-unknown", "Running").await;
+    seed_observed_state_with_power(
+        state,
+        "vm-explicit-unknown",
+        "Running",
+        "unknown",
+        "unknown",
+    )
+    .await;
+    seed_vm(state, "vm-explicit-empty-healthy", "Running").await;
+    seed_observed_state_with_power(state, "vm-explicit-empty-healthy", "Running", "healthy", "")
+        .await;
+
+    // Authority Failed/Pending wins over stale explicit observed power.
+    seed_vm(state, "vm-failed-stale-observed", "Running").await;
+    seed_observed_state_with_power(
+        state,
+        "vm-failed-stale-observed",
+        "Failed",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm(state, "vm-pending-stale-observed", "Running").await;
+    seed_observed_state_with_power(
+        state,
+        "vm-pending-stale-observed",
+        "Pending",
+        "unknown",
+        "Running",
+    )
+    .await;
 }
 
 fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
@@ -450,6 +529,22 @@ fn assert_vm(vm_id: &str, vm: &serde_json::Value) {
         "vm-uppercase" => assert_fields(vm, "Running", "Running", Some("Running"), "observed"),
         "vm-null-health" => assert_fields(vm, "Running", "Running", None, "desired"),
         "vm-bare" => assert_fields(vm, "Unknown", "Unknown", None, "unknown"),
+        "vm-explicit-running" => {
+            assert_fields(vm, "Running", "Stopped", Some("Running"), "observed")
+        }
+        "vm-explicit-stopped" => {
+            assert_fields(vm, "Stopped", "Running", Some("Stopped"), "observed")
+        }
+        "vm-explicit-unknown" => assert_fields(vm, "Running", "Running", None, "desired"),
+        "vm-explicit-empty-healthy" => {
+            assert_fields(vm, "Running", "Running", Some("Running"), "observed")
+        }
+        "vm-failed-stale-observed" => {
+            assert_fields(vm, "Failed", "Running", Some("Failed"), "authority")
+        }
+        "vm-pending-stale-observed" => {
+            assert_fields(vm, "Pending", "Running", Some("Pending"), "authority")
+        }
         other => panic!("unexpected VM fixture {other}: {vm:?}"),
     }
 }
@@ -478,6 +573,12 @@ async fn vm_list_qualifies_desired_and_observed_power_state() {
         "vm-uppercase",
         "vm-null-health",
         "vm-bare",
+        "vm-explicit-running",
+        "vm-explicit-stopped",
+        "vm-explicit-unknown",
+        "vm-explicit-empty-healthy",
+        "vm-failed-stale-observed",
+        "vm-pending-stale-observed",
     ] {
         let vm = items
             .iter()
@@ -501,6 +602,12 @@ async fn vm_detail_qualifies_desired_and_observed_power_state() {
         "vm-uppercase",
         "vm-null-health",
         "vm-bare",
+        "vm-explicit-running",
+        "vm-explicit-stopped",
+        "vm-explicit-unknown",
+        "vm-explicit-empty-healthy",
+        "vm-failed-stale-observed",
+        "vm-pending-stale-observed",
     ] {
         let (status, body) = post_with_token(
             state.clone(),

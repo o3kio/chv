@@ -464,7 +464,15 @@ pub async fn get_node(
                     -- terminally-failed create never shows as the phantom
                     -- desired state on the node's hosted-VM list.
                     CASE
-                        WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
+                        WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status
+                        WHEN vos.observed_power_state IS NOT NULL
+                             AND TRIM(vos.observed_power_state) != ''
+                             AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                            THEN TRIM(vos.observed_power_state)
+                        WHEN vos.health_status IS NOT NULL
+                             AND TRIM(vos.health_status) != ''
+                             AND LOWER(vos.health_status) != 'unknown'
+                            THEN vos.runtime_status
                         ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
                     END AS power_state,
                     -- #799: same qualified desired/observed/authority fields
@@ -472,19 +480,27 @@ pub async fn get_node(
                     -- table never presents the projection as an observation.
                     COALESCE(vds.desired_power_state, 'Unknown') AS desired_power_state,
                     CASE
+                        WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status
+                        WHEN vos.observed_power_state IS NOT NULL
+                             AND TRIM(vos.observed_power_state) != ''
+                             AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                            THEN TRIM(vos.observed_power_state)
                         WHEN vos.health_status IS NOT NULL
                              AND TRIM(vos.health_status) != ''
                              AND LOWER(vos.health_status) != 'unknown'
                             THEN vos.runtime_status
-                        WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
                         ELSE NULL
                     END AS observed_power_state,
                     CASE
+                        WHEN vos.runtime_status IN ('Failed', 'Pending') THEN 'authority'
+                        WHEN vos.observed_power_state IS NOT NULL
+                             AND TRIM(vos.observed_power_state) != ''
+                             AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                            THEN 'observed'
                         WHEN vos.health_status IS NOT NULL
                              AND TRIM(vos.health_status) != ''
                              AND LOWER(vos.health_status) != 'unknown'
                             THEN 'observed'
-                        WHEN vos.runtime_status = 'Failed' THEN 'authority'
                         WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
                         ELSE 'unknown'
                     END AS power_state_source,

@@ -69,19 +69,35 @@ pub async fn get_overview(
         0
     });
 
-    // Observed-known running only: core-managed agents report desired
-    // state as runtime_status with health "Unknown" (observed power state
-    // is not reported yet); desired-Running must not be counted as a
-    // running workload on the overview. NULL/empty/'unknown'
-    // (case-insensitive) all mean "no observation".
+    // Observed-known running only. An explicit observed_power_state wins
+    // when present; otherwise legacy agents' real health observation of
+    // runtime_status='Running' remains evidence. NULL/empty/'unknown'
+    // (case-insensitive) all mean "no observation", so a core-managed
+    // desired-Running projection with neither signal is never counted.
     let vms_observed_running = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*) FROM vm_observed_state vos
         JOIN live_vms v ON v.vm_id = vos.vm_id
-        WHERE vos.runtime_status = 'Running'
-          AND vos.health_status IS NOT NULL
-          AND TRIM(vos.health_status) != ''
-          AND LOWER(vos.health_status) != 'unknown'
+        WHERE vos.runtime_status NOT IN ('Failed', 'Pending')
+          AND (
+                (
+                    vos.observed_power_state IS NOT NULL
+                    AND TRIM(vos.observed_power_state) != ''
+                    AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    AND LOWER(TRIM(vos.observed_power_state)) = 'running'
+                )
+                OR (
+                    NOT (
+                        vos.observed_power_state IS NOT NULL
+                        AND TRIM(vos.observed_power_state) != ''
+                        AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    )
+                    AND vos.runtime_status = 'Running'
+                    AND vos.health_status IS NOT NULL
+                    AND TRIM(vos.health_status) != ''
+                    AND LOWER(TRIM(vos.health_status)) != 'unknown'
+                )
+              )
         "#,
     )
     .fetch_one(&state.pool)
@@ -91,21 +107,28 @@ pub async fn get_overview(
         0
     });
 
-    // #799: live VMs with a real observation (a health value, not the
-    // core-managed "Unknown" projection sentinel). A VM with no observed
-    // row at all is also unknown. A Core-journal `Failed` runtime is real
-    // authority state even when health is `Unknown` (same rule as the VM
-    // list/detail `observed_power_state`).
+    // #799: live VMs with a real observation (explicit observed power or a
+    // real health value, not the "Unknown" projection sentinel). A VM with
+    // no observed row at all is also unknown. A Core-journal `Failed`
+    // runtime is real authority state even when health is `Unknown` (same
+    // rule as the VM list/detail `observed_power_state`).
     let vms_observed_known = sqlx::query_scalar::<_, i64>(
         r#"
         SELECT COUNT(*) FROM vm_observed_state vos
         JOIN live_vms v ON v.vm_id = vos.vm_id
         WHERE (
-                vos.health_status IS NOT NULL
-                AND TRIM(vos.health_status) != ''
-                AND LOWER(vos.health_status) != 'unknown'
+                (
+                    vos.observed_power_state IS NOT NULL
+                    AND TRIM(vos.observed_power_state) != ''
+                    AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                )
+                OR (
+                    vos.health_status IS NOT NULL
+                    AND TRIM(vos.health_status) != ''
+                    AND LOWER(TRIM(vos.health_status)) != 'unknown'
+                )
+                OR vos.runtime_status IN ('Failed', 'Pending')
               )
-           OR vos.runtime_status = 'Failed'
         "#,
     )
     .fetch_one(&state.pool)
@@ -122,8 +145,7 @@ pub async fn get_overview(
 
     // #799 compatibility: `vms_running` keeps its existing meaning — the
     // observed-known Running count, NOT the desired projection — so
-    // existing consumers stay truthful (and still see 0 on a core-managed
-    // deployment until observed power state is reported).
+    // existing consumers stay truthful.
     let vms_running = vms_observed_running;
 
     // Align with OperationStatus::is_active (and the task-list

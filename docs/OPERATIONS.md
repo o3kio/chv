@@ -1091,13 +1091,18 @@ operator can delete the VM normally (below); a retry with a sufficient
 | `vms_desired_running` | VMs the control plane projects should be `Running` (a **desired** state, not evidence) |
 | `vms_observed_unknown` | Live VMs with no real observation (`vms_total - vms_observed_known`) |
 
-On a core-managed deployment the agent reports the Core/desired projection as
-`runtime_status` with `health_status='Unknown'` (observed power state is
-planned follow-up work). The BFF treats `Unknown` — and a missing/blank
-health — as "no observation": it never counts that projection as running, and
-the VM views qualify a non-observed `power_state` as `(desired)` or
-`(authority)`. A `runtime_status='Failed'` reported by the Core journal is a
-real authority signal even when health is `Unknown`.
+On a core-managed deployment the agent still reports the Core/desired
+projection as `runtime_status` with `health_status='Unknown'`, and sends the
+additive `observed_power_state` only when it has a real hypervisor
+observation (empty when unobserved or when a create is `Failed`/`Pending`).
+The BFF qualifies authority `Failed`/`Pending` first, then explicit
+`observed_power_state`, then legacy health-based observation, then the
+desired projection. It never counts a desired projection as running; the VM
+list/detail/sidebar/console/action views share that qualified status, and
+Start/Run is disabled when the VM is actually observed `Running`. A
+`runtime_status='Failed'`/`'Pending'` reported by the Core journal is a real
+authority signal even when health is `Unknown`, and wins over stale explicit
+observed power.
 
 The overview therefore cannot answer "is this VM running?" on its own. To
 answer definitively, use the guest console or `ping` the guest, or inspect the
@@ -1105,12 +1110,13 @@ observed-state row and the agent's Core state:
 
 ```bash
 sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
-  "SELECT vm_id, runtime_status, health_status, last_error, observed_at \
+  "SELECT vm_id, runtime_status, observed_power_state, health_status, last_error, observed_at \
    FROM vm_observed_state WHERE vm_id='<vm_id>';"
 ```
 
-`health_status='Unknown'` means the row is the projection, not an observation;
-confirm with the guest console or the hypervisor state on the node.
+`observed_power_state IS NULL` with `health_status='Unknown'` means there is
+no explicit observation; confirm with the guest console or the hypervisor
+state on the node.
 
 ### Deleted VM Still Listed, Retained Volumes, or a Stale DHCP Reservation (#792)
 

@@ -20,6 +20,7 @@ pub mod networks;
 pub mod nodes;
 pub mod operations;
 pub mod overview;
+mod power_state;
 pub mod quotas;
 pub mod settings;
 pub mod snapshots;

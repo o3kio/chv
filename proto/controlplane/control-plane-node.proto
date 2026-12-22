@@ -772,6 +772,14 @@ message VmStateReport {
   int64 disk_bytes_written = 12;
   int64 net_bytes_rx = 13;
   int64 net_bytes_tx = 14;
+
+  // Explicit observed VM power state from the node's hypervisor/runtime
+  // observation (e.g. Running, Stopped, Paused, Created, Failed). Empty or
+  // "unknown" means no observation was available; the control plane stores
+  // that as SQL NULL and never infers power from the desired projection.
+  // Additive: old agents leave it empty and existing health-based
+  // qualification remains in effect for their reports.
+  string observed_power_state = 15;
 }
 
 message VolumeStateReport {

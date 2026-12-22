@@ -6445,3 +6445,169 @@ async fn source_needs_attention_forward_completion_replay_resolves_and_retains_s
     assert!(h.migration_calls().is_empty());
     h.finish().await;
 }
+
+/// Core-managed lifecycle effects persist real observed power to the Core
+/// `vms` row through the bound authority. A failed adapter probe never
+/// overwrites state, and persistence failures are logged without masking a
+/// successful hypervisor effect.
+#[tokio::test]
+async fn runtime_lifecycle_persists_observed_power_state() {
+    let h = MigrationHarness::new().await;
+    let vm_name = "vm-observed-lifecycle";
+    let vm_id = h.create_destination_vm(vm_name).await;
+    h.adapter.seed_vm(vm_name, "Running");
+
+    let start = entry(
+        OperationKind::StartVm,
+        vm_name,
+        "op-observed-start",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    h.runtime.execute(start).await.unwrap();
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Running
+    );
+
+    let pause = entry(
+        OperationKind::PauseVm,
+        vm_name,
+        "op-observed-pause",
+        MutationCommand::PauseVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    h.runtime.execute(pause).await.unwrap();
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Paused
+    );
+
+    let resume = entry(
+        OperationKind::ResumeVm,
+        vm_name,
+        "op-observed-resume",
+        MutationCommand::ResumeVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    h.runtime.execute(resume).await.unwrap();
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Running
+    );
+
+    let stop = entry(
+        OperationKind::StopVm,
+        vm_name,
+        "op-observed-stop",
+        MutationCommand::StopVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    h.runtime.execute(stop).await.unwrap();
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Stopped
+    );
+
+    let reboot = entry(
+        OperationKind::RebootVm,
+        vm_name,
+        "op-observed-reboot",
+        MutationCommand::RebootVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    h.runtime.execute(reboot).await.unwrap();
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Running
+    );
+
+    // Failed adapter effect with a successful probe refreshes to the real
+    // observed state.
+    h.adapter
+        .vm_states
+        .lock()
+        .unwrap()
+        .insert(vm_name.to_owned(), "Paused".to_owned());
+    *h.adapter.fail_start.lock().unwrap() = true;
+    let failed_start = entry(
+        OperationKind::StartVm,
+        vm_name,
+        "op-observed-start-fail",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert!(h.runtime.execute(failed_start).await.is_err());
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Paused
+    );
+
+    // Failed probe leaves persisted observation unchanged.
+    h.adapter.fail_next_vm_info_with(ChvError::Internal {
+        reason: "forced observed-state probe failure".to_string(),
+    });
+    let failed_start_again = entry(
+        OperationKind::StartVm,
+        vm_name,
+        "op-observed-start-probe-fail",
+        MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    assert!(h.runtime.execute(failed_start_again).await.is_err());
+    assert_eq!(
+        h.authority
+            .vm(vm_id.clone())
+            .await
+            .unwrap()
+            .observed_power_state,
+        ObservedPowerState::Paused
+    );
+
+    // Persistence failure (authority unavailable) must not mask a successful
+    // adapter effect.
+    *h.adapter.fail_start.lock().unwrap() = false;
+    let h = h;
+    h.authority.shutdown().await.unwrap();
+    let stop_without_authority = entry(
+        OperationKind::StopVm,
+        vm_name,
+        "op-observed-stop-no-authority",
+        MutationCommand::StopVm {
+            vm_id: vm_id.clone(),
+        },
+    );
+    h.runtime.execute(stop_without_authority).await.unwrap();
+    h.finish().await;
+}

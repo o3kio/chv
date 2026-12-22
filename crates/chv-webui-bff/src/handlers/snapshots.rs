@@ -1,6 +1,7 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 
+use super::power_state::{explicit_observed_power, is_authority_state, is_running_power_state};
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::BearerToken;
 use crate::router::AppState;
@@ -171,22 +172,38 @@ pub async fn create_snapshot(
     drop(conn);
 
     // Check VM power state for quiescence advisory
-    let (runtime_status, health_status): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT runtime_status, health_status FROM vm_observed_state WHERE vm_id = ?",
+    let (runtime_status, health_status, observed_power_state): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT runtime_status, health_status, observed_power_state \
+         FROM vm_observed_state WHERE vm_id = ?",
     )
     .bind(&vm_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| BffError::Internal(format!("failed to get vm power state: {}", e)))?
-    .unwrap_or((None, None));
+    .unwrap_or((None, None, None));
 
-    // Core-managed agents report desired state as runtime_status with
-    // health "Unknown" (observed power state not reported yet): treat an
-    // unknown state as conservatively-running for the advisory.
-    let vm_is_running = health_status.as_deref() == Some("Unknown")
-        || runtime_status
+    // Authority Failed/Pending wins over stale explicit observation.
+    // Otherwise an explicit observed power state wins; without one a legacy
+    // unknown health is conservatively treated as running for the advisory.
+    let vm_is_running = if is_authority_state(runtime_status.as_deref()) {
+        runtime_status
             .as_deref()
-            .is_some_and(|s| matches!(s, "Running" | "Starting" | "Resuming"));
+            .is_some_and(is_running_power_state)
+    } else {
+        match explicit_observed_power(observed_power_state.as_deref()) {
+            Some(observed) => is_running_power_state(observed),
+            None => {
+                health_status.as_deref() == Some("Unknown")
+                    || runtime_status
+                        .as_deref()
+                        .is_some_and(is_running_power_state)
+            }
+        }
+    };
 
     let snapshot_id = chv_common::gen_resource_id();
     ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
@@ -724,29 +741,46 @@ pub async fn restore_snapshot(
     )?;
 
     // Check VM power state — must be stopped before restoring a snapshot
-    let (runtime_status, health_status): (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT runtime_status, health_status FROM vm_observed_state WHERE vm_id = ?",
+    let (runtime_status, health_status, observed_power_state): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT runtime_status, health_status, observed_power_state \
+         FROM vm_observed_state WHERE vm_id = ?",
     )
     .bind(&snapshot.vm_id)
     .fetch_optional(&state.pool)
     .await
     .map_err(|e| BffError::Internal(format!("failed to get vm power state: {}", e)))?
-    .unwrap_or((None, None));
+    .unwrap_or((None, None, None));
 
-    // Fail closed on unknown observed state: core-managed agents report
-    // desired state as runtime_status with health "Unknown", and a restore
-    // must never proceed on an unverified power state (a desired-Stopped
-    // fragment while the guest genuinely runs would otherwise pass).
-    if health_status.as_deref() == Some("Unknown") {
+    // Authority Failed/Pending is not a confirmed stopped observation: fail
+    // closed even when a stale explicit observed power says Stopped.
+    if is_authority_state(runtime_status.as_deref()) {
+        return Err(BffError::BadRequest(format!(
+            "VM power state is authoritative {} (not confirmed stopped); restore refused",
+            runtime_status.as_deref().unwrap_or("Unknown")
+        )));
+    }
+
+    let explicit_observed = explicit_observed_power(observed_power_state.as_deref());
+    // Fail closed when no explicit observation exists and the legacy signal
+    // is an unknown-health projection: a restore must never proceed on an
+    // unverified power state (a desired-Stopped fragment while the guest
+    // genuinely runs would otherwise pass).
+    if explicit_observed.is_none() && health_status.as_deref() == Some("Unknown") {
         return Err(BffError::BadRequest(
             "VM observed power state is unknown (core-managed); verify the VM is stopped before restoring a snapshot".into(),
         ));
     }
 
-    let is_running = runtime_status
-        .as_deref()
-        .map(|s| matches!(s, "Running" | "Starting" | "Resuming"))
-        .unwrap_or(false);
+    let is_running = match explicit_observed {
+        Some(observed) => is_running_power_state(observed),
+        None => runtime_status
+            .as_deref()
+            .is_some_and(is_running_power_state),
+    };
 
     if is_running {
         return Err(BffError::BadRequest(

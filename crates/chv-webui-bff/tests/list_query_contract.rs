@@ -365,9 +365,10 @@ async fn seed_vms(state: &AppState) {
         sqlx::query(
             "INSERT INTO vm_observed_state \
              (vm_id, observed_generation, runtime_status, health_status, node_id) \
-             VALUES (?, 0, 'Running', ?, ?)",
+             VALUES (?, 0, ?, ?, ?)",
         )
         .bind(&vm_id)
+        .bind(desired_power)
         .bind(health)
         .bind(node_id)
         .execute(&mut *tx)

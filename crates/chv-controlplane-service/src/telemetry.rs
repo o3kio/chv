@@ -13,6 +13,28 @@ use control_plane_node_api::control_plane_node_api as proto;
 use std::str::FromStr;
 use tracing::{debug, warn};
 
+/// Normalize the additive wire observation into the stored canonical
+/// PascalCase value. Empty/whitespace and `unknown` (case-insensitive) mean
+/// "no explicit observation" and are stored as SQL NULL rather than being
+/// inferred from the desired projection.
+fn normalize_observed_power_state(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "created" => "Created",
+        "running" => "Running",
+        "stopped" => "Stopped",
+        "paused" => "Paused",
+        "failed" => "Failed",
+        "deleted" => "Deleted",
+        _ => return Some(trimmed.to_string()),
+    };
+    Some(canonical.to_string())
+}
+
 #[async_trait]
 pub trait TelemetryService: Send + Sync {
     async fn report_node_state(
@@ -179,6 +201,7 @@ impl TelemetryService for TelemetryServiceImplementation {
                 observed_generation: gen,
                 runtime_status: request.runtime_status,
                 health_status: Some(request.health_status),
+                observed_power_state: normalize_observed_power_state(&request.observed_power_state),
                 cloud_hypervisor_pid: None,
                 api_socket_path: None,
                 last_error: if request.last_error.is_empty() {
@@ -581,5 +604,42 @@ impl TelemetryService for TelemetryServiceImplementation {
                 receiver_url: String::new(),
             }),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_observed_power_state;
+
+    #[test]
+    fn normalize_observed_power_state_treats_empty_and_unknown_as_no_observation() {
+        assert_eq!(normalize_observed_power_state(""), None);
+        assert_eq!(normalize_observed_power_state("   "), None);
+        assert_eq!(normalize_observed_power_state("unknown"), None);
+        assert_eq!(normalize_observed_power_state(" UnKnOwN "), None);
+    }
+
+    #[test]
+    fn normalize_observed_power_state_canonicalizes_wire_values() {
+        assert_eq!(
+            normalize_observed_power_state("running"),
+            Some("Running".to_string())
+        );
+        assert_eq!(
+            normalize_observed_power_state("STOPPED"),
+            Some("Stopped".to_string())
+        );
+        assert_eq!(
+            normalize_observed_power_state("Paused"),
+            Some("Paused".to_string())
+        );
+        assert_eq!(
+            normalize_observed_power_state("Created"),
+            Some("Created".to_string())
+        );
+        assert_eq!(
+            normalize_observed_power_state("Failed"),
+            Some("Failed".to_string())
+        );
     }
 }

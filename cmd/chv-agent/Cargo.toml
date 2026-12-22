@@ -30,6 +30,7 @@ chv-hypervisor-api = { path = "../../crates/chv-hypervisor-api" }
 chv-errors = { path = "../../crates/chv-errors" }
 cellhv-core-startup = { path = "../../crates/cellhv-core-startup" }
 cellhv-core-runtime-owner = { path = "../../crates/cellhv-core-runtime-owner" }
+cellhv-core-types = { path = "../../crates/cellhv-core-types" }
 control-plane-node-api = { path = "../../gen/rust/control-plane-node-api" }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -41,7 +42,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }
-cellhv-core-types = { path = "../../crates/cellhv-core-types" }
 cellhv-core-operations = { path = "../../crates/cellhv-core-operations" }
 chv-monitoring-store = { path = "../../crates/chv-monitoring-store" }
 rcgen = { version = "0.14", features = ["pem"] }

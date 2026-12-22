@@ -67,12 +67,13 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
     sqlx::query_as::<_, ClusterRow>(
         r#"
         WITH latest_running_vm_metrics AS (
-            -- Latest sample per VM, restricted to VMs whose observed state is
-            -- Running with a KNOWN health value (same join as metrics.rs).
-            -- A stale sample from a stopped VM must not skew fleet averages;
-            -- core-managed desired-Running-but-unknown is excluded rather than
-            -- presented as observed running. Computed once and reused for CPU
-            -- and memory to avoid two full vm_metrics scans.
+            -- Latest sample per VM, restricted to VMs observed Running. An
+            -- explicit observed power state wins; legacy real health
+            -- observation of runtime_status remains a fallback (same join as
+            -- metrics.rs). A stale sample from a stopped VM must not skew
+            -- fleet averages; a desired-only projection is excluded rather
+            -- than presented as observed running. Computed once and reused
+            -- for CPU and memory to avoid two full vm_metrics scans.
             SELECT m.vm_id, m.cpu_percent, m.memory_bytes_used, m.memory_bytes_total
             FROM vm_metrics m
             JOIN (
@@ -82,8 +83,25 @@ async fn load_cluster_summary(pool: &sqlx::SqlitePool) -> Result<ClusterRow, sql
             ) latest ON m.vm_id = latest.vm_id AND m.collected_at = latest.latest
             JOIN vm_observed_state s
               ON s.vm_id = m.vm_id
-             AND s.runtime_status = 'Running'
-             AND COALESCE(s.health_status, 'Unknown') != 'Unknown'
+             AND s.runtime_status NOT IN ('Failed', 'Pending')
+             AND (
+                  (
+                      s.observed_power_state IS NOT NULL
+                      AND TRIM(s.observed_power_state) != ''
+                      AND LOWER(TRIM(s.observed_power_state)) != 'unknown'
+                      AND LOWER(TRIM(s.observed_power_state)) = 'running'
+                  )
+                  OR (
+                      NOT (
+                          s.observed_power_state IS NOT NULL
+                          AND TRIM(s.observed_power_state) != ''
+                          AND LOWER(TRIM(s.observed_power_state)) != 'unknown'
+                      )
+                      AND s.runtime_status = 'Running'
+                      AND COALESCE(TRIM(s.health_status), 'Unknown') != ''
+                      AND LOWER(COALESCE(TRIM(s.health_status), 'Unknown')) != 'unknown'
+                  )
+                 )
         )
         SELECT
             COUNT(*) AS node_count,
@@ -318,6 +336,75 @@ mod tests {
             Some(30),
             "storage allocation must exclude a succeeded-delete tombstone while \
              counting live and terminally-failed-delete volumes"
+        );
+    }
+    /// Explicit observed power qualifies fleet utilization: Running with
+    /// unknown health counts, explicit Stopped overrides healthy legacy
+    /// runtime_status, and authority Failed/Pending excludes stale explicit
+    /// Running.
+    #[tokio::test]
+    async fn cluster_summary_uses_explicit_observed_power_and_authority_precedence() {
+        let pool = migrated_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name, agent_version) \
+             VALUES ('node-1', 'node-1', 'Node 1', '0.4.0')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory \
+                 (node_id, architecture, cpu_count, memory_bytes, disk_bytes) \
+             VALUES ('node-1', 'x86_64', 8, 17179869184, 1000000000000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name) VALUES \
+             ('vm-explicit-running', 'explicit running'), \
+             ('vm-explicit-stopped', 'explicit stopped'), \
+             ('vm-failed-stale', 'failed stale'), \
+             ('vm-pending-stale', 'pending stale')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+                 (vm_id, observed_generation, runtime_status, health_status, observed_power_state) VALUES \
+             ('vm-explicit-running', 1, 'Running', 'Unknown', 'Running'), \
+             ('vm-explicit-stopped', 1, 'Running', 'Healthy', 'Stopped'), \
+             ('vm-failed-stale', 1, 'Failed', 'Healthy', 'Running'), \
+             ('vm-pending-stale', 1, 'Pending', 'Healthy', 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_metrics \
+                 (vm_id, collected_at, cpu_percent, memory_bytes_used, memory_bytes_total) VALUES \
+             ('vm-explicit-running', '2026-01-01T00:00:00Z', 40.0, 4294967296, 8589934592), \
+             ('vm-explicit-stopped', '2026-01-02T00:00:00Z', 90.0, 7516192768, 8589934592), \
+             ('vm-failed-stale', '2026-01-03T00:00:00Z', 80.0, 8589934592, 8589934592), \
+             ('vm-pending-stale', '2026-01-04T00:00:00Z', 70.0, 8589934592, 8589934592)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let row = load_cluster_summary(&pool)
+            .await
+            .expect("cluster summary query must run against real migrations");
+        assert_eq!(
+            row.cpu_percent,
+            Some(40),
+            "CPU must use only the explicit observed Running VM"
+        );
+        assert_eq!(
+            row.memory_percent,
+            Some(50),
+            "memory must use only the explicit observed Running VM"
         );
     }
 }
