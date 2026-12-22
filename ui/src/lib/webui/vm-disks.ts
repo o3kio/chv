@@ -16,7 +16,7 @@ import {
 	validateVolumeCreateInput,
 	type VolumeCreateFieldErrors
 } from './volume-create.ts';
-import type { OperationContext } from './operation-outcome.ts';
+import type { OperationContext, OperationOutcomePhase } from './operation-outcome.ts';
 
 export const DISK_RESIZE_DISABLED_REASON =
 	'Resize requires a detached local raw volume (online resize pending B3)';
@@ -44,12 +44,72 @@ export const MAX_VOLUME_LIST_PAGES = 50;
 export const VOLUME_LIST_TRUNCATED_ERROR =
 	'Volume list is too large to enumerate safely; open the Volumes page or narrow the selection instead.';
 
+export type AddDiskRecoveryMode = 'failed' | 'unknown' | 'success';
+
 export type AddDiskRecovery = {
 	volumeId: string;
 	name: string;
 	message: string;
-	mode: 'failed' | 'unknown';
+	mode: AddDiskRecoveryMode;
 };
+
+export type AddDiskFooterMode = 'form' | 'outcome' | 'failed' | 'unknown';
+
+export function addDiskFooterMode(
+	recoveryMode: AddDiskRecoveryMode | null,
+	hasOutcome: boolean,
+	outcomeLocked: boolean
+): AddDiskFooterMode {
+	if (!recoveryMode) return hasOutcome || outcomeLocked ? 'outcome' : 'form';
+	if (recoveryMode === 'failed') return 'failed';
+	if (recoveryMode === 'unknown') return 'unknown';
+	return 'outcome';
+}
+
+/**
+ * Derive recovery copy/actions from the current operation outcome so button
+ * and wording stay truthful after reconciliation or SSE advances the task.
+ */
+export function resolveAddDiskRecovery(
+	recovery: AddDiskRecovery,
+	outcomePhase?: OperationOutcomePhase | null
+): AddDiskRecovery {
+	if (!outcomePhase) return recovery;
+	if (outcomePhase === 'terminal-success') {
+		return {
+			...recovery,
+			mode: 'success',
+			message: formatAttachSuccessMessage(recovery.name, recovery.volumeId)
+		};
+	}
+	if (outcomePhase === 'terminal-failure') {
+		return {
+			...recovery,
+			mode: 'failed',
+			message: formatAttachTerminalFailureMessage(
+				recovery.name,
+				recovery.volumeId,
+				outcomePhase
+			)
+		};
+	}
+	if (outcomePhase === 'terminal-cancelled') {
+		return {
+			...recovery,
+			mode: 'unknown',
+			message: formatAttachTerminalFailureMessage(
+				recovery.name,
+				recovery.volumeId,
+				outcomePhase
+			)
+		};
+	}
+	return {
+		...recovery,
+		mode: 'unknown',
+		message: formatAttachOutcomeUnknownMessage(recovery.name, recovery.volumeId)
+	};
+}
 
 export function attachDiskRecovery(
 	volumeId: string,
@@ -235,6 +295,10 @@ export function formatAttachFailureMessage(
 
 export function formatAttachOutcomeUnknownMessage(volumeName: string, volumeId: string): string {
 	return `Volume "${volumeName}" (${volumeId}) was created; attach outcome unknown — reconcile before retrying.`;
+}
+
+export function formatAttachSuccessMessage(volumeName: string, volumeId: string): string {
+	return `Volume "${volumeName}" (${volumeId}) was created and attached.`;
 }
 
 export function formatAttachTerminalFailureMessage(

@@ -5,7 +5,7 @@
 	interface Props {
 		message: string;
 		error: string;
-		mode: 'failed' | 'unknown';
+		mode: 'failed' | 'unknown' | 'success';
 		outcome?: OperationOutcomeEntry;
 		target?: string;
 	}
@@ -13,15 +13,22 @@
 	let { message, error, mode, outcome, target = '' }: Props = $props();
 </script>
 
-<div class="recovery" role="alert" data-testid="add-disk-recovery" data-mode={mode}>
+<div
+	class="recovery"
+	role={mode === 'success' ? 'status' : 'alert'}
+	data-testid="add-disk-recovery"
+	data-mode={mode}
+>
 	{#if outcome}
 		<OperationOutcomeNotice entry={outcome} fallbackTarget={target} />
 	{/if}
-	<p class="recovery-message">{message}</p>
+	<p class:recovery-message--success={mode === 'success'} class="recovery-message">{message}</p>
 	<p class="recovery-note">
 		{#if mode === 'failed'}
 			The volume exists and was not deleted automatically. Retry the attach, or delete the volume
 			explicitly if it is no longer wanted.
+		{:else if mode === 'success'}
+			The volume was created and attached; no recovery action is needed.
 		{:else}
 			The volume exists and was not deleted automatically. Reconcile the attach task before
 			retrying; you may delete the created volume explicitly if it is no longer wanted.
@@ -47,6 +54,12 @@
 		background: var(--color-danger-light);
 		color: var(--color-danger);
 		font-size: var(--chv-text-sm);
+	}
+
+	.recovery-message--success {
+		border-color: var(--color-success);
+		background: color-mix(in srgb, var(--color-success) 8%, transparent);
+		color: var(--shell-text);
 	}
 
 	.recovery-note {

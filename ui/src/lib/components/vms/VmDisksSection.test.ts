@@ -9,6 +9,8 @@ vi.mock('#lib/bff/volumes.ts', () => ({
 	mutateVolume: vi.fn()
 }));
 
+vi.mock('#lib/bff/tasks.ts', () => ({ getTask: vi.fn() }));
+
 vi.mock('#lib/api/client.ts', () => ({
 	getStoredToken: vi.fn().mockReturnValue('test-token')
 }));
@@ -18,6 +20,7 @@ vi.mock('#lib/stores/live-state.svelte.ts', () => ({
 }));
 
 import { BFFError } from '#lib/bff/client.ts';
+import { getTask } from '#lib/bff/tasks.ts';
 import {
 	createVolume,
 	deleteVolume,
@@ -75,7 +78,7 @@ function attachedResponse() {
 
 describe('VmDisksSection', () => {
 	beforeEach(() => {
-		for (const fn of [createVolume, deleteVolume, getVolume, listVolumes, mutateVolume]) {
+		for (const fn of [createVolume, deleteVolume, getVolume, listVolumes, mutateVolume, getTask]) {
 			vi.mocked(fn).mockReset();
 		}
 		vi.mocked(liveState.invalidateAndRefresh).mockReset().mockResolvedValue(undefined);
@@ -532,6 +535,108 @@ describe('VmDisksSection', () => {
 		expect(within(dialog).getByRole('button', { name: 'Delete volume' })).toBeTruthy();
 		expect(mutateVolume).toHaveBeenCalledTimes(1);
 	});
+
+	it.each([
+		{ startPhase: 'refresh-unknown', targetStatus: 'Succeeded', expectedMode: 'success' },
+		{ startPhase: 'refresh-unknown', targetStatus: 'Failed', expectedMode: 'failed' },
+		{ startPhase: 'ambiguous', targetStatus: 'Succeeded', expectedMode: 'success' },
+		{ startPhase: 'ambiguous', targetStatus: 'Failed', expectedMode: 'failed' }
+	] as const)(
+		'reconciles $startPhase attach recovery to $targetStatus with $expectedMode copy and actions',
+		async ({ startPhase, targetStatus, expectedMode }) => {
+			vi.mocked(createVolume).mockResolvedValueOnce(createdResponse());
+			vi.mocked(mutateVolume).mockResolvedValueOnce(attachedResponse());
+			vi.mocked(liveState.invalidateAndRefresh)
+				.mockReset()
+				.mockResolvedValueOnce(undefined)
+				.mockRejectedValueOnce(new Error('inventory 503'));
+			renderSection();
+
+			await fireEvent.click(screen.getByTestId('disk-add'));
+			const dialog = await screen.findByRole('dialog', { name: 'Add disk' });
+			await fireEvent.input(within(dialog).getByLabelText(/Name/), {
+				target: { value: 'data-disk' }
+			});
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Add disk' }));
+
+			const recovery = await within(dialog).findByTestId('add-disk-recovery');
+			expect(recovery.getAttribute('data-mode')).toBe('unknown');
+			expect(
+				within(recovery).getByTestId('operation-outcome').getAttribute('data-phase')
+			).toBe('refresh-unknown');
+			if (startPhase === 'ambiguous') {
+				const entry = operationOutcomes.byOperationId('task-attach-1')!;
+				operationOutcomes.recordAmbiguous(
+					{
+						action: 'AttachVolume',
+						actionLabel: 'Attach disk',
+						targetKind: 'volume',
+						targetId: 'vol-new',
+						targetLabel: 'data-disk'
+					},
+					'Request timed out',
+					entry.key,
+					undefined,
+					{ errorCode: 'TIMEOUT', errorMessage: 'Request timed out' }
+				);
+				await waitFor(() =>
+					expect(
+						within(recovery).getByTestId('operation-outcome').getAttribute('data-phase')
+					).toBe('ambiguous')
+				);
+				expect(recovery.getAttribute('data-mode')).toBe('unknown');
+				expect(within(dialog).queryByRole('button', { name: 'Attach' })).toBeNull();
+			}
+			vi.mocked(getTask).mockResolvedValueOnce({
+				detail: {
+					task_id: 'task-attach-1',
+					status: targetStatus,
+					operation: 'AttachVolume',
+					resource_kind: 'volume',
+					resource_id: 'vol-new',
+					actor: 'webui',
+					started_unix_ms: 1,
+					finished_unix_ms: 2,
+					...(targetStatus === 'Failed'
+						? { error_code: 'ATTACH_FAILED', error_message: 'device is busy' }
+						: {})
+				}
+			} as never);
+
+			await fireEvent.click(within(recovery).getByTestId('operation-reconcile'));
+			const terminalPhase =
+				targetStatus === 'Succeeded' ? 'terminal-success' : 'terminal-failure';
+			await waitFor(() =>
+				expect(
+					within(recovery).getByTestId('operation-outcome').getAttribute('data-phase')
+				).toBe(terminalPhase)
+			);
+			await waitFor(() => expect(recovery.getAttribute('data-mode')).toBe(expectedMode));
+
+			if (expectedMode === 'success') {
+				expect(recovery.textContent).toContain(
+					'Volume "data-disk" (vol-new) was created and attached.'
+				);
+				expect(recovery.textContent).toContain('no recovery action is needed');
+				expect(within(dialog).queryByRole('button', { name: 'Attach' })).toBeNull();
+				expect(within(dialog).queryByRole('button', { name: 'Delete volume' })).toBeNull();
+				expect(within(dialog).getByRole('button', { name: 'Close' })).toBeTruthy();
+			} else {
+				expect(recovery.textContent).toContain(
+					'Volume "data-disk" (vol-new) was created, but the attach task failed'
+				);
+				expect(within(dialog).getByRole('button', { name: 'Attach' })).toBeTruthy();
+				expect(within(dialog).getByRole('button', { name: 'Delete volume' })).toBeTruthy();
+				vi.mocked(mutateVolume).mockResolvedValueOnce({
+					...attachedResponse(),
+					task_id: 'task-attach-1-retry'
+				});
+				await fireEvent.click(within(dialog).getByRole('button', { name: 'Attach' }));
+				await waitFor(() => expect(mutateVolume).toHaveBeenCalledTimes(2));
+				await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+			}
+		}
+	);
 
 	it('offers explicit Attach recovery only for a confirmed terminal attach failure', async () => {
 		vi.mocked(createVolume).mockResolvedValueOnce(createdResponse());

@@ -12,6 +12,7 @@
 	import { buildDeleteVolumePayload } from '#lib/webui/volume-delete.ts';
 	import type { VolumeCreateFieldErrors } from '#lib/webui/volume-create.ts';
 	import {
+		addDiskFooterMode,
 		attachDiskOperation,
 		attachDiskRecovery,
 		buildAttachVolumePayload,
@@ -19,6 +20,7 @@
 		CREATE_MISSING_VOLUME_ID_MESSAGE,
 		deleteCreatedDiskOperation,
 		formatAttachFailureMessage,
+		resolveAddDiskRecovery,
 		suggestDiskName,
 		validateAddDiskInput,
 		type AddDiskRecovery
@@ -61,14 +63,11 @@
 			? operationOutcomes.byOperationId(outcomeOperationId)
 			: operationOutcomes.byKey(outcomeKey)
 	);
-	const footerMode = $derived<'form' | 'outcome' | 'failed' | 'unknown'>(
-		recovery
-			? recovery.mode === 'failed'
-				? 'failed'
-				: 'unknown'
-			: outcome || outcomeLocked
-				? 'outcome'
-				: 'form'
+	const recoveryView = $derived(
+		recovery ? resolveAddDiskRecovery(recovery, outcome?.phase) : null
+	);
+	const footerMode = $derived(
+		addDiskFooterMode(recoveryView?.mode ?? null, Boolean(outcome), outcomeLocked)
 	);
 
 	$effect(() => {
@@ -180,8 +179,9 @@
 	}
 
 	async function handleRetryAttach() {
-		if (!recovery || recovery.mode !== 'failed' || attaching || deleting) return;
-		const current = recovery;
+		if (!recoveryView || recoveryView.mode !== 'failed' || attaching || deleting) return;
+		const current = recoveryView;
+		recovery = current;
 		attaching = true;
 		recoveryError = '';
 		clearOutcome();
@@ -211,12 +211,15 @@
 	}
 
 	async function handleDeleteCreated() {
-		if (!recovery || attaching || deleting) return;
+		if (!recovery || !recoveryView || recoveryView.mode === 'success' || attaching || deleting)
+			return;
+		const current = recoveryView;
+		recovery = current;
 		deleting = true;
 		recoveryError = '';
 		clearOutcome();
 		const token = getStoredToken() ?? undefined;
-		const { volumeId, name: volumeName } = recovery;
+		const { volumeId, name: volumeName } = current;
 		try {
 			const detail = await getVolume({ volume_id: volumeId }, token);
 			await mutateWithRefresh(
@@ -252,11 +255,11 @@
 	description={`Create a volume on ${nodeId || 'the instance host'} and attach it to ${vmLabel}.`}
 	closeDisabled={submitting || attaching || deleting}
 >
-	{#if recovery}
+	{#if recoveryView}
 		<VmAddDiskRecovery
-			message={recovery.message}
+			message={recoveryView.message}
 			error={recoveryError}
-			mode={recovery.mode}
+			mode={recoveryView.mode}
 			{outcome}
 			target={vmLabel}
 		/>
