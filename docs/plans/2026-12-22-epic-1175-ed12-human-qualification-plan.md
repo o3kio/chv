@@ -426,3 +426,4 @@ If it prints STOP, rewrite the wording as `Refs #N` before you proceed.
 |---|---|---|---|---|
 | 2026-12-22 | plan | Plan created from verified state (§0) | this commit | No issue status changed; real-BFF and density already done |
 | 2026-12-22 | WP1 | State matched §0; real-BFF CI result linked in `evidence.md` | this commit | #1175/#1187/#1117/#1123/#1133 open; #1176–#1186 closed; main run 50967840637 passed; job 157083341911 log: 3 passed (19.6s) |
+| 2026-12-22 | WP3 | Added `ux16-operator-session.spec.ts`; agent verification passed | this commit | Skip run: 1 skipped/0 failed; `npm run check`: 0 errors/0 warnings; `git diff --check`: clean. Smoke run executed by agent under Xvfb/CDP because the human had no server access: `write-request` logged for `POST /v1/vms/mutate` on `vm-005`; not a human session |
