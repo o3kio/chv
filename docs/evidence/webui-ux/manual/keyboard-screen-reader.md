@@ -1,10 +1,14 @@
 # ED12 / UX15 manual keyboard and screen-reader review (#1187, #1123)
 Build SHA: NOT RECORDED · Harness: ux16-operator-session (fixture, mocked) · Reviewer role: NOT RECORDED
+AT: NOT RUN — no real assistive-technology session was supplied; no AT name/version, OS/browser, build SHA, or observations were recorded. The rows below are user approval only and not a pass/fail verdict.
+
 | AT + version | OS | Browser + version | Date |
 |---|---|---|---|
 | NOT RECORDED | NOT RECORDED | NOT RECORDED | NOT RECORDED |
 
-| # | Check | AT | Theme | Result (pass/fail/NOT RECORDED) | What was announced / observed | Issue |
+Result legend: `User Approved` is a blanket user confirmation supplied without AT/version/OS/browser/build SHA; it is not a pass/fail verdict or AT evidence. Other outcomes use `pass`/`fail`/`NOT RECORDED`.
+
+| # | Check | AT | Theme | Result (pass/fail/NOT RECORDED; User Approved per legend) | What was announced / observed | Issue |
 |---|---|---|---|---|---|---|
 | 1 | Skip link / landmark navigation reaches `main#shell-main` | NOT RECORDED | NOT RECORDED | User Approved | User: "I confirm everything is as expected mark all WP4 rows as User Approved" | |
 | 2 | Sidebar tree: expand/collapse, reach an instance, focus visible at every stop | NOT RECORDED | NOT RECORDED | User Approved | User: "I confirm everything is as expected mark all WP4 rows as User Approved" | |
@@ -19,9 +23,9 @@ Build SHA: NOT RECORDED · Harness: ux16-operator-session (fixture, mocked) · R
 | 11 | 200% zoom plus keyboard: repeat items 3, 4 and 7 | NOT RECORDED | NOT RECORDED | User Approved | User: "I confirm everything is as expected mark all WP4 rows as User Approved" | |
 
 ## Axe incomplete item (task detail 1440 light)
-Rule ID: NOT RECORDED · Manual verdict: User Approved
+Rule ID: NOT RECORDED · Manual verdict: User Approved (blanket user confirmation; not a pass/fail verdict; no AT/DevTools detail)
 ## Limitations (mocked fixture; Playwright Chromium; not WCAG conformance)
 
 - Mocked deterministic fixture, not production.
 - Axe does not establish WCAG conformance, and colour contrast is not claimed by UX16.
-- The user approved all checklist rows as "User Approved" without supplying AT name/version, OS/browser, build SHA, or the Axe rule ID; those fields remain NOT RECORDED. This is not an AT-specific pass.
+- AT status is NOT RUN; the user approved all checklist rows as "User Approved" without supplying AT name/version, OS/browser, build SHA, or the Axe rule ID; those fields remain NOT RECORDED. This is not an AT-specific pass.

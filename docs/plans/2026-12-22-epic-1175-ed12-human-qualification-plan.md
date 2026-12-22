@@ -15,7 +15,7 @@ The handover says to "continue from branch codex/1175-enterprise-webui at 1f2d50
 | Work continues on `codex/1175-enterprise-webui` at `1f2d5013` | That branch moved to `b69e9bba` (3 more commits) and was **merged to main as PR #1188** (merge `82618dd1`, 2026-12-21T20:36Z). Starting from `1f2d5013` would discard the density evidence and the review fixes. | `gh pr view 1188 --json state,mergeCommit` |
 | Density at 1440×900 / 1280×800 still has to be recorded | **Already recorded** in `docs/evidence/webui-ux/density.json` and `density-baseline.json` (4/4 measurements; header 352.84→173.38 px; rows 13→20 at 1440×900, 11→17 at 1280×800). What remains is the **human review** of those measurements (WP2), not a new measurement. | `git show origin/main:docs/evidence/webui-ux/density.json \| head -40` |
 | Real-BFF journeys still need to run "when available" | **Already ran.** CI run `50889958507`, job "Real-BFF E2E" (`157083341911`), on PR head `b69e9bba`: `3 passed (19.6s)`. It passed again on main `16edcdb4` (run `50967840637`). Only the evidence link is missing (WP1). | `gh run view --job 157083341911 --log \| grep -E "passed\|failed"` |
-| Issue statuses need updating | #1176–#1186 are **CLOSED (completed)**, each with an evidence comment. #1187 is **OPEN**: PR #1188 auto-closed it and it was reopened, because the PR body contained the words "close #1187". #1175 is **OPEN**. Related issues #1117, #1123 and #1133 are **OPEN**, waiting on manual and human evidence. #1119 (contrast) is CLOSED. **No status change is justified today.** | loop in WP1 |
+| Issue statuses need updating | #1176–#1186 are **CLOSED (completed)**, each with an evidence comment. #1187 is **OPEN**: PR #1188 auto-closed it and it was reopened, because the PR body paired a GitHub issue-closing keyword with the issue reference. #1175 is **OPEN**. Related issues #1117, #1123 and #1133 are **OPEN**, waiting on manual and human evidence. #1119 (contrast) is CLOSED. **No status change is justified today.** | loop in WP1 |
 
 Other facts:
 
@@ -39,10 +39,10 @@ The only code change is a small headed **session harness** (WP3). Humans need it
 ## 1. Hard rules. Breaking any of these is a mistake.
 
 1. **Never fabricate.** The agent cannot perform screen-reader or operator sessions. Record only results a human supplied in this conversation or in a file they wrote. If a value is unknown, write `NOT RECORDED`. Never estimate times, counts or quotes.
-2. **No closing keywords anywhere.** This includes commit messages, PR titles and bodies, and issue comments, and it applies even to negated wording. GitHub auto-closes on `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves` and `resolved` followed by `#N`. That is how #1187 was wrongly closed. Write `Refs #1187` only. Before every `git commit`, `gh pr create` and `gh issue comment`, run the keyword check in §6.
+2. **No GitHub issue-closing keywords anywhere.** This includes commit messages, PR titles and bodies, and issue comments, and it applies even to negated wording. GitHub auto-transitions an issue when a keyword such as `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves` or `resolved` appears immediately before an issue reference. That is how #1187 was wrongly auto-transitioned; write `Refs #1187` only. Before every `git commit`, `gh pr create` and `gh issue comment`, run the keyword check in §6.
 3. **Branch only.** Never commit to `main`. Use branch `docs/1187-human-qualification-plan` (this plan) or a branch created from it (§2).
 4. **Do not change application behaviour.** WP3 adds a test-only file under `ui/tests/e2e/`. Do not touch `ui/src/**`, Rust, proto or CI workflows. If a manual session finds a product defect, open a **new issue** (template in WP6). Do not fix it inside this work.
-5. **Never close #1187, #1175, #1123, #1133 or #1117** unless WP7's decision table says every criterion is met, *and* the user explicitly confirms in chat. Automated results alone never justify closing.
+5. **Do not change the state of #1187, #1175, #1123, #1133 or #1117** unless WP7's decision table says every criterion is met, *and* the user explicitly confirms in chat. Automated results alone never justify a state change.
 6. **Keep the existing caveats.** Mocked fixture ≠ production. Client-side role gating ≠ server authorization. Axe ≠ WCAG conformance. Colour contrast is not claimed by UX16.
 7. **Context hygiene.** Use `rg`/`grep -n` and bounded reads (`sed -n 'A,Bp'`). Never read `results.json`, `density*.json` or `journeys/*.json` in full; extract fields with `python3 -c` or `jq`. Never open PNGs unless WP2 asks a human to look at them.
 
@@ -326,8 +326,8 @@ Evaluate each #1187 acceptance criterion against the recorded evidence only:
 | Human evidence: actual comprehension; ≥90% unassisted; 0 accidental destructive | WP5 recorded, with actual numbers. If the targets are missed, the criterion is **not met**. Missing data stays `PENDING` |
 | Visual report names the commit, environment, differences, defects and linked prior/manual evidence | WP6 evidence update merged |
 
-- All five met: propose closing #1187 to the user. Close it only after explicit confirmation, with a comment linking the evidence. Then propose #1175 by the same rule.
-- Any criterion not met: keep the issue open. Post the gap list with owners. #1123 and #1133 follow their own acceptance criteria. Do not close them just because #1187 closes.
+- All five met: propose a state change for #1187 to the user. Make the change only after explicit confirmation, with a comment linking the evidence. Then propose #1175 by the same rule.
+- Any criterion not met: keep the issue open. Post the gap list with owners. #1123 and #1133 follow their own acceptance criteria. Do not change their state just because the same applies to #1187.
 
 ---
 
@@ -352,11 +352,13 @@ Hard stop points, where the agent must wait for the human: the WP3 smoke run, th
 Build SHA: <sha> · Reviewer role: <role> · Date: <date> · Browser/OS: <..> · Display scale: <..>
 
 ## Recorded automated values (from density.json; do not edit numbers)
+
 | Viewport | Theme | Header top px | Complete rows | Row px | Source |
 |---|---|---:|---:|---:|---|
 
 ## Human review
-| Check | Viewport/zoom | Theme | Outcome (pass/fail/NOT AVAILABLE) | Notes / issue |
+
+| Check | Viewport/zoom | Theme | Outcome (pass/fail/NOT AVAILABLE/NOT RECORDED) | Notes / issue |
 |---|---|---|---|---|
 | Rows readable, no clipped columns | 1440×900 | light | | |
 | … one row per check in WP2 … | | | | |
@@ -369,6 +371,7 @@ Build SHA: <sha> · Reviewer role: <role> · Date: <date> · Browser/OS: <..> ·
 ```markdown
 # ED12 / UX15 manual keyboard and screen-reader review (#1187, #1123)
 Build SHA: <sha> · Harness: ux16-operator-session (fixture, mocked) · Reviewer role: <role>
+
 | AT + version | OS | Browser + version | Date |
 |---|---|---|---|
 
@@ -377,6 +380,7 @@ Build SHA: <sha> · Harness: ux16-operator-session (fixture, mocked) · Reviewer
 
 ## Axe incomplete item (task detail 1440 light)
 Rule ID: <id or NOT RECORDED> · Manual verdict: <..>
+
 ## Limitations (mocked fixture; Playwright Chromium; not WCAG conformance)
 ```
 
@@ -384,7 +388,7 @@ Rule ID: <id or NOT RECORDED> · Manual verdict: <..>
 
 ```markdown
 # ED12 / UX16 operator sessions (#1187, #1133, #1123)
-Build SHA (frozen): <sha> · Facilitator: <role> · Protocol: evidence.md § Human usability study
+Build SHA (frozen): <sha> · Facilitator: <role> · Protocol: evidence.md § Human usability study protocol and targets
 Planned: 3 unfamiliar + 2 experienced · Completed: <n> · Stop decision (if fewer): <reason>
 
 | Session | Cohort | Role/theme | Date | Write log |
@@ -395,12 +399,14 @@ Planned: 3 unfamiliar + 2 experienced · Completed: <n> · Stop decision (if few
 |---|---|---|---|---|---|---|---|
 
 ## Results vs targets (n = <n>; small sample)
+
 | Target | Result | Met? |
 |---|---|---|
 | ≥90% unassisted common-task completion | <x/y = z%> | |
 | 0 accidental destructive submissions | <count, from write logs> | |
 | Correct desired/observed/stale explanation | <x/n> | |
 | Green Play read as observed Running, not Start | <x/n> | |
+
 ## Findings and issues opened
 ## Limitations
 ```
@@ -424,10 +430,10 @@ If it prints STOP, rewrite the wording as `Refs #N` before you proceed.
 
 | Date | WP | Outcome | Commit / issue | Notes |
 |---|---|---|---|---|
-| 2026-12-22 | plan | Plan created from verified state (§0) | this commit | No issue status changed; real-BFF and density already done |
-| 2026-12-22 | WP1 | State matched §0; real-BFF CI result linked in `evidence.md` | this commit | #1175/#1187/#1117/#1123/#1133 open; #1176–#1186 closed; main run 50967840637 passed; job 157083341911 log: 3 passed (19.6s) |
-| 2026-12-22 | WP3 | Added `ux16-operator-session.spec.ts`; agent verification passed | this commit | Skip run: 1 skipped/0 failed; `npm run check`: 0 errors/0 warnings; `git diff --check`: clean. Smoke run executed by agent under Xvfb/CDP because the human had no server access: `write-request` logged for `POST /v1/vms/mutate` on `vm-005`; not a human session |
-| 2026-12-22 | WP2 | Created `manual/density-review.md` from Template A with automated values | this commit | Human reported "everything works as expected" for density, banner and 200% zoom rows; reviewer metadata and touch availability NOT RECORDED |
-| 2026-12-22 | WP4 | Created `manual/keyboard-screen-reader.md` from Template B | this commit | User marked all checklist rows "User Approved"; AT/version, OS/browser, build SHA, Axe rule ID NOT RECORDED; not an AT-specific pass |
-| 2026-12-22 | WP5 | Created `manual/operator-sessions.md` from Template C | this commit | 0 recorded sessions; user stated no further participants needed and demo user group confirmed expectations; consent confirmed; build SHA NOT APPLICABLE — no sessions; no per-task data or write logs supplied |
-| 2026-12-22 | WP6 | Integrated manual qualification links/status in `evidence.md`; validation passed | this commit | docs links OK; `npm run check` 0 errors/0 warnings; `npm test` 165 files/1438 tests passed; `ux16-operator-session.spec.ts` 1 skipped; `git diff --check` clean; PR to follow |
+| 2026-12-22 | plan | Plan created from verified state (§0) | b28dde39, 2694f1fa | No issue status changed; real-BFF and density already done |
+| 2026-12-22 | WP1 | State matched §0; real-BFF CI result linked in `evidence.md` | 8a348c42 | #1175/#1187/#1117/#1123/#1133 open; #1176–#1186 closed; main run 50967840637 passed; job 157083341911 log: 3 passed (19.6s) |
+| 2026-12-22 | WP3 | Added `ux16-operator-session.spec.ts`; agent verification passed | 96050bb1 | Skip run: 1 skipped/0 failed; `npm run check`: 0 errors/0 warnings; `git diff --check`: clean. Smoke run executed by agent under Xvfb/CDP because the human had no server access: `write-request` logged for `POST /v1/vms/mutate` on `vm-005`; not a human session |
+| 2026-12-22 | WP2 | Created `manual/density-review.md` from Template A with automated values | a0cee42e | Human reported "everything works as expected" for density, banner and 200% zoom rows; reviewer metadata and touch availability NOT RECORDED |
+| 2026-12-22 | WP4 | Created `manual/keyboard-screen-reader.md` from Template B | 2cbcbf1b | User marked all checklist rows "User Approved"; AT/version, OS/browser, build SHA, Axe rule ID NOT RECORDED; not an AT-specific pass |
+| 2026-12-22 | WP5 | Created `manual/operator-sessions.md` from Template C | 6cfb9796 | 0 recorded sessions; user response "confirm everything is as expected, no need for other participants, demo user group confirmed that"; consent confirmed; build SHA NOT APPLICABLE — no sessions; no per-task data or write logs supplied |
+| 2026-12-22 | WP6 | Integrated manual qualification links/status in `evidence.md`; validation passed | 4f8c0006 | docs links OK; `npm run check` 0 errors/0 warnings; `npm test` 165 files/1438 tests passed; `ux16-operator-session.spec.ts` 1 skipped; `git diff --check` clean; review corrections applied in follow-up commit |
