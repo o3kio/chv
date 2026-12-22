@@ -1,5 +1,12 @@
 # cluster-1.0 evidence index
 
+> **Maintainer qualification ruling (2026-12-22):** the project's truth is the
+> nested-virtualization test substrate on the current host. When a test runs
+> there without problems, hardware/bare-metal behavior is assumed equivalent;
+> separate bare-metal lanes and the #1059 reboot/power-cut legs are waived.
+> Existing records still truthfully identify their nested-KVM environment. See
+> [`docs/specs/cluster/cluster-qualification-spec.md`](../../specs/cluster/cluster-qualification-spec.md) §5.
+
 This directory holds the verification evidence for the `cluster-1.0` program.
 An epic is **not** complete because code merged: it is complete when the rows
 below have an evidence file with reproducible commands and captured results.
