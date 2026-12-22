@@ -1,10 +1,11 @@
 // Compute editability, parsing and resize-payload helpers for the Hardware tab.
 //
-// The BFF's `/v1/vms/resize` handler accepts `vm_id`, optional `cpu_count`,
-// optional `memory_bytes` (or legacy `memory_mb`) and requires at least one
-// changed dimension. Omitted dimensions resolve to the current VM row inside
-// the handler's transaction, so the UI sends only dimensions the operator
-// actually changed.
+// The BFF's `/v1/vms/resize` handler accepts `vm_id` plus optional `cpu_count`
+// and `memory_bytes` (or legacy `memory_mb`), requires at least one of those
+// dimensions to be supplied, and can accept same-value requests. Omitted
+// dimensions resolve to the current VM row inside the handler's transaction.
+// The UI sends only dimensions the operator actually changed and rejects no-op
+// edits before submission.
 //
 // `expected_generation` is best-effort metadata only: the current BFF ignores
 // this field because the resize contract has no proto field or compare-and-swap
@@ -96,6 +97,36 @@ export function parseCpuCount(value: string | number | null | undefined): number
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
 }
 
+function parseDecimalProduct(
+	quantityInput: string | number | null | undefined,
+	unit: MemoryUnit
+): { product: bigint; denominator: bigint } | null {
+	const text = String(quantityInput ?? '').trim();
+	if (!text || text.length > 80 || !/^\d+(?:\.\d+)?$/.test(text)) return null;
+	const [whole, fraction = ''] = text.split('.');
+	const numerator = BigInt(whole + fraction);
+	const denominator = 10n ** BigInt(fraction.length);
+	return { product: numerator * MEMORY_UNIT_FACTORS[unit], denominator };
+}
+
+function bytesFromProduct(
+	product: bigint,
+	denominator: bigint,
+	roundFractionalBytes: boolean
+): number | null {
+	let bytes: bigint;
+	if (product % denominator === 0n) {
+		bytes = product / denominator;
+	} else if (roundFractionalBytes) {
+		// Round half up to the nearest whole byte.
+		bytes = (product * 2n + denominator) / (denominator * 2n);
+	} else {
+		return null;
+	}
+	if (bytes < BigInt(MIN_MEMORY_BYTES) || bytes > BigInt(MAX_MEMORY_BYTES)) return null;
+	return Number(bytes);
+}
+
 /**
  * Parse an exact decimal quantity in the given binary unit into whole bytes.
  * Fractional-byte results are rejected rather than rounded.
@@ -104,16 +135,22 @@ export function parseMemoryQuantity(
 	quantityInput: string | number | null | undefined,
 	unit: MemoryUnit
 ): number | null {
-	const text = String(quantityInput ?? '').trim();
-	if (!text || text.length > 80 || !/^\d+(?:\.\d+)?$/.test(text)) return null;
-	const [whole, fraction = ''] = text.split('.');
-	const numerator = BigInt(whole + fraction);
-	const denominator = 10n ** BigInt(fraction.length);
-	const product = numerator * MEMORY_UNIT_FACTORS[unit];
-	if (product % denominator !== 0n) return null;
-	const bytes = product / denominator;
-	if (bytes < BigInt(MIN_MEMORY_BYTES) || bytes > BigInt(MAX_MEMORY_BYTES)) return null;
-	return Number(bytes);
+	const parsed = parseDecimalProduct(quantityInput, unit);
+	return parsed ? bytesFromProduct(parsed.product, parsed.denominator, false) : null;
+}
+
+/**
+ * Parse an operator-entered decimal quantity into whole bytes, rounding
+ * fractional bytes to the nearest byte (half up). This accepts common decimal
+ * entries such as 1.1 GiB and 4.2 GiB before enforcing the BFF's 1-byte..1-TiB
+ * bounds.
+ */
+export function parseMemoryInputBytes(
+	quantityInput: string | number | null | undefined,
+	unit: MemoryUnit
+): number | null {
+	const parsed = parseDecimalProduct(quantityInput, unit);
+	return parsed ? bytesFromProduct(parsed.product, parsed.denominator, true) : null;
 }
 
 export interface ParsedMemorySummary {
@@ -141,26 +178,14 @@ function parseMemorySummaryText(
 	if (!unit) return null;
 	const quantity = normalizeMemoryQuantity(match[1]);
 	if (parseMemoryQuantity(quantity, unit) === null) {
-		if (unit === 'B' || parseRoundedMemoryQuantity(quantity, unit) === null) {
+		// Summary values are formatted with one decimal place, so e.g.
+		// "4.2 GiB" may not be an exact byte count but is still prefilling a
+		// real summary value.
+		if (unit === 'B' || parseMemoryInputBytes(quantity, unit) === null) {
 			return null;
 		}
 	}
 	return { quantity, unit };
-}
-
-function parseRoundedMemoryQuantity(quantity: string, unit: MemoryUnit): number | null {
-	const text = quantity.trim();
-	if (!text || text.length > 80 || !/^\d+(?:\.\d+)?$/.test(text)) return null;
-	const [whole, fraction = ''] = text.split('.');
-	const numerator = BigInt(whole + fraction);
-	const denominator = 10n ** BigInt(fraction.length);
-	const product = numerator * MEMORY_UNIT_FACTORS[unit];
-	// Round to the nearest whole byte for rounded summary values (the BFF
-	// formats memory with one decimal place, so e.g. 4.2 GiB may not be an
-	// exact byte count).
-	const bytes = (product * 2n + denominator) / (denominator * 2n);
-	if (bytes < BigInt(MIN_MEMORY_BYTES) || bytes > BigInt(MAX_MEMORY_BYTES)) return null;
-	return Number(bytes);
 }
 
 /** Parse a BFF summary memory string such as "4.0 GiB", "512.0 MiB", "4.0 KiB" or "100 B". */
@@ -274,17 +299,25 @@ export function validateComputeChange(
 		currentMemoryText.quantity !== '' &&
 		nextMemoryUnit === currentMemoryText.unit &&
 		nextMemoryQuantity === currentMemoryText.quantity;
+	const currentMemoryUnavailable = currentMemoryText.quantity === '';
+	const nextMemoryBlank = nextMemoryQuantity === '';
 
 	let memoryBytes: number | null;
 	let memoryChanged: boolean;
-	if (memoryTextUnchanged && currentMemory === null) {
+	if (currentMemoryUnavailable && nextMemoryBlank) {
+		// The summary did not expose a parseable memory value and the operator
+		// left the field blank: omit memory, allowing a CPU-only change while a
+		// complete no-op is still rejected below.
+		memoryBytes = null;
+		memoryChanged = false;
+	} else if (memoryTextUnchanged && currentMemory === null) {
 		// A rounded BFF summary such as "4.2 GiB" may not resolve to an exact
 		// whole-byte value; leaving it untouched must not fail validation or
 		// resubmit an approximation.
 		memoryBytes = null;
 		memoryChanged = false;
 	} else {
-		const parsedMemoryBytes = parseMemoryQuantity(next.memoryQuantity, nextMemoryUnit);
+		const parsedMemoryBytes = parseMemoryInputBytes(next.memoryQuantity, nextMemoryUnit);
 		if (parsedMemoryBytes === null) {
 			return { ok: false, error: 'Memory must be between 1 byte and 1 TiB.' };
 		}

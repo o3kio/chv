@@ -11,6 +11,7 @@ import {
 	normalizeMemoryQuantity,
 	parseCpuCount,
 	parseMemoryBytes,
+	parseMemoryInputBytes,
 	parseMemoryQuantity,
 	parseMemorySummary,
 	validExpectedGeneration,
@@ -156,6 +157,16 @@ describe('vm-hardware memory parsing and bounds', () => {
 		expect(parseMemoryQuantity('1.0000000001', 'GiB')).toBeNull();
 	});
 
+	it('rounds operator-entered decimal quantities to the nearest whole byte', () => {
+		expect(parseMemoryInputBytes('1.1', 'GiB')).toBe(1181116006);
+		expect(parseMemoryInputBytes('4.2', 'GiB')).toBe(4509715661);
+		expect(parseMemoryInputBytes('1.5', 'MiB')).toBe(1572864);
+		expect(parseMemoryInputBytes('0.5', 'B')).toBe(1);
+		expect(parseMemoryInputBytes('0.4', 'B')).toBeNull();
+		expect(parseMemoryInputBytes('1025', 'GiB')).toBeNull();
+		expect(parseMemoryInputBytes('', 'GiB')).toBeNull();
+	});
+
 	it('parses CPU counts and rejects invalid values', () => {
 		expect(parseCpuCount('2')).toBe(2);
 		expect(parseCpuCount(' 4 ')).toBe(4);
@@ -278,6 +289,81 @@ describe('vm-hardware resize payload', () => {
 		}
 	);
 
+	it('rounds common decimal memory entries before validation and submission', () => {
+		expect(
+			validateComputeChange(
+				'vm-1',
+				CURRENT,
+				{ cpu: '2', memoryQuantity: '4.2', memoryUnit: 'GiB' },
+				7
+			)
+		).toEqual({
+			ok: true,
+			payload: { vm_id: 'vm-1', memory_bytes: 4509715661, expected_generation: 7 }
+		});
+		expect(
+			validateComputeChange(
+				'vm-1',
+				CURRENT,
+				{ cpu: '4', memoryQuantity: '1.1', memoryUnit: 'GiB' },
+				7
+			)
+		).toEqual({
+			ok: true,
+			payload: {
+				vm_id: 'vm-1',
+				cpu_count: 4,
+				memory_bytes: 1181116006,
+				expected_generation: 7
+			}
+		});
+	});
+
+	it.each(['', '4 GB', 'not-a-size'])(
+		'allows a CPU-only edit when summary memory %j is unparseable and the field stays blank',
+		(memory) => {
+			expect(memoryInputFromSummary(memory)).toEqual({ quantity: '', unit: 'GiB' });
+			expect(
+				validateComputeChange(
+					'vm-1',
+					{ cpu: '2', memory },
+					{ cpu: '4', memoryQuantity: '', memoryUnit: 'GiB' },
+					7
+				)
+			).toEqual({
+				ok: true,
+				payload: { vm_id: 'vm-1', cpu_count: 4, expected_generation: 7 }
+			});
+			expect(
+				validateComputeChange(
+					'vm-1',
+					{ cpu: '2', memory },
+					{ cpu: '2', memoryQuantity: '', memoryUnit: 'GiB' },
+					7
+				)
+			).toEqual({ ok: false, error: NO_COMPUTE_CHANGE_ERROR });
+			expect(
+				validateComputeChange(
+					'vm-1',
+					{ cpu: '2', memory },
+					{ cpu: '4', memoryQuantity: '0', memoryUnit: 'GiB' },
+					7
+				)
+			).toMatchObject({ ok: false, error: 'Memory must be between 1 byte and 1 TiB.' });
+			expect(
+				validateComputeChange(
+					'vm-1',
+					{ cpu: '2', memory },
+					{ cpu: '2', memoryQuantity: '1.1', memoryUnit: 'GiB' },
+					7
+				)
+			).toEqual({
+				ok: true,
+				payload: { vm_id: 'vm-1', memory_bytes: 1181116006, expected_generation: 7 }
+			});
+		}
+	);
+
 	it('rejects a no-op submit, including equivalent unit representations', () => {
 		expect(
 			validateComputeChange(
@@ -324,8 +410,8 @@ describe('vm-hardware resize payload', () => {
 		for (const [quantity, unit] of [
 			['', 'GiB'],
 			['0', 'GiB'],
+			['0.4', 'B'],
 			['1025', 'GiB'],
-			['0.5', 'B'],
 			['1099511627777', 'B']
 		] as Array<[string, MemoryUnit]>) {
 			expect(

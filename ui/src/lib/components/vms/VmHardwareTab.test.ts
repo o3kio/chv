@@ -209,6 +209,46 @@ describe('VmHardwareTab', () => {
 		expect(vi.mocked(resizeVm).mock.calls[0][0]).not.toHaveProperty('memory_bytes');
 	});
 
+	it('allows a CPU-only edit when summary memory is blank or unparseable and the field stays blank', async () => {
+		vi.mocked(resizeVm).mockResolvedValue(acceptedResize());
+		const { dialog, cpu, memory, save } = await renderAndOpen({ memory: '4 GB' });
+
+		expect(memory.value).toBe('');
+		await fireEvent.click(save);
+		const error = await within(dialog).findByTestId('compute-edit-error');
+		expect(error.textContent).toBe(NO_COMPUTE_CHANGE_ERROR);
+		expect(resizeVm).not.toHaveBeenCalled();
+
+		await fireEvent.input(cpu, { target: { value: '4' } });
+		await fireEvent.click(save);
+		await waitFor(() =>
+			expect(resizeVm).toHaveBeenCalledWith(
+				{ vm_id: 'vm-1', cpu_count: 4, expected_generation: 7 },
+				'test-token'
+			)
+		);
+		expect(vi.mocked(resizeVm).mock.calls[0][0]).not.toHaveProperty('memory_bytes');
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('rounds operator decimal memory entries to whole bytes before submitting', async () => {
+		vi.mocked(resizeVm).mockResolvedValue(acceptedResize());
+		const { memory, unit, save } = await renderAndOpen();
+
+		expect(unit.value).toBe('GiB');
+		await fireEvent.input(memory, { target: { value: '4.2' } });
+		await fireEvent.click(save);
+
+		await waitFor(() =>
+			expect(resizeVm).toHaveBeenCalledWith(
+				{ vm_id: 'vm-1', memory_bytes: 4509715661, expected_generation: 7 },
+				'test-token'
+			)
+		);
+		expect(vi.mocked(resizeVm).mock.calls[0][0]).not.toHaveProperty('cpu_count');
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
 	it('omits expected_generation without blocking when the summary does not supply one', async () => {
 		vi.mocked(resizeVm).mockResolvedValue(acceptedResize());
 		const { cpu, save } = await renderAndOpen({ desired_generation: undefined });
