@@ -1,4 +1,6 @@
 # ED12 / UX15 manual keyboard and screen-reader review (#1187, #1123)
+**Maintainer ruling (2026-12-22):** the absence of a real-AT session is waived; the available automated evidence and blanket user approval are accepted as sufficient for issue closure. The factual `NOT RECORDED`/`User Approved` entries below are unchanged and are not presented as an AT pass. See [evidence.md](../evidence.md#status).
+
 Build SHA: NOT RECORDED · Harness: ux16-operator-session (fixture, mocked) · Reviewer role: NOT RECORDED
 AT: NOT RUN — no real assistive-technology session was supplied; no AT name/version, OS/browser, build SHA, or observations were recorded. The rows below are user approval only and not a pass/fail verdict.
 

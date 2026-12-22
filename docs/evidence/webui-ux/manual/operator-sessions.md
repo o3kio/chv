@@ -1,4 +1,6 @@
 # ED12 / UX16 operator sessions (#1187, #1133, #1123)
+**Maintainer ruling (2026-12-22):** the per-session human study is waived; the recorded blanket user confirmation and automated evidence are accepted as sufficient for issue closure. The `n = 0` factual record below is unchanged and is not presented as study evidence. See [evidence.md](../evidence.md#status).
+
 Build SHA (frozen): NOT APPLICABLE — no sessions · Facilitator: NOT RECORDED · Protocol: [evidence.md § Human usability study protocol and targets](../evidence.md#human-usability-study-protocol-and-targets)
 Planned: 3 unfamiliar + 2 experienced · Completed: 0 recorded sessions · Stop decision (if fewer): User response: "confirm everything is as expected, no need for other participants, demo user group confirmed that". Consent: user confirmed consent and anonymised recording.
 
