@@ -872,6 +872,8 @@ export type ResizeVmRequest = {
 	vm_id: string;
 	cpu_count?: number;
 	memory_bytes?: number;
+	/** The summary.desired_generation the operator observed. */
+	expected_generation?: number;
 };
 
 export type ResizeVmResponse = {
