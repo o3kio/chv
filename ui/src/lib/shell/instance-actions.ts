@@ -11,9 +11,11 @@ const STOPPED_REASON = 'Instance is stopped';
 /** Lifecycle mutations that are refused to viewers by the BFF. */
 const MUTATING_ACTIONS: ReadonlySet<InstanceActionId> = new Set([
 	'start',
+	'pause',
+	'resume',
+	'restart',
 	'shutdown',
 	'poweroff',
-	'restart',
 	'migrate',
 	'delete'
 ]);
@@ -27,8 +29,10 @@ const ALL_ACTIONS: readonly InstanceActionId[] = [
 	'open',
 	'console',
 	'start',
-	'shutdown',
+	'pause',
+	'resume',
 	'restart',
+	'shutdown',
 	'poweroff',
 	'migrate',
 	'rename',
@@ -114,12 +118,22 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 			dangerous: false,
 			requiresConfirmation: false,
 			placement: 'toolbar',
+			active: isRunning,
 			disabledReason: isRunning ? 'Already running' : undefined
 		},
-		shutdown: {
-			id: 'shutdown',
-			label: 'Shutdown',
-			enabled: observedActive,
+		pause: {
+			id: 'pause',
+			label: 'Pause',
+			enabled: isRunning,
+			dangerous: false,
+			requiresConfirmation: false,
+			placement: 'toolbar',
+			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
+		},
+		resume: {
+			id: 'resume',
+			label: 'Resume',
+			enabled: isPaused,
 			dangerous: false,
 			requiresConfirmation: false,
 			placement: 'toolbar',
@@ -128,6 +142,15 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 		restart: {
 			id: 'restart',
 			label: 'Restart',
+			enabled: observedActive,
+			dangerous: false,
+			requiresConfirmation: false,
+			placement: 'toolbar',
+			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
+		},
+		shutdown: {
+			id: 'shutdown',
+			label: 'Shutdown',
 			enabled: observedActive,
 			dangerous: false,
 			requiresConfirmation: false,
@@ -171,7 +194,12 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 		}
 	};
 
-	return ALL_ACTIONS.map((id) => {
+	return ALL_ACTIONS.filter((id) => {
+		// The toolbar exposes one state-aware Pause/Resume toggle.
+		if (id === 'pause') return !isPaused;
+		if (id === 'resume') return isPaused;
+		return true;
+	}).map((id) => {
 		const action = defs[id];
 		return {
 			...action,
@@ -223,6 +251,7 @@ export function resolveInstanceActions(context: InstanceActionContext = {}): Ins
 		for (const action of actions) {
 			action.enabled = false;
 			if (pendingAction && action.id === pendingId) {
+				action.pending = true;
 				action.disabledReason = `${pendingAction.label} in progress`;
 			} else if (pendingLabel) {
 				action.disabledReason = `Wait for ${pendingLabel} to finish`;

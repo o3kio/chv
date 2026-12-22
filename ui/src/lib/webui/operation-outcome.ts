@@ -344,6 +344,8 @@ export function operationTypeMatches(contextAction: string, taskOperation: strin
 		deletevm: ['deletevm'],
 		createvm: ['createvm'],
 		startvm: ['startvm'],
+		pausevm: ['pausevm'],
+		resumevm: ['resumevm'],
 		stopvm: ['stopvm', 'forcestopvm'],
 		forcestopvm: ['forcestopvm', 'stopvm'],
 		rebootvm: ['rebootvm', 'restartvm'],

@@ -23,6 +23,8 @@ export const DETAIL_TIMEOUT_NOTICE = 'State not yet observed; still refreshing';
 
 const OBSERVED_TARGETS: Record<string, string> = {
 	start: 'running',
+	pause: 'paused',
+	resume: 'running',
 	shutdown: 'stopped',
 	poweroff: 'stopped',
 	restart: 'running'

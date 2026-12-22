@@ -570,8 +570,8 @@ test.describe('UX12 consistent resource details and relationships', () => {
 			'href',
 			'/volumes/vol-missing'
 		);
-		await expect(page.getByText('Not observed').first()).toBeVisible();
-		await expect(page.getByText('Not available').first()).toBeVisible();
+		await expect(page.getByText('Not observed', { exact: true }).first()).toBeVisible();
+		await expect(page.getByText('Not available', { exact: true }).first()).toBeVisible();
 
 		const vmRail = page.locator('aside.support-area');
 		await vmRail.getByRole('button', { name: 'Expand details' }).click();
