@@ -7,7 +7,7 @@ Planned: 3 unfamiliar + 2 experienced · Completed: 0 recorded sessions · Stop 
 | No pseudonymous session IDs, timestamps, or write logs supplied | | | | |
 
 | Session | Task | Completed | Unassisted | Assistance | Time | Interpretation errors | Accidental submission |
-|---|---|---|---|---|---|---|
+|---|---|---|---|---|---|---|---|
 | No per-session task records supplied | | | | | | | |
 
 ## Results vs targets (n = 0; no session records)

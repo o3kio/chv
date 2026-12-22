@@ -24,6 +24,7 @@ Result legend: `User Approved` is a blanket user confirmation supplied without A
 
 ## Axe incomplete item (task detail 1440 light)
 Rule ID: NOT RECORDED · Manual verdict: User Approved (blanket user confirmation; not a pass/fail verdict; no AT/DevTools detail)
+
 ## Limitations (mocked fixture; Playwright Chromium; not WCAG conformance)
 
 - Mocked deterministic fixture, not production.
