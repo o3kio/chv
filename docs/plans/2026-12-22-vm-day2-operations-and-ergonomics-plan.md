@@ -268,3 +268,44 @@ B0 ─► B1(step1) ─► B2 ─► B3(step1) ─► C1 ─► B1(step2)/B3(ste
 | 2026-12-22 | WP0 | Filed tracking epic #1193 with child issues A1 #1194, A2 #1195, A3 #1196, A4 #1197, A5 #1198, A6 #1199, B0 #1200, B1 #1201, B2 #1202, B3 #1203, B4 #1204, C1 #1205, C2 #1206 and backlog #1207–#1213 | #1193 | Issues created with required labels; Phase B links #1050 retirement rows; no code changed |
 | 2026-12-22 | A2 | Long-running task stream retention and 30 s UI safety poll | #1214 (issue #1195) | Branch `feat/day2-a2-task-stream`; BFF stream keeps recent/non-terminal rows with bounded LIMIT and coalesced ordering, task-list `terminal_within`/`resource_kinds` filters and `event_unix_ms`; UI safety poll with bounded occurrence dedupe and watched-resource scoping; workspace nextest 6229 passed, workspace clippy/doc and UI check/tests/build green |
 | 2026-12-22 | A1 | Instance detail self-refresh and observed-state action clearing | #1215 (issue #1194) | Branch `feat/day2-a1-detail-refresh`; controller force-revalidates detail cache at 2 s/10 s, pauses while hidden, retains ready data on transient failures, clears pending on observed target/terminal task/timeout notice; cachedFetch invalidation/ordering hardening; UI check (0 errors/warnings, size guard), 166 files/1483 Vitest tests, build and 19 lifecycle e2e tests green |
+
+## 6. Next execution batch plan (2026-12-22)
+
+This batch completes the independent Phase A UI work and starts the low-risk
+Phase B/C stepping stones that do not depend on A4/A5 landing first. Each WP is
+implemented in its own worktree, passes a read-only review loop until clean,
+and is then opened as a separate PR from current `origin/main`.
+
+### Scope for this batch
+
+| WP | Issue | Branch | Primary scope | Validation |
+|---|---|---|---|---|
+| A3 | #1196 | `feat/day2-a3-power-toolbar` | Compact icon-only power group, Pause/Resume, tooltips, pending/disabled states, More menu, e2e/accessibility updates | UI check (size guard), Vitest, build, lifecycle-actions and ux15 e2e |
+| A4 | #1197 | `feat/day2-a4-hardware-tab` | Hardware tab with stopped-VM CPU/memory edit through `mutateWithRefresh`, `expected_generation` payload, disabled live-resize reason, focused tests | UI check (size guard), Vitest, build, relevant e2e |
+| A6 | #1199 | `feat/day2-a6-ui-correctness` | Snapshot refresh on mutations, boot-log polling vs truthful Streaming label, rename placeholder truthfulness, network delete action | UI check (size guard), Vitest, build, relevant e2e |
+| B0 | #1200 | `feat/day2-b0-disk-resize-endpoint` | Fix agent legacy `resize_disk` to `/api/v1/vm.resize-disk`, assert path/body in unit test, update CH reference note | targeted cargo check/test/clippy plus workspace checks required for Rust changes |
+| C2 | #1206 | `feat/day2-c2-cli-ergonomics` | chvctl env/profiles, confirmation/`--yes`, clean JSON/YAML stdout, filters, completion, TLS CA, output/docs truthfulness | targeted chvctl checks plus workspace Rust checks; CLI contract tests |
+
+### Explicitly deferred
+
+- **A5 #1198** — waits for A4's Hardware tab to land; implementing it from
+  current `main` would either duplicate A4's component tree or create a stacked
+  branch, which breaks the branch-per-WP rule.
+- **B1 #1201, B2 #1202, B3 #1203** — sequential high-risk Core/lifecycle
+  packages; need retirement-row updates, additive migration pinning and
+  high-risk disclosure as separate PRs after B0.
+- **B4 #1204** — design/ADR first; no implementation in this batch.
+- **C1 #1205** — split by dependency after A5/B1/B3.
+
+### Review and completion gates
+
+1. Run validation named for the WP; record exact commands and results.
+2. Run a read-only review loop on each branch covering correctness, scope,
+   hard-rule compliance, accessibility, error/disabled-state truthfulness and
+   test quality; fix findings and re-review until clean.
+3. Before commit/PR, run the forbidden-closing-keyword grep from §2 and use
+   `Refs #N` only. Never stage generated `gen/rust` or untracked test output.
+4. Open each PR separately after its review loop is clean, with validation
+   evidence and stated known limitations. Do not merge in this batch unless
+   separately instructed.
+5. Append §5 execution rows when each WP completes.
