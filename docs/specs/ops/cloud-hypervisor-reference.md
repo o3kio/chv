@@ -119,7 +119,7 @@ Available as soon as cloud-hypervisor starts, on the Unix socket from `--api-soc
 | Coredump VM | `/vm.coredump` | `VmCoredumpData` | N/A | **VM paused** (x86_64 + guest_debug only) |
 | Restore VM | `/vm.restore` | `RestoreConfig` | N/A | Created but not booted |
 | Resize VM | `/vm.resize` | `VmResize` | N/A | VM booted |
-| Resize disk (available in the pinned v53.0 — added upstream v50.0, #7476; not exercised by CHV) | `/vm.resize-disk` | `VmResizeDisk` | N/A | VM created |
+| Resize disk (available in the pinned v53.0 — added upstream v50.0, #7476; sent only by the legacy `resize_disk` path — core-managed fails closed until B3, and this endpoint is unit-tested against a fake VMM rather than live-KVM-qualified; `VmResizeDisk` body is `{"id":"<disk_id>","desired_size":<bytes>}` per the pinned v53.0 OpenAPI) | `/vm.resize-disk` | `VmResizeDisk` | N/A | VM created |
 | Resize memory zone | `/vm.resize-zone` | `VmResizeZone` | N/A | VM booted |
 | VM info | `/vm.info` | N/A | `VmInfo` | VM created |
 | VM counters | `/vm.counters` | N/A | `VmCounters` | VM booted |

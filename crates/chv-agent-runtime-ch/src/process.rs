@@ -10901,10 +10901,16 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         info!(vm_id = %vm_id, disk_id = %disk_id, new_size = new_size_bytes, op = operation_id.unwrap_or("-"), "resizing disk via ch api");
 
-        let body = format!(r#"{{"id":"{}","new_size":{}}}"#, disk_id, new_size_bytes);
+        // Pinned Cloud Hypervisor v53.0 OpenAPI `VmResizeDisk`:
+        // {"id": "<disk id>", "desired_size": <bytes>}.
+        let body = serde_json::json!({
+            "id": disk_id,
+            "desired_size": new_size_bytes,
+        })
+        .to_string();
         let status =
-            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.resize-zone", Some(&body)).await?;
-        Self::expect_status(status, "vm.resize-zone")?;
+            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.resize-disk", Some(&body)).await?;
+        Self::expect_status(status, "vm.resize-disk")?;
         Ok(())
     }
 
@@ -24248,6 +24254,76 @@ mod tests {
         assert!(requests[0].starts_with("GET /api/v1/vm.info"));
         assert!(requests[1].starts_with("PUT /api/v1/vm.resize"));
         teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// #1200: legacy disk resize must call Cloud Hypervisor's
+    /// `PUT /api/v1/vm.resize-disk` with the pinned v53.0 `VmResizeDisk`
+    /// body schema (`id` + `desired_size` in bytes), not the memory-zone
+    /// endpoint or a `new_size` field.
+    #[tokio::test]
+    async fn legacy_resize_disk_puts_vm_resize_disk_with_vm_resize_disk_body() {
+        use std::io::{Read as _, Write as _};
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let vm_id = "vm-legacy-resize-disk";
+        let vm_dir = dir.path().join("vms").join(vm_id);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_entry(&adapter, vm_id, &vm_dir, false).await;
+
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            let (header_end, content_length) = loop {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0, "request ended before headers and body completed");
+                request.extend_from_slice(&buf[..n]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..pos]);
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= pos + 4 + length {
+                        break (pos, length);
+                    }
+                }
+            };
+            let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let body =
+                String::from_utf8_lossy(&request[header_end + 4..header_end + 4 + content_length])
+                    .into_owned();
+            conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            (head, body)
+        });
+
+        adapter
+            .resize_disk(
+                vm_id,
+                "vol-resize",
+                4 * 1024 * 1024 * 1024,
+                Some("op-resize-disk"),
+            )
+            .await
+            .expect("legacy disk resize must succeed against the fake VMM");
+        let (head, body) = server.join().unwrap();
+        assert_eq!(
+            head.lines().next().unwrap(),
+            "PUT /api/v1/vm.resize-disk HTTP/1.1",
+            "legacy disk resize must target the resize-disk endpoint"
+        );
+        assert_eq!(
+            body, r#"{"desired_size":4294967296,"id":"vol-resize"}"#,
+            "legacy disk resize must send the v53.0 VmResizeDisk schema"
+        );
     }
 
     /// E07.2d: `respawn_vmm` replays `vm-config.json` verbatim as the
