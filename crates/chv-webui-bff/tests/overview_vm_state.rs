@@ -282,6 +282,31 @@ async fn seed_vm(
     .expect("seed vm_observed_state");
 }
 
+/// Seed a live VM with an explicit observed power state.
+async fn seed_vm_with_power(
+    state: &AppState,
+    vm_id: &str,
+    desired_power_state: &str,
+    observed_runtime_status: &str,
+    observed_health: &str,
+    observed_power_state: &str,
+) {
+    seed_vm_rows(state, vm_id, desired_power_state).await;
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status, \
+          observed_power_state) \
+         VALUES (?, 0, ?, 'n-1', NULL, ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(observed_runtime_status)
+    .bind(observed_health)
+    .bind(observed_power_state)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state with observed_power_state");
+}
+
 /// Seed a live VM whose observed `health_status` is SQL `NULL`.
 async fn seed_vm_null_health(
     state: &AppState,
@@ -389,5 +414,200 @@ async fn overview_separates_desired_and_observed_running() {
         body["vms_observed_unknown"].as_i64(),
         Some(2),
         "observed-unknown is total minus known: {body}"
+    );
+}
+
+#[tokio::test]
+async fn overview_uses_explicit_observed_power_and_authority_precedence() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    // Explicit observed Running with honestly-Unknown health is a real
+    // observed running VM (core-managed).
+    seed_vm_with_power(
+        &state,
+        "vm-explicit-running",
+        "Running",
+        "Running",
+        "unknown",
+        "Running",
+    )
+    .await;
+    // Explicit observed Stopped overrides desired Running.
+    seed_vm_with_power(
+        &state,
+        "vm-explicit-stopped",
+        "Running",
+        "Running",
+        "unknown",
+        "Stopped",
+    )
+    .await;
+    // Stale explicit Running cannot hide authority Failed/Pending.
+    seed_vm_with_power(
+        &state,
+        "vm-failed-stale",
+        "Running",
+        "Failed",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm_with_power(
+        &state,
+        "vm-pending-stale",
+        "Running",
+        "Pending",
+        "unknown",
+        "Running",
+    )
+    .await;
+    // Legacy real-health Running remains observed when explicit power is
+    // absent/unknown.
+    seed_vm_with_power(
+        &state,
+        "vm-legacy-health",
+        "Running",
+        "Running",
+        "healthy",
+        "unknown",
+    )
+    .await;
+    // Desired-only projection with no explicit/health observation.
+    seed_vm_with_power(
+        &state,
+        "vm-desired-only",
+        "Running",
+        "Running",
+        "unknown",
+        "unknown",
+    )
+    .await;
+
+    let (status, body) = post_with_token(state.clone(), "/v1/overview", &token, "{}").await;
+    assert_eq!(status, StatusCode::OK, "overview body: {body}");
+    assert_eq!(body["vms_total"].as_i64(), Some(6), "body: {body}");
+    assert_eq!(
+        body["vms_observed_running"].as_i64(),
+        Some(2),
+        "only explicit-running and legacy-health-running are observed running: {body}"
+    );
+    assert_eq!(
+        body["vms_running"].as_i64(),
+        Some(2),
+        "compatibility field must stay observed-known: {body}"
+    );
+    assert_eq!(
+        body["vms_observed_known"].as_i64(),
+        Some(5),
+        "explicit observed + authority states are known; desired-only is unknown: {body}"
+    );
+    assert_eq!(
+        body["vms_observed_unknown"].as_i64(),
+        Some(1),
+        "body: {body}"
+    );
+}
+
+/// `/v1/metrics` uses the same explicit-observed-power qualification as the
+/// VM views: explicit running/stopped wins over legacy health, authority
+/// Failed/Pending excludes stale explicit observation, and desired-only
+/// projections never count as running.
+#[tokio::test]
+async fn metrics_uses_explicit_observed_power_and_authority_precedence() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    seed_vm_with_power(
+        &state,
+        "vm-explicit-running",
+        "Running",
+        "Running",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm_with_power(
+        &state,
+        "vm-explicit-stopped",
+        "Running",
+        "Running",
+        "healthy",
+        "Stopped",
+    )
+    .await;
+    seed_vm_with_power(
+        &state,
+        "vm-failed-stale",
+        "Running",
+        "Failed",
+        "healthy",
+        "Running",
+    )
+    .await;
+    seed_vm_with_power(
+        &state,
+        "vm-pending-stale",
+        "Running",
+        "Pending",
+        "healthy",
+        "Running",
+    )
+    .await;
+    seed_vm_with_power(
+        &state,
+        "vm-legacy-health",
+        "Running",
+        "Running",
+        "healthy",
+        "unknown",
+    )
+    .await;
+    seed_vm_with_power(
+        &state,
+        "vm-desired-only",
+        "Running",
+        "Running",
+        "unknown",
+        "unknown",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO vm_metrics \
+             (vm_id, collected_at, cpu_percent, memory_bytes_used, memory_bytes_total) VALUES \
+         ('vm-explicit-running', '2026-01-01T00:00:00Z', 10.0, 1073741824, 8589934592), \
+         ('vm-explicit-stopped', '2026-01-01T00:00:00Z', 20.0, 2147483648, 8589934592), \
+         ('vm-failed-stale', '2026-01-01T00:00:00Z', 30.0, 3221225472, 8589934592), \
+         ('vm-pending-stale', '2026-01-01T00:00:00Z', 30.0, 3221225472, 8589934592), \
+         ('vm-legacy-health', '2026-01-01T00:00:00Z', 40.0, 4294967296, 8589934592), \
+         ('vm-desired-only', '2026-01-01T00:00:00Z', 50.0, 5368709120, 8589934592)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_metrics");
+
+    let (status, body) = post_with_token(state.clone(), "/v1/metrics", &token, "{}").await;
+    assert_eq!(status, StatusCode::OK, "metrics body: {body}");
+    assert_eq!(body["vms"]["total"].as_i64(), Some(6), "body: {body}");
+    assert_eq!(
+        body["vms"]["running"].as_i64(),
+        Some(2),
+        "only explicit-running and legacy-health-running are running: {body}"
+    );
+    assert_eq!(
+        body["vms"]["stopped"].as_i64(),
+        Some(1),
+        "explicit observed Stopped wins over legacy health: {body}"
+    );
+    let top = body["top_consumers"].as_array().expect("top_consumers");
+    let top_ids: Vec<&str> = top
+        .iter()
+        .map(|row| row["vm_id"].as_str().expect("vm_id"))
+        .collect();
+    assert_eq!(
+        top_ids,
+        vec!["vm-legacy-health", "vm-explicit-running"],
+        "top consumers must exclude authority and non-explicit non-legacy rows: {body}"
     );
 }

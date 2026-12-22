@@ -17,16 +17,33 @@ pub async fn get_metrics(
         .await
         .unwrap_or(0);
 
-    // Only observed-known states are counted: core-managed agents report
-    // the desired state as runtime_status with health "Unknown" (observed
-    // power state is not reported yet), so counting by runtime_status
-    // alone would present desired-Running as running workloads.
+    // Only observed-known states are counted. An explicit observed power
+    // state wins; otherwise a legacy real health observation of
+    // runtime_status qualifies. A core-managed desired projection with
+    // unknown health is never counted as running/stopped.
     let vm_running: i64 = sqlx::query_scalar(
         r#"
         SELECT COUNT(*) FROM vm_observed_state vos
         JOIN live_vms v ON v.vm_id = vos.vm_id
-        WHERE vos.runtime_status = 'Running'
-          AND COALESCE(vos.health_status, 'Unknown') != 'Unknown'
+        WHERE vos.runtime_status NOT IN ('Failed', 'Pending')
+          AND (
+                (
+                    vos.observed_power_state IS NOT NULL
+                    AND TRIM(vos.observed_power_state) != ''
+                    AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    AND LOWER(TRIM(vos.observed_power_state)) = 'running'
+                )
+                OR (
+                    NOT (
+                        vos.observed_power_state IS NOT NULL
+                        AND TRIM(vos.observed_power_state) != ''
+                        AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    )
+                    AND vos.runtime_status = 'Running'
+                    AND COALESCE(TRIM(vos.health_status), 'Unknown') != ''
+                    AND LOWER(COALESCE(TRIM(vos.health_status), 'Unknown')) != 'unknown'
+                )
+              )
         "#,
     )
     .fetch_one(&state.pool)
@@ -37,8 +54,25 @@ pub async fn get_metrics(
         r#"
         SELECT COUNT(*) FROM vm_observed_state vos
         JOIN live_vms v ON v.vm_id = vos.vm_id
-        WHERE vos.runtime_status = 'Stopped'
-          AND COALESCE(vos.health_status, 'Unknown') != 'Unknown'
+        WHERE vos.runtime_status NOT IN ('Failed', 'Pending')
+          AND (
+                (
+                    vos.observed_power_state IS NOT NULL
+                    AND TRIM(vos.observed_power_state) != ''
+                    AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    AND LOWER(TRIM(vos.observed_power_state)) = 'stopped'
+                )
+                OR (
+                    NOT (
+                        vos.observed_power_state IS NOT NULL
+                        AND TRIM(vos.observed_power_state) != ''
+                        AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    )
+                    AND vos.runtime_status = 'Stopped'
+                    AND COALESCE(TRIM(vos.health_status), 'Unknown') != ''
+                    AND LOWER(COALESCE(TRIM(vos.health_status), 'Unknown')) != 'unknown'
+                )
+              )
         "#,
     )
     .fetch_one(&state.pool)
@@ -88,7 +122,26 @@ pub async fn get_metrics(
             GROUP BY vm_id
         ) latest ON m.vm_id = latest.vm_id AND m.collected_at = latest.latest
         JOIN live_vms v ON v.vm_id = m.vm_id
-        JOIN vm_observed_state s ON s.vm_id = m.vm_id AND s.runtime_status = 'Running' AND COALESCE(s.health_status, 'Unknown') != 'Unknown'
+        JOIN vm_observed_state s ON s.vm_id = m.vm_id
+         AND s.runtime_status NOT IN ('Failed', 'Pending')
+         AND (
+              (
+                  s.observed_power_state IS NOT NULL
+                  AND TRIM(s.observed_power_state) != ''
+                  AND LOWER(TRIM(s.observed_power_state)) != 'unknown'
+                  AND LOWER(TRIM(s.observed_power_state)) = 'running'
+              )
+              OR (
+                  NOT (
+                      s.observed_power_state IS NOT NULL
+                      AND TRIM(s.observed_power_state) != ''
+                      AND LOWER(TRIM(s.observed_power_state)) != 'unknown'
+                  )
+                  AND s.runtime_status = 'Running'
+                  AND COALESCE(TRIM(s.health_status), 'Unknown') != ''
+                  AND LOWER(COALESCE(TRIM(s.health_status), 'Unknown')) != 'unknown'
+              )
+             )
         ORDER BY m.memory_bytes_used DESC
         LIMIT 10
         "#,

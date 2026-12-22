@@ -1,6 +1,7 @@
 use axum::{extract::State, response::Json, Extension};
 use serde_json::{json, Value};
 
+use super::power_state::{explicit_observed_power, is_authority_state, is_volume_freeing_state};
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
@@ -1551,25 +1552,34 @@ pub async fn delete_volume(
             )));
         }
 
-        let observed_status: Option<String> =
-            sqlx::query_scalar("SELECT runtime_status FROM vm_observed_state WHERE vm_id = ?")
-                .bind(&attached_vm_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| {
-                    BffError::Internal(format!("failed to read attaching VM observed state: {}", e))
-                })?;
-        let observed_non_executing = observed_status.as_deref().is_some_and(|status| {
-            matches!(
-                status.to_ascii_lowercase().as_str(),
-                "stopped" | "failed" | "deleted"
-            )
-        });
+        let observed_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT runtime_status, observed_power_state FROM vm_observed_state WHERE vm_id = ?",
+        )
+        .bind(&attached_vm_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!("failed to read attaching VM observed state: {}", e))
+        })?;
+        let (observed_runtime_status, observed_power_state) =
+            observed_state.unwrap_or((None, None));
+        // Authority Failed/Pending wins over stale explicit observation; else
+        // explicit observed power wins over legacy runtime_status.
+        let effective_status: Option<&str> =
+            if is_authority_state(observed_runtime_status.as_deref()) {
+                observed_runtime_status.as_deref()
+            } else {
+                explicit_observed_power(observed_power_state.as_deref())
+                    .or(observed_runtime_status.as_deref())
+            };
+        let observed_non_executing = effective_status.is_some_and(is_volume_freeing_state);
         if !observed_non_executing {
             tracing::warn!(
                 %volume_id,
                 %attached_vm_id,
-                observed = ?observed_status,
+                runtime_status = ?observed_runtime_status,
+                observed_power_state = ?observed_power_state,
+                effective_status = ?effective_status,
                 "delete_volume: rejecting delete of a volume attached to a deleting VM that is still observed executing"
             );
             return Err(BffError::BadRequest(format!(
@@ -1579,7 +1589,7 @@ pub async fn delete_volume(
                  no force delete",
                 volume_id,
                 attached_vm_id,
-                observed_status.as_deref().unwrap_or("unknown")
+                effective_status.unwrap_or("unknown")
             )));
         }
     }

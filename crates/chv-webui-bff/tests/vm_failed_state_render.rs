@@ -313,6 +313,29 @@ async fn seed_observed_state(
     .expect("seed vm_observed_state");
 }
 
+/// Seed an observed row with both health and an explicit observed power state.
+async fn seed_observed_state_with_power(
+    state: &AppState,
+    vm_id: &str,
+    runtime_status: &str,
+    health_status: &str,
+    observed_power_state: &str,
+) {
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, node_id, last_error, health_status, \
+          observed_power_state) \
+         VALUES (?, 0, ?, 'n-1', NULL, ?, ?)",
+    )
+    .bind(vm_id)
+    .bind(runtime_status)
+    .bind(health_status)
+    .bind(observed_power_state)
+    .execute(&state.pool)
+    .await
+    .expect("seed vm_observed_state with observed_power_state");
+}
+
 /// #799: seed an observed row with a real (non-Unknown) health status.
 async fn seed_observed_state_with_health(
     state: &AppState,
@@ -406,6 +429,65 @@ async fn node_detail_hosted_vm_list_renders_failed_over_desired_state() {
     assert_eq!(observed["desired_power_state"], "Running");
     assert_eq!(observed["observed_power_state"], "Running");
     assert_eq!(observed["power_state_source"], "observed");
+}
+
+/// Node hosted-VM rows apply the same authority-first > explicit observed
+/// power precedence as the VM list/detail: a stale observed Running on a
+/// Failed/Pending create cannot hide the authority state, and a real explicit
+/// observation wins over the desired projection even when health is Unknown.
+#[tokio::test]
+async fn node_detail_hosted_vms_qualify_explicit_observed_power_and_authority() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+
+    seed_vm_on_node(&state, "vm-observed-running", "Stopped").await;
+    seed_observed_state_with_power(
+        &state,
+        "vm-observed-running",
+        "Running",
+        "unknown",
+        "Running",
+    )
+    .await;
+    seed_vm_on_node(&state, "vm-failed-stale", "Running").await;
+    seed_observed_state_with_power(&state, "vm-failed-stale", "Failed", "unknown", "Running").await;
+    seed_vm_on_node(&state, "vm-pending-stale", "Running").await;
+    seed_observed_state_with_power(&state, "vm-pending-stale", "Pending", "unknown", "Running")
+        .await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/nodes/get",
+        &token,
+        r#"{"node_id":"n-1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "node detail body: {body}");
+
+    let hosted = body["hostedVms"].as_array().expect("hostedVms array");
+    let find = |vm_id: &str| {
+        hosted
+            .iter()
+            .find(|vm| vm["vm_id"] == vm_id)
+            .unwrap_or_else(|| panic!("hosted VM {vm_id} missing: {hosted:?}"))
+    };
+
+    let observed = find("vm-observed-running");
+    assert_eq!(observed["power_state"], "Running", "{observed:?}");
+    assert_eq!(observed["desired_power_state"], "Stopped", "{observed:?}");
+    assert_eq!(observed["observed_power_state"], "Running", "{observed:?}");
+    assert_eq!(observed["power_state_source"], "observed", "{observed:?}");
+
+    let failed = find("vm-failed-stale");
+    assert_eq!(failed["power_state"], "Failed", "{failed:?}");
+    assert_eq!(failed["observed_power_state"], "Failed", "{failed:?}");
+    assert_eq!(failed["power_state_source"], "authority", "{failed:?}");
+
+    let pending = find("vm-pending-stale");
+    assert_eq!(pending["power_state"], "Pending", "{pending:?}");
+    assert_eq!(pending["observed_power_state"], "Pending", "{pending:?}");
+    assert_eq!(pending["power_state_source"], "authority", "{pending:?}");
 }
 
 #[tokio::test]

@@ -212,7 +212,18 @@ pub async fn get_network(
         Some(r) => {
             let attached_vms = sqlx::query_as::<_, AttachedVmRow>(
                 r#"SELECT v.vm_id, v.display_name,
-                          COALESCE(vos.runtime_status, 'unknown') AS runtime_status,
+                          CASE
+                              WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status
+                              WHEN vos.observed_power_state IS NOT NULL
+                                   AND TRIM(vos.observed_power_state) != ''
+                                   AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                                  THEN TRIM(vos.observed_power_state)
+                              WHEN vos.health_status IS NOT NULL
+                                   AND TRIM(vos.health_status) != ''
+                                   AND LOWER(TRIM(vos.health_status)) != 'unknown'
+                                  THEN vos.runtime_status
+                              ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
+                          END AS runtime_status,
                           nv.ip_address, nv.mac_address
                    FROM vm_nic_desired_state nv
                    JOIN live_vms v ON nv.vm_id = v.vm_id

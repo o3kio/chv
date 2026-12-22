@@ -465,6 +465,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/design/row-16-volume-resize.md`, and `docs/OPERATIONS.md`.
 
 ### Fixed
+- **Core-managed VM status truthfulness (#799).** Added the additive
+  `VmStateReport.observed_power_state` field and nullable
+  `vm_observed_state.observed_power_state` column. Core-managed agents now
+  report real hypervisor observations (keeping health `Unknown` when
+  unmeasured), persist lifecycle observations to Core through the bound
+  authority, and the BFF qualifies authority `Failed`/`Pending`, explicit
+  observed power, legacy health observation, and desired state in that order
+  across list/detail/sidebar/overview/metrics/cluster/action paths. Header,
+  list, sidebar, console, and actions now agree, and Start/Run is disabled
+  when the VM is observed Running. Legacy unknown-health behavior remains
+  preserved.
 - **Qualification recovery expectations after rc.22 (#1100).** The `main`
   harness now settles/reaps the m4.5 Leg G create-time VMM and proves LV OFD
   lock availability before out-of-band seeding; tests #1057 automatic

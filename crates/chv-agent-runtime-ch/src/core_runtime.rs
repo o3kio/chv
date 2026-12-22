@@ -48,8 +48,8 @@ use cellhv_core_operations::{
 };
 use cellhv_core_types::{
     migration_cancel_operation_id, migration_operation_id, MigrationId, MigrationMode,
-    MigrationPhase, MigrationRole, OperationKind, RequestedPowerState, StorageAttachmentRef,
-    VmDefinition, VmId,
+    MigrationPhase, MigrationRole, ObservedPowerState, OperationKind, RequestedPowerState,
+    StorageAttachmentRef, VmDefinition, VmId,
 };
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
@@ -597,6 +597,71 @@ impl CloudHypervisorCoreRuntime {
         match self.migration_authority.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Map Cloud Hypervisor's `vm.info` state to Core's observed power
+    /// vocabulary. `Shutdown` is a stopped guest (`--no-shutdown` keeps only
+    /// the VMM shell); any other state is the non-running `Created` shell.
+    fn observed_power_state_from_ch_state(state: &str) -> ObservedPowerState {
+        if state.eq_ignore_ascii_case("Running") {
+            ObservedPowerState::Running
+        } else if state.eq_ignore_ascii_case("Paused") {
+            ObservedPowerState::Paused
+        } else if state.eq_ignore_ascii_case("Shutdown") {
+            ObservedPowerState::Stopped
+        } else {
+            ObservedPowerState::Created
+        }
+    }
+
+    /// Best-effort observation of the adapter's actual VM power state.
+    /// Returns `None` when the probe fails; callers must not infer a state
+    /// from a failed probe.
+    async fn observe_power_state(&self, vm_id: &str) -> Option<ObservedPowerState> {
+        match self.adapter.vm_info(vm_id).await {
+            Ok(info) => Some(Self::observed_power_state_from_ch_state(&info.state)),
+            Err(error) => {
+                debug!(
+                    vm_id,
+                    error = %error,
+                    "observed power-state probe failed; leaving Core observed state unchanged"
+                );
+                None
+            }
+        }
+    }
+
+    /// Persist an observed VM power state through the bound Core authority.
+    /// Runtimes without a bound authority (unit/integration doubles) are a
+    /// no-op; persistence failures are logged and never mask a successful
+    /// lifecycle effect.
+    async fn persist_observed_power_state(&self, vm_id: &str, observed: ObservedPowerState) {
+        let Some(authority) = self.bound_migration_authority() else {
+            return;
+        };
+        let Ok(parsed) = VmId::new(vm_id) else {
+            warn!(
+                vm_id,
+                "cannot persist observed power state for an invalid vm id"
+            );
+            return;
+        };
+        if let Err(error) = authority.persist_observed_vm_state(parsed, observed).await {
+            warn!(
+                vm_id,
+                observed = ?observed,
+                error = %error,
+                "failed to persist observed VM power state; continuing"
+            );
+        }
+    }
+
+    /// Probe the adapter and persist its actual state when observable. A
+    /// failed probe never overwrites persisted state with a guess.
+    async fn refresh_observed_power_state(&self, vm_id: &str) {
+        if let Some(observed) = self.observe_power_state(vm_id).await {
+            self.persist_observed_power_state(vm_id, observed).await;
         }
     }
 
@@ -1193,6 +1258,11 @@ impl CloudHypervisorCoreRuntime {
                 .await;
             return Err(Self::map_err(e));
         }
+        // The adapter accepted the create: the VMM shell is materialised
+        // (CH state `Created`). A requested Running create boots below and
+        // updates this to Running on success.
+        self.persist_observed_power_state(vm_id, ObservedPowerState::Created)
+            .await;
 
         // Record the in-memory handle map so a later delete can drain it.
         //
@@ -2629,11 +2699,13 @@ impl CloudHypervisorCoreRuntime {
             .map_err(|_| RuntimeFailure::InvalidRequest)?
             .as_str();
         self.consult_resume_fence(vm_id, op_id).await?;
-        self.adapter
-            .resume_vm(vm_id, Some(op_id))
-            .await
-            .map_err(Self::map_err)?;
+        if let Err(error) = self.adapter.resume_vm(vm_id, Some(op_id)).await {
+            self.refresh_observed_power_state(vm_id).await;
+            return Err(Self::map_err(error));
+        }
         self.admit_resume(vm_id, op_id).await;
+        self.persist_observed_power_state(vm_id, ObservedPowerState::Running)
+            .await;
         Ok(())
     }
 
@@ -2656,9 +2728,12 @@ impl CloudHypervisorCoreRuntime {
                 error = %error,
                 "adapter boot failed"
             );
+            self.refresh_observed_power_state(vm_id).await;
             return Err(Self::map_err(error));
         }
         self.admit_start(vm_id, op_id).await;
+        self.persist_observed_power_state(vm_id, ObservedPowerState::Running)
+            .await;
         Ok(())
     }
 
@@ -2683,11 +2758,13 @@ impl CloudHypervisorCoreRuntime {
             }
             OperationKind::RebootVm => {
                 self.consult_start_fence(vm_id, op_id).await?;
-                self.adapter
-                    .reboot_vm(vm_id, Some(op_id))
-                    .await
-                    .map_err(Self::map_err)?;
+                if let Err(error) = self.adapter.reboot_vm(vm_id, Some(op_id)).await {
+                    self.refresh_observed_power_state(vm_id).await;
+                    return Err(Self::map_err(error));
+                }
                 self.admit_start(vm_id, op_id).await;
+                self.persist_observed_power_state(vm_id, ObservedPowerState::Running)
+                    .await;
             }
             _ => return Err(RuntimeFailure::InvalidRequest),
         }
@@ -3667,10 +3744,22 @@ impl CloudHypervisorCoreRuntime {
             .snapshot_vm_lifecycle(vm_id.as_str(), &destination, op_id, &gate)
             .await
         {
-            Ok(()) => Ok(None),
-            Err(SnapshotVmFailure::Inspect(error)) => Err(Self::map_err(error)),
-            Err(SnapshotVmFailure::Pause(error)) => Err(Self::map_snapshot_lifecycle_err(error)),
-            Err(SnapshotVmFailure::Snapshot(error)) => Err(Self::map_snapshot_lifecycle_err(error)),
+            Ok(()) => {
+                self.refresh_observed_power_state(vm_id.as_str()).await;
+                Ok(None)
+            }
+            Err(SnapshotVmFailure::Inspect(error)) => {
+                self.refresh_observed_power_state(vm_id.as_str()).await;
+                Err(Self::map_err(error))
+            }
+            Err(SnapshotVmFailure::Pause(error)) => {
+                self.refresh_observed_power_state(vm_id.as_str()).await;
+                Err(Self::map_snapshot_lifecycle_err(error))
+            }
+            Err(SnapshotVmFailure::Snapshot(error)) => {
+                self.refresh_observed_power_state(vm_id.as_str()).await;
+                Err(Self::map_snapshot_lifecycle_err(error))
+            }
             Err(SnapshotVmFailure::Resume(error)) => {
                 // The guest was paused and the snapshot may have succeeded,
                 // but it could not be proven running again. Never
@@ -3682,6 +3771,7 @@ impl CloudHypervisorCoreRuntime {
                     error = ?error,
                     "vm snapshot resume failed; the guest may remain paused"
                 );
+                self.refresh_observed_power_state(vm_id.as_str()).await;
                 Err(RuntimeFailure::Ambiguous)
             }
             Err(SnapshotVmFailure::SnapshotAndResume { snapshot, resume }) => {
@@ -3692,6 +3782,7 @@ impl CloudHypervisorCoreRuntime {
                     resume_error = ?resume,
                     "vm snapshot and resume both failed; the guest may remain paused"
                 );
+                self.refresh_observed_power_state(vm_id.as_str()).await;
                 Err(RuntimeFailure::Ambiguous)
             }
             Err(SnapshotVmFailure::ResumeRefused {
@@ -3703,6 +3794,7 @@ impl CloudHypervisorCoreRuntime {
                 // indeterminate (post-send OutcomeUnknown/Timeout), preserve
                 // that ambiguity: the artifact may be partial or committed, so
                 // a definite Conflict/Failed would be wrong.
+                self.refresh_observed_power_state(vm_id.as_str()).await;
                 if snapshot_error
                     .as_ref()
                     .is_some_and(Self::snapshot_error_is_ambiguous)
@@ -4022,6 +4114,11 @@ impl CloudHypervisorCoreRuntime {
                                     operation_id = op_id,
                                     "snapshot restore is already complete: restored VM is paused"
                                 );
+                                self.persist_observed_power_state(
+                                    vm_id.as_str(),
+                                    ObservedPowerState::Paused,
+                                )
+                                .await;
                                 Ok(None)
                             }
                             CoreMarkerVmProbe::Live { state } => {
@@ -4124,6 +4221,8 @@ impl CloudHypervisorCoreRuntime {
                 return Err(RuntimeFailure::Conflict);
             }
         }
+        self.persist_observed_power_state(vm_id, ObservedPowerState::Paused)
+            .await;
         info!(
             vm_id = vm_id,
             operation_id = op_id,
@@ -5925,9 +6024,14 @@ impl CloudHypervisorCoreRuntime {
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
             if record.local_phase == MigrationPhase::Completed {
-                return self
+                let result = self
                     .drain_completed_migration_cancellation(&authority, &operation_id)
                     .await;
+                if result.is_ok() {
+                    self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Stopped)
+                        .await;
+                }
+                return result;
             }
             self.drain_terminal_pre_send_migration_cancellation(&authority, &operation_id, &record)
                 .await?;
@@ -5980,6 +6084,8 @@ impl CloudHypervisorCoreRuntime {
                         );
                         return Err(RuntimeFailure::MigrationCutoverUnknown);
                     }
+                    self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Stopped)
+                        .await;
                     return Ok(None);
                 }
                 Err(error) => {
@@ -6468,6 +6574,8 @@ impl CloudHypervisorCoreRuntime {
                     );
                     return Err(RuntimeFailure::MigrationCutoverUnknown);
                 }
+                self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Stopped)
+                    .await;
                 Ok(None)
             }
             Err(ChvError::MigrationSourceResumed { .. }) => {
@@ -6537,6 +6645,8 @@ impl CloudHypervisorCoreRuntime {
                         )
                         .await);
                 }
+                self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
+                    .await;
                 Err(RuntimeFailure::MigrationSourceResumed)
             }
             Err(error) => {
@@ -6721,9 +6831,14 @@ impl CloudHypervisorCoreRuntime {
         let operation_id = operation.operation.id.clone();
         if record.terminal_at.is_some() {
             if record.local_phase == MigrationPhase::Completed {
-                return self
+                let result = self
                     .drain_completed_migration_cancellation(&authority, &operation_id)
                     .await;
+                if result.is_ok() {
+                    self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
+                        .await;
+                }
+                return result;
             }
             self.drain_terminal_pre_send_migration_cancellation(&authority, &operation_id, &record)
                 .await?;
@@ -6785,6 +6900,8 @@ impl CloudHypervisorCoreRuntime {
                     )
                     .await);
             }
+            self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
+                .await;
             let completion = if record.local_phase == MigrationPhase::NeedsAttention {
                 authority
                     .resolve_migration_needs_attention_forward_complete(
@@ -7954,6 +8071,8 @@ impl CloudHypervisorCoreRuntime {
                     .await);
             }
         }
+        self.persist_observed_power_state(vm_id.as_str(), ObservedPowerState::Running)
+            .await;
 
         if let Err(error) = authority
             .record_migration_activation_observed(migration_id.clone(), operation_id.clone(), None)
@@ -8104,18 +8223,17 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             }
             OperationKind::StopVm => {
                 // Stop without force (matches the legacy lifecycle contract).
-                self.adapter
-                    .stop_vm(
-                        operation
-                            .operation
-                            .require_vm_id()
-                            .map_err(|_| RuntimeFailure::InvalidRequest)?
-                            .as_str(),
-                        false,
-                        Some(op_id),
-                    )
-                    .await
-                    .map_err(Self::map_err)?;
+                let vm_id = operation
+                    .operation
+                    .require_vm_id()
+                    .map_err(|_| RuntimeFailure::InvalidRequest)?
+                    .as_str();
+                if let Err(error) = self.adapter.stop_vm(vm_id, false, Some(op_id)).await {
+                    self.refresh_observed_power_state(vm_id).await;
+                    return Err(Self::map_err(error));
+                }
+                self.persist_observed_power_state(vm_id, ObservedPowerState::Stopped)
+                    .await;
                 Ok(None)
             }
             OperationKind::RebootVm => {
@@ -8123,17 +8241,17 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                 Ok(None)
             }
             OperationKind::PauseVm => {
-                self.adapter
-                    .pause_vm(
-                        operation
-                            .operation
-                            .require_vm_id()
-                            .map_err(|_| RuntimeFailure::InvalidRequest)?
-                            .as_str(),
-                        Some(op_id),
-                    )
-                    .await
-                    .map_err(Self::map_err)?;
+                let vm_id = operation
+                    .operation
+                    .require_vm_id()
+                    .map_err(|_| RuntimeFailure::InvalidRequest)?
+                    .as_str();
+                if let Err(error) = self.adapter.pause_vm(vm_id, Some(op_id)).await {
+                    self.refresh_observed_power_state(vm_id).await;
+                    return Err(Self::map_err(error));
+                }
+                self.persist_observed_power_state(vm_id, ObservedPowerState::Paused)
+                    .await;
                 Ok(None)
             }
             OperationKind::ResumeVm => {

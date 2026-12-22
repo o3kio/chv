@@ -6,6 +6,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use super::power_state::{explicit_observed_power, is_authority_state, is_quiescent_for_resize};
 use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::handlers::hypervisor_settings::validate_vm_overrides;
 use crate::handlers::list_query::{
@@ -46,7 +47,17 @@ pub async fn list_vms(
     let filters = parse_filters(&payload)?;
 
     let node_expr = "COALESCE(vos.node_id, vds.target_node_id, v.node_id)";
-    let power_state_expr = "CASE WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
+    let power_state_expr = "CASE \
+        WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status \
+        WHEN vos.observed_power_state IS NOT NULL \
+             AND TRIM(vos.observed_power_state) != '' \
+             AND LOWER(TRIM(vos.observed_power_state)) != 'unknown' \
+            THEN TRIM(vos.observed_power_state) \
+        WHEN vos.health_status IS NOT NULL \
+             AND TRIM(vos.health_status) != '' \
+             AND LOWER(vos.health_status) != 'unknown' \
+            THEN vos.runtime_status \
+        ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
     let mut where_sql = String::from(" WHERE 1=1");
     let mut bindings: Vec<String> = Vec::new();
     let mut applied: BTreeMap<String, String> = BTreeMap::new();
@@ -184,19 +195,27 @@ pub async fn list_vms(
             -- snapshot restore fences on. Missing desired-state row reads as 0.
             COALESCE(vds.desired_generation, 0) AS desired_generation,
             CASE
+                WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status
+                WHEN vos.observed_power_state IS NOT NULL
+                     AND TRIM(vos.observed_power_state) != ''
+                     AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    THEN TRIM(vos.observed_power_state)
                 WHEN vos.health_status IS NOT NULL
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN vos.runtime_status
-                WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
                 ELSE NULL
             END AS observed_power_state,
             CASE
+                WHEN vos.runtime_status IN ('Failed', 'Pending') THEN 'authority'
+                WHEN vos.observed_power_state IS NOT NULL
+                     AND TRIM(vos.observed_power_state) != ''
+                     AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    THEN 'observed'
                 WHEN vos.health_status IS NOT NULL
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN 'observed'
-                WHEN vos.runtime_status = 'Failed' THEN 'authority'
                 WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
                 ELSE 'unknown'
             END AS power_state_source,
@@ -281,7 +300,17 @@ pub async fn list_vms(
 fn vm_sort_clause(sort: &SortState) -> Result<(String, String), BffError> {
     let key = sort.field.trim().to_ascii_lowercase();
     let node_expr = "COALESCE(vos.node_id, vds.target_node_id, v.node_id)";
-    let power_state_expr = "CASE WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
+    let power_state_expr = "CASE \
+        WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status \
+        WHEN vos.observed_power_state IS NOT NULL \
+             AND TRIM(vos.observed_power_state) != '' \
+             AND LOWER(TRIM(vos.observed_power_state)) != 'unknown' \
+            THEN TRIM(vos.observed_power_state) \
+        WHEN vos.health_status IS NOT NULL \
+             AND TRIM(vos.health_status) != '' \
+             AND LOWER(vos.health_status) != 'unknown' \
+            THEN vos.runtime_status \
+        ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown') END";
     let (canonical, expression, nullable) = match key.as_str() {
         "vm_id" | "vmid" | "id" => ("vm_id", "v.vm_id", false),
         "name" | "display_name" | "displayname" => ("name", "LOWER(v.display_name)", false),
@@ -334,9 +363,19 @@ pub async fn get_vm(
             v.vm_id,
             v.display_name AS name,
             COALESCE(vos.node_id, vds.target_node_id, v.node_id) AS node_id,
-            -- #368 P3: same Failed-wins precedence as the list view.
+            -- Explicit observed power wins over the desired projection;
+            -- legacy health observation and #368 P3 Failed-wins retain
+            -- their precedence for reports without explicit power.
             CASE
-                WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
+                WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status
+                WHEN vos.observed_power_state IS NOT NULL
+                     AND TRIM(vos.observed_power_state) != ''
+                     AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    THEN TRIM(vos.observed_power_state)
+                WHEN vos.health_status IS NOT NULL
+                     AND TRIM(vos.health_status) != ''
+                     AND LOWER(vos.health_status) != 'unknown'
+                    THEN vos.runtime_status
                 ELSE COALESCE(vds.desired_power_state, vos.runtime_status, 'Unknown')
             END AS power_state,
             -- #799: same qualified desired/observed/authority fields as the
@@ -345,19 +384,27 @@ pub async fn get_vm(
             -- P5-L4: same generation exposure as the list view.
             COALESCE(vds.desired_generation, 0) AS desired_generation,
             CASE
+                WHEN vos.runtime_status IN ('Failed', 'Pending') THEN vos.runtime_status
+                WHEN vos.observed_power_state IS NOT NULL
+                     AND TRIM(vos.observed_power_state) != ''
+                     AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    THEN TRIM(vos.observed_power_state)
                 WHEN vos.health_status IS NOT NULL
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN vos.runtime_status
-                WHEN vos.runtime_status = 'Failed' THEN vos.runtime_status
                 ELSE NULL
             END AS observed_power_state,
             CASE
+                WHEN vos.runtime_status IN ('Failed', 'Pending') THEN 'authority'
+                WHEN vos.observed_power_state IS NOT NULL
+                     AND TRIM(vos.observed_power_state) != ''
+                     AND LOWER(TRIM(vos.observed_power_state)) != 'unknown'
+                    THEN 'observed'
                 WHEN vos.health_status IS NOT NULL
                      AND TRIM(vos.health_status) != ''
                      AND LOWER(vos.health_status) != 'unknown'
                     THEN 'observed'
-                WHEN vos.runtime_status = 'Failed' THEN 'authority'
                 WHEN vds.desired_power_state IS NOT NULL THEN 'desired'
                 ELSE 'unknown'
             END AS power_state_source,
@@ -1949,9 +1996,9 @@ pub async fn resize_vm(
     // gate is inside the same BEGIN IMMEDIATE transaction as the desired-state
     // write so a concurrent start cannot race between the check and accept.
     // Missing or unrecognized states fail closed.
-    let power_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+    let power_state: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         r#"
-        SELECT vds.desired_power_state, vos.runtime_status
+        SELECT vds.desired_power_state, vos.runtime_status, vos.observed_power_state
         FROM vm_desired_state vds
         LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id
         WHERE vds.vm_id = ?
@@ -1961,20 +2008,29 @@ pub async fn resize_vm(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to check vm power state: {}", e)))?;
-    let (desired_power_state, observed_runtime_status) = power_state.ok_or_else(|| {
-        BffError::Conflict(format!(
-            "vm {vm_id} has no desired state and cannot be resized"
-        ))
-    })?;
+    let (desired_power_state, observed_runtime_status, explicit_observed_power_state) = power_state
+        .ok_or_else(|| {
+            BffError::Conflict(format!(
+                "vm {vm_id} has no desired state and cannot be resized"
+            ))
+        })?;
     let desired_stopped = matches!(desired_power_state.as_deref(), Some("Stopped" | "Created"));
-    let observed_stopped = matches!(
-        observed_runtime_status.as_deref(),
-        None | Some("Stopped" | "Created" | "Shutdown")
-    );
+    // Authority Failed/Pending fails closed even with stale explicit observed
+    // power. An explicit observation then wins over the legacy runtime_status.
+    let observed_stopped = if is_authority_state(observed_runtime_status.as_deref()) {
+        false
+    } else if let Some(observed) = explicit_observed_power(explicit_observed_power_state.as_deref())
+    {
+        is_quiescent_for_resize(observed)
+    } else {
+        observed_runtime_status
+            .as_deref()
+            .is_none_or(is_quiescent_for_resize)
+    };
     if !desired_stopped || !observed_stopped {
         return Err(BffError::Conflict(format!(
-            "vm {vm_id} must be stopped before resize (desired_power_state={:?}, runtime_status={:?})",
-            desired_power_state, observed_runtime_status
+            "vm {vm_id} must be stopped before resize (desired_power_state={:?}, runtime_status={:?}, observed_power_state={:?})",
+            desired_power_state, observed_runtime_status, explicit_observed_power_state
         )));
     }
 

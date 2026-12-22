@@ -181,6 +181,37 @@ fn network_usage_lookup(config: &AgentConfig) -> Arc<dyn chv_hypervisor_api::Net
     }
 }
 
+/// Map Cloud Hypervisor's `vm.info` state to the additive wire observed-power
+/// vocabulary and Core's observed power enum. `Shutdown` is a stopped guest
+/// (`--no-shutdown` keeps only the VMM shell); any other state is the
+/// non-running `Created` shell. Callers must only invoke this with a real
+/// adapter observation (never a failed probe).
+fn observed_power_state_from_ch_state(
+    state: &str,
+) -> (&'static str, cellhv_core_types::ObservedPowerState) {
+    if state.eq_ignore_ascii_case("Running") {
+        ("Running", cellhv_core_types::ObservedPowerState::Running)
+    } else if state.eq_ignore_ascii_case("Paused") {
+        ("Paused", cellhv_core_types::ObservedPowerState::Paused)
+    } else if state.eq_ignore_ascii_case("Shutdown") {
+        ("Stopped", cellhv_core_types::ObservedPowerState::Stopped)
+    } else {
+        ("Created", cellhv_core_types::ObservedPowerState::Created)
+    }
+}
+
+/// Whether a latest-create journal status is an authority state that must win
+/// over (and suppress) any explicit observed-power report.
+fn latest_create_status_is_authority(status: cellhv_core_types::OperationStatus) -> bool {
+    matches!(
+        status,
+        cellhv_core_types::OperationStatus::Failed
+            | cellhv_core_types::OperationStatus::Unsupported
+            | cellhv_core_types::OperationStatus::Accepted
+            | cellhv_core_types::OperationStatus::Running
+    )
+}
+
 /// Inventory cadence: the first tick after startup, then every 30 s
 /// (6 × 5 s ticks). The first report is not an optimization: the control
 /// plane marks a node's inventory stale after 45 s
@@ -3930,6 +3961,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await;
 
         let mut reported = reconciler.reported_vms().await;
+        let mut core_authority_vms = std::collections::HashSet::new();
+        let mut core_observed_states: std::collections::HashMap<
+            String,
+            cellhv_core_types::ObservedPowerState,
+        > = std::collections::HashMap::new();
         // #368 P1: in core-managed mode, merge the journal's latest-create
         // states into the report set BEFORE emitting — a terminally failed
         // create must report Failed with its public-safe code (never the
@@ -3939,6 +3975,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(owner) = &core_owner {
             match owner.authority().latest_create_states().await {
                 Ok(latest) => {
+                    for (vm_id, state) in &latest {
+                        if state
+                            .as_ref()
+                            .is_some_and(|state| latest_create_status_is_authority(state.status))
+                        {
+                            core_authority_vms.insert(vm_id.as_str().to_owned());
+                        }
+                    }
                     reported = apply_core_create_states(reported, latest);
                 }
                 Err(error) => {
@@ -3949,8 +3993,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            match owner.authority().vms().await {
+                Ok(vms) => {
+                    for vm in vms {
+                        core_observed_states
+                            .insert(vm.id.as_str().to_owned(), vm.observed_power_state);
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "failed to read Core VM observed power states; \
+                         reporting adapter observations without refreshing Core"
+                    );
+                }
+            }
         }
         for vm in reported {
+            // Core-managed real observation: probe the hypervisor for every
+            // reported VM whose create authority is not Failed/Pending. An
+            // absent/failed probe reports no explicit observation (never a
+            // guess from the desired projection). A successful probe also
+            // refreshes Core's persisted observed state when it changed, so
+            // migration acceptance and post-restart adoption see real state.
+            let observed_power_state = if core_owner.is_some()
+                && !core_authority_vms.contains(&vm.vm_id)
+            {
+                match process_adapter.observed_vm_state(&vm.vm_id).await {
+                    Some(ch_state) => {
+                        let (wire, observed) = observed_power_state_from_ch_state(&ch_state);
+                        if core_observed_states.get(&vm.vm_id).copied() != Some(observed) {
+                            if let Some(owner) = &core_owner {
+                                match cellhv_core_types::VmId::new(&vm.vm_id) {
+                                    Ok(vm_id) => {
+                                        if let Err(error) = owner
+                                            .authority()
+                                            .persist_observed_vm_state(vm_id, observed)
+                                            .await
+                                        {
+                                            warn!(
+                                                vm_id = %vm.vm_id,
+                                                %error,
+                                                "failed to refresh Core observed VM power state from adapter; continuing"
+                                            );
+                                        } else {
+                                            core_observed_states.insert(vm.vm_id.clone(), observed);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        warn!(
+                                            vm_id = %vm.vm_id,
+                                            %error,
+                                            "cannot refresh Core observed VM power state for invalid vm id; continuing"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        wire.to_string()
+                    }
+                    None => String::new(),
+                }
+            } else {
+                String::new()
+            };
             let mut counters = control_plane_node_api::control_plane_node_api::VmStateReport {
                 node_id: node_id.clone(),
                 vm_id: vm.vm_id.clone(),
@@ -3961,8 +4067,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // successful start, Unhealthy after a recorded failure). A VM
                 // whose explicit start timed out is Running + Unhealthy with
                 // the typed BOOT_DID_NOT_EXECUTE last_error, never a healthy
-                // Running phantom. Core-managed telemetry still reports the
-                // desired-state phantom, so its observed health stays Unknown.
+                // Running phantom. Core-managed telemetry reports desired
+                // runtime_status plus the separate explicit observed-power
+                // field; health stays honestly Unknown when unmeasured.
                 health_status: if core_owner.is_some() {
                     "Unknown"
                 } else {
@@ -3982,6 +4089,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 disk_bytes_written: 0,
                 net_bytes_rx: 0,
                 net_bytes_tx: 0,
+                observed_power_state,
             };
 
             if vm.runtime_status == "Running" {
@@ -4230,6 +4338,47 @@ mod tests {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
     use tonic::transport::{Certificate, Identity, ServerTlsConfig};
     use tonic::{Request, Response, Status};
+
+    #[test]
+    fn observed_power_state_from_ch_state_maps_all_states() {
+        use cellhv_core_types::ObservedPowerState;
+        assert_eq!(
+            observed_power_state_from_ch_state("Running"),
+            ("Running", ObservedPowerState::Running)
+        );
+        assert_eq!(
+            observed_power_state_from_ch_state("Paused"),
+            ("Paused", ObservedPowerState::Paused)
+        );
+        assert_eq!(
+            observed_power_state_from_ch_state("Shutdown"),
+            ("Stopped", ObservedPowerState::Stopped)
+        );
+        assert_eq!(
+            observed_power_state_from_ch_state("Created"),
+            ("Created", ObservedPowerState::Created)
+        );
+        assert_eq!(
+            observed_power_state_from_ch_state("BreakPoint"),
+            ("Created", ObservedPowerState::Created)
+        );
+    }
+
+    #[test]
+    fn latest_create_authority_statuses_are_failed_and_in_flight_only() {
+        use cellhv_core_types::OperationStatus;
+        for status in [
+            OperationStatus::Failed,
+            OperationStatus::Unsupported,
+            OperationStatus::Accepted,
+            OperationStatus::Running,
+        ] {
+            assert!(latest_create_status_is_authority(status), "{status:?}");
+        }
+        assert!(!latest_create_status_is_authority(
+            OperationStatus::Succeeded
+        ));
+    }
 
     #[test]
     fn enrollment_is_eligible_only_when_incomplete_and_token_readable() {

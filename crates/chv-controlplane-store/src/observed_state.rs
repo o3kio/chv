@@ -54,7 +54,8 @@ INSERT INTO vm_observed_state (
     last_transition_at,
     last_error,
     observed_at,
-    updated_at
+    updated_at,
+    observed_power_state
 )
 SELECT
     $1,
@@ -67,7 +68,8 @@ SELECT
     CASE WHEN $8 IS NULL THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch') END,
     $9,
     strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $10 / 1000.0, 'unixepoch'),
+    $11
 WHERE NOT EXISTS (
     -- #855: a succeeded `DeleteVm` is an internal tombstone whose observed
     -- row was stamped `Deleted` when the delete completed. Agent telemetry
@@ -93,7 +95,8 @@ ON CONFLICT (vm_id) DO UPDATE SET
     last_transition_at = EXCLUDED.last_transition_at,
     last_error = EXCLUDED.last_error,
     observed_at = EXCLUDED.observed_at,
-    updated_at = EXCLUDED.updated_at
+    updated_at = EXCLUDED.updated_at,
+    observed_power_state = EXCLUDED.observed_power_state
 WHERE EXISTS (
     -- #855: never overwrite the `Deleted` stamp on a succeeded-delete
     -- tombstone, even for a report whose generation is newer.
@@ -1648,6 +1651,7 @@ impl ObservedStateRepository {
             .bind(input.last_transition_unix_ms)
             .bind(&input.last_error)
             .bind(input.observed_unix_ms)
+            .bind(&input.observed_power_state)
             .execute(&self.pool)
             .await;
 
@@ -2541,6 +2545,10 @@ pub struct VmObservedStateInput {
     pub observed_generation: Generation,
     pub runtime_status: String,
     pub health_status: Option<String>,
+    /// Explicit observed power state (`Running`, `Stopped`, ...). `None`
+    /// means no explicit observation was available; it is never derived from
+    /// `runtime_status`/desired projection.
+    pub observed_power_state: Option<String>,
     pub node_id: Option<NodeId>,
     pub cloud_hypervisor_pid: Option<i32>,
     pub api_socket_path: Option<String>,
