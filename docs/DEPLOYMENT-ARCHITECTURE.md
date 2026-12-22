@@ -637,12 +637,18 @@ found it.
   quick-install plaintext configs from pre-D7 installs are not silently
   converted on upgrade.
 
-- Host reboot is not provable on the qualification topology; the
-  four-daemon cold restart + cold reconcile leg is the labeled subset.
+- **Maintainer qualification ruling (2026-12-22):** the normal test substrate is
+  nested virtualization on the current host. When a test runs there without
+  problems, bare-metal/physical-hardware behavior is assumed equivalent; the
+  separate bare-metal and host reboot/power-cut qualification legs tracked by
+  #1059 are waived. Evidence below still records that runs were nested KVM and
+  does not claim a physical-host run occurred.
+- Host reboot is not run as a qualification leg on the current topology; the
+  four-daemon cold restart + cold reconcile leg is the labeled subset. Under
+  the 2026-12-22 ruling, hardware reboot/power-cut behavior is assumed
+  equivalent to the passing current-host nested runs.
 - Lifecycle evidence is single-VM, single-node, serial. Concurrency evidence
   is limited to the bounded M4.8 read/write workload.
-- Nested virtualization only; bare-metal KVM behavior is not separately
-  evidenced.
 - All M4.8 numbers are baselines on this host; no scale claims derivable.
 - Multi-host qualification is unprovable on the qualification infrastructure
   (declaration §5); qualified capability is capped at KVM-VERIFIED. E01's

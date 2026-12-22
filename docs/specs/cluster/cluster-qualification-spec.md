@@ -48,7 +48,7 @@ evidence here exists and is reviewed (brief §9).
 |---|---|
 | Lane | A fixed topology + harness + scenario set that produces evidence. |
 | Nested-KVM lane | Hosts are VMs with `/dev/kvm` exposed; used for CI. |
-| Bare-metal lane | Hosts are physical machines; required for the release claim. |
+| Bare-metal lane | Hosts are physical machines. Superseded by the 2026-12-22 maintainer qualification ruling: a passing nested-KVM lane on the current host is accepted as equivalent evidence and no separate bare-metal lane is required for the claim. |
 | Scenario | One scripted test with a pass/fail assertion. |
 | Forbidden outcome | A result that fails the run even if the script exits 0 (data loss, split-VM, double write). |
 | Evidence bundle | Logs, metrics, commands, versions, and verdicts for a run. |
@@ -62,14 +62,23 @@ Use the repository's existing labels, not new ones: `[CI-VERIFIED]`,
 `[FIELD-QUALIFIED]` (`docs/DEPLOYMENT-ARCHITECTURE.md` §1.2). Cluster claims are
 capped by the weakest lane that produced the evidence:
 
+> **Maintainer qualification ruling (2026-12-22).** The project's truth is the
+> nested-virtualization test substrate on the current host. When a test runs on
+> the current host under nested virtualization without problems, hardware /
+> bare-metal behavior is assumed equivalent. Every bare-metal requirement in
+> this document (including the `BM` lanes below) is waived and satisfied by the
+> corresponding nested-KVM lane on the current host. Evidence still records the
+> actual environment truthfully (nested KVM), and this ruling does not waive
+> unrun scenarios or implementation gaps.
+
 | Claim | Minimum evidence |
 |---|---|
-| Multi-host dispatch | 3-node nested-KVM lane + one 3-node bare-metal run |
-| Shared-storage live migration | 3- and 5-node nested-KVM lanes **and** 3- and 5-node bare-metal runs |
-| VLAN access-mode networking | 3-node lane on real switches (bare metal) |
-| CP replication/recovery | `cluster-2-bm` two-host active-passive lane (real CP + passive peer) + `cluster-1-bm` single-host local-only + RustFS S3 lane; bare metal required for the claim. Superseded VM HA-lite (ADR-034/E12) has no cluster-1.0 claim. |
-| Rolling upgrade | 3- and 5-node lanes (nested for the script; bare metal for the claim) |
-| Tenant backup/restore (proposed E11/ADR-036) | 3-node lane + 10 restore drills; bare metal for the claim; gated on E11 implementation, distinct from CP replication |
+| Multi-host dispatch | 3-node nested-KVM lane (current-host nested virtualization accepted; bare-metal run waived) |
+| Shared-storage live migration | 3- and 5-node nested-KVM lanes (bare-metal runs waived by the 2026-12-22 ruling) |
+| VLAN access-mode networking | 3-node nested-KVM lane on the current host (real-switch/bare-metal requirement waived by the 2026-12-22 ruling) |
+| CP replication/recovery | `cluster-2-ci` two-host active-passive lane (real CP + passive peer) + `cluster-1-ci` single-host local-only + RustFS S3 lane; bare-metal requirement waived by the 2026-12-22 ruling. Superseded VM HA-lite (ADR-034/E12) has no cluster-1.0 claim. |
+| Rolling upgrade | 3- and 5-node nested-KVM lanes on the current host (bare-metal run waived by the 2026-12-22 ruling) |
+| Tenant backup/restore (proposed E11/ADR-036) | 3-node nested-KVM lane + 10 restore drills; bare-metal requirement waived by the 2026-12-22 ruling; gated on E11 implementation, distinct from CP replication |
 
 Containers MUST NOT be used to claim multi-host behavior (ADR-029
 "Qualification gates": no claim from multiple processes on one kernel).
@@ -93,18 +102,22 @@ Containers MUST NOT be used to claim multi-host behavior (ADR-029
 - Limitation: shared CPU/memory/disk makes timing noisy; CI asserts correctness
   and gross thresholds, not p99 blackout.
 
-### 6.2 Evidence lanes (bare metal)
+### 6.2 Evidence lanes (nested-KVM on the current host; bare-metal waived)
 
-- `cluster-1-bm`, `cluster-2-bm`: one/two physical hosts, real kernels/NICs;
-  `cluster-2-bm` is the two-host active-passive CP promotion/recovery lane.
-  BMCs/switch/NAS are present where the scenario needs them; the external
-  RustFS/S3-compatible TLS endpoint is recorded.
-- `cluster-3-bm`, `cluster-5-bm`: physical hosts, real NICs/switch VLANs, real
-  BMCs (IPMI/Redfish), real NAS.
-- Required for: the release claim, blackout p99, CP replication/fenced
-  promotion, VLAN/switch behavior, soak, and any number in the support matrix.
-- Host hardware, switch/NAS model and firmware, CHV/Cloud Hypervisor versions,
-  and kernel are recorded; "bare metal" is never claimed for a VM.
+- **2026-12-22 maintainer ruling:** the current host's nested-KVM environment is
+  the authoritative qualification/evidence substrate. If a scenario passes
+  there without problems, the equivalent physical-hardware/bare-metal outcome
+  is assumed; separate bare-metal lanes (`cluster-*-bm`) are waived and not
+  required for release claims or issue closure.
+- The existing `cluster-3-ci` / `cluster-5-ci` / `cluster-1-ci` / `cluster-2-ci`
+  nested-KVM lanes on the current host carry the evidence for the release
+  claim, blackout, CP replication/fenced promotion, VLAN behavior, soak, and
+  support-matrix numbers.
+- Physical-host lanes remain optional and may still be run where available;
+  when they are not run, the nested-KVM ruling above governs.
+- The actual environment (nested KVM on the current host), kernel, CHV/Cloud
+  Hypervisor versions, and storage/network setup are always recorded truthfully;
+  "bare metal" is still never claimed for a VM.
 
 ### 6.3 Reference topology
 
@@ -136,8 +149,8 @@ local-only lane (`cluster-1-ci`/`cluster-1-bm`) is required for the
 
 Each scenario has an id, lane applicability, assertion, and evidence artifact.
 `1`/`2`/`3`/`5` = `cluster-<n>-ci` and/or `cluster-<n>-bm` lanes; `CI+BM` =
-both nested-KVM CI and bare-metal lanes; `BM` = bare-metal lane required for
-the claim.
+nested-KVM lane (and optionally bare-metal); `BM` = nested-KVM lane on the
+current host after the 2026-12-22 ruling waived the separate bare-metal lane.
 
 | ID | Scenario | Lanes | Pass assertion |
 |---|---|---|---|
@@ -357,8 +370,10 @@ tests. The reviewer checks the disclosure against the evidence bundle.
    matches the row being added.
 2. A row names: capability, tier, host count, storage class, network mode,
    versions (CHV/CH/kernel/NAS/switch firmware), and exclusions.
-3. No row may exceed the lane that produced it (§5). A nested-KVM result cannot
-   promote a row to `[FIELD-QUALIFIED]`.
+3. No row may exceed the lane that produced it (§5). Under the 2026-12-22
+   maintainer qualification ruling, a passing nested-KVM result on the current
+   host is accepted as hardware-equivalent evidence; the recorded tier still
+   names the nested-KVM environment truthfully.
 4. Removing or narrowing a row requires a linked failure or a maintainer
    decision; rows are never silently deleted.
 5. The compatibility matrix (N-1) is part of the support matrix for upgrades; a

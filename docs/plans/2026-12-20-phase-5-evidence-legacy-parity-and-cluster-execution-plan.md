@@ -667,6 +667,10 @@ These are docs/metadata maintenance, not closure-by-prose:
 5. **#1059 gate status:** bare-metal KVM/reboot/power-cut as a stable
    promotion gate vs disclosed post-v0.4.0 production-hardening gap, and
    whether/when a bare-metal runner and power control are funded.
+   **Decided 2026-12-22 (maintainer ruling):** nested virtualization on the
+   current host is the project truth; passing nested runs are assumed
+   equivalent to hardware, and the separate bare-metal/reboot/power-cut legs
+   are waived. See `docs/specs/cluster/cluster-qualification-spec.md` §5.
 6. **#1028 validator:** name hardware validator owner/host before option A
    work; confirm it starts only after stable and requires a new RC/Stage C
    window.
@@ -674,6 +678,11 @@ These are docs/metadata maintenance, not closure-by-prose:
    human-study participants (≥3 unfamiliar + ≥2 experienced where available),
    or explicitly record the evidence as outstanding and keep #1123/#1133/#1117
    truthful.
+   **Decided 2026-12-22 (maintainer ruling):** the remaining real-AT and
+   operator-session gaps are explicitly waived; automated evidence plus the
+   recorded blanket user confirmation are accepted for closure of
+   #1187/#1123/#1133/#1175/#1117. See
+   `docs/evidence/webui-ux/evidence.md` § Status.
 8. **E14 start gate:** confirm E09 M4 and E11 key-separation prerequisites
    remain mandatory (or approve an explicit amendment with scope/evidence
    rationale) before P5-C5 implementation.
