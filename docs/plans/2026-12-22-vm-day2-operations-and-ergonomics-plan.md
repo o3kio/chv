@@ -266,3 +266,4 @@ B0 ─► B1(step1) ─► B2 ─► B3(step1) ─► C1 ─► B1(step2)/B3(ste
 |---|---|---|---|---|
 | 2026-12-22 | plan | Critique and plan created from verified code at `16edcdb4` | this commit | No code changed |
 | 2026-12-22 | WP0 | Filed tracking epic #1193 with child issues A1 #1194, A2 #1195, A3 #1196, A4 #1197, A5 #1198, A6 #1199, B0 #1200, B1 #1201, B2 #1202, B3 #1203, B4 #1204, C1 #1205, C2 #1206 and backlog #1207–#1213 | #1193 | Issues created with required labels; Phase B links #1050 retirement rows; no code changed |
+| 2026-12-22 | A2 | Long-running task stream retention and 30 s UI safety poll | #1214 (issue #1195) | Branch `feat/day2-a2-task-stream`; BFF stream keeps recent/non-terminal rows with bounded LIMIT and coalesced ordering, task-list `terminal_within`/`resource_kinds` filters and `event_unix_ms`; UI safety poll with bounded occurrence dedupe and watched-resource scoping; workspace nextest 6229 passed, workspace clippy/doc and UI check/tests/build green |
