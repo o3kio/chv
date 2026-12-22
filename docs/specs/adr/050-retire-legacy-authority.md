@@ -27,6 +27,11 @@ Relationship to existing decisions:
 - **Uses** the existing maintainer removal target (`2027-06-30`) and exit
   criteria in the [authority-mode feature matrix](../ops/mode-feature-matrix.md).
   It **supersedes no ADR** and creates no new authority.
+- **Related proposed design (not implemented):**
+  [ADR-052](052-live-vm-cpu-memory-hotplug-reservations.md) defines a
+  design-only create-time reservation model for future live CPU/memory
+  updates. It changes no status, does not implement or advertise live resize,
+  and leaves row 7 closed only for stopped/next-boot compute updates.
 
 The freeze rule and the retirement sequence below are decisions made by this
 record. The target date is the maintainer target already recorded in the mode
@@ -259,6 +264,7 @@ reviewed migration:
 
 - [Authority-mode feature matrix](../ops/mode-feature-matrix.md)
 - [Legacy authority retirement inventory and parity checklist](../ops/legacy-authority-retirement.md)
+- [ADR-052: Live VM CPU and Memory Hotplug Reservations and Update Model](052-live-vm-cpu-memory-hotplug-reservations.md)
 - [CellHV Core legacy gRPC adapter](../cellhv-core-legacy-grpc-adapter.md)
 - [CellHV Core startup authority coordinator](../cellhv-core-startup-authority.md)
 - [CellHV NodeCache migration contract](../cellhv-nodecache-migration.md)
