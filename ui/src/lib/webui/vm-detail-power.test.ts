@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { VmDetailModel } from './vm-detail-model.ts';
 import {
 	actionPowerState,
+	isVmStarting,
 	normalizeTone,
 	powerStatusValue,
 	reportedPowerLabel,
@@ -189,5 +190,53 @@ describe('vm-detail-power', () => {
 				})
 			)
 		).toBe('Stopped');
+	});
+
+	it('treats desired-running without a matching observation as starting', () => {
+		expect(
+			isVmStarting(
+				summary({
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: 'Stopped'
+				})
+			)
+		).toBe(true);
+		expect(
+			isVmStarting(
+				summary({
+					power_state: 'Starting',
+					desired_power_state: 'Running',
+					observed_power_state: null
+				})
+			)
+		).toBe(true);
+		expect(
+			isVmStarting(
+				summary({
+					power_state: 'Stopped',
+					desired_power_state: 'Stopped',
+					observed_power_state: 'Stopped'
+				})
+			)
+		).toBe(false);
+		expect(
+			isVmStarting(
+				summary({
+					power_state: 'Running',
+					desired_power_state: 'Running',
+					observed_power_state: 'Running'
+				})
+			)
+		).toBe(false);
+		expect(
+			isVmStarting(
+				summary({
+					power_state: 'Paused',
+					desired_power_state: 'Running',
+					observed_power_state: 'Paused'
+				})
+			)
+		).toBe(false);
 	});
 });

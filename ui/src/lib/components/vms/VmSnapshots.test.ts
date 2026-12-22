@@ -15,7 +15,7 @@ vi.mock('#lib/stores/live-state.svelte.ts', () => ({
 	liveState: { invalidateAndRefresh: vi.fn() }
 }));
 
-import { deleteSnapshot, restoreSnapshot } from '#lib/bff/snapshots.ts';
+import { createSnapshot, deleteSnapshot, restoreSnapshot } from '#lib/bff/snapshots.ts';
 import { BFFError } from '#lib/bff/client.ts';
 import { liveState } from '#lib/stores/live-state.svelte.ts';
 import { operationOutcomes } from '#lib/stores/operation-outcome.svelte.ts';
@@ -31,7 +31,7 @@ const SNAPSHOT = {
 	status: 'ready'
 };
 
-describe('VmSnapshots delete outcomes', () => {
+describe('VmSnapshots delete synchronous contract', () => {
 	beforeEach(() => {
 		vi.restoreAllMocks();
 		vi.mocked(deleteSnapshot).mockReset();
@@ -51,50 +51,56 @@ describe('VmSnapshots delete outcomes', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: /^Delete$/ }));
 	}
 
-	it('shows an ambiguous notice and does not report success when delete has no task reference', async () => {
+	it('reloads snapshots, closes the dialog, and reports no ambiguous notice for the real delete response', async () => {
 		vi.mocked(deleteSnapshot).mockResolvedValue({
 			accepted: true,
-			task_id: null,
 			snapshot_id: 'snap-1',
 			summary: 'Snapshot snap-1 deleted'
-		} as any);
-		render(VmSnapshots, { props: { vmId: 'vm-1', snapshots: [SNAPSHOT] } });
-
-		await confirmDelete();
-
-		const notice = await screen.findByTestId('operation-outcome');
-		expect(notice.getAttribute('data-phase')).toBe('ambiguous');
-		expect(notice.textContent).toContain('Delete snapshot accepted for vm-1/snap-1');
-		expect(notice.textContent).toContain('no task reference was returned');
-		expect(notice.textContent?.toLowerCase()).not.toContain('deleted');
-		await waitFor(() => expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1));
-		expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);
-		expect(operationOutcomes.byKey('request:1')).toMatchObject({
-			phase: 'ambiguous',
-			operationId: null
 		});
-	});
-
-	it('keeps accepted-with-reference deletes in the accepted-running path', async () => {
-		vi.mocked(deleteSnapshot).mockResolvedValue({
-			accepted: true,
-			task_id: 'task-delete-1',
-			snapshot_id: 'snap-1',
-			summary: 'Deleting snapshot snap-1'
-		} as any);
-		render(VmSnapshots, { props: { vmId: 'vm-1', snapshots: [SNAPSHOT] } });
+		const onRefreshSnapshots = vi.fn().mockResolvedValue(undefined);
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
 
 		await confirmDelete();
 
 		await waitFor(() =>
-			expect(operationOutcomes.byOperationId('task-delete-1')?.phase).toBe('accepted-running')
+			expect(deleteSnapshot).toHaveBeenCalledWith(
+				{ vm_id: 'vm-1', snapshot_id: 'snap-1' },
+				'test-token'
+			)
 		);
+		await waitFor(() => expect(onRefreshSnapshots).toHaveBeenCalledTimes(1));
+		expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 		expect(screen.queryByTestId('operation-outcome')).toBeNull();
-		expect(toast.toasts.some((entry) => entry.type === 'info')).toBe(true);
-		expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);
+		expect(toast.toasts.some((entry) => entry.type === 'error')).toBe(false);
+		expect(operationOutcomes.entries).toHaveLength(0);
+	});
+
+	it('keeps the dialog open and skips reload when the post-delete refresh fails', async () => {
+		vi.mocked(deleteSnapshot).mockResolvedValue({
+			accepted: true,
+			snapshot_id: 'snap-1',
+			summary: 'Snapshot snap-1 deleted'
+		});
+		vi.mocked(liveState.invalidateAndRefresh).mockRejectedValue(
+			new Error('inventory unavailable')
+		);
+		const onRefreshSnapshots = vi.fn();
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
+
+		await confirmDelete();
+
+		const notice = await screen.findByTestId('operation-outcome');
+		expect(notice.getAttribute('data-phase')).toBe('refresh-unknown');
+		expect(notice.textContent).toContain('inventory unavailable');
+		expect(onRefreshSnapshots).not.toHaveBeenCalled();
+		expect(toast.toasts.some((entry) => entry.type === 'error')).toBe(true);
 	});
 });
-
 
 describe('VmSnapshots restore generation fencing', () => {
 	beforeEach(() => {
@@ -121,9 +127,11 @@ describe('VmSnapshots restore generation fencing', () => {
 		vi.mocked(restoreSnapshot).mockResolvedValue({
 			accepted: true,
 			task_id: 'task-restore-1',
+			snapshot_id: 'snap-1',
 			vm_id: 'vm-1',
-			summary: 'Restoring snapshot snap-1'
-		} as any);
+			summary: 'Snapshot restore accepted for VM vm-1',
+			next_refresh_path: '/v1/tasks/task-restore-1'
+		});
 		render(VmSnapshots, {
 			props: { vmId: 'vm-1', desiredGeneration: 7, snapshots: [SNAPSHOT] }
 		});
@@ -177,5 +185,179 @@ describe('VmSnapshots restore generation fencing', () => {
 		expect(alert.textContent).toContain('conflicts with the current VM generation');
 		expect(screen.queryByTestId('operation-outcome')).toBeNull();
 		expect(toast.toasts.some((entry) => entry.type === 'success')).toBe(false);
+	});
+});
+
+describe('VmSnapshots mutation success refresh hooks', () => {
+	beforeEach(() => {
+		vi.restoreAllMocks();
+		vi.mocked(createSnapshot).mockReset();
+		vi.mocked(deleteSnapshot).mockReset();
+		vi.mocked(restoreSnapshot).mockReset();
+		vi.mocked(liveState.invalidateAndRefresh).mockReset().mockResolvedValue(undefined);
+		operationOutcomes.clear();
+		toast.clear();
+	});
+
+	afterEach(() => {
+		cleanup();
+		toast.clear();
+	});
+
+	async function confirmDelete() {
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete snapshot' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Delete Snapshot' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: /^Delete$/ }));
+	}
+
+	async function confirmRestore() {
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore snapshot' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Restore Snapshot' });
+		await fireEvent.click(within(dialog).getByRole('button', { name: /^Restore$/ }));
+	}
+
+	async function submitCreate() {
+		await fireEvent.click(screen.getByRole('button', { name: /Create Snapshot/ }));
+		const dialog = await screen.findByRole('dialog', { name: 'Create Snapshot' });
+		await fireEvent.input(within(dialog).getByLabelText('Name'), {
+			target: { value: 'pre-upgrade' }
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Create Snapshot' }));
+	}
+
+	it('reloads snapshots after create succeeds', async () => {
+		vi.mocked(createSnapshot).mockResolvedValue({
+			accepted: true,
+			task_id: 'task-create-1',
+			snapshot_id: 'snap-2',
+			vm_id: 'vm-1',
+			summary: "Snapshot 'pre-upgrade' creation accepted for VM vm-1",
+			next_refresh_path: '/v1/tasks/task-create-1'
+		});
+		const onRefreshSnapshots = vi.fn().mockResolvedValue(undefined);
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
+
+		await submitCreate();
+
+		await waitFor(() =>
+			expect(createSnapshot).toHaveBeenCalledWith(
+				{ vm_id: 'vm-1', name: 'pre-upgrade' },
+				'test-token'
+			)
+		);
+		await waitFor(() => expect(onRefreshSnapshots).toHaveBeenCalledTimes(1));
+		expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('keeps the create dialog open and skips onCreated when refresh fails', async () => {
+		vi.mocked(createSnapshot).mockResolvedValue({
+			accepted: true,
+			task_id: 'task-create-1',
+			snapshot_id: 'snap-2',
+			vm_id: 'vm-1',
+			summary: "Snapshot 'pre-upgrade' creation accepted for VM vm-1",
+			next_refresh_path: '/v1/tasks/task-create-1'
+		});
+		vi.mocked(liveState.invalidateAndRefresh).mockRejectedValue(
+			new Error('inventory unavailable')
+		);
+		const onRefreshSnapshots = vi.fn();
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
+
+		await submitCreate();
+
+		await waitFor(() =>
+			expect(toast.toasts.some((entry) => entry.type === 'error')).toBe(true)
+		);
+		const dialog = screen.getByRole('dialog', { name: 'Create Snapshot' });
+		expect((within(dialog).getByLabelText('Name') as HTMLInputElement).value).toBe(
+			'pre-upgrade'
+		);
+		expect(onRefreshSnapshots).not.toHaveBeenCalled();
+		expect(operationOutcomes.entries[0]).toMatchObject({
+			phase: 'refresh-unknown',
+			refreshError: 'inventory unavailable'
+		});
+	});
+
+	it('reloads snapshots after synchronous delete succeeds', async () => {
+		vi.mocked(deleteSnapshot).mockResolvedValue({
+			accepted: true,
+			snapshot_id: 'snap-1',
+			summary: 'Snapshot snap-1 deleted'
+		});
+		const onRefreshSnapshots = vi.fn().mockResolvedValue(undefined);
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
+
+		await confirmDelete();
+
+		await waitFor(() => expect(onRefreshSnapshots).toHaveBeenCalledTimes(1));
+		expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1);
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+	});
+
+	it('reloads snapshots after restore succeeds', async () => {
+		vi.mocked(restoreSnapshot).mockResolvedValue({
+			accepted: true,
+			task_id: 'task-restore-1',
+			snapshot_id: 'snap-1',
+			vm_id: 'vm-1',
+			summary: 'Snapshot restore accepted for VM vm-1',
+			next_refresh_path: '/v1/tasks/task-restore-1'
+		});
+		const onRefreshSnapshots = vi.fn().mockResolvedValue(undefined);
+		render(VmSnapshots, {
+			props: {
+				vmId: 'vm-1',
+				desiredGeneration: 7,
+				snapshots: [SNAPSHOT],
+				onRefreshSnapshots
+			}
+		});
+
+		await confirmRestore();
+
+		await waitFor(() => expect(onRefreshSnapshots).toHaveBeenCalledTimes(1));
+		expect(liveState.invalidateAndRefresh).toHaveBeenCalledTimes(1);
+	});
+
+	it('does not reload snapshots when mutations are rejected', async () => {
+		vi.mocked(deleteSnapshot).mockRejectedValue(
+			new BFFError('snapshot deletion refused', 409, 'CONFLICT')
+		);
+		const onRefreshSnapshots = vi.fn();
+		render(VmSnapshots, {
+			props: { vmId: 'vm-1', snapshots: [SNAPSHOT], onRefreshSnapshots }
+		});
+
+		await confirmDelete();
+		await waitFor(() =>
+			expect(toast.toasts.some((entry) => entry.type === 'error')).toBe(true)
+		);
+		expect(onRefreshSnapshots).not.toHaveBeenCalled();
+		expect(screen.queryByTestId('operation-outcome')).toBeNull();
+
+		cleanup();
+		vi.mocked(restoreSnapshot).mockRejectedValue(
+			new BFFError('snapshot restore conflicts with the current VM generation', 409, 'CONFLICT')
+		);
+		render(VmSnapshots, {
+			props: {
+				vmId: 'vm-1',
+				desiredGeneration: 7,
+				snapshots: [SNAPSHOT],
+				onRefreshSnapshots
+			}
+		});
+		await confirmRestore();
+		await screen.findByTestId('snapshot-restore-error');
+		expect(onRefreshSnapshots).not.toHaveBeenCalled();
 	});
 });

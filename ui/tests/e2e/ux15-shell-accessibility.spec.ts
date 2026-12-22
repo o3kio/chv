@@ -583,7 +583,7 @@ test.describe('UX15 shell and dialogs', () => {
 		await page.getByRole('button', { name: 'More actions' }).click();
 		const menu = page.getByRole('menu', { name: /More actions for web-server/ });
 		await expect(menu.getByRole('menuitem', { name: /Migrate/ })).toBeVisible();
-		await expect(menu.getByRole('menuitem', { name: /Rename/ })).toBeVisible();
+		await expect(menu.getByRole('menuitem', { name: /Rename/ })).toHaveCount(0);
 		await expect(menu.getByRole('menuitem', { name: /Delete/ })).toBeVisible();
 		await expect(menu.getByRole('menuitem', { name: /Power Off/ })).toHaveCount(0);
 		await page.keyboard.press('Escape');

@@ -1224,15 +1224,15 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(trigger).toHaveAttribute('aria-controls', 'vm-detail-actions-menu');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 		const migrate = menu.getByRole('menuitem', { name: /Migrate/ });
-		const rename = menu.getByRole('menuitem', { name: /Rename/ });
 		const deleteItem = menu.getByRole('menuitem', { name: /Delete/ });
+		await expect(menu.getByRole('menuitem', { name: /Rename/ })).toHaveCount(0);
+		await expect(menu.getByRole('menuitem', { name: /Power Off/ })).toHaveCount(0);
 		await expect(migrate).toBeFocused();
 
 		await page.keyboard.press('ArrowDown');
-		await expect(rename).toBeFocused();
-		await expect(rename).toHaveAttribute('aria-disabled', 'true');
-		await page.keyboard.press('Enter');
-		await expect(menu).toBeVisible();
+		await expect(deleteItem).toBeFocused();
+		await page.keyboard.press('ArrowUp');
+		await expect(migrate).toBeFocused();
 		await page.keyboard.press('End');
 		await expect(deleteItem).toBeFocused();
 		await page.keyboard.press('Home');
@@ -1296,8 +1296,8 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
 		const open = menu.getByRole('menuitem', { name: 'Open' });
 		const start = menu.getByRole('menuitem', { name: /Start/ });
-		const rename = menu.getByRole('menuitem', { name: /Rename/ });
 		const deleteItem = menu.getByRole('menuitem', { name: /Delete/ });
+		await expect(menu.getByRole('menuitem', { name: /Rename/ })).toHaveCount(0);
 		await expect(open).toBeFocused();
 
 		await page.keyboard.press('ArrowDown');

@@ -10,9 +10,10 @@
 	interface Props {
 		open: boolean;
 		vmId: string;
+		onCreated?: () => void | Promise<void>;
 	}
 
-	let { open = $bindable(false), vmId }: Props = $props();
+	let { open = $bindable(false), vmId, onCreated }: Props = $props();
 
 	let createName = $state('');
 	let createDescription = $state('');
@@ -31,7 +32,9 @@
 				() => createSnapshot({ vm_id: vmId, name: createName.trim() }, token),
 				{
 					patterns: ['vms:'],
+					throwOnRefreshFailure: true,
 					errorMessage: 'Snapshot creation failed',
+					onSuccess: () => onCreated?.(),
 					operation: {
 						action: 'CreateSnapshot',
 						actionLabel: 'Create snapshot',

@@ -32,6 +32,7 @@
 		snapshots: VmSnapshotItem[];
 		snapshotsLoading: boolean;
 		snapshotsError: string | null;
+		onRefreshSnapshots?: () => void | Promise<void>;
 		events: InfrastructureEvent[];
 		eventsLoading: boolean;
 		eventsError: string | null;
@@ -51,6 +52,7 @@
 		snapshots,
 		snapshotsLoading,
 		snapshotsError,
+		onRefreshSnapshots,
 		events,
 		eventsLoading,
 		eventsError,
@@ -83,6 +85,7 @@
 		{snapshots}
 		loading={snapshotsLoading}
 		error={snapshotsError}
+		{onRefreshSnapshots}
 	/>
 {:else if detail.currentTab === 'events'}
 	<VmTasksTab {eventsLoading} {eventsError} {events} />

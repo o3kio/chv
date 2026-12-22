@@ -22,6 +22,7 @@
 		snapshots?: VmSnapshotItem[];
 		loading?: boolean;
 		error?: string | null;
+		onRefreshSnapshots?: () => void | Promise<void>;
 	}
 
 	let {
@@ -29,7 +30,8 @@
 		desiredGeneration,
 		snapshots: propSnapshots = [],
 		loading: propLoading = false,
-		error: propError = null
+		error: propError = null,
+		onRefreshSnapshots
 	}: Props = $props();
 
 	let snapshots = $state<VmSnapshotItem[]>([]);
@@ -73,6 +75,7 @@
 					patterns: ['vms:'],
 					throwOnRefreshFailure: true,
 					errorMessage: 'Snapshot restore failed',
+					onSuccess: () => onRefreshSnapshots?.(),
 					operation: {
 						action: 'RestoreSnapshot',
 						actionLabel: 'Restore snapshot',
@@ -110,8 +113,9 @@
 				{
 					patterns: ['vms:'],
 					throwOnRefreshFailure: true,
+					skipOperationNormalization: true,
 					errorMessage: 'Snapshot deletion failed',
-					allowMissingOperationReference: true,
+					onSuccess: () => onRefreshSnapshots?.(),
 					operation: {
 						action: 'DeleteSnapshot',
 						actionLabel: 'Delete snapshot',
@@ -171,7 +175,7 @@
 	/>
 </SectionCard>
 
-<VmSnapshotCreateModal bind:open={createOpen} {vmId} />
+<VmSnapshotCreateModal bind:open={createOpen} {vmId} onCreated={onRefreshSnapshots} />
 
 <!-- Restore Confirm -->
 <ConfirmAction

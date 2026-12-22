@@ -277,7 +277,6 @@ export type InstanceActionId =
   | 'shutdown'
   | 'poweroff'
   | 'migrate'
-  | 'rename'
   | 'delete';
 
 export type InstanceActionPlacement = 'toolbar' | 'menu';

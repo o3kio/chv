@@ -35,7 +35,6 @@ const ALL_ACTIONS: readonly InstanceActionId[] = [
 	'shutdown',
 	'poweroff',
 	'migrate',
-	'rename',
 	'delete'
 ];
 
@@ -87,6 +86,8 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 	const stoppedLike = isStopped || isError;
 	const observedActive = isRunning || isPaused;
 
+	// Rename is not part of the supported action set; it was removed in A6
+	// rather than exposing a dead placeholder until a backend mutation exists.
 	const defs: Record<
 		InstanceActionId,
 		Omit<InstanceActionDefinition, 'enabled' | 'disabledReason'> & {
@@ -175,15 +176,6 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 			placement: 'menu',
 			disabledReason: isUnknown ? NOT_OBSERVED : stoppedLike ? STOPPED_REASON : undefined
 		},
-		rename: {
-			id: 'rename',
-			label: 'Rename',
-			enabled: false,
-			dangerous: false,
-			requiresConfirmation: false,
-			placement: 'menu',
-			disabledReason: 'Not yet supported'
-		},
 		delete: {
 			id: 'delete',
 			label: 'Delete',
@@ -226,7 +218,6 @@ export function resolveInstanceActions(context: InstanceActionContext = {}): Ins
 
 	const roleReason = permissionReason(role, capabilities, context.roleResolved !== false);
 	for (const action of actions) {
-		if (action.id === 'rename') continue;
 		if (MUTATING_ACTIONS.has(action.id)) {
 			if (roleReason) {
 				action.enabled = false;

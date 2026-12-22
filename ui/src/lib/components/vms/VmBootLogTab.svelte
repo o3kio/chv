@@ -11,8 +11,8 @@
 </script>
 
 <SectionCard title="Serial Boot Sequence" icon={FileText}>
-	{#if bootLogLoading}
-		<p class="empty-hint">Streaming boot sequence records...</p>
+	{#if bootLogLoading && !bootLog}
+		<p class="empty-hint">Loading boot sequence records...</p>
 	{:else}
 		<pre class="boot-log">{bootLog}</pre>
 	{/if}

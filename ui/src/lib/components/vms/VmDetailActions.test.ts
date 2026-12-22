@@ -134,16 +134,14 @@ describe('VmDetailActions', () => {
 		await expectTooltip(shutdown, 'Shutdown — Requires operator or admin role');
 	});
 
-	it('keeps only Migrate, Rename and Delete in More actions', async () => {
+	it('keeps only Migrate and Delete in More actions', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
 		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
 		expect(screen.queryByRole('menuitem', { name: /Power Off/ })).toBeNull();
+		expect(screen.queryByRole('menuitem', { name: /Rename/ })).toBeNull();
+		expect(screen.queryByText('Not yet supported')).toBeNull();
 		expect(screen.getByRole('menuitem', { name: /Migrate/ })).toBeTruthy();
 		expect(screen.getByRole('menuitem', { name: /Delete/ })).toBeTruthy();
-		const rename = screen.getByRole('menuitem', { name: /Rename/ }) as HTMLButtonElement;
-		expect(rename.getAttribute('aria-disabled')).toBe('true');
-		expect(rename.hasAttribute('disabled')).toBe(false);
-		expect(screen.getByText('Not yet supported')).toBeTruthy();
 		await fireEvent.click(screen.getByRole('menuitem', { name: /Delete/ }));
 		expect(onAction).toHaveBeenCalledWith('delete');
 	});
@@ -157,7 +155,7 @@ describe('VmDetailActions', () => {
 		expect(screen.getByRole('menuitem', { name: /Migrate/ }).getAttribute('aria-disabled')).toBe('true');
 	});
 
-	it('focuses the first item on open and supports arrow, Home/End navigation including disabled items', async () => {
+	it('focuses the first item on open and supports arrow, Home/End navigation', async () => {
 		const { onAction } = renderActions({ status: 'running', role: 'admin' });
 		const trigger = screen.getByRole('button', { name: 'More actions' });
 		expect(trigger.getAttribute('aria-controls')).toBeNull();
@@ -169,29 +167,20 @@ describe('VmDetailActions', () => {
 		expect(trigger.getAttribute('aria-controls')).toBe('vm-detail-actions-menu');
 
 		const migrate = screen.getByRole('menuitem', { name: /Migrate/ });
-		const rename = screen.getByRole('menuitem', { name: /Rename/ });
 		const deleteItem = screen.getByRole('menuitem', { name: /Delete/ });
 		await waitFor(() => expect(document.activeElement).toBe(migrate));
 
 		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
-		expect(document.activeElement).toBe(rename);
-		expect(rename.getAttribute('aria-disabled')).toBe('true');
-		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
 		expect(document.activeElement).toBe(deleteItem);
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
-		expect(document.activeElement).toBe(rename);
+		expect(document.activeElement).toBe(migrate);
 		await fireEvent.keyDown(menu, { key: 'End' });
 		expect(document.activeElement).toBe(deleteItem);
 		await fireEvent.keyDown(menu, { key: 'Home' });
 		expect(document.activeElement).toBe(migrate);
 		await fireEvent.keyDown(menu, { key: 'ArrowUp' });
 		expect(document.activeElement).toBe(deleteItem);
-		await fireEvent.keyDown(menu, { key: 'Home' });
-		await fireEvent.keyDown(menu, { key: 'ArrowDown' });
-		expect(document.activeElement).toBe(rename);
-		await fireEvent.keyDown(rename, { key: 'Enter' });
 		expect(onAction).not.toHaveBeenCalled();
-		expect(screen.getByRole('menu')).toBeTruthy();
 	});
 
 	it('closes on Escape and Tab, restores focus to the More actions trigger, and lets Tab advance natively', async () => {

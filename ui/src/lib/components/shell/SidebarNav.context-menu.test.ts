@@ -149,7 +149,6 @@ describe('SidebarNav instance context menu', () => {
 			'shutdown',
 			'poweroff',
 			'migrate',
-			'rename',
 			'delete'
 		]);
 		const separator = menu.querySelector('[role="separator"]');

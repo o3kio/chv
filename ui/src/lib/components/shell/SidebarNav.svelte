@@ -5,7 +5,6 @@
 	import { selection } from '#lib/stores/selection.svelte.ts';
 	import { clearToken, getStoredRole } from '#lib/api/client.ts';
 	import { clearSessionScopedState } from '#lib/shell/session-scope.ts';
-	import { toast } from '#lib/stores/toast.svelte.ts';
 	import { resolveInstanceActions } from '#lib/shell/instance-actions.ts';
 	import { isNavTreeExpanded } from '#lib/shell/nav-infrastructure-tree.ts';
 	import { resolveContextMenuInstance } from '#lib/shell/instance-tree.ts';
@@ -146,9 +145,6 @@
 				break;
 			case 'delete':
 				deleteDialogInstance = inst;
-				break;
-			case 'rename':
-				toast.info('Rename is not yet supported');
 				break;
 		}
 	}
