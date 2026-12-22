@@ -54,7 +54,12 @@ describe('NetworkActions delete', () => {
 	}
 
 	it('submits delete through mutateWithRefresh and returns to the networks list', async () => {
-		vi.mocked(deleteNetwork).mockResolvedValue(undefined);
+		vi.mocked(deleteNetwork).mockResolvedValue({
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			summary: "Deleted network 'net-1'"
+		});
 		vi.mocked(mutateWithRefresh).mockImplementation(async (mutator: () => Promise<unknown>) => {
 			await mutator();
 			return {} as never;
@@ -88,7 +93,12 @@ describe('NetworkActions delete', () => {
 			409,
 			'CONFLICT'
 		);
-		vi.mocked(deleteNetwork).mockResolvedValue(undefined);
+		vi.mocked(deleteNetwork).mockResolvedValue({
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			summary: "Deleted network 'net-1'"
+		});
 		vi.mocked(mutateWithRefresh).mockImplementation(async (mutator: () => Promise<unknown>) => {
 			await mutator();
 			throw refusal;
@@ -112,7 +122,12 @@ describe('NetworkActions delete', () => {
 			409,
 			'CONFLICT'
 		);
-		vi.mocked(deleteNetwork).mockResolvedValue(undefined);
+		vi.mocked(deleteNetwork).mockResolvedValue({
+			accepted: true,
+			task_id: null,
+			network_id: 'net-1',
+			summary: "Deleted network 'net-1'"
+		});
 		vi.mocked(mutateWithRefresh).mockImplementation(async (mutator: () => Promise<unknown>) => {
 			await mutator();
 			throw refusal;

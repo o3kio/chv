@@ -220,4 +220,138 @@ describe('VmBootLogController', () => {
 		await vi.advanceTimersByTimeAsync(BOOT_LOG_POLL_INTERVAL_MS * 2);
 		expect(fetchBootLog).toHaveBeenCalledTimes(2);
 	});
+
+	it('aborts an in-flight fetch on destroy and ignores its late settlement', async () => {
+		let signal: AbortSignal | undefined;
+		let resolveRequest!: (value: { content: string }) => void;
+		const fetchBootLog = vi.fn((_vmId: string, requestSignal?: AbortSignal) => {
+			signal = requestSignal;
+			return new Promise<{ content: string }>((resolve) => {
+				resolveRequest = resolve;
+			});
+		});
+		const { controller } = createController({ fetchBootLog });
+
+		controller.start();
+		await flushMicrotasks();
+		expect(fetchBootLog).toHaveBeenCalledTimes(1);
+		expect(signal).toBeInstanceOf(AbortSignal);
+		expect(signal?.aborted).toBe(false);
+
+		controller.destroy();
+		expect(signal?.aborted).toBe(true);
+		resolveRequest({ content: 'stale after destroy' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('');
+		expect(controller.loading).toBe(false);
+	});
+
+	it('aborts an in-flight load on tab deactivation and starts fresh on rapid re-entry', async () => {
+		let tab = 'boot-log';
+		const signals: AbortSignal[] = [];
+		const resolvers: Array<(value: { content: string }) => void> = [];
+		const fetchBootLog = vi.fn((_vmId: string, signal?: AbortSignal) => {
+			if (signal) signals.push(signal);
+			return new Promise<{ content: string }>((resolve) => {
+				resolvers.push(resolve);
+			});
+		});
+		const { controller } = createController({
+			getCurrentTab: () => tab,
+			fetchBootLog
+		});
+
+		controller.start();
+		await flushMicrotasks();
+		expect(fetchBootLog).toHaveBeenCalledTimes(1);
+		expect(signals[0]?.aborted).toBe(false);
+
+		tab = 'summary';
+		controller.sync();
+		expect(signals[0]?.aborted).toBe(true);
+		resolvers[0]({ content: 'stale after tab leave' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('');
+
+		tab = 'boot-log';
+		controller.sync();
+		await flushMicrotasks();
+		expect(fetchBootLog).toHaveBeenCalledTimes(2);
+		expect(signals[1]?.aborted).toBe(false);
+		resolvers[1]({ content: 'fresh boot' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('fresh boot');
+		controller.destroy();
+	});
+
+	it('aborts an in-flight load while hidden and resumes the initial load when visible', async () => {
+		const doc = createVisibilityDocument();
+		let signal: AbortSignal | undefined;
+		let resolveRequest!: (value: { content: string }) => void;
+		const fetchBootLog = vi.fn((_vmId: string, requestSignal?: AbortSignal) => {
+			signal = requestSignal;
+			return new Promise<{ content: string }>((resolve) => {
+				resolveRequest = resolve;
+			});
+		});
+		const { controller } = createController({
+			visibilityDocument: doc,
+			isVmStarting: () => false,
+			fetchBootLog
+		});
+
+		controller.start();
+		await flushMicrotasks();
+		expect(fetchBootLog).toHaveBeenCalledTimes(1);
+		expect(signal?.aborted).toBe(false);
+
+		doc.setHidden(true);
+		expect(signal?.aborted).toBe(true);
+		resolveRequest({ content: 'stale while hidden' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('');
+		expect(controller.loading).toBe(false);
+
+		doc.setHidden(false);
+		await flushMicrotasks();
+		expect(fetchBootLog).toHaveBeenCalledTimes(2);
+		resolveRequest({ content: 'resumed boot' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('resumed boot');
+		controller.destroy();
+	});
+
+	it('aborts the previous VM load when switching VMs and ignores its late result', async () => {
+		let vmId = 'vm-1';
+		const signals: AbortSignal[] = [];
+		const resolvers: Array<(value: { content: string }) => void> = [];
+		const fetchBootLog = vi.fn((_vmId: string, signal?: AbortSignal) => {
+			if (signal) signals.push(signal);
+			return new Promise<{ content: string }>((resolve) => {
+				resolvers.push(resolve);
+			});
+		});
+		const { controller } = createController({
+			getVmId: () => vmId,
+			fetchBootLog
+		});
+
+		controller.start();
+		await flushMicrotasks();
+		expect(fetchBootLog).toHaveBeenNthCalledWith(1, 'vm-1', signals[0]);
+
+		vmId = 'vm-2';
+		controller.sync();
+		expect(signals[0]?.aborted).toBe(true);
+		expect(fetchBootLog).toHaveBeenCalledTimes(2);
+		expect(fetchBootLog).toHaveBeenNthCalledWith(2, 'vm-2', signals[1]);
+
+		resolvers[0]({ content: 'vm-1 late' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('');
+		resolvers[1]({ content: 'vm-2 boot' });
+		await flushMicrotasks();
+		expect(controller.content).toBe('vm-2 boot');
+		controller.destroy();
+	});
 });

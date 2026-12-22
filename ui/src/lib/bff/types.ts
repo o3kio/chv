@@ -807,6 +807,13 @@ export interface UpdateNetworkInput {
 	role?: NetworkRole;
 }
 
+export interface DeleteNetworkResponse {
+	accepted: boolean;
+	task_id: string | null;
+	network_id: string;
+	summary: string;
+}
+
 export interface NetworkListItem {
 	network_id: string;
 	name: string;
@@ -918,7 +925,9 @@ export type CreateSnapshotResponse = {
 	accepted: boolean;
 	task_id: string;
 	snapshot_id: string;
+	vm_id: string;
 	summary: string;
+	next_refresh_path: string;
 };
 
 export type DeleteSnapshotRequest = {
@@ -928,7 +937,7 @@ export type DeleteSnapshotRequest = {
 
 export type DeleteSnapshotResponse = {
 	accepted: boolean;
-	task_id: string;
+	snapshot_id: string;
 	summary: string;
 };
 
@@ -942,6 +951,9 @@ export type RestoreSnapshotRequest = {
 export type RestoreSnapshotResponse = {
 	accepted: boolean;
 	task_id: string;
+	snapshot_id: string;
+	vm_id: string;
 	summary: string;
+	next_refresh_path: string;
 };
 

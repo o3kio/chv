@@ -23,7 +23,7 @@ const PENDING_ALIASES: Record<string, InstanceActionId> = {
 	reboot: 'restart'
 };
 
-const ALL_ACTIONS: readonly Exclude<InstanceActionId, 'rename'>[] = [
+const ALL_ACTIONS: readonly InstanceActionId[] = [
 	'open',
 	'console',
 	'start',
@@ -82,10 +82,10 @@ function initialStateActions(status: InstanceStatus): InstanceActionDefinition[]
 	const stoppedLike = isStopped || isError;
 	const observedActive = isRunning || isPaused;
 
-	// Rename stays hidden until B2/B4 provides a real backend mutation; the
-	// disabled "Not yet supported" placeholder was removed in A6.
+	// Rename is not part of the supported action set; it was removed in A6
+	// rather than exposing a dead placeholder until a backend mutation exists.
 	const defs: Record<
-		Exclude<InstanceActionId, 'rename'>,
+		InstanceActionId,
 		Omit<InstanceActionDefinition, 'enabled' | 'disabledReason'> & {
 			enabled: boolean;
 			disabledReason?: string;

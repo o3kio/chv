@@ -1,6 +1,6 @@
 import { bffFetch } from './client';
 import { BFFEndpoints } from './endpoints';
-import type { CreateNetworkInput, UpdateNetworkInput } from './types';
+import type { CreateNetworkInput, DeleteNetworkResponse, UpdateNetworkInput } from './types';
 
 export async function listNetworks(token?: string): Promise<{
 	items: Record<string, unknown>[];
@@ -44,8 +44,11 @@ export async function updateNetwork(data: UpdateNetworkInput, token?: string): P
 	});
 }
 
-export async function deleteNetwork(networkId: string, token?: string): Promise<void> {
-	return bffFetch(BFFEndpoints.deleteNetwork, {
+export async function deleteNetwork(
+	networkId: string,
+	token?: string
+): Promise<DeleteNetworkResponse> {
+	return bffFetch<DeleteNetworkResponse>(BFFEndpoints.deleteNetwork, {
 		method: 'POST',
 		body: JSON.stringify({ network_id: networkId }),
 		token

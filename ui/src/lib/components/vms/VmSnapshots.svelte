@@ -113,8 +113,8 @@
 				{
 					patterns: ['vms:'],
 					throwOnRefreshFailure: true,
+					skipOperationNormalization: true,
 					errorMessage: 'Snapshot deletion failed',
-					allowMissingOperationReference: true,
 					onSuccess: () => onRefreshSnapshots?.(),
 					operation: {
 						action: 'DeleteSnapshot',

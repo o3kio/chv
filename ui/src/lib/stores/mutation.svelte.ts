@@ -34,9 +34,18 @@ export interface MutateOpts<T = unknown> {
 	/** Reject with a refresh-unknown outcome so callers retain form/navigation context. */
 	throwOnRefreshFailure?: boolean;
 	/**
-	 * Called only after the mutation has succeeded (or been accepted with a
-	 * reference) and its post-mutation refresh completed. Not called for
-	 * rejected, ambiguous, or stale-session outcomes.
+	 * Post-success hook invoked with the mutation result only after the
+	 * mutation succeeds (or is accepted with an operation reference) and,
+	 * unless `skipRefresh` is set, after the post-mutation refresh completes.
+	 * With `skipRefresh: true` the hook runs immediately after success without
+	 * refreshing. It is never called for rejected, terminal-failure,
+	 * terminal-cancelled, ambiguous, stale-session, or refresh-failure
+	 * outcomes, including when the caller-requested refresh failed.
+	 *
+	 * Any error thrown by `onSuccess` propagates out of `mutateWithRefresh`
+	 * unchanged after the mutation and refresh have already succeeded. It is
+	 * treated as a caller hook failure, not as a mutation outcome, and does
+	 * not emit an additional error toast.
 	 */
 	onSuccess?: (result: T) => void | Promise<void>;
 }

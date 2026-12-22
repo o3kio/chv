@@ -491,10 +491,10 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		page
 	}) => {
 		let allowDelete = false;
-		let deleteRequests = 0;
+		const deleteRequests: Array<{ method: string; body: unknown }> = [];
 		await page.route('**/v1/networks/delete', async (route) => {
-			deleteRequests += 1;
-			const payload = route.request().postDataJSON() as { network_id?: string };
+			const request = route.request();
+			deleteRequests.push({ method: request.method(), body: request.postDataJSON() });
 			if (!allowDelete) {
 				await route.fulfill({
 					status: 409,
@@ -512,8 +512,8 @@ test.describe('UX12 consistent resource details and relationships', () => {
 				body: JSON.stringify({
 					accepted: true,
 					task_id: null,
-					network_id: payload?.network_id ?? 'net-1',
-					summary: `Deleted network '${payload?.network_id ?? 'net-1'}'`
+					network_id: 'net-1',
+					summary: "Deleted network 'net-1'"
 				})
 			});
 		});
@@ -524,7 +524,7 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await page.getByRole('button', { name: 'Delete', exact: true }).click();
 		const dialog = page.getByRole('dialog', { name: 'Delete network "default-net"?' });
 		await expect(dialog).toBeVisible();
-		await expect(deleteRequests).toBe(0);
+		expect(deleteRequests).toHaveLength(0);
 
 		await dialog.getByRole('button', { name: 'Confirm delete network default-net' }).click();
 		await expect(dialog.getByTestId('network-delete-error')).toContainText(
@@ -532,7 +532,8 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		);
 		await expect(dialog).toBeVisible();
 		await expect(page).toHaveURL(/\/networks\/net-1$/);
-		await expect(deleteRequests).toBe(1);
+		expect(deleteRequests).toHaveLength(1);
+		expect(deleteRequests[0]).toEqual({ method: 'POST', body: { network_id: 'net-1' } });
 
 		await dialog.getByRole('button', { name: 'Cancel' }).click();
 		await expect(dialog).toHaveCount(0);
@@ -543,7 +544,8 @@ test.describe('UX12 consistent resource details and relationships', () => {
 		await expect(retryDialog).toBeVisible();
 		await retryDialog.getByRole('button', { name: 'Confirm delete network default-net' }).click();
 		await expect(page).toHaveURL(/\/networks$/);
-		await expect(deleteRequests).toBe(2);
+		expect(deleteRequests).toHaveLength(2);
+		expect(deleteRequests[1]).toEqual({ method: 'POST', body: { network_id: 'net-1' } });
 	});
 
 	test('canonical tabs restore from the URL, reject unknown tabs, and keep console and boot log reachable', async ({

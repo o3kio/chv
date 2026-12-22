@@ -11,7 +11,6 @@
 		Zap,
 		RotateCcw,
 		ArrowRightLeft,
-		Pencil,
 		Trash2
 	} from 'lucide-svelte';
 
@@ -38,7 +37,6 @@
 		poweroff: Zap,
 		restart: RotateCcw,
 		migrate: ArrowRightLeft,
-		rename: Pencil,
 		delete: Trash2
 	};
 

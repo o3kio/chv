@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { bffFetch, BFFError } from './client';
 import { loadOverview } from './overview';
 import { listNodes, getNode } from './nodes';
-import { listVms, getVm, mutateVm } from './vms';
+import { listVms, getVm, getVmBootLog, mutateVm } from './vms';
 import { listTasks } from './tasks';
 
 function jsonHeaders(): Headers {
@@ -286,5 +286,37 @@ describe('tasks', () => {
 		const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
 		expect(url).toContain('/v1/tasks');
 		expect(init.method).toBe('POST');
+	});
+});
+
+describe('getVmBootLog', () => {
+	it('forwards an AbortSignal through bffFetch', async () => {
+		let fetchSignal: AbortSignal | undefined;
+		const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+			fetchSignal = init?.signal ?? undefined;
+			return new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener('abort', () => {
+					const err = new Error('aborted');
+					err.name = 'AbortError';
+					reject(err);
+				});
+			});
+		});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const ac = new AbortController();
+		const pending = getVmBootLog('vm-1', 'token-123', ac.signal);
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(init.method).toBe('POST');
+		expect(JSON.parse(init.body as string)).toEqual({ vm_id: 'vm-1' });
+		expect((init.headers as Headers).get('Authorization')).toBe('Bearer token-123');
+		expect(fetchSignal).toBeInstanceOf(AbortSignal);
+		expect(fetchSignal?.aborted).toBe(false);
+
+		ac.abort();
+		await expect(pending).rejects.toMatchObject({ status: 0, code: 'TIMEOUT' });
+		expect(fetchSignal?.aborted).toBe(true);
 	});
 });

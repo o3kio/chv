@@ -32,7 +32,12 @@
 	}
 </script>
 
-<Modal bind:open closeDisabled={submitting} onClose={handleCancel}>
+<Modal
+	bind:open
+	closeDisabled={submitting}
+	onClose={handleCancel}
+	initialFocus="#network-delete-cancel"
+>
 	{#snippet header({ titleId })}
 		<div class="flex items-center gap-3">
 			<AlertTriangle class="h-5 w-5 text-danger" aria-hidden="true" />
@@ -68,7 +73,15 @@
 	</div>
 
 	{#snippet footer()}
-		<Button variant="secondary" size="sm" onclick={handleCancel} disabled={submitting}>Cancel</Button>
+		<Button
+			id="network-delete-cancel"
+			variant="secondary"
+			size="sm"
+			onclick={handleCancel}
+			disabled={submitting}
+		>
+			Cancel
+		</Button>
 		<Button
 			variant="danger"
 			size="sm"

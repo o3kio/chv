@@ -32,6 +32,7 @@
 				() => createSnapshot({ vm_id: vmId, name: createName.trim() }, token),
 				{
 					patterns: ['vms:'],
+					throwOnRefreshFailure: true,
 					errorMessage: 'Snapshot creation failed',
 					onSuccess: () => onCreated?.(),
 					operation: {

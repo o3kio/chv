@@ -29,6 +29,7 @@ export class VmDetailDataController {
 	eventsError = $state<string | null>(null);
 
 	private readonly bootLogController: VmBootLogController;
+	private snapshotsContextKey: string | null = null;
 
 	get bootLog() {
 		return this.bootLogController.content;
@@ -47,8 +48,8 @@ export class VmDetailDataController {
 			getVmId: () => this.getVmId(),
 			getCurrentTab: () => this.getCurrentTab(),
 			isVmStarting: () => this.getVmStarting(),
-			fetchBootLog: (vmId) =>
-				getVmBootLog(vmId, getStoredToken() ?? undefined)
+			fetchBootLog: (vmId, signal) =>
+				getVmBootLog(vmId, getStoredToken() ?? undefined, signal)
 		});
 		if (browser) this.bootLogController.start();
 		$effect(() => {
@@ -81,9 +82,12 @@ export class VmDetailDataController {
 		});
 
 		$effect(() => {
-			if (this.getCurrentTab() === 'snapshots' && this.getVmId()) {
-				void this.loadSnapshots();
-			}
+			const tab = this.getCurrentTab();
+			const vmId = this.getVmId();
+			const nextKey = tab === 'snapshots' && vmId ? vmId : null;
+			if (nextKey === this.snapshotsContextKey) return;
+			this.snapshotsContextKey = nextKey;
+			if (nextKey) void this.loadSnapshots();
 		});
 
 		$effect(() => {

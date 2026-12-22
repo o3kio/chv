@@ -171,6 +171,165 @@ describe('mutateWithRefresh', () => {
 		expect(refreshFailedOnSuccess).not.toHaveBeenCalled();
 	});
 
+	it('calls onSuccess directly after success when skipRefresh is true', async () => {
+		const onSuccess = vi.fn();
+		const result = await mutateWithRefresh(async () => ({ id: 'vm-1' }), {
+			skipRefresh: true,
+			onSuccess
+		});
+
+		expect(result).toEqual({ id: 'vm-1' });
+		expect(refreshSpy).not.toHaveBeenCalled();
+		expect(onSuccess).toHaveBeenCalledWith({ id: 'vm-1' });
+	});
+
+	it('never calls onSuccess for rejected, terminal-failure, terminal-cancelled, or ambiguous outcomes', async () => {
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const onSuccess = vi.fn();
+
+		await expect(
+			mutateWithRefresh(
+				async () => ({
+					accepted: false,
+					error_code: 'VM_BUSY',
+					error_message: 'VM is busy',
+					vm_id: 'vm-1'
+				}),
+				{ patterns: ['vms:'], operation: createContext, onSuccess }
+			)
+		).rejects.toMatchObject({ outcomePhase: 'rejected' });
+
+		await expect(
+			mutateWithRefresh(
+				async () => ({
+					accepted: true,
+					task_id: 'op-terminal-failed',
+					vm_id: 'vm-1',
+					recorded_status: 'Failed',
+					error_code: 'DELETE_FAILED',
+					error_message: 'disk busy'
+				}),
+				{ patterns: ['vms:'], operation: deleteContext, onSuccess }
+			)
+		).rejects.toMatchObject({ outcomePhase: 'terminal-failure' });
+
+		await expect(
+			mutateWithRefresh(
+				async () => ({
+					accepted: true,
+					task_id: 'op-terminal-cancelled',
+					vm_id: 'vm-1',
+					recorded_status: 'Cancelled'
+				}),
+				{ patterns: ['vms:'], operation: deleteContext, onSuccess }
+			)
+		).rejects.toMatchObject({ outcomePhase: 'terminal-cancelled' });
+
+		await expect(
+			mutateWithRefresh(
+				async () => ({
+					accepted: true,
+					vm_id: 'vm-1',
+					summary: "Creating VM 'web-1'"
+				}),
+				{ patterns: ['vms:'], operation: createContext, onSuccess }
+			)
+		).rejects.toMatchObject({ outcomePhase: 'ambiguous' });
+
+		expect(onSuccess).not.toHaveBeenCalled();
+	});
+
+	it('never calls onSuccess when post-mutation refresh fails', async () => {
+		vi.spyOn(toast, 'error').mockImplementation(() => {});
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const onSuccess = vi.fn();
+
+		refreshSpy.mockRejectedValueOnce(new Error('inventory unavailable'));
+		await expect(
+			mutateWithRefresh(
+				async () => ({
+					accepted: true,
+					task_id: 'op-refresh-failed',
+					vm_id: 'vm-1',
+					summary: "Starting VM 'web-1'"
+				}),
+				{
+					patterns: ['vms:'],
+					operation: createContext,
+					throwOnRefreshFailure: true,
+					onSuccess
+				}
+			)
+		).rejects.toMatchObject({ outcomePhase: 'refresh-unknown' });
+
+		refreshSpy.mockRejectedValueOnce(new Error('inventory unavailable'));
+		const operationResult = await mutateWithRefresh(
+			async () => ({
+				accepted: true,
+				task_id: 'op-refresh-unknown-returned',
+				vm_id: 'vm-1',
+				summary: "Starting VM 'web-1'"
+			}),
+			{ patterns: ['vms:'], operation: createContext, onSuccess }
+		);
+		expect(operationResult).toMatchObject({ task_id: 'op-refresh-unknown-returned' });
+
+		refreshSpy.mockRejectedValueOnce(new Error('inventory unavailable'));
+		await expect(
+			mutateWithRefresh(async () => ({ id: 'vm-1' }), {
+				patterns: ['vms:'],
+				throwOnRefreshFailure: true,
+				onSuccess
+			})
+		).rejects.toMatchObject({ outcomePhase: 'refresh-unknown' });
+
+		expect(onSuccess).not.toHaveBeenCalled();
+	});
+
+	it('propagates an onSuccess callback throw after a synchronous mutation and refresh succeeded', async () => {
+		const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const hookError = new Error('post-success hook failed');
+		const onSuccess = vi.fn().mockRejectedValue(hookError);
+
+		await expect(
+			mutateWithRefresh(async () => ({ id: 'vm-1' }), {
+				patterns: ['vms:'],
+				successMessage: 'VM saved',
+				onSuccess
+			})
+		).rejects.toBe(hookError);
+
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
+		expect(successSpy).toHaveBeenCalledWith('VM saved');
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(onSuccess).toHaveBeenCalledWith({ id: 'vm-1' });
+	});
+
+	it('propagates an onSuccess callback throw after an accepted operation refresh succeeded', async () => {
+		vi.spyOn(toast, 'info').mockImplementation(() => {});
+		const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => {});
+		const hookError = new Error('accepted hook failed');
+		const onSuccess = vi.fn().mockRejectedValue(hookError);
+
+		await expect(
+			mutateWithRefresh(
+				async () => ({
+					accepted: true,
+					task_id: 'op-hook-throw',
+					vm_id: 'vm-1',
+					summary: "Starting VM 'web-1'"
+				}),
+				{ patterns: ['vms:'], operation: createContext, onSuccess }
+			)
+		).rejects.toBe(hookError);
+
+		expect(refreshSpy).toHaveBeenCalledTimes(1);
+		expect(errorSpy).not.toHaveBeenCalled();
+		expect(onSuccess).toHaveBeenCalledTimes(1);
+	});
+
 	it('does not call invalidateAndRefresh when skipRefresh is true', async () => {
 		const mutator = vi.fn().mockResolvedValue('ok');
 		const result = await mutateWithRefresh(mutator, { skipRefresh: true });

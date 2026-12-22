@@ -9,6 +9,10 @@ function byId(actions: ReturnType<typeof buildInstanceActions>) {
 	return new Map(actions.map((action) => [action.id, action]));
 }
 
+function hasActionId(actions: ReturnType<typeof buildInstanceActions>, id: string) {
+	return actions.some((action) => String(action.id) === id);
+}
+
 describe('normalizeInstanceStatus', () => {
 	it('maps failed/error aliases and unknown values conservatively', () => {
 		expect(normalizeInstanceStatus('Failed')).toBe('error');
@@ -36,7 +40,7 @@ describe('buildInstanceActions', () => {
 		expect(map.get('poweroff')?.enabled).toBe(true);
 		expect(map.get('poweroff')?.dangerous).toBe(true);
 		expect(map.get('poweroff')?.requiresConfirmation).toBe(true);
-		expect(map.has('rename')).toBe(false);
+		expect(hasActionId(actions, 'rename')).toBe(false);
 		expect(map.get('delete')?.enabled).toBe(true);
 		expect(map.get('delete')?.dangerous).toBe(true);
 		expect(map.get('delete')?.requiresConfirmation).toBe(true);
@@ -58,7 +62,7 @@ describe('buildInstanceActions', () => {
 		expect(map.get('migrate')?.disabledReason).toBe('Instance is stopped');
 		expect(map.get('poweroff')?.enabled).toBe(false);
 		expect(map.get('poweroff')?.disabledReason).toBe('Instance is stopped');
-		expect(map.has('rename')).toBe(false);
+		expect(hasActionId(actions, 'rename')).toBe(false);
 		expect(map.get('delete')?.enabled).toBe(true);
 	});
 
@@ -131,9 +135,9 @@ describe('buildInstanceActions', () => {
 
 	it('hides the unsupported rename placeholder until B2/B4 provides a mutation', () => {
 		for (const status of ['running', 'stopped', 'paused', 'unknown', 'error'] as const) {
-			expect(resolveInstanceActions({ status, role: 'admin' }).some((a) => a.id === 'rename')).toBe(
-				false
-			);
+			expect(
+				hasActionId(resolveInstanceActions({ status, role: 'admin' }), 'rename')
+			).toBe(false);
 		}
 	});
 
@@ -146,14 +150,15 @@ describe('buildInstanceActions', () => {
 
 describe('resolveInstanceActions role, capability, and pending matrix', () => {
 	it('disables mutations for viewer role while keeping navigation/console rules', () => {
-		const map = byId(resolveInstanceActions({ status: 'running', role: 'viewer' }));
+		const actions = resolveInstanceActions({ status: 'running', role: 'viewer' });
+		const map = byId(actions);
 		expect(map.get('open')?.enabled).toBe(true);
 		expect(map.get('console')?.enabled).toBe(true);
 		for (const id of ['start', 'shutdown', 'restart', 'poweroff', 'migrate', 'delete'] as const) {
 			expect(map.get(id)?.enabled).toBe(false);
 			expect(map.get(id)?.disabledReason).toBe('Requires operator or admin role');
 		}
-		expect(map.has('rename')).toBe(false);
+		expect(hasActionId(actions, 'rename')).toBe(false);
 	});
 
 	it('distinguishes an unresolved role check from a missing role hint', () => {

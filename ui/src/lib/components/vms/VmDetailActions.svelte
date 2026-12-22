@@ -9,7 +9,6 @@
 		Terminal,
 		Zap,
 		ArrowRightLeft,
-		Pencil,
 		Trash2,
 		MoreHorizontal
 	} from 'lucide-svelte';
@@ -34,7 +33,6 @@
 		restart: RotateCcw,
 		poweroff: Zap,
 		migrate: ArrowRightLeft,
-		rename: Pencil,
 		delete: Trash2
 	};
 

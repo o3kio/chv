@@ -16,7 +16,10 @@ export interface VmBootLogControllerOptions {
 	getVmId: () => string;
 	getCurrentTab: () => string;
 	isVmStarting: () => boolean;
-	fetchBootLog: (vmId: string) => Promise<{ content?: string } | null | undefined>;
+	fetchBootLog: (
+		vmId: string,
+		signal?: AbortSignal
+	) => Promise<{ content?: string } | null | undefined>;
 	pollIntervalMs?: number;
 	visibilityDocument?: VisibilityDocument | null;
 }
@@ -33,6 +36,7 @@ export class VmBootLogController {
 	private initialPending = false;
 	private requesting = false;
 	private generation = 0;
+	private inFlightController: AbortController | null = null;
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private visibilityAttached = false;
 
@@ -51,6 +55,7 @@ export class VmBootLogController {
 	destroy(): void {
 		this.destroyed = true;
 		this.started = false;
+		this.cancelInFlight();
 		this.generation += 1;
 		this.activeVmId = null;
 		this.initialPending = false;
@@ -73,6 +78,7 @@ export class VmBootLogController {
 		}
 
 		if (this.activeVmId !== vmId) {
+			this.cancelInFlight();
 			this.activeVmId = vmId;
 			this.generation += 1;
 			this.requesting = false;
@@ -84,6 +90,13 @@ export class VmBootLogController {
 
 		if (this.isDocumentHidden()) {
 			this.clearTimer();
+			if (this.inFlightController) {
+				this.cancelInFlight();
+				this.generation += 1;
+				this.requesting = false;
+				this.loading = false;
+				if (!this.content) this.initialPending = true;
+			}
 			return;
 		}
 
@@ -107,6 +120,7 @@ export class VmBootLogController {
 	}
 
 	private deactivate(): void {
+		this.cancelInFlight();
 		this.activeVmId = null;
 		this.initialPending = false;
 		this.requesting = false;
@@ -115,21 +129,40 @@ export class VmBootLogController {
 		this.clearTimer();
 	}
 
+	private cancelInFlight(): void {
+		const controller = this.inFlightController;
+		this.inFlightController = null;
+		controller?.abort();
+	}
+
 	private async load(initial: boolean): Promise<void> {
 		const vmId = this.activeVmId;
 		if (this.destroyed || !vmId || this.requesting || this.isDocumentHidden()) return;
 		const generation = this.generation;
+		const abortController = new AbortController();
+		this.inFlightController = abortController;
 		this.requesting = true;
 		if (initial || !this.content) this.loading = true;
 		try {
-			const res = await this.options.fetchBootLog(vmId);
-			if (this.destroyed || generation !== this.generation || vmId !== this.activeVmId) return;
+			const res = await this.options.fetchBootLog(vmId, abortController.signal);
+			if (
+				abortController.signal.aborted ||
+				this.destroyed ||
+				generation !== this.generation ||
+				vmId !== this.activeVmId
+			) {
+				return;
+			}
 			this.content = res?.content || BOOT_LOG_VACUUM_TEXT;
 		} catch {
+			if (abortController.signal.aborted) return;
 			if (this.destroyed || generation !== this.generation || vmId !== this.activeVmId) return;
 			// Retain the last successful content on a transient refresh failure.
 			if (!this.content) this.content = BOOT_LOG_FAILURE_TEXT;
 		} finally {
+			if (this.inFlightController === abortController) {
+				this.inFlightController = null;
+			}
 			if (generation === this.generation) {
 				this.requesting = false;
 				this.loading = false;
