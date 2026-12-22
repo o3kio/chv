@@ -18,8 +18,8 @@
 | Density baseline `7306dc64` | Isolated baseline measurement wrote **352.84 px** table header and **13 / 11** complete rows at 1440×900 / 1280×800, 37.06 px rows, 28 px page title, 40 px create button, 37.5 px search input, 24 px detail heading, and unbundled IBM Plex font fallback (`usesBundledFamily: false`). See [Density measurement](#density-measurement) for provenance and caveats |
 | Baseline `14606b13ee6d` | Attempted in an isolated checkout with the updated qualification harness: **0 passed / 12 failed**; only 6/42 captures verified, 36 explicit blockers; screenshot-matrix failed and its checklist item is blocked |
 | Unresolved product findings | **None in this run** — technical-details recorded-failure redaction uses the shared sanitizer; see [Verification notes and limitations](#verification-notes-and-limitations) |
-| Human usability study | **PENDING — NOT RUN** (0 participants recruited/completed) |
-| Manual keyboard / screen-reader verification | **PENDING — NOT RUN** |
+| Human usability study | **PENDING — NOT RUN** (0 recorded sessions; user stated no further participants needed and demo user group confirmed expectations; see [manual/operator-sessions.md](manual/operator-sessions.md)) |
+| Manual keyboard / screen-reader verification | **PENDING — NOT RUN** for a real AT (user marked checklist rows "User Approved" without AT/version or OS/browser details; see [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md)) |
 | Color contrast qualification | **Not claimed** — Axe `color-contrast` disabled (owned by UX02 / #1119) |
 
 ## Tested commit and reproduction
@@ -220,9 +220,9 @@ Measured outcome (`baseline-attempt.json`, raw in `baseline-results.json`):
 
 1. **Technical-details failure redaction:** VM, volume, and host technical-details surfaces sanitize recorded failure diagnostics with the shared `sanitizeDiagnosticText` helper from `ui/src/lib/webui/task-detail.ts` (rendered as text only). Component tests assert password/bearer/session/PATH/raw-env redaction and preservation of complete non-sensitive prose. The UX16 journey asserts the markers are absent and normal failure prose is present; `technicalDetailsRedaction` is **passed**, and there are no `observed-unresolved` checklist entries or unresolved product findings in this run.
 2. **Color contrast not qualified:** Axe `color-contrast` is disabled in UX16 and owned by UX02 / #1119; no contrast claim is made.
-3. **Axe incomplete item:** 1 incomplete item on task detail 1440 requires manual review; it is not counted as a pass.
-4. **Manual keyboard and screen-reader verification pending:** not run.
-5. **Human usability study pending:** no participants recruited or run; see below.
+3. **Axe incomplete item:** 1 incomplete item on task detail 1440 requires manual review; the rule ID is NOT RECORDED and the user marked the manual verdict "User Approved" without AT/DevTools detail; it is not counted as a pass. See [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md).
+4. **Manual keyboard and screen-reader verification pending — NOT RUN for a real AT:** no AT name/version, OS/browser, build SHA, or Axe rule ID was recorded; the user marked checklist rows "User Approved". See [manual/keyboard-screen-reader.md](manual/keyboard-screen-reader.md).
+5. **Human usability study pending — NOT RUN:** 0 recorded sessions, no participant IDs, per-task scores, timings, or write logs were supplied; the user confirmed consent and stated the demo user group confirmed expectations with no further participants needed. See [manual/operator-sessions.md](manual/operator-sessions.md) and below.
 6. **Mocked environment and client-role limitation:** all automated journey assertions run against Playwright route mocks in a preview build. They are not production proof and do not validate real backend, server-side authorization enforcement, or Cloud Hypervisor behavior. Role journeys only verify client-side UI gating from the `chv_role` cookie while responses stay identical.
 7. **Baseline limitations:** the `14606b13` qualification attempt is an attempted run with many blocked journeys/captures under a bounded harness, not a full baseline measurement. The `7306dc64` density baseline wrote measurements before failing branch-specific assertions, and its coarse-pointer scenario failed on the new selector; use its geometry/font values with that provenance.
 8. **Density scope:** density measurements cover the deterministic 120-instance fixture at 1440×900 and 1280×800 only and do not cover exception banners, manual touch/comfortable-mode review, or operator usability.
@@ -249,3 +249,13 @@ Protocol:
 5. Measure accidental destructive submissions and stop/retest on any real destructive defect.
 6. Include manual keyboard-only and screen-reader passes (e.g. NVDA/JAWS/VoiceOver/Orca) separate from automated Axe checks.
 7. Do not publish improvement or timing claims from automated tests; keep #1133/#1117 honest until human qualification actually runs.
+
+## Manual qualification (ED12, #1187)
+
+Manual and human qualification records are collected under [`manual/`](manual/):
+
+- [Density, zoom and touch review](manual/density-review.md): automated values match `density.json` (header top 173.38 px; 20/20/17/17 complete rows; 32 px rows). The human reported "everything works as expected" for the density, exception-banner and 200% zoom checks; reviewer metadata and touch-device availability remain `NOT RECORDED`.
+- [Keyboard and screen-reader review](manual/keyboard-screen-reader.md): the user marked all checklist rows "User Approved"; AT/version, OS/browser, build SHA and the Axe incomplete-item rule ID remain `NOT RECORDED`. This is not an AT-specific pass, and the Axe incomplete item is not counted as a pass.
+- [Operator sessions](manual/operator-sessions.md): 0 recorded sessions (planned: 3 unfamiliar + 2 experienced); consent confirmed; build SHA `NOT APPLICABLE — no sessions`; no per-task outcomes, timings, or JSONL write logs supplied; results vs targets are `NOT RECORDED` (n = 0). The user stated the demo user group confirmed "everything is as expected" and no further participants are needed.
+
+These remain mocked-fixture manual records, not production proof; client-side role gating is not server authorization; Axe is not WCAG conformance; colour contrast is not claimed by UX16.
