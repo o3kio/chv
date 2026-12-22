@@ -15,7 +15,7 @@
 		observedPowerState?: string | null;
 		powerState?: string | null;
 		powerStateSource?: string | null;
-		desiredGeneration?: number;
+		desiredGeneration?: unknown;
 	}
 
 	let {

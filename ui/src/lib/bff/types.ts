@@ -872,7 +872,15 @@ export type ResizeVmRequest = {
 	vm_id: string;
 	cpu_count?: number;
 	memory_bytes?: number;
-	/** The summary.desired_generation the operator observed. */
+	/**
+	 * Optional observed generation from `summary.desired_generation`.
+	 *
+	 * The current BFF resize handler ignores this field: there is no proto field
+	 * or compare-and-swap check yet, so including it provides no concurrency or
+	 * stale-write protection until a separate backend/proto change implements
+	 * enforcement. The UI includes it only when a valid integer is available and
+	 * never blocks a resize when it is absent or malformed.
+	 */
 	expected_generation?: number;
 };
 
