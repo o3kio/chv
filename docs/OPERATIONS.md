@@ -181,9 +181,10 @@ force-reclaim-clone-target`, `volume force-release-lease`, `image delete`,
 `network delete`, `node remove`, `node revoke-certificate`, `user delete`)
 prompt `Type the name to confirm` on a TTY and require the target name to be
 typed exactly; the prompt goes to stderr. `--yes` skips the prompt. Without a
-TTY and without `--yes`, they refuse locally before sending a request. The
-volume force-reclaim/force-release `--confirm` markers remain additional
-required gates.
+TTY and without `--yes`, they refuse locally before sending a request. That
+pre-startup refusal can supersede the volume force-reclaim/force-release
+`--confirm` marker checks; no request is sent either way. The markers remain
+additional required gates on TTY/`--yes` invocations.
 
 ### Commands
 

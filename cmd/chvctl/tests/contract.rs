@@ -213,6 +213,9 @@ use sqlx::sqlite::SqlitePoolOptions;
 #[derive(Default)]
 struct RecordingMutations {
     calls: Mutex<Vec<String>>,
+    /// Optional replacement for the default completed
+    /// `volume_migration_status` fixture (failure/timeout wait tests).
+    migration_status: Mutex<Option<Value>>,
 }
 
 impl RecordingMutations {
@@ -231,6 +234,10 @@ impl RecordingMutations {
             calls.iter().any(|c| c == expected),
             "mutation service did not receive {expected:?}; calls: {calls:?}"
         );
+    }
+
+    fn set_migration_status(&self, status: Value) {
+        *self.migration_status.lock().unwrap() = Some(status);
     }
 }
 
@@ -469,6 +476,9 @@ impl MutationService for RecordingMutations {
             "volume_migration_status:{volume_id}:{}",
             operation_id.as_deref().unwrap_or("<latest>")
         ));
+        if let Some(status) = self.migration_status.lock().unwrap().clone() {
+            return Ok(status);
+        }
         Ok(serde_json::json!({
             "operation_id": operation_id,
             "volume_id": volume_id,
@@ -2373,6 +2383,154 @@ async fn cli_volume_migrate_wait_machine_stdout_row() {
         );
         assert!(stderr.contains("Volume migration accepted"), "{stderr}");
         assert!(stderr.contains("phase=completed"), "{stderr}");
+    }
+}
+
+/// Binary-level machine stdout for `volume migrate --wait`: a terminal
+/// migration failure still emits one combined accepted/status document before
+/// the non-zero exit, so automation can inspect the accepted operation and the
+/// terminal failure together.
+#[tokio::test]
+async fn cli_volume_migrate_wait_failure_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_volume("vol-migrate").await;
+        let token = h.seed_jwt_as("operator").await;
+        h.mutations.set_migration_status(serde_json::json!({
+            "operation_id": "op-vol-migrate",
+            "volume_id": "vol-migrate",
+            "phase": "failed",
+            "terminal": true,
+            "progress_percent": 40.0,
+            "bytes_copied": 512,
+            "total_bytes": 1024,
+            "error_code": "VOLUME_COPY_FAILED",
+            "error_message": "simulated copy failure",
+        }));
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env(
+                "XDG_CONFIG_HOME",
+                "/nonexistent/chvctl-migrate-failure-test",
+            )
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "volume",
+                "migrate",
+                "vol-migrate",
+                "--expected-generation",
+                "7",
+                "--export-ref",
+                "exp-shared",
+                "--wait",
+            ])
+            .output()
+            .await
+            .expect("run chvctl volume migrate --wait failure");
+        assert!(
+            !out.status.success(),
+            "{output}: failed migration must exit non-zero"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["accepted"]["task_id"], "op-vol-migrate", "{doc}");
+        assert_eq!(doc["accepted"]["volume_id"], "vol-migrate", "{doc}");
+        assert_eq!(doc["status"]["phase"], "failed", "{doc}");
+        assert_eq!(doc["status"]["terminal"], true, "{doc}");
+        assert_eq!(doc["status"]["error_code"], "VOLUME_COPY_FAILED", "{doc}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Volume migration accepted"), "{stderr}");
+        assert!(stderr.contains("phase=failed"), "{stderr}");
+        assert!(stderr.contains("VOLUME_COPY_FAILED"), "{stderr}");
+    }
+}
+
+/// Binary-level machine stdout for `volume migrate --wait`: a timed-out wait
+/// emits one combined accepted/last-observed-status document before the
+/// non-zero exit. `--timeout 0` makes the bounded wait immediate.
+#[tokio::test]
+async fn cli_volume_migrate_wait_timeout_machine_stdout_row() {
+    for output in ["json", "yaml"] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_volume("vol-migrate").await;
+        let token = h.seed_jwt_as("operator").await;
+        h.mutations.set_migration_status(serde_json::json!({
+            "operation_id": "op-vol-migrate",
+            "volume_id": "vol-migrate",
+            "phase": "copying",
+            "terminal": false,
+            "progress_percent": 10.0,
+            "bytes_copied": 100,
+            "total_bytes": 1024,
+            "error_code": null,
+            "error_message": null,
+        }));
+
+        let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+            .env(
+                "XDG_CONFIG_HOME",
+                "/nonexistent/chvctl-migrate-timeout-test",
+            )
+            .args([
+                "--server",
+                &h.url,
+                "--token",
+                &token,
+                "--output",
+                output,
+                "--allow-version-mismatch",
+                "volume",
+                "migrate",
+                "vol-migrate",
+                "--expected-generation",
+                "7",
+                "--export-ref",
+                "exp-shared",
+                "--wait",
+                "--timeout",
+                "0",
+            ])
+            .output()
+            .await
+            .expect("run chvctl volume migrate --wait timeout");
+        assert!(
+            !out.status.success(),
+            "{output}: timed-out migration wait must exit non-zero"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("\n---"),
+            "{output}: machine stdout must be one document: {stdout}"
+        );
+        let doc: Value = match output {
+            "json" => serde_json::from_str(&stdout).expect("one JSON document"),
+            "yaml" => serde_saphyr::from_str(&stdout).expect("one YAML document"),
+            other => panic!("unexpected output format {other}"),
+        };
+        assert_eq!(doc["accepted"]["task_id"], "op-vol-migrate", "{doc}");
+        assert_eq!(doc["accepted"]["volume_id"], "vol-migrate", "{doc}");
+        assert_eq!(doc["status"]["phase"], "copying", "{doc}");
+        assert_eq!(doc["status"]["terminal"], false, "{doc}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Volume migration accepted"), "{stderr}");
+        assert!(stderr.contains("phase=copying"), "{stderr}");
+        assert!(stderr.contains("timed out after 0s"), "{stderr}");
     }
 }
 
@@ -5666,6 +5824,7 @@ async fn volume_migrate_wait_polls_by_operation_id() {
             expected_generation: Some(7),
             export_ref: Some("exp-shared".to_string()),
             wait: true,
+            timeout: 7200,
         },
         &OutputFormat::Json,
     )

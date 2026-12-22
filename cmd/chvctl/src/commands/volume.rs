@@ -1,5 +1,6 @@
 use clap::Subcommand;
 use serde_json::json;
+use std::time::{Duration, Instant};
 
 use super::vm::{parse_size_bytes, validate_storage_class};
 use crate::client::{BffClient, CliError};
@@ -114,6 +115,9 @@ pub enum VolumeCommands {
         /// Poll migration status until the copy is terminal
         #[arg(long)]
         wait: bool,
+        /// Give up after this many seconds when --wait is set (default 7200)
+        #[arg(long, default_value_t = 7200)]
+        timeout: u64,
     },
     /// Show the latest offline-migration status for a volume
     ///
@@ -401,6 +405,7 @@ pub async fn execute_with_confirmation(
             expected_generation,
             export_ref,
             wait,
+            timeout,
         } => {
             let to_class = to_class.trim();
             if to_class != "nfs" {
@@ -463,9 +468,10 @@ pub async fn execute_with_confirmation(
             if !wait {
                 output::print_value(&resp, format)?;
             } else {
+                let deadline = Instant::now() + Duration::from_secs(timeout);
                 let mut last_phase = String::new();
                 let mut terminal_seen = false;
-                for _ in 0..3600 {
+                let last_status = loop {
                     let mut status_body = json!({ "volume_id": volume_id });
                     if let Some(operation_id) = operation_id.as_deref() {
                         status_body["operation_id"] = json!(operation_id);
@@ -512,6 +518,10 @@ pub async fn execute_with_confirmation(
                                 .get("error_message")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+                            output::print_value(
+                                &json!({ "accepted": &resp, "status": &status }),
+                                format,
+                            )?;
                             return Err(CliError::Task(format!(
                                 "volume {volume_id} migration ended {phase}: {code}: {message}"
                             )));
@@ -521,17 +531,25 @@ pub async fn execute_with_confirmation(
                             format!("Volume {volume_id} migration completed; source retained."),
                         );
                         output::print_value(
-                            &json!({ "accepted": resp, "status": status }),
+                            &json!({ "accepted": &resp, "status": &status }),
                             format,
                         )?;
-                        break;
+                        break status;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
+                    if Instant::now() >= deadline {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                };
                 if !terminal_seen {
+                    output::print_value(
+                        &json!({ "accepted": &resp, "status": &last_status }),
+                        format,
+                    )?;
                     return Err(CliError::Task(format!(
                         "volume {volume_id} migration did not reach a terminal phase before \
-                         --wait gave up; run `chvctl volume migration-status {volume_id}`"
+                         --wait timed out after {timeout}s; run `chvctl volume migration-status \
+                         {volume_id}`"
                     )));
                 }
             }
