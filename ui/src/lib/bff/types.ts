@@ -566,8 +566,9 @@ export type TaskListItem = {
 	resource_id: string;
 	resource_name?: string;
 	actor: string;
-	started_unix_ms: number;
-	finished_unix_ms?: number;
+	started_unix_ms: number | null;
+	finished_unix_ms?: number | null;
+	event_unix_ms?: number | null;
 	failure_summary?: string;
 	/** #502: the journaled terminal-failure cause — null until a failure records it. */
 	error_code?: string | null;
