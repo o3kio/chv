@@ -2386,6 +2386,42 @@ async fn cli_volume_migrate_wait_machine_stdout_row() {
     }
 }
 
+/// `volume migrate --wait` computes its deadline safely before any POST:
+/// an out-of-range `--timeout` is a local usage error and sends no
+/// expected-generation read or migration request.
+#[tokio::test]
+async fn volume_migrate_wait_timeout_overflow_sends_no_request() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_volume("vol-migrate").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = volume::execute(
+        &client,
+        volume::VolumeCommands::Migrate {
+            volume_id: "vol-migrate".to_string(),
+            to_class: "nfs".to_string(),
+            expected_generation: None,
+            export_ref: None,
+            wait: true,
+            timeout: u64::MAX,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("overflowing --timeout must be rejected locally");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("--timeout"), "{message}");
+    assert!(message.contains("out of range"), "{message}");
+    assert_eq!(
+        h.request_count(),
+        0,
+        "overflowing --timeout must fail before any network/migration request"
+    );
+}
+
 /// Binary-level machine stdout for `volume migrate --wait`: a terminal
 /// migration failure still emits one combined accepted/status document before
 /// the non-zero exit, so automation can inspect the accepted operation and the
@@ -5347,6 +5383,35 @@ async fn task_watch_row() {
     assert!(
         h.task_polls.load(Ordering::SeqCst) >= 1,
         "at least one poll reached POST /v1/tasks/get"
+    );
+}
+
+/// `chvctl task watch` computes its deadline safely before its first poll:
+/// an out-of-range `--timeout` is a local usage error and sends no request.
+#[tokio::test]
+async fn task_watch_timeout_overflow_sends_no_request() {
+    let h = Harness::start().await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let err = task::execute(
+        &client,
+        task::TaskCommands::Watch {
+            task_id: "op-watch".to_string(),
+            timeout: u64::MAX,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect_err("overflowing --timeout must be rejected locally");
+    assert!(matches!(err, CliError::Usage(_)), "{err:?}");
+    let message = err.to_string();
+    assert!(message.contains("--timeout"), "{message}");
+    assert!(message.contains("out of range"), "{message}");
+    assert_eq!(
+        h.request_count(),
+        0,
+        "overflowing --timeout must fail before any task poll request"
     );
 }
 

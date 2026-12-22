@@ -413,6 +413,12 @@ pub async fn execute_with_confirmation(
                     "unsupported --to-class {to_class:?}: only 'nfs' is supported"
                 )));
             }
+            // Validate the bounded-wait deadline before any POST (including
+            // the expected-generation read) so an out-of-range --timeout is a
+            // local usage error and sends no migration request.
+            if wait {
+                super::timeout_deadline(timeout)?;
+            }
             let expected_generation = match expected_generation {
                 Some(generation) if generation > 0 => generation,
                 Some(_) => {
@@ -468,7 +474,7 @@ pub async fn execute_with_confirmation(
             if !wait {
                 output::print_value(&resp, format)?;
             } else {
-                let deadline = Instant::now() + Duration::from_secs(timeout);
+                let deadline = super::timeout_deadline(timeout)?;
                 let mut last_phase = String::new();
                 let mut terminal_seen = false;
                 let last_status = loop {

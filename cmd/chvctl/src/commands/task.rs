@@ -86,8 +86,8 @@ pub async fn execute(
             )?;
         }
         TaskCommands::Watch { task_id, timeout } => {
+            let deadline = super::timeout_deadline(timeout)?;
             output::print_status(format, format!("Watching task {task_id}..."));
-            let deadline = Instant::now() + Duration::from_secs(timeout);
             loop {
                 // Single-task get route (#372 DP6): the old code polled
                 // POST /v1/tasks with a `task_id` key the list handler

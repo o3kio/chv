@@ -9,6 +9,8 @@ pub mod user;
 pub mod vm;
 pub mod volume;
 
+use std::time::{Duration, Instant};
+
 use crate::client::CliError;
 
 /// Issue #656: live/concurrent-write migration is not supported until
@@ -26,4 +28,17 @@ pub(crate) fn require_pause_first(pause_first: bool) -> Result<(), CliError> {
                 .to_string(),
         ))
     }
+}
+
+/// Compute a bounded-wait deadline without risking an `Instant` overflow
+/// panic. An out-of-range `--timeout` is a local usage error; callers that
+/// must not send requests for it validate before any POST.
+pub(crate) fn timeout_deadline(timeout_secs: u64) -> Result<Instant, CliError> {
+    Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .ok_or_else(|| {
+            CliError::Usage(format!(
+                "--timeout {timeout_secs} seconds is out of range on this platform"
+            ))
+        })
 }
