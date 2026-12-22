@@ -351,3 +351,133 @@ B3 step 1, C1b) remains a separate sequential track after this batch.
    `Refs #N` only.
 5. Open one PR per WP after review is clean; do not merge without separate
    instruction. Append §5 rows when PRs are opened.
+
+## 8. High-risk track plan 1: B1 #1201 step 1 (stopped-VM network attachments)
+
+This plan implements only **B1 step 1**: attach, detach and single-operation
+replace of a VM NIC on a **stopped** VM on core-managed nodes. Running-VM
+hot-plug (step 2), B2 #1202, B3 #1203 and C1b/NIC CLI verbs stay deferred.
+Implement in a fresh worktree from current `origin/main` after the §7 batch is
+merged; run a read-only review loop until clean before opening the PR.
+
+### Scope for this WP
+
+| WP | Issue | Branch / worktree | Primary scope |
+|---|---|---|---|
+| B1 step 1 | #1201 | `feat/day2-b1-network-attachments` / `/root/chv-b1` | Core network attach/detach/replace authority + additive migration; executor/runtime stopped-VM config write + nwd port create/delete with rollback; CP stopped-only admission; BFF `/v1/vms/nics/attach|detach|replace`; UI Hardware → Network; retirement row 8 + component docs |
+
+### Design contract
+
+1. **Core operations** (`crates/cellhv-core-operations/src/lib.rs`,
+   `crates/cellhv-core-types/src/lib.rs`):
+   - Implement `MutationCommand::AttachNetwork` and `DetachNetwork` on the
+     exact `AttachVolume`/`DetachVolume` model (`lib.rs:1674-1748`):
+     validate `NetworkAttachmentRef`; CAS on `expected_generation` through
+     `expected_next`; idempotent replay on `attachment_id` (matching
+     attachment advances version and converges; conflicting attachment under
+     the same id is `Invalid`); a VM may have multiple NICs on one network, so
+     uniqueness is by `attachment_id` only. Append to/remove from
+     `VmDefinition.networks` and call `definition.validate()`.
+   - Add `ReplaceNetworkAttachment { vm_id, attachment_id, attachment }` as
+     one Core `MutationCommand` / `OperationKind::ReplaceNetworkAttachment`:
+     require the existing `attachment_id`, replace that entry atomically (no
+     intermediate no-NIC definition), validate the new attachment and
+     `VmDefinition`. A missing target is `Invalid`; same-attachment replay is
+     idempotent; different `attachment.network_ref` allowed; keep the
+     caller-supplied `attachment.attachment_id` equal to the replaced id or
+     define explicit rejection. Do not chain attach+detach from the UI.
+   - Add an **additive** migration `0017_network_attachment_operations.sql`
+     (operation journal kind/aux metadata support needed by the new Core
+     operation and executor claim/recovery), with `include_str!` wiring in
+     `cellhv-core-store/src/lib.rs` and the SHA-256 pinned in
+     `tests/fixtures/immutable-migrations.sha256`. Never edit a pinned
+     existing migration.
+   - Core unit tests: accept, idempotent replay, CAS conflict, invalid
+     network attachment, duplicate `attachment_id` conflict, replace success
+     and missing-target rejection, `UpdateVm` still refuses topology changes.
+
+2. **Executor / runtime** (`crates/chv-agent-core/src/agent_server.rs`,
+   `crates/chv-agent-core/src/legacy_core_adapter.rs`,
+   `crates/chv-agent-runtime-ch/src/core_runtime.rs`):
+   - Follow the `AttachVolume`/`DetachVolume` claim pattern with stord
+     (`lib.rs`/`agent_server.rs` around the Core topology adapter; see
+     `got`/`claim` outcome helper used by `await_core_topology_outcome`).
+   - Only **stopped** VMs are eligible at runtime: check observed/desired
+     power state under the per-VM lock; a running VM returns typed
+     `Unsupported` (`"stop the VM or wait for live NIC hot-plug"`).
+   - Attach/replace: ensure network topology/firewall via the existing
+     network path, ask nwd `AttachVmNic` (`proto/node/chv-nwd-api.proto:101`),
+     write the updated `vm-config.json`/persisted definition for the next
+     start (existing `restore_marker` helpers), and claim completion. If the
+     nwd port was created but config/claim fails, roll the port back with
+     `DetachVmNic`; if config was written but nwd fails, restore the previous
+     config. Replace must delete the old port only after/alongside creating
+     the new one with a rollback path that never leaves the VM without a NIC.
+   - Detach: delete the nwd port, update the persisted config, claim; reverse
+     rollback if either side fails. Idempotent when the port is already gone.
+   - Runtime test with a mock runtime/nwd for a stopped VM asserting config
+     update + nwd create/delete + rollback in both failure directions; running
+     VM refused typed.
+
+3. **Control plane** (`crates/chv-controlplane-service/src/lifecycle.rs`,
+   `server.rs`, `orchestrator.rs`, proto):
+   - Add additive proto messages/RPCs or reuse the existing carriers only
+     where they carry the full attachment and replace semantics; prefer
+     explicit attachment-bearing messages over legacy `net_id`/`device_id`
+     strings. Regenerate with `cargo build --workspace`; never hand-edit
+     `gen/rust`.
+   - On core-managed nodes, `add_net`/`remove_device` (and replace) are
+     admitted **only** when the VM's durable desired/observed state proves it
+     is stopped; running/unreachable/missing-state fails closed with typed
+     `Unsupported` and message `"stop the VM or wait for live NIC hot-plug"`.
+     Remove the core-managed `reject_core_managed_undispatchable` refusal for
+     these verbs only in the stopped case. Legacy path behavior stays intact;
+     no second authority path.
+   - Dispatch through the existing Core operation adapter/journal; add CP
+     admission tests: stopped allowed, running refused with typed
+     `Unsupported`, legacy behavior preserved.
+
+4. **BFF** (`crates/chv-webui-bff/src/handlers/vms.rs` or new
+   `handlers/vm_nics.rs`, `router.rs`, `audit.rs` wiring, types):
+   - Routes `POST /v1/vms/nics/attach`, `/v1/vms/nics/detach`,
+     `/v1/vms/nics/replace`, modelled on `handlers/snapshots.rs` mutation
+     handling: `require_operator_or_admin`, audit ticket with resource
+     `"vm"`/id, ownership/authorization consistent with existing VM mutations,
+     dispatch through the CP (no browser-to-daemon), truthful accepted task
+     response and typed relay of `Unsupported`.
+   - BFF route tests: authz (viewer denied/operator/admin allowed), audit
+     recorded, payload validation, typed 501/Unsupported relay.
+
+5. **UI** (`ui/src/lib/components/vms/VmHardwareTab.svelte` plus a bounded
+   new `VmNetworkSection.svelte` under ~300 lines, `ui/src/lib/bff/vms.ts`,
+   `endpoints.ts`, `types.ts`, `vm-detail-data.svelte.ts`/model, tests):
+   - Hardware → Network section lists attached NICs from the same attachment
+     truth as `VmSummaryAttachments.svelte`; Add NIC opens a network picker
+     with optional MAC; Remove with confirmation; Change network uses the
+     single `replace` operation.
+   - Actions enabled only when the VM is stopped; when running, disabled with
+     the truthful reason `"stop the VM to change network attachments"`.
+   - All mutations use `mutateWithRefresh()` only; no direct
+     `refreshAll()`/`invalidatePattern()` in pages.
+   - Vitest payload/disabled-state tests and a mocked-BFF Playwright e2e for
+     stopped-VM add/remove/change and running-VM disabled reason.
+
+6. **Docs and evidence**:
+   - Update `docs/specs/ops/legacy-authority-retirement.md` row 8 to reflect
+     Core-managed stopped-VM network attach/detach/replace with running-VM
+     hot-plug still deferred to step 2.
+   - Update `docs/specs/component/` for nwd/agent attachment/config behavior
+     where it describes the model.
+   - Record high-risk disclosure and verification evidence in the PR.
+   - Validation: targeted Core/store/agent/runtime/CP/BFF/UI checks and tests,
+     then workspace `cargo nextest run --workspace --no-fail-fast`,
+     `cargo test --workspace --doc`, `cargo clippy --workspace -- -D warnings`,
+     `cargo fmt --all -- --check`, UI check/Vitest/build, relevant Playwright
+     e2e, migration hash pin check, and proto regeneration check.
+
+### Explicitly deferred
+
+- **B1 step 2** (running-VM live NIC hot-plug/capability claim) — separate PR
+  after nested-KVM lab qualification.
+- **B2 #1202**, **B3 #1203 step 1**, **C1b** (NIC CLI verbs and attached-disk
+  resize) — separate sequential PRs.
