@@ -298,6 +298,7 @@ impl ControlPlaneMutationService {
                         mode: mode_value,
                         receiver_url: String::new(),
                     }),
+                    ..Default::default()
                 },
                 coupling.as_ref(),
             )

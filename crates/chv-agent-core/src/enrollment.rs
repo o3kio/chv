@@ -460,6 +460,7 @@ mod tests {
             chv_nwd_version: "".to_string(),
             cloud_hypervisor_version: "".to_string(),
             host_bundle_version: "".to_string(),
+            feature_capabilities: Vec::new(),
         };
 
         let resp = client

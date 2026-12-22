@@ -548,14 +548,29 @@ pub struct VolumeLeaseManager {
     /// renewal supervisor for an orphaned pending release) may release the CP
     /// row and witness.
     open_epochs: Arc<std::sync::Mutex<HashMap<String, OpenGrant>>>,
-    /// E09: number of local standby opens performed under a destination's
+    /// E09: number of local standby opens held under a destination's
     /// prepared handoff ticket, per volume. A prepared hint grants no write
     /// authority, so it has no [`OpenGrant`]; this count is what becomes
     /// `live_opens` when the ticket is promoted to a write grant after the
-    /// control plane activates the destination. Incremented by the open site
-    /// after stord returns a handle, decremented (and dropped to zero) by the
-    /// prepared release.
+    /// control plane activates the destination. An open site either reserves
+    /// its reference atomically with the ticket acquisition via
+    /// [`Self::reserve_handoff_prepare_with_options`] or records it after
+    /// stord returns a handle via [`Self::note_prepared_open`]. It is
+    /// decremented exactly once per opened/reserved reference (and dropped to
+    /// zero) by the prepared release.
     prepared_opens: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// Verified promoted write-grant epochs that do not have an [`OpenGrant`]
+    /// yet because promotion/restart had neither an in-process standby open
+    /// nor durable attachment evidence. A later process-confirmed
+    /// [`Self::mark_attached`] may establish live-open accounting at this
+    /// verified epoch; every authority-ending transition clears it.
+    pending_promoted_epochs: Arc<std::sync::Mutex<HashMap<String, u64>>>,
+    /// Prepared handoff tickets whose CP acquire committed but whose persisted
+    /// hint could not be saved and whose immediate rollback release failed.
+    /// The in-memory prepared hint is kept as the cleanup record so the
+    /// renewal worker can retry releasing this exact ticket. A genuine standby
+    /// open always blocks that release.
+    pending_prepared_releases: Arc<std::sync::Mutex<HashMap<String, u64>>>,
 }
 
 /// The outcome of one `AcquireVolumeLease(purpose=write)` promotion attempt
@@ -638,6 +653,8 @@ impl VolumeLeaseManager {
             volume_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             open_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prepared_opens: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pending_promoted_epochs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pending_prepared_releases: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -843,6 +860,8 @@ impl VolumeLeaseManager {
                         }
                     }
                 }
+                lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+                lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
                 tracing::info!(
                     volume_id,
                     epoch = lease.epoch,
@@ -998,6 +1017,8 @@ impl VolumeLeaseManager {
                 attached_vms: HashSet::new(),
             },
         );
+        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
         tracing::info!(
             volume_id,
             epoch = lease.epoch,
@@ -1043,17 +1064,11 @@ impl VolumeLeaseManager {
         .await
     }
 
-    /// [`Self::acquire_handoff_prepare`] for open sites that hold the backend
-    /// class and locator options. The options are persisted on the hint so a
-    /// promotion can later release the export witness with the real identity.
-    pub async fn acquire_handoff_prepare_with_options(
+    fn validate_handoff_prepare_target(
         &self,
         volume_id: &str,
         backend_class: &str,
-        locator: &str,
-        options: &HashMap<String, String>,
-        operation_id: &str,
-    ) -> Result<LeaseRecordHint, ChvError> {
+    ) -> Result<(), ChvError> {
         if backend_class != "nfs" {
             return Err(ChvError::InvalidArgument {
                 field: "lease_purpose".to_string(),
@@ -1070,6 +1085,21 @@ impl VolumeLeaseManager {
                     .to_string(),
             });
         }
+        Ok(())
+    }
+
+    /// [`Self::acquire_handoff_prepare`] for open sites that hold the backend
+    /// class and locator options. The options are persisted on the hint so a
+    /// promotion can later release the export witness with the real identity.
+    pub async fn acquire_handoff_prepare_with_options(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        operation_id: &str,
+    ) -> Result<LeaseRecordHint, ChvError> {
+        self.validate_handoff_prepare_target(volume_id, backend_class)?;
         let transition_lock = self.volume_lock(volume_id);
         let outcome = {
             let _transition = transition_lock.clone().lock_owned().await;
@@ -1081,6 +1111,53 @@ impl VolumeLeaseManager {
                 operation_id,
             )
             .await
+        };
+        drop(transition_lock);
+        self.reclaim_volume_lock(volume_id).await;
+        outcome
+    }
+
+    /// Acquire/replay the prepared handoff ticket and atomically reserve this
+    /// open attempt's local standby reference before returning.
+    ///
+    /// The reservation is held in the same per-volume count a successful
+    /// [`Self::note_prepared_open`] would increment. The caller must therefore
+    /// either keep it as the live open (do not call `note_prepared_open`, and
+    /// `release` once when the session closes) or, if the stord open fails,
+    /// call `release` once to abandon exactly this reservation. Because the
+    /// reservation is recorded under the same volume transition lock as the
+    /// ticket replay/acquire, failing a duplicate standby open can only
+    /// consume its own reference; it can never decrement another live
+    /// standby open or release the ticket that open still holds.
+    pub async fn reserve_handoff_prepare_with_options(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: &HashMap<String, String>,
+        operation_id: &str,
+    ) -> Result<LeaseRecordHint, ChvError> {
+        self.validate_handoff_prepare_target(volume_id, backend_class)?;
+        let transition_lock = self.volume_lock(volume_id);
+        let outcome = {
+            let _transition = transition_lock.clone().lock_owned().await;
+            match self
+                .acquire_handoff_prepare_under_lock(
+                    volume_id,
+                    backend_class,
+                    locator,
+                    options,
+                    operation_id,
+                )
+                .await
+            {
+                Ok(hint) => {
+                    let mut opens = lock_unpoisoned(&self.prepared_opens);
+                    *opens.entry(volume_id.to_string()).or_insert(0) += 1;
+                    Ok(hint)
+                }
+                Err(error) => Err(error),
+            }
         };
         drop(transition_lock);
         self.reclaim_volume_lock(volume_id).await;
@@ -1122,6 +1199,13 @@ impl VolumeLeaseManager {
             purpose: LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
             handed_off: false,
         };
+        let previous_hint = {
+            let cache = self.cache.lock().await;
+            cache.volume_leases.get(volume_id).cloned()
+        };
+        let previous_pending_release = lock_unpoisoned(&self.pending_prepared_releases)
+            .get(volume_id)
+            .copied();
         let persist_error = {
             let mut cache = self.cache.lock().await;
             cache
@@ -1133,25 +1217,108 @@ impl VolumeLeaseManager {
             }
         };
         if let Some(error) = persist_error {
-            // A ticket that cannot be recovered after a restart would stay
-            // prepared in the CP forever. Release only the ticket and fail
-            // the standby open.
-            if let Err(release_error) = self
-                .authority
-                .release(
-                    &self.node_id,
-                    volume_id,
-                    handoff_epoch,
-                    "lease_hint_persist_failed",
-                )
-                .await
-            {
+            // A prepared ticket already represented by a prior hint (a
+            // duplicate standby open, or a replay while an open is being
+            // established) is not released here: the existing session still
+            // depends on it. Restore that hint exactly and refuse only this
+            // duplicate open. This mirrors the same-epoch write re-open path.
+            let duplicate_live_ticket = self.has_prepared_open(volume_id)
+                || previous_hint.as_ref().is_some_and(|previous| {
+                    previous.is_prepared() && previous.epoch == handoff_epoch
+                });
+            if duplicate_live_ticket {
+                let keep_pending_promoted = previous_hint
+                    .as_ref()
+                    .is_some_and(|previous| !previous.is_prepared() && !previous.handed_off);
+                match previous_hint {
+                    Some(previous) => {
+                        let previous_is_prepared = previous.is_prepared();
+                        self.restore_hint(volume_id, Some(previous)).await;
+                        if !previous_is_prepared {
+                            // Restoring a non-prepared hint should not retain
+                            // an unrelated prepared-release marker.
+                            lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
+                        } else if let Some(epoch) = previous_pending_release {
+                            lock_unpoisoned(&self.pending_prepared_releases)
+                                .insert(volume_id.to_string(), epoch);
+                        } else {
+                            lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
+                        }
+                    }
+                    None => {
+                        // No prior hint exists, but a live standby open still
+                        // owns the ticket; keep the new in-memory prepared hint
+                        // as its eventual release record.
+                        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
+                    }
+                }
+                if !keep_pending_promoted {
+                    lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+                }
                 tracing::warn!(
                     volume_id,
                     epoch = handoff_epoch,
-                    error = %release_error,
-                    "failed to roll back a prepared handoff ticket after a hint persist failure"
+                    error = %error,
+                    prepared_opens = self.prepared_open_count(volume_id),
+                    "failed to persist a duplicate prepared handoff hint; keeping the existing ticket for the live standby opens"
                 );
+            } else {
+                // A ticket that cannot be recovered after a restart would stay
+                // prepared in the CP forever. Roll it back and restore the
+                // previous cached hint, mirroring the write-open rollback.
+                match self
+                    .authority
+                    .release(
+                        &self.node_id,
+                        volume_id,
+                        handoff_epoch,
+                        "lease_hint_persist_failed",
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        tracing::warn!(
+                            volume_id,
+                            epoch = handoff_epoch,
+                            error = %error,
+                            "failed to persist the prepared handoff hint; rolled the CP ticket back and refused the standby open"
+                        );
+                        // `duplicate_live_ticket` excluded a previous hint for
+                        // this exact ticket, so any previous hint still refers
+                        // to different authority and can be restored.
+                        let restore_write_hint = previous_hint.as_ref().is_some_and(|previous| {
+                            !previous.is_prepared() && !previous.handed_off
+                        });
+                        let restore_prepared_hint = previous_hint
+                            .as_ref()
+                            .is_some_and(LeaseRecordHint::is_prepared);
+                        self.restore_hint(volume_id, previous_hint).await;
+                        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
+                        if restore_prepared_hint {
+                            if let Some(epoch) = previous_pending_release {
+                                lock_unpoisoned(&self.pending_prepared_releases)
+                                    .insert(volume_id.to_string(), epoch);
+                            }
+                        }
+                        if !restore_write_hint {
+                            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+                        }
+                    }
+                    Err(release_error) => {
+                        tracing::warn!(
+                            volume_id,
+                            epoch = handoff_epoch,
+                            error = %release_error,
+                            "failed to roll back a prepared handoff ticket after a hint persist failure; keeping the ticket as a cleanup record for renewal retry"
+                        );
+                        // The ticket is live in the CP but its hint could not
+                        // be persisted. Keep the in-memory hint as the cleanup
+                        // record and schedule a background release retry.
+                        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+                        lock_unpoisoned(&self.pending_prepared_releases)
+                            .insert(volume_id.to_string(), handoff_epoch);
+                    }
+                }
             }
             return Err(ChvError::InvalidArgument {
                 field: "node_cache_lease_hint".to_string(),
@@ -1161,6 +1328,8 @@ impl VolumeLeaseManager {
                 ),
             });
         }
+        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
         tracing::info!(
             volume_id,
             epoch = handoff_epoch,
@@ -1244,6 +1413,15 @@ impl VolumeLeaseManager {
         self.prepared_open_count(volume_id) > 0
     }
 
+    /// Whether a failed persisted standby open left a prepared ticket that the
+    /// renewal worker must retry releasing.
+    pub fn has_pending_prepared_release(&self, volume_id: &str, epoch: u64) -> bool {
+        lock_unpoisoned(&self.pending_prepared_releases)
+            .get(volume_id)
+            .copied()
+            == Some(epoch)
+    }
+
     /// E09 (live-migration spec §5.6 item 3): discover control-plane
     /// activation by retrying `AcquireVolumeLease(purpose=write)`, then turn
     /// the prepared hint into an ordinary write hint.
@@ -1256,18 +1434,49 @@ impl VolumeLeaseManager {
     /// local standby opens become the [`OpenGrant::live_opens`] of a normal
     /// write grant. This path never reports a violation and never fences a
     /// VM: a prepared hint is inert until the CP says otherwise.
+    ///
+    /// An already-promoted write hint (this node, not handed off) is verified
+    /// idempotently through `GetVolumeLease` instead of acquiring a second
+    /// grant. The activation observation loop and a renewal-worker promotion
+    /// race can both call this after the first promotion or after a restart;
+    /// the same verified authority must keep returning [`Promotion::Promoted`]
+    /// and reconstruct local live-open accounting from durable attachment
+    /// evidence when in-process opens were lost to the restart.
+    ///
+    /// This compatibility wrapper keeps the original default CP operation id
+    /// (`migration-promote`). Callers that own a real operation (the
+    /// activation observation adapter) use
+    /// [`Self::promote_or_verify_prepared`] so the caller's id reaches the CP.
     pub async fn promote_prepared(&self, volume_id: &str) -> Result<Promotion, ChvError> {
+        self.promote_or_verify_prepared(volume_id, "migration-promote")
+            .await
+    }
+
+    /// Idempotent form of [`Self::promote_prepared`] used by activation
+    /// observation: promote a prepared destination ticket, or re-verify an
+    /// already-promoted write grant without acquiring another lease. The
+    /// caller's `operation_id` is propagated to the CP promotion acquire.
+    pub async fn promote_or_verify_prepared(
+        &self,
+        volume_id: &str,
+        operation_id: &str,
+    ) -> Result<Promotion, ChvError> {
         let transition_lock = self.volume_lock(volume_id);
         let outcome = {
             let _transition = transition_lock.clone().lock_owned().await;
-            self.promote_prepared_under_lock(volume_id).await
+            self.promote_prepared_under_lock(volume_id, operation_id)
+                .await
         };
         drop(transition_lock);
         self.reclaim_volume_lock(volume_id).await;
         outcome
     }
 
-    async fn promote_prepared_under_lock(&self, volume_id: &str) -> Result<Promotion, ChvError> {
+    async fn promote_prepared_under_lock(
+        &self,
+        volume_id: &str,
+        operation_id: &str,
+    ) -> Result<Promotion, ChvError> {
         let hint = {
             let cache = self.cache.lock().await;
             cache.volume_leases.get(volume_id).cloned()
@@ -1275,15 +1484,45 @@ impl VolumeLeaseManager {
         let Some(hint) = hint else {
             return Ok(Promotion::StillPrepared);
         };
-        if !hint.is_prepared() || hint.node_id != self.node_id {
+        // The source's handed-off hint belongs to the destination now and is
+        // inert here. A foreign prepared ticket is likewise not ours to act on.
+        if hint.handed_off {
             return Ok(Promotion::StillPrepared);
         }
+        if !hint.is_prepared() {
+            if hint.node_id != self.node_id {
+                return Err(promoted_authority_refusal(
+                    volume_id,
+                    &self.node_id,
+                    format!(
+                        "cached write hint is owned by another node ({})",
+                        hint.node_id
+                    ),
+                ));
+            }
+            return self.verify_promoted_under_lock(volume_id, &hint).await;
+        }
+        if hint.node_id != self.node_id {
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                format!(
+                    "cached prepared handoff ticket is owned by another node ({})",
+                    hint.node_id
+                ),
+            ));
+        }
+        let cp_operation_id = if operation_id.trim().is_empty() {
+            "migration-promote"
+        } else {
+            operation_id
+        };
         let promotion = self
             .authority
             .acquire(
                 &self.node_id,
                 volume_id,
-                "migration-promote",
+                cp_operation_id,
                 proto::VolumeLeasePurpose::Write,
             )
             .await;
@@ -1298,53 +1537,103 @@ impl VolumeLeaseManager {
                         node = %self.node_id,
                         "promotion returned an unexpected grant; keeping the prepared ticket untouched"
                     );
-                    return Ok(Promotion::StillPrepared);
+                    return Err(promoted_authority_refusal(
+                        volume_id,
+                        &self.node_id,
+                        format!(
+                            "promotion returned owner {} at epoch {}, expected {} at epoch {}",
+                            lease.owner_node_id, lease.epoch, self.node_id, hint.epoch
+                        ),
+                    ));
                 }
                 self.finish_promotion(volume_id, &hint, &lease).await;
                 Ok(Promotion::Promoted)
             }
             Err(error) if is_lease_held(&error) => {
                 // Expected before the CP activates the destination: the
-                // source still owns E. Not a failure, not an enforcement
-                // episode.
-                tracing::debug!(
-                    volume_id,
-                    epoch = hint.epoch,
-                    "prepared handoff ticket not yet activated (source still holds the write lease)"
-                );
-                Ok(Promotion::StillPrepared)
-            }
-            Err(error) if is_definitive_lease_loss(&error) => {
-                // The CP refused the ticket definitively. Keep it only while
-                // the row still shows this node as the prepared destination
-                // and someone else as the write owner; otherwise the ticket
-                // is gone/fenced/suspect/ours and the hint is dropped with a
-                // warning (spec §5.6 item 4). Never report or fence.
+                // source still owns E. Verify that the refusal really is this
+                // node's still-pending prepared ticket; a foreign, moved, or
+                // expired ticket fails closed and is never treated as a
+                // benign deferral.
                 match self.authority.get(volume_id).await {
-                    Ok(Some(row))
-                        if row.owner_node_id != self.node_id
-                            && row.state == proto::VolumeLeaseState::HandoffPrepared as i32 =>
-                    {
-                        tracing::debug!(
+                    Ok(Some(row)) => match validate_pending_handoff_row(
+                        &row,
+                        volume_id,
+                        &self.node_id,
+                        hint.epoch,
+                        chv_common::now_unix_ms(),
+                    ) {
+                        Ok(()) => {
+                            tracing::debug!(
+                                volume_id,
+                                epoch = hint.epoch,
+                                "prepared handoff ticket not yet activated (source still holds the write lease)"
+                            );
+                            Ok(Promotion::StillPrepared)
+                        }
+                        Err(reason) => Err(promoted_authority_refusal(
                             volume_id,
-                            epoch = hint.epoch,
-                            error = %error,
-                            owner = %row.owner_node_id,
-                            "prepared handoff ticket still owned by the source; deferring promotion"
-                        );
-                        Ok(Promotion::StillPrepared)
-                    }
-                    Ok(row) => {
+                            &self.node_id,
+                            reason,
+                        )),
+                    },
+                    Ok(None) => Err(promoted_authority_refusal(
+                        volume_id,
+                        &self.node_id,
+                        "the control plane refused the write lease as held but has no live lease row"
+                            .to_string(),
+                    )),
+                    Err(get_error) => {
                         tracing::warn!(
                             volume_id,
                             epoch = hint.epoch,
                             error = %error,
-                            row_state = ?row.as_ref().map(|row| row.state),
-                            "dropping a prepared handoff hint whose ticket is no longer usable"
+                            get_error = %get_error,
+                            "could not verify the pending prepared handoff row after NFS_LEASE_HELD; retrying next tick"
                         );
-                        self.drop_prepared_hint(volume_id, &hint).await;
-                        Ok(Promotion::StillPrepared)
+                        Err(get_error)
                     }
+                }
+            }
+            Err(error) if is_definitive_lease_loss(&error) => {
+                // The CP refused the ticket definitively. Only a genuine
+                // source-owned pending handoff for this destination at the
+                // expected epoch and unexpired is deferred; foreign, moved,
+                // expired, missing, or other-state rows fail closed and retain
+                // the cached hint. Never drop or loosen authority here.
+                match self.authority.get(volume_id).await {
+                    Ok(Some(row)) => match validate_pending_handoff_row(
+                        &row,
+                        volume_id,
+                        &self.node_id,
+                        hint.epoch,
+                        chv_common::now_unix_ms(),
+                    ) {
+                        Ok(()) => {
+                            tracing::debug!(
+                                volume_id,
+                                epoch = hint.epoch,
+                                error = %error,
+                                owner = %row.owner_node_id,
+                                "prepared handoff ticket still owned by the source; deferring promotion"
+                            );
+                            Ok(Promotion::StillPrepared)
+                        }
+                        Err(reason) => Err(promoted_authority_refusal(
+                            volume_id,
+                            &self.node_id,
+                            format!(
+                                "prepared handoff ticket {error}: {reason}"
+                            ),
+                        )),
+                    },
+                    Ok(None) => Err(promoted_authority_refusal(
+                        volume_id,
+                        &self.node_id,
+                        format!(
+                            "prepared handoff ticket {error} but the control plane has no live lease row"
+                        ),
+                    )),
                     Err(get_error) => {
                         tracing::warn!(
                             volume_id,
@@ -1358,6 +1647,195 @@ impl VolumeLeaseManager {
                 }
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Re-verify an already-promoted write hint through the CP without
+    /// acquiring anything.
+    ///
+    /// The row must be the active write grant for this node at the hint's
+    /// epoch (`Held` or the destination's `HandoffActive` before its first
+    /// write acquire promotes it to `Held`) and unexpired. A genuine
+    /// source-owned `HandoffPrepared` row for this destination at the same
+    /// ticket epoch means activation has not happened yet and is deferred.
+    /// Any CP error, missing row, foreign/moved/expired pending row,
+    /// owner/epoch mismatch, expired active row, or non-writable state fails
+    /// closed and keeps the local hint: renewal/enforcement still need the
+    /// cached epoch to retry or fence, so verification never drops it.
+    async fn verify_promoted_under_lock(
+        &self,
+        volume_id: &str,
+        hint: &LeaseRecordHint,
+    ) -> Result<Promotion, ChvError> {
+        let row = match self.authority.get(volume_id).await {
+            Ok(row) => row,
+            Err(error) => {
+                // Verification could not establish current authority; do not
+                // leave a stale pending epoch that a later confirmed attach
+                // could consume without re-verifying the CP row.
+                self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+                return Err(error);
+            }
+        };
+        let now_unix_ms = chv_common::now_unix_ms();
+        let Some(row) = row else {
+            self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+            return Err(promoted_authority_refusal(
+                volume_id,
+                &self.node_id,
+                "the control plane has no live lease row".to_string(),
+            ));
+        };
+        if row.state == proto::VolumeLeaseState::HandoffPrepared as i32 {
+            self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+            return match validate_pending_handoff_row(
+                &row,
+                volume_id,
+                &self.node_id,
+                hint.epoch,
+                now_unix_ms,
+            ) {
+                Ok(()) => {
+                    tracing::debug!(
+                        volume_id,
+                        epoch = hint.epoch,
+                        owner = %row.owner_node_id,
+                        "already-promoted hint is not activated yet (source still owns the prepared row)"
+                    );
+                    Ok(Promotion::StillPrepared)
+                }
+                Err(reason) => Err(promoted_authority_refusal(volume_id, &self.node_id, reason)),
+            };
+        }
+        if let Err(reason) =
+            validate_active_promoted_row(&row, volume_id, &self.node_id, hint.epoch, now_unix_ms)
+        {
+            self.clear_pending_promoted_epoch(volume_id, hint.epoch);
+            return Err(promoted_authority_refusal(volume_id, &self.node_id, reason));
+        }
+        self.ensure_promoted_accounting(volume_id, hint).await;
+        Ok(Promotion::Promoted)
+    }
+
+    fn clear_pending_promoted_epoch(&self, volume_id: &str, epoch: u64) {
+        let mut pending = lock_unpoisoned(&self.pending_promoted_epochs);
+        if pending.get(volume_id) == Some(&epoch) {
+            pending.remove(volume_id);
+        }
+    }
+
+    /// Make sure a verified promoted write grant has local live-open
+    /// accounting, without inventing opens for a hint that has no attachment
+    /// proof, without claiming process-confirmed attachments from the
+    /// projection, and without resurrecting a confirmed pending release.
+    ///
+    /// Same-process promotions already have an `OpenGrant` from
+    /// [`Self::finish_promotion`] and are left untouched (so repeated
+    /// verification never double-counts). After a restart the cache's
+    /// attachment projection is the only durable proof that a destination VM
+    /// still uses the volume; only that non-empty evidence reconstructs a
+    /// non-zero live-open count. Its VM ids are deliberately **not** placed in
+    /// `attached_vms` (`attached_vms` is only a per-process
+    /// `attach_volume_to_vm` confirmation, so reconcile must still re-attach
+    /// and confirm it). A real orphan (an existing zero-live/pending-release
+    /// grant) stays orphaned so renewal can release it.
+    async fn ensure_promoted_accounting(&self, volume_id: &str, hint: &LeaseRecordHint) {
+        let needs_projection = {
+            let open_epochs = lock_unpoisoned(&self.open_epochs);
+            match open_epochs.get(volume_id) {
+                Some(open) if open.epoch == hint.epoch => {
+                    if open.release_pending || open.live_opens > 0 {
+                        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+                        return;
+                    }
+                    true
+                }
+                // Never clobber another epoch's live or pending accounting.
+                Some(_) => return,
+                None => true,
+            }
+        };
+        debug_assert!(needs_projection);
+        let attached = self.attached_vms(volume_id).await;
+        let reconstructed = {
+            let mut open_epochs = lock_unpoisoned(&self.open_epochs);
+            let mut pending = lock_unpoisoned(&self.pending_promoted_epochs);
+            enum Action {
+                None,
+                RemoveAndRemember,
+                SetLiveAndRemember(usize),
+                Insert(usize),
+            }
+            let action = match open_epochs.get(volume_id) {
+                Some(open) if open.epoch == hint.epoch => {
+                    if open.release_pending {
+                        Action::None
+                    } else if attached.is_empty() {
+                        Action::RemoveAndRemember
+                    } else if open.live_opens == 0 {
+                        Action::SetLiveAndRemember(attached.len())
+                    } else {
+                        Action::None
+                    }
+                }
+                Some(_) => Action::None,
+                None => {
+                    if attached.is_empty() {
+                        Action::RemoveAndRemember
+                    } else {
+                        Action::Insert(attached.len())
+                    }
+                }
+            };
+            match action {
+                Action::None => {
+                    if open_epochs
+                        .get(volume_id)
+                        .is_some_and(|open| open.epoch == hint.epoch)
+                    {
+                        pending.remove(volume_id);
+                    }
+                    None
+                }
+                Action::RemoveAndRemember => {
+                    open_epochs.remove(volume_id);
+                    pending.insert(volume_id.to_string(), hint.epoch);
+                    None
+                }
+                Action::SetLiveAndRemember(count) => {
+                    if let Some(open) = open_epochs.get_mut(volume_id) {
+                        open.live_opens = count;
+                    }
+                    pending.remove(volume_id);
+                    Some(count)
+                }
+                Action::Insert(count) => {
+                    open_epochs.insert(
+                        volume_id.to_string(),
+                        OpenGrant {
+                            epoch: hint.epoch,
+                            live_opens: count,
+                            release_pending: false,
+                            last_release_error: None,
+                            // Projection evidence only protects renewal from
+                            // orphan release; only a real
+                            // `attach_volume_to_vm` success may set this.
+                            attached_vms: HashSet::new(),
+                        },
+                    );
+                    pending.remove(volume_id);
+                    Some(count)
+                }
+            }
+        };
+        if let Some(attached_count) = reconstructed {
+            tracing::info!(
+                volume_id,
+                epoch = hint.epoch,
+                attached_vms = attached_count,
+                node = %self.node_id,
+                "reconstructed promoted write grant live-open accounting from attachment evidence"
+            );
         }
     }
 
@@ -1375,7 +1853,7 @@ impl VolumeLeaseManager {
         if !lease.operation_id.trim().is_empty() {
             promoted.operation_id = lease.operation_id.clone();
         }
-        let attached_vms: HashSet<String> = {
+        let attached_projection_count = {
             let mut cache = self.cache.lock().await;
             cache.volume_leases.insert(volume_id.to_string(), promoted);
             if let Some(path) = &self.cache_path {
@@ -1390,59 +1868,85 @@ impl VolumeLeaseManager {
                     );
                 }
             }
-            cache
-                .vms_attached_to_volume(volume_id)
-                .into_iter()
-                .collect()
+            cache.vms_attached_to_volume(volume_id).len()
         };
-        let live_opens = lock_unpoisoned(&self.prepared_opens)
+        let prepared_opens = lock_unpoisoned(&self.prepared_opens)
             .remove(volume_id)
             .unwrap_or(0);
-        lock_unpoisoned(&self.open_epochs).insert(
-            volume_id.to_string(),
-            OpenGrant {
-                epoch: hint.epoch,
-                live_opens,
-                release_pending: false,
-                last_release_error: None,
-                attached_vms,
-            },
-        );
+        // Same-process standby opens are the authoritative count. After a
+        // restart that count is gone, so the durable attachment projection is
+        // the only proof the destination still has a live open; use it rather
+        // than installing a zero-live grant that renewal would orphan-release.
+        // Taking the maximum avoids counting the same open twice when both
+        // evidence sources describe it. Projection VM ids never go into
+        // `attached_vms`: that set is reserved for process-confirmed attaches.
+        let (mut live_opens, mut preserved_pending_release) = (0usize, false);
+        let (mut existing_confirmed_attached, mut pending_accounting) = (HashSet::new(), false);
+        {
+            let mut open_epochs = lock_unpoisoned(&self.open_epochs);
+            let mut pending = lock_unpoisoned(&self.pending_promoted_epochs);
+            let existing_same_epoch = open_epochs
+                .get(volume_id)
+                .filter(|existing| existing.epoch == hint.epoch)
+                .cloned();
+            if let Some(existing) = existing_same_epoch {
+                if existing.release_pending {
+                    // Never clear an unresolved release because a prepared
+                    // ticket was promoted: the pending release remains the
+                    // real authority state until it is confirmed.
+                    preserved_pending_release = true;
+                    pending.remove(volume_id);
+                } else {
+                    live_opens = existing
+                        .live_opens
+                        .max(prepared_opens)
+                        .max(attached_projection_count);
+                    existing_confirmed_attached = existing.attached_vms;
+                }
+            } else {
+                live_opens = prepared_opens.max(attached_projection_count);
+                // A different epoch's stale entry must not look orphaned
+                // against this newly promoted hint; drop it before installing
+                // the new epoch's authority accounting.
+                open_epochs.remove(volume_id);
+            }
+            if !preserved_pending_release {
+                if live_opens > 0 {
+                    open_epochs.insert(
+                        volume_id.to_string(),
+                        OpenGrant {
+                            epoch: hint.epoch,
+                            live_opens,
+                            release_pending: false,
+                            last_release_error: None,
+                            attached_vms: existing_confirmed_attached,
+                        },
+                    );
+                    pending.remove(volume_id);
+                } else {
+                    // No in-process open or durable attachment proof exists:
+                    // do not fabricate a zero-live OpenGrant (renewal treats
+                    // live_opens == 0 as an orphan and would release the
+                    // freshly activated grant). Keep no OpenGrant and remember
+                    // the verified epoch for the next confirmed attach.
+                    open_epochs.remove(volume_id);
+                    pending.insert(volume_id.to_string(), hint.epoch);
+                    pending_accounting = true;
+                }
+            }
+        }
+        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
         tracing::info!(
             volume_id,
             epoch = hint.epoch,
             node = %self.node_id,
             live_opens,
+            prepared_opens,
+            attached_projection = attached_projection_count,
+            preserved_pending_release,
+            pending_accounting,
             "prepared handoff ticket promoted to a write grant after activation"
         );
-    }
-
-    /// Drop a prepared hint whose ticket is no longer usable. It grants
-    /// nothing, so this touches neither the CP row (already refused) nor the
-    /// export witness (the destination never wrote one).
-    async fn drop_prepared_hint(&self, volume_id: &str, hint: &LeaseRecordHint) {
-        {
-            let mut cache = self.cache.lock().await;
-            let still_prepared = cache
-                .volume_leases
-                .get(volume_id)
-                .is_some_and(|current| current.epoch == hint.epoch && current.is_prepared());
-            if still_prepared {
-                cache.volume_leases.remove(volume_id);
-                if let Some(path) = &self.cache_path {
-                    if let Err(error) = cache.save(path).await {
-                        tracing::warn!(
-                            volume_id,
-                            epoch = hint.epoch,
-                            error = %error,
-                            "failed to persist removal of an unusable prepared handoff hint"
-                        );
-                    }
-                }
-            }
-        }
-        lock_unpoisoned(&self.prepared_opens).remove(volume_id);
-        lock_unpoisoned(&self.open_epochs).remove(volume_id);
     }
 
     /// Best-effort rollback of a CP grant this node will not hand out.
@@ -1557,6 +2061,7 @@ impl VolumeLeaseManager {
     }
 
     async fn release_under_lock(&self, volume_id: &str, reason: &str) -> Result<(), ChvError> {
+        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
         let cached = {
             let cache = self.cache.lock().await;
             cache.volume_leases.get(volume_id).cloned()
@@ -1810,6 +2315,67 @@ impl VolumeLeaseManager {
         }
     }
 
+    /// Retry releasing a prepared handoff ticket whose persist-failure
+    /// rollback failed. Never releases while a local standby open exists and
+    /// never touches any other volume state; the marker is cleared only when
+    /// the ticket is released or is no longer the cached prepared hint.
+    pub async fn release_pending_prepared_ticket(
+        &self,
+        volume_id: &str,
+        epoch: u64,
+        reason: &str,
+    ) -> Result<bool, ChvError> {
+        let transition_lock = self.volume_lock(volume_id);
+        let outcome = {
+            let _transition = transition_lock.clone().lock_owned().await;
+            let hint = {
+                let cache = self.cache.lock().await;
+                cache.volume_leases.get(volume_id).cloned()
+            };
+            let marker_matches = lock_unpoisoned(&self.pending_prepared_releases)
+                .get(volume_id)
+                .copied()
+                == Some(epoch);
+            if !marker_matches {
+                Ok(false)
+            } else if self.has_prepared_open(volume_id) {
+                let mut pending = lock_unpoisoned(&self.pending_prepared_releases);
+                if pending.get(volume_id) == Some(&epoch) {
+                    pending.remove(volume_id);
+                }
+                Ok(false)
+            } else {
+                match hint {
+                    Some(hint) if hint.is_prepared() && hint.epoch == epoch => {
+                        match self
+                            .release_prepared_under_lock(volume_id, &hint, reason)
+                            .await
+                        {
+                            Ok(()) => {
+                                let mut pending = lock_unpoisoned(&self.pending_prepared_releases);
+                                if pending.get(volume_id) == Some(&epoch) {
+                                    pending.remove(volume_id);
+                                }
+                                Ok(true)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
+                    _ => {
+                        let mut pending = lock_unpoisoned(&self.pending_prepared_releases);
+                        if pending.get(volume_id) == Some(&epoch) {
+                            pending.remove(volume_id);
+                        }
+                        Ok(false)
+                    }
+                }
+            }
+        };
+        drop(transition_lock);
+        self.reclaim_volume_lock(volume_id).await;
+        outcome
+    }
+
     async fn finish_prepared_release(&self, volume_id: &str, hint: &LeaseRecordHint, reason: &str) {
         {
             let mut cache = self.cache.lock().await;
@@ -1839,6 +2405,13 @@ impl VolumeLeaseManager {
         }
         lock_unpoisoned(&self.prepared_opens).remove(volume_id);
         lock_unpoisoned(&self.open_epochs).remove(volume_id);
+        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+        {
+            let mut pending = lock_unpoisoned(&self.pending_prepared_releases);
+            if pending.get(volume_id) == Some(&hint.epoch) {
+                pending.remove(volume_id);
+            }
+        }
         tracing::info!(
             volume_id,
             epoch = hint.epoch,
@@ -1883,6 +2456,8 @@ impl VolumeLeaseManager {
         }
         lock_unpoisoned(&self.open_epochs).remove(volume_id);
         lock_unpoisoned(&self.prepared_opens).remove(volume_id);
+        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
         tracing::info!(
             volume_id,
             epoch = hint.epoch,
@@ -1939,6 +2514,8 @@ impl VolumeLeaseManager {
         if !released_this_epoch {
             return;
         }
+        lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+        lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
         {
             let mut open_epochs = lock_unpoisoned(&self.open_epochs);
             if open_epochs
@@ -2056,10 +2633,15 @@ impl VolumeLeaseManager {
     /// their exact `NFS_LEASE_*` code so the caller can distinguish an
     /// unknown transport failure (retry) from definitive loss.
     pub async fn renew(&self, volume_id: &str, epoch: u64) -> Result<proto::VolumeLease, ChvError> {
-        let lease = self
-            .authority
-            .renew(&self.node_id, volume_id, epoch)
-            .await?;
+        let lease = match self.authority.renew(&self.node_id, volume_id, epoch).await {
+            Ok(lease) => lease,
+            Err(error) => {
+                if is_definitive_lease_loss(&error) {
+                    self.clear_pending_promoted_epoch(volume_id, epoch);
+                }
+                return Err(error);
+            }
+        };
         if lease.owner_node_id != self.node_id || lease.epoch != epoch {
             return Err(ChvError::Internal {
                 reason: format!(
@@ -2137,6 +2719,7 @@ impl VolumeLeaseManager {
             .await
         {
             Ok(recorded) => {
+                self.clear_pending_promoted_epoch(volume_id, epoch);
                 if recorded {
                     tracing::info!(
                         marker = "NFS_WRITE_UNFENCED",
@@ -2202,6 +2785,8 @@ impl VolumeLeaseManager {
                 continue;
             }
             hint.handed_off = true;
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            lock_unpoisoned(&self.pending_prepared_releases).remove(volume_id);
             marked += 1;
         }
         if marked > 0 {
@@ -2425,6 +3010,11 @@ impl VolumeLeaseManager {
             // E09: a prepared handoff ticket and a handed-off source hint
             // grant no write authority; reconstructing a live open for either
             // would make the enforcement ladder act over a non-writable row.
+            // This is deliberately process-local: after a restart there is no
+            // proof a standby open survived, so renewal never promotes a
+            // prepared hint on its own. Activation observation explicitly
+            // calls `promote_or_verify_prepared`, whose CP row validation and
+            // attachment-evidence accounting decide whether promotion is safe.
             if hint.is_prepared() || hint.handed_off {
                 continue;
             }
@@ -2439,6 +3029,8 @@ impl VolumeLeaseManager {
             if open_epochs.contains_key(&volume_id) {
                 continue;
             }
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(&volume_id);
+            lock_unpoisoned(&self.pending_prepared_releases).remove(&volume_id);
             open_epochs.insert(
                 volume_id.clone(),
                 OpenGrant {
@@ -2482,14 +3074,85 @@ impl VolumeLeaseManager {
     /// Record that `attach_volume_to_vm` confirmed `vm_id` is attached to
     /// `volume_id` in this process (E07 reconcile repair).
     ///
-    /// A no-op when there is no in-process open accounting for the volume: a
-    /// non-`nfs` class never has one, and a hint restored from disk has not
-    /// been re-attached yet.
+    /// A no-op when there is no in-process open accounting for the volume and
+    /// no verified promoted grant awaiting accounting: a non-`nfs` class never
+    /// has one, and a hint restored from disk has not been re-attached yet.
+    /// If promotion/verification verified CP authority but had no open or
+    /// attachment proof, this confirmed attach establishes `live_opens = 1`
+    /// at that verified epoch without inventing authority. Never resurrects a
+    /// confirmed pending release.
     pub fn mark_attached(&self, volume_id: &str, vm_id: &str) {
         let mut open_epochs = lock_unpoisoned(&self.open_epochs);
         if let Some(open) = open_epochs.get_mut(volume_id) {
+            // A pending-release grant is an orphan waiting for release, not a
+            // live session: never re-add an attachment marker or live open to
+            // it after the close path deliberately cleared `attached_vms`.
+            if open.release_pending {
+                lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+                return;
+            }
             open.attached_vms.insert(vm_id.to_string());
+            // A promoted grant that could not prove a live open yet (for
+            // example activation observed before the attachment projection
+            // caught up) gains one here: a successful attach is durable proof
+            // that a VM still uses this epoch.
+            if open.live_opens == 0 {
+                open.live_opens = 1;
+            }
+            lock_unpoisoned(&self.pending_promoted_epochs).remove(volume_id);
+            return;
         }
+        let Some(epoch) = lock_unpoisoned(&self.pending_promoted_epochs)
+            .get(volume_id)
+            .copied()
+        else {
+            return;
+        };
+        // The pending epoch is only a hint that promotion/verification once
+        // proved CP authority. Consume it only while the cached hint still
+        // names this node's ordinary write grant at exactly that epoch; a
+        // handed-off, prepared, replaced, or foreign hint invalidates it.
+        let hint_matches = {
+            let Ok(cache) = self.cache.try_lock() else {
+                // Cache is busy: fail closed rather than consume unvalidated.
+                return;
+            };
+            cache.volume_leases.get(volume_id).is_some_and(|hint| {
+                hint.node_id == self.node_id
+                    && hint.backend_class == "nfs"
+                    && hint.epoch == epoch
+                    && !hint.is_prepared()
+                    && !hint.handed_off
+            })
+        };
+        if !hint_matches {
+            self.clear_pending_promoted_epoch(volume_id, epoch);
+            return;
+        }
+        {
+            let mut pending = lock_unpoisoned(&self.pending_promoted_epochs);
+            if pending.get(volume_id) != Some(&epoch) {
+                return;
+            }
+            pending.remove(volume_id);
+        }
+        open_epochs.insert(
+            volume_id.to_string(),
+            OpenGrant {
+                epoch,
+                live_opens: 1,
+                release_pending: false,
+                last_release_error: None,
+                attached_vms: HashSet::from([vm_id.to_string()]),
+            },
+        );
+        tracing::info!(
+            volume_id,
+            vm_id,
+            epoch,
+            node = %self.node_id,
+            "confirmed attach established live-open accounting for a promoted write grant"
+        );
     }
 
     /// Whether this process confirmed `vm_id` is attached to `volume_id` at
@@ -2628,6 +3291,117 @@ pub fn is_definitive_lease_loss(error: &ChvError) -> bool {
 
 fn is_missing_lease(error: &ChvError) -> bool {
     matches!(error, ChvError::NotFound { .. })
+}
+
+/// Validate that a CP active row is this node's write authority at
+/// `expected_epoch` and still unexpired.
+fn validate_active_promoted_row(
+    row: &proto::VolumeLease,
+    volume_id: &str,
+    node_id: &str,
+    expected_epoch: u64,
+    now_unix_ms: i64,
+) -> Result<(), String> {
+    if row.owner_node_id != node_id {
+        return Err(format!(
+            "the live lease for volume {volume_id} is owned by another node ({})",
+            row.owner_node_id
+        ));
+    }
+    if row.epoch != expected_epoch {
+        return Err(format!(
+            "the live lease epoch {} differs from this node's hint epoch {expected_epoch}",
+            row.epoch
+        ));
+    }
+    if !matches!(
+        proto::VolumeLeaseState::try_from(row.state),
+        Ok(proto::VolumeLeaseState::Held | proto::VolumeLeaseState::HandoffActive)
+    ) {
+        let state = proto::VolumeLeaseState::try_from(row.state)
+            .map(|state| state.as_str_name().to_string())
+            .unwrap_or_else(|_| format!("UNKNOWN({})", row.state));
+        return Err(format!(
+            "the live lease state is not an active write grant ({state})"
+        ));
+    }
+    if row.expires_unix_ms <= now_unix_ms {
+        return Err(format!(
+            "the live lease for volume {volume_id} expired at {} (now {now_unix_ms})",
+            row.expires_unix_ms
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a CP `handoff_prepared` row is genuinely this node's still
+/// pending destination ticket for `expected_epoch`, owned by another node and
+/// unexpired. Any mismatch is fail-closed: it must never be mistaken for the
+/// benign pre-activation deferral.
+fn validate_pending_handoff_row(
+    row: &proto::VolumeLease,
+    volume_id: &str,
+    node_id: &str,
+    expected_epoch: u64,
+    now_unix_ms: i64,
+) -> Result<(), String> {
+    if row.state != proto::VolumeLeaseState::HandoffPrepared as i32 {
+        let state = proto::VolumeLeaseState::try_from(row.state)
+            .map(|state| state.as_str_name().to_string())
+            .unwrap_or_else(|_| format!("UNKNOWN({})", row.state));
+        return Err(format!(
+            "the live lease state is not a pending prepared handoff ({state})"
+        ));
+    }
+    if row.owner_node_id == node_id {
+        return Err(format!(
+            "the prepared handoff row is owned by this node ({node_id}) instead of the source"
+        ));
+    }
+    if row.handoff_destination_node_id.as_deref() != Some(node_id) {
+        return Err(format!(
+            "the prepared handoff ticket names destination {:?}, not this node {node_id:?}",
+            row.handoff_destination_node_id
+        ));
+    }
+    if row.handoff_epoch != Some(expected_epoch) {
+        return Err(format!(
+            "the prepared handoff epoch {:?} differs from this node's ticket epoch {expected_epoch}",
+            row.handoff_epoch
+        ));
+    }
+    if row.epoch >= expected_epoch {
+        return Err(format!(
+            "the prepared handoff row epoch {} is not below ticket epoch {expected_epoch}",
+            row.epoch
+        ));
+    }
+    if row.expires_unix_ms <= now_unix_ms {
+        return Err(format!(
+            "the prepared handoff row for volume {volume_id} expired at {} (now {now_unix_ms})",
+            row.expires_unix_ms
+        ));
+    }
+    Ok(())
+}
+
+/// Fail-closed refusal for promoted-write verification/authority mismatches.
+/// Keeps the cached hint so renewal/enforcement still observe the epoch.
+fn promoted_authority_refusal(volume_id: &str, node_id: &str, reason: String) -> ChvError {
+    tracing::warn!(
+        marker = "NFS_LEASE_FENCED",
+        volume_id,
+        node_id,
+        reason = %reason,
+        "promoted write grant verification failed closed"
+    );
+    ChvError::LeaseRefused {
+        code: "NFS_LEASE_FENCED".to_string(),
+        volume_id: volume_id.to_string(),
+        message: format!(
+            "volume {volume_id} promoted write grant is not valid for node {node_id}: {reason}"
+        ),
+    }
 }
 
 /// The CP reports that the current write owner (the migration source) still
@@ -2782,6 +3556,8 @@ mod tests {
     struct MockAuthority {
         acquire_result: StdMutex<Option<Result<proto::VolumeLease, ChvError>>>,
         get_result: StdMutex<Option<Option<proto::VolumeLease>>>,
+        /// Persistent `GetVolumeLease` row for idempotent verification tests.
+        get_row: StdMutex<Option<proto::VolumeLease>>,
         /// Fail-closed CP error surface for `verify_start_authority`.
         get_error: StdMutex<Option<ChvError>>,
         releases: StdMutex<Vec<(String, u64, String)>>,
@@ -2901,6 +3677,9 @@ mod tests {
         async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
             if let Some(error) = self.get_error.lock().unwrap().take() {
                 return Err(error);
+            }
+            if let Some(row) = self.get_row.lock().unwrap().clone() {
+                return Ok(Some(row));
             }
             Ok(self.get_result.lock().unwrap().take().flatten())
         }
@@ -4001,6 +4780,486 @@ mod tests {
         );
     }
 
+    /// A prepared ticket whose hint save fails must roll back in memory as well
+    /// as in the CP: after a successful rollback release the previous cached
+    /// hint is restored (or the new entry removed when there was none).
+    #[tokio::test]
+    async fn prepared_hint_persist_failure_rolls_back_ticket_and_restores_previous_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let previous = hint("vol-1", 7, "nfs");
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), previous.clone());
+        let authority = Arc::new(MockAuthority::default());
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path.clone()),
+        );
+
+        let error = manager
+            .acquire_handoff_prepare("vol-1", "op-prepare")
+            .await
+            .expect_err("the prepared hint cannot be persisted");
+        assert!(
+            error.to_string().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                8,
+                "lease_hint_persist_failed".to_string()
+            )],
+            "the committed prepared ticket is rolled back before the open is refused"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(previous),
+            "a successful rollback restores the previous cached hint"
+        );
+        assert!(!manager.has_pending_prepared_release("vol-1", 8));
+        assert!(!manager.has_prepared_open("vol-1"));
+        assert!(witness.releases.lock().unwrap().is_empty());
+
+        // With no previous hint the rollback removes the new entry instead of
+        // advertising a prepared ticket that the CP already released.
+        let cache2 = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority2 = Arc::new(MockAuthority::default());
+        *authority2.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let manager2 = manager_with(
+            authority2.clone(),
+            Arc::new(MockWitness::default()),
+            cache2.clone(),
+            Some(cache_path),
+        );
+        manager2
+            .acquire_handoff_prepare("vol-1", "op-prepare")
+            .await
+            .expect_err("persist failure");
+        assert!(cache2.lock().await.volume_leases.is_empty());
+        assert_eq!(authority2.releases.lock().unwrap().len(), 1);
+    }
+
+    /// Replaying an acquire for the same prepared ticket must not release the
+    /// ticket or replace the durable hint when the duplicate save fails, even
+    /// before `note_prepared_open` has recorded the first standby session.
+    #[tokio::test]
+    async fn prepared_hint_persist_failure_keeps_replayed_ticket_without_a_noted_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let original = {
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            prepared
+        };
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), original.clone());
+        let authority = Arc::new(MockAuthority::default());
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+        assert!(!manager.has_prepared_open("vol-1"));
+
+        let error = manager
+            .acquire_handoff_prepare("vol-1", "op-prepare")
+            .await
+            .expect_err("the duplicate hint cannot be persisted");
+        assert!(
+            error.to_string().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "replaying a prepared ticket must never release it beneath the existing session"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(original)
+        );
+        assert!(!manager.has_pending_prepared_release("vol-1", 8));
+        assert!(witness.releases.lock().unwrap().is_empty());
+    }
+
+    /// A duplicate standby open that already has a live local open must not
+    /// release the CP prepared ticket when only the duplicate hint persist
+    /// fails; the existing hint and open accounting stay intact.
+    #[tokio::test]
+    async fn prepared_hint_persist_failure_does_not_release_under_existing_standby_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let original = {
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            prepared
+        };
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), original.clone());
+        let authority = Arc::new(MockAuthority::default());
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+        manager.note_prepared_open("vol-1");
+
+        let error = manager
+            .acquire_handoff_prepare("vol-1", "op-prepare")
+            .await
+            .expect_err("the duplicate hint cannot be persisted");
+        assert!(
+            error.to_string().contains("NFS_LEASE_HINT_UNPERSISTED:"),
+            "{error}"
+        );
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "the CP ticket must never be released underneath a live standby open"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(original),
+            "the existing live ticket hint is restored byte-for-byte"
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(!manager.has_pending_prepared_release("vol-1", 8));
+        assert!(witness.releases.lock().unwrap().is_empty());
+    }
+
+    /// If the persist-failure rollback release also fails, the in-memory
+    /// prepared hint remains as a cleanup record and the ticket is registered
+    /// for renewal retry instead of becoming an orphaned `handoff_prepared`
+    /// row with no retry path.
+    #[tokio::test]
+    async fn prepared_hint_persist_failure_with_failed_rollback_retries_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::default());
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        *authority.release_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "cp down".to_string(),
+        });
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+
+        manager
+            .acquire_handoff_prepare("vol-1", "op-prepare")
+            .await
+            .expect_err("persist failure");
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| (hint.epoch, hint.is_prepared())),
+            Some((8, true)),
+            "the live CP ticket is kept as the in-memory cleanup record"
+        );
+        assert!(!manager.has_prepared_open("vol-1"));
+        assert!(manager.has_pending_prepared_release("vol-1", 8));
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                8,
+                "lease_hint_persist_failed".to_string()
+            )]
+        );
+
+        assert!(manager
+            .release_pending_prepared_ticket("vol-1", 8, REASON_PENDING_RELEASE_RETRY)
+            .await
+            .unwrap());
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [
+                (
+                    "vol-1".to_string(),
+                    8,
+                    "lease_hint_persist_failed".to_string()
+                ),
+                (
+                    "vol-1".to_string(),
+                    8,
+                    REASON_PENDING_RELEASE_RETRY.to_string()
+                )
+            ]
+        );
+        assert!(!manager.has_pending_prepared_release("vol-1", 8));
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-1"));
+        assert!(witness.releases.lock().unwrap().is_empty());
+    }
+
+    /// Handing a write hint off invalidates any pending verified-promoted
+    /// epoch, so a later attach cannot fabricate live-open accounting under the
+    /// stale source/destination hint.
+    #[tokio::test]
+    async fn mark_handed_off_clears_pending_promoted_epoch() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let manager = manager_with(
+            authority,
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            manager.pending_promoted_epochs.lock().unwrap().get("vol-1"),
+            Some(&8)
+        );
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        assert_eq!(manager.mark_handed_off("vm-1").await, 1);
+        assert!(
+            manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+            "handoff clears the stale pending promoted epoch"
+        );
+        manager.mark_attached("vol-1", "vm-1");
+        assert!(
+            manager.open_epochs.lock().unwrap().get("vol-1").is_none(),
+            "a handed-off hint must not gain a new live-open grant"
+        );
+    }
+
+    /// A new prepared ticket overwrites the cached hint and must also discard
+    /// any pending promoted epoch from the previous write hint.
+    #[tokio::test]
+    async fn new_prepared_hint_clears_stale_pending_promoted_epoch() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            manager.pending_promoted_epochs.lock().unwrap().get("vol-1"),
+            Some(&8)
+        );
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 9)));
+
+        let hint = manager
+            .acquire_handoff_prepare("vol-1", "op-prepare-2")
+            .await
+            .unwrap();
+        assert_eq!(hint.epoch, 9);
+        assert!(hint.is_prepared());
+        assert!(
+            manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+            "overwriting with a prepared ticket clears the old pending epoch"
+        );
+        manager.mark_attached("vol-1", "vm-1");
+        assert!(manager.open_epochs.lock().unwrap().get("vol-1").is_none());
+    }
+
+    /// Even direct cache replacement invalidates a pending epoch: mark_attached
+    /// validates the cached hint epoch/ownership/state before consuming it.
+    #[tokio::test]
+    async fn mark_attached_rejects_pending_epoch_when_cached_hint_no_longer_matches() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let manager = manager_with(
+            authority,
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), hint("vol-1", 9, "nfs"));
+
+        manager.mark_attached("vol-1", "vm-1");
+        assert!(
+            manager.open_epochs.lock().unwrap().get("vol-1").is_none(),
+            "a mismatched cached hint must not establish live-open accounting"
+        );
+        assert!(
+            manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+            "the stale pending epoch is discarded"
+        );
+    }
+
+    /// Failed verification of the CP row also drops pending promoted
+    /// accounting, so a later attach cannot consume stale authority.
+    #[tokio::test]
+    async fn failed_promoted_verification_clears_pending_promoted_epoch() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            manager.pending_promoted_epochs.lock().unwrap().get("vol-1"),
+            Some(&8)
+        );
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 9));
+        let error = manager
+            .promote_or_verify_prepared("vol-1", "op-activate")
+            .await
+            .expect_err("wrong CP epoch fails closed");
+        assert_fenced(error, "promoted");
+        assert!(
+            manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+            "definitive verification failure clears the pending epoch"
+        );
+        manager.mark_attached("vol-1", "vm-1");
+        assert!(manager.open_epochs.lock().unwrap().get("vol-1").is_none());
+        assert!(
+            cache.lock().await.volume_leases.contains_key("vol-1"),
+            "fail-closed verification still retains the cached hint"
+        );
+    }
+
+    /// Confirmed attach must not re-add an attachment marker or live open to a
+    /// grant whose release is pending: the close path cleared the marker so
+    /// renewal can finish releasing the real orphan.
+    #[tokio::test]
+    async fn mark_attached_does_not_add_marker_to_pending_release_grant() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), hint("vol-1", 8, "nfs"));
+        let authority = Arc::new(MockAuthority::default());
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness, cache, None);
+        manager.open_epochs.lock().unwrap().insert(
+            "vol-1".to_string(),
+            OpenGrant {
+                epoch: 8,
+                live_opens: 0,
+                release_pending: true,
+                last_release_error: Some("cp down".to_string()),
+                attached_vms: HashSet::new(),
+            },
+        );
+        manager.mark_attached("vol-1", "vm-1");
+        {
+            let open_epochs = manager.open_epochs.lock().unwrap();
+            let open = open_epochs.get("vol-1").unwrap();
+            assert!(open.attached_vms.is_empty());
+            assert_eq!(open.live_opens, 0);
+            assert!(open.release_pending);
+            assert_eq!(open.last_release_error.as_deref(), Some("cp down"));
+        }
+        assert!(!manager.is_attached("vol-1", "vm-1"));
+        assert!(!manager.has_live_open("vol-1"));
+
+        // Even a same-epoch re-entry leaves release_pending set; the marker
+        // must still not be attached to the unresolved-release grant.
+        manager.open_epochs.lock().unwrap().insert(
+            "vol-1".to_string(),
+            OpenGrant {
+                epoch: 8,
+                live_opens: 1,
+                release_pending: true,
+                last_release_error: Some("cp down".to_string()),
+                attached_vms: HashSet::new(),
+            },
+        );
+        manager.mark_attached("vol-1", "vm-1");
+        {
+            let open_epochs = manager.open_epochs.lock().unwrap();
+            let open = open_epochs.get("vol-1").unwrap();
+            assert!(open.attached_vms.is_empty());
+            assert_eq!(open.live_opens, 1);
+            assert!(open.release_pending);
+        }
+        assert!(!manager.is_attached("vol-1", "vm-1"));
+        assert!(authority.releases.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn failed_acquire_for_a_fresh_volume_reclaims_the_transition_lock() {
         // `grant_for_open` creates the per-volume lock before contacting the
@@ -4394,7 +5653,7 @@ mod tests {
             purpose: proto::VolumeLeasePurpose::HandoffPrepare as i32,
             acquired_unix_ms: 1,
             renewed_unix_ms: 1,
-            expires_unix_ms: 1_700_000_030_000,
+            expires_unix_ms: chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
             handoff_destination_node_id: Some(destination_node_id.to_string()),
             handoff_epoch: Some(handoff_epoch),
             violation_reason: None,
@@ -4508,12 +5767,14 @@ mod tests {
         manager.note_prepared_open("vol-1");
         manager.note_prepared_open("vol-1");
 
-        // Pre-activation: the source still owns E.
+        // Pre-activation: the source still owns E and this node still holds
+        // its matching pending prepared handoff row.
         *authority.acquire_result.lock().unwrap() = Some(Err(ChvError::LeaseRefused {
             code: "NFS_LEASE_HELD".to_string(),
             volume_id: "vol-1".to_string(),
             message: "volume is held by node-source at epoch 7".to_string(),
         }));
+        *authority.get_row.lock().unwrap() = Some(prepared_lease("vol-1", "node-1", 8));
         assert_eq!(
             manager.promote_prepared("vol-1").await.unwrap(),
             Promotion::StillPrepared
@@ -4562,6 +5823,494 @@ mod tests {
             proto::VolumeLeasePurpose::Write as i32,
             "promotion is a write acquire"
         );
+    }
+
+    fn promoted_hint(volume_id: &str, epoch: u64) -> LeaseRecordHint {
+        hint(volume_id, epoch, "nfs")
+    }
+
+    /// E09 repeated activation observation: the second call after the first
+    /// promotion must verify the already-promoted write hint through CP `get`
+    /// and still return `Promoted`, without acquiring a second lease or
+    /// double-counting the live open. Both `Held` and the destination's
+    /// transient `HandoffActive` state are accepted.
+    #[tokio::test]
+    async fn repeated_promotion_verifies_the_write_hint_without_acquiring_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        let authority = Arc::new(MockAuthority::granting(8));
+        *authority.acquire_result.lock().unwrap() = Some(Ok(prepared_lease("vol-1", "node-1", 8)));
+        let witness = Arc::new(MockWitness::default());
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+        manager
+            .acquire_handoff_prepare_with_options(
+                "vol-1",
+                "nfs",
+                nfs_locator(),
+                &HashMap::new(),
+                "op-prepare",
+            )
+            .await
+            .expect("prepared ticket");
+        manager.note_prepared_open("vol-1");
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 2);
+
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            2,
+            "verification must not acquire a second lease"
+        );
+        let mut active = current_lease("vol-1", "node-1", 8);
+        active.state = proto::VolumeLeaseState::HandoffActive as i32;
+        *authority.get_row.lock().unwrap() = Some(active);
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        assert!(
+            !manager.is_attached("vol-1", "vm-1"),
+            "projection-derived accounting does not claim a process-confirmed attach"
+        );
+        // The confirmed attach call establishes the per-process attachment
+        // marker that lets reconcile skip a duplicate re-attach.
+        manager.mark_attached("vol-1", "vm-1");
+        assert!(manager.is_attached("vol-1", "vm-1"));
+
+        // One confirmed close releases the grant: repeated verification did
+        // not add a phantom live open.
+        manager.release("vol-1", REASON_VM_STOP).await.unwrap();
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 8, REASON_VM_STOP.to_string())]
+        );
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-1"));
+    }
+
+    /// A reloaded manager has no in-process `OpenGrant`; verification of the
+    /// persisted promoted write hint must reconstruct a non-zero live open
+    /// from the durable attachment projection and still never acquire.
+    #[tokio::test]
+    async fn reloaded_manager_verifies_a_promoted_hint_and_restores_live_accounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        {
+            let mut cache = NodeCache::new("node-1");
+            cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+            cache
+                .volume_leases
+                .insert("vol-1".to_string(), promoted_hint("vol-1", 8));
+            cache.save(&cache_path).await.unwrap();
+        }
+        let cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        let authority = Arc::new(MockAuthority::default());
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache, Some(cache_path));
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            0,
+            "reloaded verification is read-only against the control plane"
+        );
+        assert!(authority.requests.lock().unwrap().is_empty());
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        assert!(manager.has_live_open("vol-1"));
+        assert!(
+            !manager.is_attached("vol-1", "vm-1"),
+            "projection-derived live_opens must not claim a process-confirmed attach"
+        );
+        {
+            let open = manager.open_epochs.lock().unwrap();
+            let open = open.get("vol-1").expect("reconstructed accounting");
+            assert!(open.live_opens > 0);
+            assert!(
+                open.attached_vms.is_empty(),
+                "attached_vms is reserved for confirmed attach_volume_to_vm"
+            );
+        }
+        assert!(witness.releases.lock().unwrap().is_empty());
+    }
+
+    /// Restart replay where the durable hint is still prepared: the first
+    /// promotion succeeds after a reloaded manager (no in-process standby
+    /// count) and must derive `live_opens` from the attachment projection so
+    /// renewal cannot orphan-release the just-activated grant.
+    #[tokio::test]
+    async fn reloaded_prepared_hint_promotion_installs_attachment_backed_live_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        {
+            let mut cache = NodeCache::new("node-1");
+            cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache.volume_leases.insert("vol-1".to_string(), prepared);
+            cache.save(&cache_path).await.unwrap();
+        }
+        let cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        let authority = Arc::new(MockAuthority::granting(8));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(
+            authority.clone(),
+            witness.clone(),
+            cache.clone(),
+            Some(cache_path),
+        );
+        assert!(!manager.has_prepared_open("vol-1"));
+
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        assert!(manager.has_live_open("vol-1"));
+        assert!(
+            !manager.is_attached("vol-1", "vm-1"),
+            "projection-derived accounting must leave attachment repair to reconcile"
+        );
+        assert_eq!(manager.prepared_open_count("vol-1"), 0);
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.purpose.clone()),
+            Some(String::new())
+        );
+        assert!(!manager
+            .release_if_orphaned("vol-1", REASON_VM_STOP)
+            .await
+            .unwrap());
+    }
+
+    /// Verification fails closed on owner/epoch/state/expiry mismatches,
+    /// malformed pending handoff rows, a missing row, or a CP error, and
+    /// leaves the cached hint intact. Only a genuine source-owned pending
+    /// handoff for this destination at the expected epoch and unexpired is
+    /// deferred without touching the hint.
+    #[tokio::test]
+    async fn promoted_verification_fails_closed_on_mismatch_and_cp_error() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        let cached_hint = promoted_hint("vol-1", 8);
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), cached_hint.clone());
+        let authority = Arc::new(MockAuthority::default());
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache.clone(),
+            None,
+        );
+        let now = chv_common::now_unix_ms();
+        let assert_refused = |error: ChvError, case: &str| match error {
+            ChvError::LeaseRefused { code, .. } => {
+                assert_eq!(code, "NFS_LEASE_FENCED", "case: {case}")
+            }
+            other => panic!("case {case}: expected NFS_LEASE_FENCED, got {other:?}"),
+        };
+
+        let mut wrong_owner = current_lease("vol-1", "node-2", 8);
+        wrong_owner.state = proto::VolumeLeaseState::Held as i32;
+        let cases: Vec<(&str, proto::VolumeLease)> = vec![
+            ("foreign held owner", wrong_owner),
+            ("held wrong epoch", current_lease("vol-1", "node-1", 9)),
+            (
+                "expired held",
+                proto::VolumeLease {
+                    expires_unix_ms: now - 1,
+                    ..current_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "expired handoff active",
+                proto::VolumeLease {
+                    state: proto::VolumeLeaseState::HandoffActive as i32,
+                    expires_unix_ms: now - 1,
+                    ..current_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "fenced state",
+                proto::VolumeLease {
+                    state: proto::VolumeLeaseState::Fenced as i32,
+                    ..current_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "suspect state",
+                proto::VolumeLease {
+                    state: proto::VolumeLeaseState::Suspect as i32,
+                    ..current_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "prepared wrong destination",
+                prepared_lease("vol-1", "node-2", 8),
+            ),
+            (
+                "prepared wrong handoff epoch",
+                prepared_lease("vol-1", "node-1", 9),
+            ),
+            (
+                "prepared source epoch not below ticket",
+                proto::VolumeLease {
+                    epoch: 8,
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "prepared owned by this node",
+                proto::VolumeLease {
+                    owner_node_id: "node-1".to_string(),
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "prepared expired",
+                proto::VolumeLease {
+                    expires_unix_ms: now - 1,
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "prepared missing destination",
+                proto::VolumeLease {
+                    handoff_destination_node_id: None,
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "prepared missing handoff epoch",
+                proto::VolumeLease {
+                    handoff_epoch: None,
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+        ];
+        for (case, row) in cases {
+            *authority.get_row.lock().unwrap() = Some(row);
+            let error = manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .expect_err(case);
+            assert_refused(error, case);
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1").cloned(),
+                Some(cached_hint.clone()),
+                "case {case}: fail-closed verification must retain the hint"
+            );
+            assert_eq!(
+                manager.current_open_epoch("vol-1"),
+                None,
+                "case {case}: no authority accounting may be created"
+            );
+        }
+
+        *authority.get_row.lock().unwrap() = None;
+        let error = manager
+            .promote_or_verify_prepared("vol-1", "op-activate")
+            .await
+            .expect_err("a missing CP row must fail closed");
+        assert_refused(error, "missing row");
+
+        *authority.get_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "get timed out".to_string(),
+        });
+        let error = manager
+            .promote_or_verify_prepared("vol-1", "op-activate")
+            .await
+            .expect_err("a CP get failure must fail closed");
+        assert!(matches!(error, ChvError::ControlPlaneUnavailable { .. }));
+
+        // A source-owned prepared row means activation has not happened yet:
+        // defer without dropping the hint.
+        *authority.get_row.lock().unwrap() = Some(prepared_lease("vol-1", "node-1", 8));
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::StillPrepared
+        );
+        assert_eq!(authority.acquire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").cloned(),
+            Some(cached_hint),
+            "verification must keep the hint for renewal/enforcement on failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn promotion_acquire_wrong_owner_or_epoch_fails_closed_and_keeps_the_ticket() {
+        for wrong in [lease("vol-1", "node-2", 8), lease("vol-1", "node-1", 9)] {
+            let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .insert("vol-1".to_string(), prepared.clone());
+            let authority = Arc::new(MockAuthority::default());
+            *authority.acquire_result.lock().unwrap() = Some(Ok(wrong));
+            let manager = manager_with(
+                authority,
+                Arc::new(MockWitness::default()),
+                cache.clone(),
+                None,
+            );
+            let error = manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .expect_err("wrong promotion authority must fail closed");
+            assert!(matches!(error, ChvError::LeaseRefused { .. }));
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1").cloned(),
+                Some(prepared),
+                "the prepared ticket stays untouched"
+            );
+            assert_eq!(manager.current_open_epoch("vol-1"), None);
+        }
+    }
+
+    /// A confirmed close whose CP release failed is a real orphan even if the
+    /// cache still projects an attachment. Re-verification must not resurrect
+    /// `live_opens`, and `release_if_orphaned` must still release it.
+    #[tokio::test]
+    async fn verification_does_not_resurrect_a_real_pending_release_orphan() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        let authority = Arc::new(MockAuthority::granting(7));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        manager
+            .grant_for_open("vol-1", "nfs", nfs_locator(), "op-open", false)
+            .await
+            .expect("acquire")
+            .expect("nfs grant");
+        *authority.release_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "cp down".to_string(),
+        });
+        manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect_err("the CP release failed and left a pending release");
+
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 7));
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            manager.current_open_epoch("vol-1"),
+            None,
+            "a pending release is not a live open"
+        );
+        assert!(
+            manager
+                .release_if_orphaned("vol-1", REASON_PENDING_RELEASE_RETRY)
+                .await
+                .unwrap(),
+            "the real orphan must still release despite stale attachment projection"
+        );
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-1"));
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [
+                ("vol-1".to_string(), 7, REASON_VM_DELETE.to_string()),
+                (
+                    "vol-1".to_string(),
+                    7,
+                    REASON_PENDING_RELEASE_RETRY.to_string()
+                ),
+            ]
+        );
+        assert_eq!(witness.releases.lock().unwrap().len(), 1);
+    }
+
+    /// A write hint with no durable attachment or confirmed open is not given
+    /// a fabricated live open: only attachment evidence reconstructs one.
+    #[tokio::test]
+    async fn promoted_verification_without_attachment_evidence_does_not_invent_opens() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), promoted_hint("vol-1", 8));
+        let authority = Arc::new(MockAuthority::default());
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        let manager = manager_with(authority, Arc::new(MockWitness::default()), cache, None);
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+        assert!(!manager.has_live_open("vol-1"));
+        assert!(!manager
+            .release_if_orphaned("vol-1", REASON_PENDING_RELEASE_RETRY)
+            .await
+            .unwrap());
     }
 
     /// E09 (§5.6 item 2): releasing a prepared ticket touches only the CP
@@ -4652,6 +6401,335 @@ mod tests {
         );
         assert_eq!(manager.current_open_epoch("vol-prepared"), None);
         assert_eq!(manager.current_open_epoch("vol-handed-off"), None);
+    }
+
+    /// The caller's operation id (not the compatibility default) must reach
+    /// the CP promotion acquire request.
+    #[tokio::test]
+    async fn promotion_propagates_caller_operation_id_to_the_cp_acquire() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let manager = manager_with(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            cache,
+            None,
+        );
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate-caller")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            authority.requests.lock().unwrap().as_slice(),
+            [(
+                "node-1".to_string(),
+                "vol-1".to_string(),
+                "op-activate-caller".to_string(),
+                proto::VolumeLeasePurpose::Write as i32,
+            )],
+            "the CP acquire request carries the caller operation id"
+        );
+    }
+
+    /// A same-epoch unresolved release must survive promotion: promotion may
+    /// turn the prepared ticket into a write hint, but it must never clear
+    /// `release_pending` or drop the zero-live entry that lets renewal release
+    /// the real orphan.
+    #[tokio::test]
+    async fn promotion_preserves_same_epoch_pending_release() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness, cache.clone(), None);
+        manager.open_epochs.lock().unwrap().insert(
+            "vol-1".to_string(),
+            OpenGrant {
+                epoch: 8,
+                live_opens: 0,
+                release_pending: true,
+                last_release_error: Some("cp down".to_string()),
+                attached_vms: HashSet::new(),
+            },
+        );
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        {
+            let open_epochs = manager.open_epochs.lock().unwrap();
+            let open = open_epochs.get("vol-1").expect("pending release retained");
+            assert_eq!(open.epoch, 8);
+            assert!(
+                open.release_pending,
+                "promotion must not clear release_pending"
+            );
+            assert_eq!(open.live_opens, 0);
+            assert_eq!(open.last_release_error.as_deref(), Some("cp down"));
+        }
+        assert!(
+            manager.pending_promoted_epochs.lock().unwrap().is_empty(),
+            "a pending release is not verified live accounting"
+        );
+        assert!(
+            manager
+                .release_if_orphaned("vol-1", REASON_PENDING_RELEASE_RETRY)
+                .await
+                .unwrap(),
+            "the preserved pending release remains a real orphan"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [(
+                "vol-1".to_string(),
+                8,
+                REASON_PENDING_RELEASE_RETRY.to_string()
+            )]
+        );
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-1"));
+    }
+
+    /// A reloaded prepared ticket with no local standby open and no durable
+    /// attachment evidence must promote without fabricating a zero-live grant:
+    /// renewal must not release it, and a later confirmed attach must establish
+    /// live-open accounting at the verified epoch.
+    #[tokio::test]
+    async fn attachmentless_promotion_defers_accounting_until_confirmed_attach() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared);
+        let authority = Arc::new(MockAuthority::granting(8));
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        assert_eq!(
+            manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(manager.current_open_epoch("vol-1"), None);
+        assert!(!manager.has_live_open("vol-1"));
+        assert!(
+            manager.open_epochs.lock().unwrap().get("vol-1").is_none(),
+            "no zero-live OpenGrant may be fabricated"
+        );
+        assert_eq!(
+            manager.pending_promoted_epochs.lock().unwrap().get("vol-1"),
+            Some(&8)
+        );
+        assert!(
+            !manager
+                .release_if_orphaned("vol-1", REASON_PENDING_RELEASE_RETRY)
+                .await
+                .unwrap(),
+            "a promoted grant awaiting accounting must not be orphan-released"
+        );
+
+        manager.mark_attached("vol-1", "vm-1");
+        assert_eq!(manager.current_open_epoch("vol-1"), Some(8));
+        assert!(manager.has_live_open("vol-1"));
+        assert!(manager.is_attached("vol-1", "vm-1"));
+        assert_eq!(
+            manager
+                .open_epochs
+                .lock()
+                .unwrap()
+                .get("vol-1")
+                .map(|open| open.live_opens),
+            Some(1)
+        );
+        assert!(manager.pending_promoted_epochs.lock().unwrap().is_empty());
+
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        let acquires_before = authority.acquire_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            authority.acquire_calls.load(Ordering::SeqCst),
+            acquires_before,
+            "re-verification after confirmed attach must not acquire again"
+        );
+        assert!(!manager
+            .release_if_orphaned("vol-1", REASON_PENDING_RELEASE_RETRY)
+            .await
+            .unwrap());
+        assert!(witness.releases.lock().unwrap().is_empty());
+    }
+
+    /// Both the `NFS_LEASE_HELD` and definitive-loss promotion paths must
+    /// validate the CP row before deferring: only a genuine source-owned
+    /// pending handoff for this node at the expected epoch and unexpired is
+    /// `StillPrepared`. Any other row fails closed with `NFS_LEASE_FENCED`,
+    /// retains the prepared hint, and never releases or fences anything.
+    #[tokio::test]
+    async fn promotion_defers_only_genuine_pending_handoff_and_fails_closed_otherwise() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), prepared.clone());
+        let authority = Arc::new(MockAuthority::default());
+        let witness = Arc::new(MockWitness::default());
+        let manager = manager_with(authority.clone(), witness.clone(), cache.clone(), None);
+        let now = chv_common::now_unix_ms();
+        let invalid_rows: Vec<(&str, proto::VolumeLease)> = vec![
+            ("wrong destination", prepared_lease("vol-1", "node-2", 8)),
+            ("wrong handoff epoch", prepared_lease("vol-1", "node-1", 9)),
+            (
+                "expired prepared",
+                proto::VolumeLease {
+                    expires_unix_ms: now - 1,
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+            (
+                "owned by this node",
+                proto::VolumeLease {
+                    owner_node_id: "node-1".to_string(),
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+            ("wrong state", current_lease("vol-1", "node-1", 8)),
+            (
+                "missing destination",
+                proto::VolumeLease {
+                    handoff_destination_node_id: None,
+                    ..prepared_lease("vol-1", "node-1", 8)
+                },
+            ),
+        ];
+        for (code, (name, row)) in invalid_rows.into_iter().flat_map(|(name, row)| {
+            [
+                ("NFS_LEASE_HELD", (name, row.clone())),
+                ("NFS_LEASE_FENCED", (name, row)),
+            ]
+        }) {
+            *authority.acquire_result.lock().unwrap() = Some(Err(ChvError::LeaseRefused {
+                code: code.to_string(),
+                volume_id: "vol-1".to_string(),
+                message: format!("{code} for {name}"),
+            }));
+            *authority.get_row.lock().unwrap() = Some(row);
+            let error = manager.promote_prepared("vol-1").await.expect_err(name);
+            assert_fenced(error, "promote");
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1").cloned(),
+                Some(prepared.clone()),
+                "case {name}/{code}: fail-closed promotion must retain the prepared hint"
+            );
+            assert_eq!(manager.current_open_epoch("vol-1"), None);
+        }
+
+        for code in ["NFS_LEASE_HELD", "NFS_LEASE_FENCED"] {
+            *authority.acquire_result.lock().unwrap() = Some(Err(ChvError::LeaseRefused {
+                code: code.to_string(),
+                volume_id: "vol-1".to_string(),
+                message: format!("{code} with no row"),
+            }));
+            *authority.get_row.lock().unwrap() = None;
+            let error = manager
+                .promote_prepared("vol-1")
+                .await
+                .expect_err("missing row");
+            assert_fenced(error, "promote");
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1").cloned(),
+                Some(prepared.clone()),
+                "case {code}/missing-row: must retain the prepared hint"
+            );
+        }
+
+        *authority.get_row.lock().unwrap() = Some(prepared_lease("vol-1", "node-1", 8));
+        for code in ["NFS_LEASE_HELD", "NFS_LEASE_FENCED"] {
+            *authority.acquire_result.lock().unwrap() = Some(Err(ChvError::LeaseRefused {
+                code: code.to_string(),
+                volume_id: "vol-1".to_string(),
+                message: format!("{code} while source still prepared"),
+            }));
+            assert_eq!(
+                manager.promote_prepared("vol-1").await.unwrap(),
+                Promotion::StillPrepared
+            );
+            assert_eq!(
+                cache.lock().await.volume_leases.get("vol-1").cloned(),
+                Some(prepared.clone()),
+                "genuine pending handoff is deferred untouched"
+            );
+            assert_eq!(manager.current_open_epoch("vol-1"), None);
+        }
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(witness.releases.lock().unwrap().is_empty());
+        assert!(authority.report_calls.lock().unwrap().is_empty());
+    }
+
+    /// Projection-derived live opens protect renewal from orphan release but
+    /// deliberately leave `attached_vms` empty: reconcile's
+    /// `has_live_open && is_attached` skip must not treat the projection as a
+    /// process-confirmed attach. Only `mark_attached` closes that gap.
+    #[tokio::test]
+    async fn projection_derived_grant_does_not_skip_reconcile_attachment_repair() {
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        cache
+            .lock()
+            .await
+            .observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+        cache
+            .lock()
+            .await
+            .volume_leases
+            .insert("vol-1".to_string(), promoted_hint("vol-1", 8));
+        let authority = Arc::new(MockAuthority::default());
+        *authority.get_row.lock().unwrap() = Some(current_lease("vol-1", "node-1", 8));
+        let manager = manager_with(authority, Arc::new(MockWitness::default()), cache, None);
+        assert_eq!(
+            manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert!(manager.has_live_open("vol-1"));
+        assert!(
+            !manager.is_attached("vol-1", "vm-1"),
+            "reconcile must not skip attachment repair from projection evidence alone"
+        );
+        assert!(!manager.is_attached_to_any("vol-1"));
+        {
+            let open_epochs = manager.open_epochs.lock().unwrap();
+            let open = open_epochs.get("vol-1").expect("reconstructed accounting");
+            assert_eq!(open.live_opens, 1);
+            assert!(open.attached_vms.is_empty());
+        }
+        manager.mark_attached("vol-1", "vm-1");
+        assert!(manager.is_attached("vol-1", "vm-1"));
+        assert!(manager.has_live_open("vol-1"));
     }
 
     /// E09: after a successful send the source's E row becomes stale by

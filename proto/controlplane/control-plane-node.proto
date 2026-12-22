@@ -151,6 +151,12 @@ message ServiceVersions {
   string chv_nwd_version = 4;
   string cloud_hypervisor_version = 5;
   string host_bundle_version = 6;
+  // Compatibility-matrix v1 §3.1/§3.3 feature capability tokens advertised
+  // by the agent. Absence of a token is a refusal for features that require
+  // it; it is never a signal to silently downgrade to a legacy lane.
+  // P7-4 advertises `live-migration` on Core-managed/core-native agents and
+  // the optional concrete `live-migration.shared-storage` sub-token.
+  repeated string feature_capabilities = 7;
 }
 
 message EnrollmentRequest {
@@ -1050,6 +1056,15 @@ message NodeMetricBatchResponse {
   uint32 retry_after_seconds = 5;
 }
 
+// Node-local role of a Core-managed migration operation. Additive; legacy
+// pre-P7 requests leave it UNSPECIFIED and keep the legacy role derivation
+// from the local node id.
+enum MigrationRole {
+  MIGRATION_ROLE_UNSPECIFIED = 0;
+  MIGRATION_ROLE_SOURCE = 1;
+  MIGRATION_ROLE_DESTINATION = 2;
+}
+
 message MigrateVmRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -1057,6 +1072,15 @@ message MigrateVmRequest {
   string source_node_id = 4;
   string destination_node_id = 5;
   MigrationConfig config = 6;
+  // Core-managed migration identity and fencing fields (P7-4, additive).
+  // Empty/zero/UNSPECIFIED is accepted only by the explicit legacy path;
+  // a Core-managed request missing any of these is refused before
+  // journaling and never falls back to local_precopy or pause-first.
+  string migration_id = 7;
+  uint64 expected_placement_generation = 8;
+  uint64 handoff_epoch = 9;
+  uint64 expected_vm_version = 10;
+  MigrationRole role = 11;
 }
 
 message MigrationConfig {
@@ -1226,11 +1250,22 @@ message CancelMigrationRequest {
   // cannot abort another node's task.
   string node_id = 2;
   // The `operation_id` from the original `MigrateVm` request: the agent keys
-  // detached migration tasks by it.
+  // detached migration tasks by it. Core-managed requests still carry the
+  // original migration operation id here for compatibility/correlation; the
+  // Core cancel operation id is derived deterministically from
+  // `(migration_id, target_role)`.
   string operation_id = 3;
-  // Migration row id, for audit/log correlation only. The task registry is
-  // keyed by `operation_id`.
+  // Migration row id, for audit/log correlation only on the legacy path.
+  // On the Core path it is the deterministic identity input.
   string migration_id = 4;
+  // Core-managed cancellation identity/fencing fields (P7-4, additive).
+  // Missing/zero/UNSPECIFIED fields fail closed on a Core-managed node and
+  // never fall back to signalling a legacy detached task.
+  string vm_id = 5;
+  MigrationRole target_role = 6;
+  uint64 expected_placement_generation = 7;
+  uint64 handoff_epoch = 8;
+  uint64 expected_vm_version = 9;
 }
 
 message CancelMigrationResponse {
@@ -1460,7 +1495,7 @@ message GetOperationStatusRequest {
   // `CLONE_VOLUME` (never the clone source), the created volume for
   // `CREATE_VOLUME`, the resized volume for `RESIZE_VOLUME`, the deleted volume
   // for `DELETE_VOLUME` and `DELETE_VOLUME_SNAPSHOT`, and the VM for
-  // `SNAPSHOT_VM`, `RESTORE_SNAPSHOT`, and `UPDATE_VM`.
+  // `SNAPSHOT_VM`, `RESTORE_SNAPSHOT`, `UPDATE_VM`, and the migration kinds.
   // The Core operation id is derived from it in the agent; it is never
   // accepted from the caller.
   string subject_id = 3;
@@ -1468,6 +1503,13 @@ message GetOperationStatusRequest {
   // row's legacy generation must match it, otherwise the observation is an
   // `IDENTITY_MISMATCH`.
   uint64 generation = 4;
+  // Core-managed migration observation identity (P7-4, additive). Required
+  // for `MIGRATE_VM_SOURCE`, `MIGRATE_VM_DESTINATION`, and
+  // `CANCEL_MIGRATION`; absent fields are refused rather than deriving a
+  // legacy VM-subject operation id. For `CANCEL_MIGRATION`, `role` names the
+  // target migration role whose cancellation control is being observed.
+  string migration_id = 5;
+  MigrationRole role = 6;
 }
 
 message GetOperationStatusResponse {

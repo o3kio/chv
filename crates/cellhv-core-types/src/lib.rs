@@ -198,6 +198,7 @@ pub enum MigrationPhase {
     Completed,
     Refused,
     RolledBack,
+    CleanupPending,
     NeedsAttention,
 }
 
@@ -212,6 +213,7 @@ impl MigrationPhase {
             Self::Completed => "completed",
             Self::Refused => "refused",
             Self::RolledBack => "rolled_back",
+            Self::CleanupPending => "cleanup_pending",
             Self::NeedsAttention => "needs_attention",
         }
     }
@@ -226,6 +228,7 @@ impl MigrationPhase {
             "completed" => Ok(Self::Completed),
             "refused" => Ok(Self::Refused),
             "rolled_back" => Ok(Self::RolledBack),
+            "cleanup_pending" => Ok(Self::CleanupPending),
             "needs_attention" => Ok(Self::NeedsAttention),
             other => Err(ChvError::InvalidArgument {
                 field: "migration.phase".to_string(),
@@ -298,20 +301,30 @@ pub fn parse_migration_receiver_url(
     let address = receiver_url
         .strip_prefix("tcp://")
         .ok_or_else(|| "receiver_url must use tcp://<ip>:<port>".to_string())?;
-    let (host, port) = address
+    let (host, port_text) = address
         .rsplit_once(':')
         .ok_or_else(|| format!("receiver_url {receiver_url:?} has no <ip>:<port> endpoint"))?;
     let host: std::net::Ipv4Addr = host
         .parse()
         .map_err(|_| format!("receiver_url {receiver_url:?} must name an IPv4 address"))?;
-    if host.is_unspecified() || host.is_loopback() || host.is_multicast() {
+    if host.is_unspecified()
+        || host.is_loopback()
+        || host.is_multicast()
+        || host.is_broadcast()
+        || host.is_link_local()
+    {
         return Err(format!(
             "receiver_url {receiver_url:?} must name a routable migration address"
         ));
     }
-    let port: u16 = port
+    let port: u16 = port_text
         .parse()
         .map_err(|_| format!("receiver_url {receiver_url:?} has an invalid port"))?;
+    if port.to_string() != port_text {
+        return Err(format!(
+            "receiver_url {receiver_url:?} has a non-canonical port"
+        ));
+    }
     if !MIGRATION_RECEIVER_PORTS.contains(&port) {
         return Err(format!(
             "receiver_url {receiver_url:?} uses port {port}, outside the approved migration receiver range {}..={}",
@@ -2855,6 +2868,144 @@ mod tests {
             volume.restart_policy(true, true),
             OperationRestartPolicy::InspectRequired
         );
+    }
+
+    #[test]
+    fn migration_phase_cleanup_pending_roundtrips() {
+        assert_eq!(MigrationPhase::CleanupPending.as_str(), "cleanup_pending");
+        assert_eq!(
+            MigrationPhase::parse("cleanup_pending").unwrap(),
+            MigrationPhase::CleanupPending
+        );
+        assert_eq!(
+            serde_json::to_value(MigrationPhase::CleanupPending).unwrap(),
+            serde_json::json!("cleanup_pending")
+        );
+        assert_eq!(
+            serde_json::from_value::<MigrationPhase>(serde_json::json!("cleanup_pending")).unwrap(),
+            MigrationPhase::CleanupPending
+        );
+        assert!(MigrationPhase::parse("cleanup_pending_unknown").is_err());
+    }
+
+    #[test]
+    fn migration_mode_and_role_reject_unknown_or_unsupported_values() {
+        assert_eq!(
+            MigrationMode::parse("shared_storage_memory").unwrap(),
+            MigrationMode::SharedStorageMemory
+        );
+        for unsupported in ["local_precopy", "pause_first", "SHARED_STORAGE_MEMORY", ""] {
+            match MigrationMode::parse(unsupported) {
+                Err(ChvError::InvalidArgument { field, .. }) => {
+                    assert_eq!(field, "migration.mode");
+                }
+                other => {
+                    panic!("expected typed invalid argument for {unsupported:?}, got {other:?}")
+                }
+            }
+        }
+        for unsupported in ["local_precopy", "pause_first", "unknown"] {
+            let json = serde_json::json!(unsupported);
+            assert!(serde_json::from_value::<MigrationMode>(json).is_err());
+        }
+        assert_eq!(
+            serde_json::from_str::<MigrationMode>(r#""shared_storage_memory""#).unwrap(),
+            MigrationMode::SharedStorageMemory
+        );
+        assert_eq!(
+            MigrationRole::parse("source").unwrap(),
+            MigrationRole::Source
+        );
+        assert_eq!(
+            MigrationRole::parse("destination").unwrap(),
+            MigrationRole::Destination
+        );
+        assert!(matches!(
+            MigrationRole::parse("peer"),
+            Err(ChvError::InvalidArgument { field, .. }) if field == "migration.role"
+        ));
+        assert!(serde_json::from_str::<MigrationRole>(r#""other""#).is_err());
+    }
+
+    #[test]
+    fn migration_operation_ids_are_deterministic_and_bounded() {
+        let migration_id = MigrationId::new("mig-42").unwrap();
+        assert_eq!(
+            migration_operation_id(&migration_id, MigrationRole::Source)
+                .unwrap()
+                .as_str(),
+            "migration:mig-42:source"
+        );
+        assert_eq!(
+            migration_operation_id(&migration_id, MigrationRole::Destination)
+                .unwrap()
+                .as_str(),
+            "migration:mig-42:destination"
+        );
+        assert_eq!(
+            migration_cancel_operation_id(&migration_id, MigrationRole::Source)
+                .unwrap()
+                .as_str(),
+            "migration:mig-42:cancel:source"
+        );
+        assert_eq!(
+            migration_cancel_operation_id(&migration_id, MigrationRole::Destination)
+                .unwrap()
+                .as_str(),
+            "migration:mig-42:cancel:destination"
+        );
+        let too_long = MigrationId::new("m".repeat(200)).unwrap();
+        assert!(matches!(
+            migration_operation_id(&too_long, MigrationRole::Source),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            migration_cancel_operation_id(&too_long, MigrationRole::Destination),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn migration_receiver_url_validation_preserves_network_isolated_code() {
+        assert_eq!(
+            parse_migration_receiver_url("tcp://10.0.0.2:49152").unwrap(),
+            ("10.0.0.2".parse::<std::net::Ipv4Addr>().unwrap(), 49152)
+        );
+        assert_eq!(
+            validate_migration_receiver_url("tcp://192.0.2.20:49200").unwrap(),
+            ("192.0.2.20".parse::<std::net::Ipv4Addr>().unwrap(), 49200)
+        );
+        for invalid in [
+            "",
+            "http://10.0.0.2:49152",
+            "10.0.0.2:49152",
+            "tcp://127.0.0.1:49152",
+            "tcp://0.0.0.0:49152",
+            "tcp://224.0.0.1:49152",
+            "tcp://255.255.255.255:49152",
+            "tcp://169.254.1.2:49152",
+            "tcp://localhost:49152",
+            "tcp://user@10.0.0.2:49152",
+            "tcp://10.0.0.2:49152/path",
+            "tcp://10.0.0.2:+49152",
+            "tcp://10.0.0.2:049152",
+            "tcp://10.0.0.2:49151",
+            "tcp://10.0.0.2:49201",
+            "tcp://10.0.0.2:not-a-port",
+        ] {
+            assert!(
+                parse_migration_receiver_url(invalid).is_err(),
+                "{invalid:?}"
+            );
+            assert!(
+                matches!(
+                    validate_migration_receiver_url(invalid),
+                    Err(ChvError::Precondition { code, .. })
+                        if code == "MIGRATION_NETWORK_UNISOLATED"
+                ),
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

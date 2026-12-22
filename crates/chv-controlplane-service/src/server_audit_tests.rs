@@ -1245,6 +1245,7 @@ fn enrollment_request(node_id: &str, wireguard_public_key: &str) -> proto::Enrol
             chv_nwd_version: "1.2.3".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     }
 }
@@ -3161,6 +3162,7 @@ async fn server_audit_migrate_vm_pending_replay_commits_outbox_and_survives_cras
                     pause_first: true,
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             Some(&coupling),
         )
@@ -3256,6 +3258,7 @@ async fn server_audit_migrate_vm_pending_replay_rolls_back_status_when_enqueue_f
                     pause_first: true,
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             Some(&coupling),
         )
@@ -3300,6 +3303,7 @@ async fn server_audit_migrate_vm_accepted_replay_records_direct_row_only() {
                     pause_first: true,
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             "node-a",
             "req-migrate-replay",
@@ -4716,6 +4720,7 @@ async fn call_adopted_lifecycle_rpc(
                             pause_first: true,
                             ..Default::default()
                         }),
+                        ..Default::default()
                     },
                     "node-a",
                     operation_id,
@@ -4923,6 +4928,7 @@ async fn call_adopted_lifecycle_rpc_service(
                             pause_first: true,
                             ..Default::default()
                         }),
+                        ..Default::default()
                     },
                     audit,
                 )

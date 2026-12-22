@@ -100,6 +100,19 @@ pub enum RuntimeFailure {
     /// source. Clears source intent only under explicit proof/recovery rules;
     /// never an implicit source-start authorization.
     MigrationSourceResumed,
+    /// Contract §5.1 refusals added so the runtime never collapses an
+    /// explicit preflight/guard failure into a generic precondition code.
+    MigrationDiskSpecUnresolved,
+    MigrationUnsupportedNat,
+    MigrationCpuIncompatible,
+    MigrationDestPathMismatch,
+    MigrationPauseFirstUnsupported,
+    MigrationVmUnhealthy,
+    MigrationSeedLocal,
+    MigrationAntiAffinity,
+    MigrationSourceUnreachable,
+    MigrationDestUnreachable,
+    MigrationDidNotConverge,
     RuntimeUnavailable,
     Internal,
 }
@@ -143,6 +156,17 @@ impl RuntimeFailure {
             Self::MigrationCutoverUnknown => "MIGRATION_CUTOVER_UNKNOWN",
             Self::MigrationActivationFailed => "MIGRATION_ACTIVATION_FAILED",
             Self::MigrationSourceResumed => "MIGRATION_SOURCE_RESUMED",
+            Self::MigrationDiskSpecUnresolved => "MIGRATION_DISK_SPEC_UNRESOLVED",
+            Self::MigrationUnsupportedNat => "MIGRATION_UNSUPPORTED_NAT",
+            Self::MigrationCpuIncompatible => "MIGRATION_CPU_INCOMPATIBLE",
+            Self::MigrationDestPathMismatch => "MIGRATION_DEST_PATH_MISMATCH",
+            Self::MigrationPauseFirstUnsupported => "MIGRATION_PAUSE_FIRST_UNSUPPORTED",
+            Self::MigrationVmUnhealthy => "MIGRATION_VM_UNHEALTHY",
+            Self::MigrationSeedLocal => "MIGRATION_SEED_LOCAL",
+            Self::MigrationAntiAffinity => "MIGRATION_ANTI_AFFINITY",
+            Self::MigrationSourceUnreachable => "MIGRATION_SOURCE_UNREACHABLE",
+            Self::MigrationDestUnreachable => "MIGRATION_DEST_UNREACHABLE",
+            Self::MigrationDidNotConverge => "MIGRATION_DID_NOT_CONVERGE",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         }

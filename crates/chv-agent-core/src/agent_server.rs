@@ -1,5 +1,6 @@
 use crate::cache::{NodeCache, VmNicAttachment};
 
+use crate::config::AgentAuthorityMode;
 use crate::control_plane::ControlPlaneClient;
 use crate::migration_registry::{MigrationTaskRegistry, TransferWindow};
 use crate::reconcile::{bridge_name_for_network, cleanup_vm_resources, vm_runtime_dir};
@@ -10,7 +11,9 @@ use crate::volume_lease_client::{
     REASON_CREATE_PROVISIONING_REPAIR, REASON_VM_DELETE, REASON_VM_STOP, REASON_VOLUME_DELETE,
 };
 use crate::volume_unwind::{PreparedVolumes, UnwindContext};
-use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+use chv_errors::{
+    ChvError, REFUSAL_CODE_METADATA_KEY, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL,
+};
 use chv_hypervisor_api::{NetworkL2Spec, VmConfig};
 use control_plane_node_api::control_plane_node_api as proto;
 use futures_util::StreamExt as _;
@@ -516,6 +519,11 @@ impl tonic::service::Interceptor for AgentAuth {
     }
 }
 
+/// Test-only destination receiver binder seam type (see the field below).
+#[cfg(test)]
+type MigrationReceiverTestBinder =
+    Arc<dyn Fn(Ipv4Addr) -> Result<(u16, std::net::TcpListener), String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct AgentServer {
     pub cache: Arc<tokio::sync::Mutex<NodeCache>>,
@@ -556,6 +564,10 @@ pub struct AgentServer {
     /// Core-managed paths bypass it because they journal.
     pub legacy_copy_replay: Arc<crate::legacy_copy_replay::LegacyCopyReplay>,
     pub core_authority: Option<cellhv_core_operations::AuthorityHandle>,
+    /// Configured authority mode. Migration routing uses this to keep the
+    /// explicit legacy path separate from Core-managed routing and to fail
+    /// closed on an authority/mode mismatch instead of silently downgrading.
+    pub authority_mode: AgentAuthorityMode,
     /// Inbound control-plane authentication (#662). Deny-all until
     /// production wiring calls [`AgentServer::with_agent_auth`].
     pub auth: AgentAuth,
@@ -572,6 +584,18 @@ pub struct AgentServer {
     /// migration destination on this node. Never defaulted to a management
     /// address or `0.0.0.0`.
     pub migration_advertise_addr: Option<Ipv4Addr>,
+    /// Test-only seam for the Core destination receiver allocator. Production
+    /// always binds through [`crate::migration::prepare_destination_receiver`];
+    /// handler tests need a deterministic non-loopback advertised address that
+    /// is still bindable on CI hosts without routable test interfaces.
+    #[cfg(test)]
+    migration_receiver_test_binder: Option<MigrationReceiverTestBinder>,
+    /// Test-only override for the bounded destination receiver-ready ACK wait.
+    #[cfg(test)]
+    core_migration_ready_ack_timeout: Duration,
+    /// Test-only override for the bounded Core cancel stop confirmation wait.
+    #[cfg(test)]
+    core_migration_cancel_confirm_timeout: Duration,
     /// Defence in depth for ADR-029: when the deployment is `multi-host`, the
     /// Unix-only `serve` entry point refuses to start if no TCP listener was
     /// configured. Config validation already enforces this; the flag makes a
@@ -856,10 +880,17 @@ impl AgentServer {
             )),
             legacy_copy_replay: Arc::new(crate::legacy_copy_replay::LegacyCopyReplay::new()),
             core_authority: None,
+            authority_mode: AgentAuthorityMode::default(),
             auth: AgentAuth::deny_all(),
             allow_insecure_migration_dispatch: false,
             volume_leases: None,
             migration_advertise_addr: None,
+            #[cfg(test)]
+            migration_receiver_test_binder: None,
+            #[cfg(test)]
+            core_migration_ready_ack_timeout: CORE_MIGRATION_READY_ACK_TIMEOUT,
+            #[cfg(test)]
+            core_migration_cancel_confirm_timeout: MIGRATION_CANCEL_CONFIRM_TIMEOUT,
             require_tcp: false,
         }
     }
@@ -1104,6 +1135,14 @@ impl AgentServer {
         authority: cellhv_core_operations::AuthorityHandle,
     ) -> Self {
         self.core_authority = Some(authority);
+        self
+    }
+
+    /// Select the lifecycle authority mode. Mirrors [`AgentConfig::authority_mode`]
+    /// so handlers can distinguish explicit legacy compatibility from
+    /// Core-managed routing.
+    pub fn with_authority_mode(mut self, authority_mode: AgentAuthorityMode) -> Self {
+        self.authority_mode = authority_mode;
         self
     }
 
@@ -1752,6 +1791,210 @@ impl AgentServer {
             });
         }
         self.serve_unix(socket_path).await
+    }
+
+    /// Resolve which migration lane this handler must use. Core-managed and
+    /// Core-native nodes commit to the Core lane and fail closed when the
+    /// authority is absent; legacy nodes use the legacy lane only when no Core
+    /// authority is attached, and refuse a contradictory authority/mode pair.
+    fn migration_route_authority(
+        &self,
+        handler: &'static str,
+    ) -> Result<Option<cellhv_core_operations::AuthorityHandle>, Status> {
+        match self.authority_mode {
+            AgentAuthorityMode::Legacy => match &self.core_authority {
+                Some(_) => Err(migration_authority_mismatch(handler)),
+                None => Ok(None),
+            },
+            AgentAuthorityMode::CoreManaged | AgentAuthorityMode::CoreNative => {
+                match &self.core_authority {
+                    Some(authority) => Ok(Some(authority.clone())),
+                    None => Err(migration_feature_unavailable(handler)),
+                }
+            }
+        }
+    }
+
+    /// Allocate and validate the Core destination receiver reservation.
+    /// Production binds exactly the configured advertisement address; tests
+    /// may install a deterministic binder seam while keeping the advertised
+    /// address non-loopback and validated.
+    fn prepare_core_destination_receiver(
+        &self,
+    ) -> Result<crate::migration::PreparedMigrationReceiver, ChvError> {
+        #[cfg(test)]
+        if let Some(ref binder) = self.migration_receiver_test_binder {
+            return crate::migration::prepare_destination_receiver_with_test_binder(
+                self.migration_advertise_addr,
+                |addr| binder(addr),
+            );
+        }
+        crate::migration::prepare_destination_receiver(self.migration_advertise_addr)
+    }
+
+    /// Bounded wait for the destination receiver-ready acknowledgement.
+    fn core_migration_ready_ack_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.core_migration_ready_ack_timeout
+        }
+        #[cfg(not(test))]
+        {
+            CORE_MIGRATION_READY_ACK_TIMEOUT
+        }
+    }
+
+    /// Bounded wait for a Core-managed cancel to confirm the task stopped.
+    fn core_migration_cancel_confirm_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.core_migration_cancel_confirm_timeout
+        }
+        #[cfg(not(test))]
+        {
+            MIGRATION_CANCEL_CONFIRM_TIMEOUT
+        }
+    }
+
+    /// Core-managed `MigrateVm` handler. All request-shape validation runs
+    /// before any Core authority read/submit; the destination computes or
+    /// reuses its durable receiver URL, then the request is journaled as a
+    /// deterministic role operation and acknowledged truthfully.
+    async fn migrate_vm_core(
+        &self,
+        authority: &cellhv_core_operations::AuthorityHandle,
+        inner: &proto::MigrateVmRequest,
+    ) -> Result<Response<proto::AckResponse>, Status> {
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+
+        // Destination receiver URL resolution is deferred until after the
+        // durable replay lookup, so validate the complete request shape
+        // against a canonical placeholder endpoint first. The final adapter
+        // call below revalidates with the durable or freshly bound URL.
+        const PREVALIDATION_DESTINATION_RECEIVER_URL: &str = "tcp://192.0.2.1:49152";
+        let destination_role = inner.role == proto::MigrationRole::Destination as i32;
+        let prevalidation_url = destination_role.then_some(PREVALIDATION_DESTINATION_RECEIVER_URL);
+        crate::legacy_core_adapter::adapt_core_migrate_vm_request(inner, prevalidation_url)
+            .map_err(Status::from)?;
+
+        let mut receiver_url_for_ack = String::new();
+        let mut destination_migration_id = None;
+        let intent = if destination_role {
+            let migration_id = cellhv_core_types::MigrationId::new(inner.migration_id.clone())
+                .map_err(Status::from)?;
+            let existing = authority
+                .migration_record(
+                    migration_id.clone(),
+                    cellhv_core_types::MigrationRole::Destination,
+                )
+                .await
+                .map_err(map_authority_error)?;
+            let receiver_url = if let Some(record) = existing {
+                // Idempotent replay: reuse the durable receiver endpoint and
+                // never allocate or bind a second listener.
+                record.receiver_url
+            } else {
+                let prepared = self
+                    .prepare_core_destination_receiver()
+                    .map_err(Status::from)?;
+                let (receiver_url, listener) = prepared.into_parts();
+                // Release the probe reservation before Core submission: the
+                // Core executor spawns Cloud Hypervisor, which binds the real
+                // receiver socket asynchronously.
+                drop(listener);
+                receiver_url
+            };
+            receiver_url_for_ack = receiver_url.clone();
+            destination_migration_id = Some(migration_id);
+            crate::legacy_core_adapter::adapt_core_migrate_vm_request(inner, Some(&receiver_url))
+                .map_err(Status::from)?
+        } else {
+            crate::legacy_core_adapter::adapt_core_migrate_vm_request(inner, None)
+                .map_err(Status::from)?
+        };
+
+        let accepted = authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        let (status, error_code, human_summary, receiver_url) =
+            if let Some(migration_id) = destination_migration_id {
+                core_destination_migration_ack(
+                    authority,
+                    &migration_id,
+                    &accepted.operation.id,
+                    &receiver_url_for_ack,
+                    self.core_migration_ready_ack_timeout(),
+                )
+                .await?
+            } else {
+                let (status, error_code, human_summary) =
+                    core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+                let receiver_url = if status == chv_common::ACK_STATUS_FAILED {
+                    String::new()
+                } else {
+                    receiver_url_for_ack
+                };
+                (status, error_code, human_summary, receiver_url)
+            };
+        let observed_generation = self.cache.lock().await.observed_generation.clone();
+        Ok(Response::new(proto::AckResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status,
+                node_observed_generation: observed_generation,
+                error_code,
+                human_summary,
+                receiver_url,
+            }),
+        }))
+    }
+
+    /// Core-managed `CancelMigration` handler: journal the deterministic
+    /// dispatch-scoped cancellation control, then report the truthful
+    /// task-tracking outcome. It never touches the legacy detached-task
+    /// registry and performs no hypervisor effect itself.
+    async fn cancel_migration_core(
+        &self,
+        authority: &cellhv_core_operations::AuthorityHandle,
+        inner: &proto::CancelMigrationRequest,
+    ) -> Result<Response<proto::CancelMigrationResponse>, Status> {
+        let intent = crate::legacy_core_adapter::adapt_core_cancel_migration_request(inner)
+            .map_err(Status::from)?;
+        let migration_id = cellhv_core_types::MigrationId::new(inner.migration_id.clone())
+            .map_err(Status::from)?;
+        let target_role = crate::legacy_core_adapter::proto_migration_role_for_core(
+            inner.target_role,
+            "target_role",
+        )
+        .map_err(Status::from)?;
+        let accepted = authority
+            .submit(intent.submission)
+            .await
+            .map_err(map_authority_error)?;
+        if matches!(
+            accepted.operation.status,
+            cellhv_core_types::OperationStatus::Failed
+                | cellhv_core_types::OperationStatus::Unsupported
+        ) {
+            let (error_code, human_summary) =
+                core_terminal_failure_details(authority, &accepted).await;
+            return Err(core_ack_failure_status(&error_code, &human_summary));
+        }
+        let (cancelled, outcome) = core_cancel_migration_confirm(
+            authority,
+            &migration_id,
+            target_role,
+            self.core_migration_cancel_confirm_timeout(),
+        )
+        .await?;
+        Ok(Response::new(proto::CancelMigrationResponse {
+            cancelled,
+            outcome: outcome.to_string(),
+        }))
     }
 
     /// #1005: record the preflight refusal tombstone only while this dispatch
@@ -2999,6 +3242,328 @@ async fn core_accept_ack_result_wait_for_terminal(
     }
 }
 
+/// Bounded wait before a destination `MigrateVm` ACK. The destination must
+/// not advertise `receiver_url` until the durable `receiver_ready_at` marker
+/// exists (design §3.5/§5.1): that marker is what authorizes source dispatch.
+/// A terminal pre-ready refusal/rollback returns a failed ACK with its
+/// journaled code/reason; a still-unconfirmed receiver returns `UNAVAILABLE`
+/// so the caller replays the same idempotent operation instead of dialing an
+/// unready endpoint.
+const CORE_MIGRATION_READY_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const CORE_MIGRATION_STATUS_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn destination_migration_failure_details(
+    entry: &cellhv_core_operations::OperationJournalEntry,
+    record: Option<&cellhv_core_operations::MigrationRecord>,
+) -> (String, String) {
+    if let Some(record) = record {
+        let code = record
+            .refusal_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let reason = record
+            .refusal_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let (Some(code), Some(reason)) = (code, reason) {
+            return (code.to_string(), reason.to_string());
+        }
+    }
+    if matches!(
+        entry.operation.status,
+        cellhv_core_types::OperationStatus::Failed
+            | cellhv_core_types::OperationStatus::Unsupported
+    ) {
+        return core_terminal_failure_details_from_entry(entry);
+    }
+    let reason = record
+        .and_then(|record| record.refusal_reason.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("destination migration rolled back before receiver readiness")
+        .to_string();
+    ("MIGRATION_PRECONDITION_FAILED".to_string(), reason)
+}
+
+async fn core_destination_migration_ack(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    migration_id: &cellhv_core_types::MigrationId,
+    operation_id: &cellhv_core_types::OperationId,
+    receiver_url: &str,
+    timeout: Duration,
+) -> Result<(String, String, String, String), Status> {
+    use cellhv_core_types::{MigrationPhase, MigrationRole, OperationStatus};
+
+    let deadline = Instant::now() + timeout;
+    // Every loop iteration re-reads the authoritative journal/record so a
+    // replay or a racing executor transition is observed before any success or
+    // failure is reported.
+    loop {
+        let entry = authority
+            .operation(operation_id.clone())
+            .await
+            .map_err(map_authority_error)?;
+        let record = authority
+            .migration_record(migration_id.clone(), MigrationRole::Destination)
+            .await
+            .map_err(map_authority_error)?;
+        let receiver_ready = record
+            .as_ref()
+            .is_some_and(|record| record.receiver_ready_at.is_some());
+        let record_phase = record.as_ref().map(|record| record.local_phase);
+
+        // Quarantined or terminal pre-send record phases fail closed regardless
+        // of any readiness marker: the receiver URL authorizes source dispatch,
+        // so it must never be advertised for a record requiring inspection or
+        // already refused/rolled back.
+        if let Some(
+            phase @ (MigrationPhase::NeedsAttention
+            | MigrationPhase::Refused
+            | MigrationPhase::RolledBack),
+        ) = record_phase
+        {
+            let (code, reason) = destination_migration_failure_details(&entry, record.as_ref());
+            return Ok((
+                chv_common::ACK_STATUS_FAILED.to_string(),
+                code,
+                format!(
+                    "destination migration {} is {:?}; refusing to advertise a receiver endpoint: {}",
+                    migration_id.as_str(),
+                    phase,
+                    reason
+                ),
+                String::new(),
+            ));
+        }
+
+        match entry.operation.status {
+            OperationStatus::Failed | OperationStatus::Unsupported => {
+                let (code, reason) = destination_migration_failure_details(&entry, record.as_ref());
+                return Ok((
+                    chv_common::ACK_STATUS_FAILED.to_string(),
+                    code,
+                    format!(
+                        "core operation {} is terminally {:?}: {}",
+                        entry.operation.id, entry.operation.status, reason
+                    ),
+                    String::new(),
+                ));
+            }
+            OperationStatus::Succeeded => {
+                if receiver_ready {
+                    return Ok((
+                        chv_common::ACK_STATUS_OK.to_string(),
+                        String::new(),
+                        format!("core operation {} succeeded", entry.operation.id),
+                        receiver_url.to_string(),
+                    ));
+                }
+                return Err(Status::unavailable(format!(
+                    "destination migration {} succeeded without durable receiver readiness; \
+                     refusing to advertise an unproven receiver endpoint",
+                    migration_id.as_str()
+                )));
+            }
+            OperationStatus::Accepted | OperationStatus::Running => {
+                if receiver_ready {
+                    return Ok((
+                        chv_common::ACK_STATUS_IN_PROGRESS.to_string(),
+                        String::new(),
+                        format!(
+                            "core operation {} receiver is durably ready at the advertised endpoint",
+                            entry.operation.id
+                        ),
+                        receiver_url.to_string(),
+                    ));
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(Status::unavailable(format!(
+                "destination migration {} receiver did not become durably ready within {}s; \
+                 the operation remains journaled and retryable",
+                migration_id.as_str(),
+                timeout.as_secs()
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(CORE_MIGRATION_STATUS_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
+/// Mirror the durable pre-send boundary classification used by the store and
+/// runtime. Once any post-send/post-receiver-ready durable marker exists, a
+/// cancel response must never confirm the task stopped.
+fn core_migration_pre_send_boundary_reached(
+    record: &cellhv_core_operations::MigrationRecord,
+) -> bool {
+    use cellhv_core_types::{MigrationPhase, MigrationRole};
+    let progressed_phase = matches!(
+        record.local_phase,
+        MigrationPhase::Transferring
+            | MigrationPhase::CutoverObserved
+            | MigrationPhase::Activated
+            | MigrationPhase::Completed
+    );
+    match record.role {
+        MigrationRole::Source => {
+            record.send_invoked_at.is_some()
+                || record.cutover_observed_at.is_some()
+                || record.activation_observed_at.is_some()
+                || record.activated_at.is_some()
+                || progressed_phase
+        }
+        MigrationRole::Destination => {
+            record.receiver_ready_at.is_some()
+                || record.receive_started_at.is_some()
+                || record.receive_completed_at.is_some()
+                || record.cutover_observed_at.is_some()
+                || record.activation_observed_at.is_some()
+                || record.activated_at.is_some()
+                || progressed_phase
+        }
+    }
+}
+
+fn core_cancel_in_flight_status(
+    migration_id: &cellhv_core_types::MigrationId,
+    target_role: cellhv_core_types::MigrationRole,
+) -> Status {
+    Status::unavailable(format!(
+        "migration {} ({}) is at or past the pre-send/transfer boundary; the durable \
+         cancellation request is queued but not confirmed",
+        migration_id.as_str(),
+        target_role.as_str()
+    ))
+}
+
+/// Report truthful Core-managed cancellation outcomes from durable state only:
+/// `not_tracked` when no active target operation exists; `UNAVAILABLE` when an
+/// active migration has reached the send/receiver-ready boundary (the request
+/// stays queued, never falsely confirmed); and `cancelled` only after a
+/// tracked pre-send task is proven stopped within the bounded wait.
+/// Classify a target operation observed in a terminal state while deciding
+/// whether a cancel request can be confirmed. The durable migration record is
+/// re-read *after* observing the terminal operation status so a send or
+/// receiver-ready boundary crossing that raced an earlier record read (the
+/// boundary marker is persisted before the operation finishes) can never be
+/// mistaken for a proven pre-send stop.
+async fn core_cancel_classify_terminal_target(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    migration_id: &cellhv_core_types::MigrationId,
+    target_role: cellhv_core_types::MigrationRole,
+    status: cellhv_core_types::OperationStatus,
+    tracked_in_flight: bool,
+) -> Result<(bool, &'static str), Status> {
+    use cellhv_core_types::OperationStatus;
+
+    // A successful migration completed normally; it was not cancelled and has
+    // no tracked task left to stop even though its record retains its
+    // post-send markers for recovery/observation.
+    if status == OperationStatus::Succeeded {
+        return Ok((false, "not_tracked"));
+    }
+    let record = authority
+        .migration_record(migration_id.clone(), target_role)
+        .await
+        .map_err(map_authority_error)?;
+    if record
+        .as_ref()
+        .is_some_and(core_migration_pre_send_boundary_reached)
+    {
+        return Err(core_cancel_in_flight_status(migration_id, target_role));
+    }
+    if tracked_in_flight {
+        Ok((true, "cancelled"))
+    } else {
+        Ok((false, "not_tracked"))
+    }
+}
+
+async fn core_cancel_migration_confirm(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    migration_id: &cellhv_core_types::MigrationId,
+    target_role: cellhv_core_types::MigrationRole,
+    timeout: Duration,
+) -> Result<(bool, &'static str), Status> {
+    use cellhv_core_types::OperationStatus;
+
+    let target_operation_id = cellhv_core_types::migration_operation_id(migration_id, target_role)
+        .map_err(Status::from)?;
+    let target_entry = match authority.operation(target_operation_id.clone()).await {
+        Ok(entry) => entry,
+        Err(cellhv_core_operations::AuthorityActorError::Service(error))
+            if error.class() == cellhv_core_operations::ErrorClass::NotFound =>
+        {
+            return Ok((false, "not_tracked"));
+        }
+        Err(error) => return Err(map_authority_error(error)),
+    };
+    if matches!(
+        target_entry.operation.status,
+        OperationStatus::Failed | OperationStatus::Unsupported | OperationStatus::Succeeded
+    ) {
+        return core_cancel_classify_terminal_target(
+            authority,
+            migration_id,
+            target_role,
+            target_entry.operation.status,
+            false,
+        )
+        .await;
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        let record = authority
+            .migration_record(migration_id.clone(), target_role)
+            .await
+            .map_err(map_authority_error)?;
+        if record
+            .as_ref()
+            .is_some_and(core_migration_pre_send_boundary_reached)
+        {
+            return Err(core_cancel_in_flight_status(migration_id, target_role));
+        }
+        if record
+            .as_ref()
+            .is_some_and(|record| !record.active || record.terminal_at.is_some())
+        {
+            return Ok((true, "cancelled"));
+        }
+        let entry = authority
+            .operation(target_operation_id.clone())
+            .await
+            .map_err(map_authority_error)?;
+        if matches!(
+            entry.operation.status,
+            OperationStatus::Failed | OperationStatus::Unsupported | OperationStatus::Succeeded
+        ) {
+            return core_cancel_classify_terminal_target(
+                authority,
+                migration_id,
+                target_role,
+                entry.operation.status,
+                true,
+            )
+            .await;
+        }
+        if Instant::now() >= deadline {
+            return Err(Status::unavailable(format!(
+                "migration task {} did not stop within {}s; the durable cancellation \
+                 request remains queued",
+                target_operation_id.as_str(),
+                timeout.as_secs()
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(CORE_MIGRATION_STATUS_POLL_INTERVAL.min(remaining)).await;
+    }
+}
+
 /// Build the legacy ack tuple from an already-journaled Core operation row.
 /// Used by replay paths that bypass a second `submit` after reading the
 /// durable row, so the ack still reflects the journal's terminal/non-terminal
@@ -3185,6 +3750,55 @@ fn legacy_effector_error_status(error: &ChvError) -> Status {
     Status::internal(format!("{}: {}", error.error_code(), error))
 }
 
+/// Compatibility-matrix `FEATURE_UNAVAILABLE`: the required migration
+/// capability/authority is absent on this agent. Terminal for the operation,
+/// never a silent fallback to the legacy lane.
+fn migration_feature_unavailable(handler: &str) -> Status {
+    let mut status = Status::unimplemented(format!(
+        "FEATURE_UNAVAILABLE: {handler} requires Core migration authority \
+         (live-migration.shared-storage); this agent has no Core authority attached"
+    ));
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from("FEATURE_UNAVAILABLE") {
+        status
+            .metadata_mut()
+            .insert(REFUSAL_CODE_METADATA_KEY, value);
+    }
+    status
+}
+
+/// Authority/mode mismatch: legacy migration routing must never run behind an
+/// attached Core authority and must never silently switch lanes.
+fn migration_authority_mismatch(handler: &str) -> Status {
+    let mut status = Status::failed_precondition(format!(
+        "MIGRATION_PRECONDITION_FAILED: {handler} is configured for legacy \
+         migration routing but a Core authority is attached; refusing to \
+         downgrade or change migration lanes"
+    ));
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from("MIGRATION_PRECONDITION_FAILED") {
+        status
+            .metadata_mut()
+            .insert(REFUSAL_CODE_METADATA_KEY, value);
+    }
+    status
+}
+
+/// Convert a terminal failed acknowledgement from a journaled cancel control
+/// back into a typed refusal instead of reporting cancellation success.
+fn core_ack_failure_status(error_code: &str, summary: &str) -> Status {
+    let code = if error_code.is_empty() {
+        "CORE_OPERATION_FAILED"
+    } else {
+        error_code
+    };
+    let mut status = Status::failed_precondition(format!("{code}: {summary}"));
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(code) {
+        status
+            .metadata_mut()
+            .insert(REFUSAL_CODE_METADATA_KEY, value);
+    }
+    status
+}
+
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
     match e {
         cellhv_core_operations::AuthorityActorError::Service(err) => {
@@ -3202,9 +3816,21 @@ fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status
                 );
                 return status;
             }
+            if let cellhv_core_operations::OperationServiceError::Refused { code, reason } = &err {
+                let mut status = Status::failed_precondition(format!("{code}: {reason}"));
+                if let Ok(value) = tonic::metadata::MetadataValue::try_from(code.as_str()) {
+                    status
+                        .metadata_mut()
+                        .insert(REFUSAL_CODE_METADATA_KEY, value);
+                }
+                return status;
+            }
             match err.class() {
                 cellhv_core_operations::ErrorClass::Invalid => {
                     Status::invalid_argument(err.to_string())
+                }
+                cellhv_core_operations::ErrorClass::Unsupported => {
+                    Status::unimplemented(err.to_string())
                 }
                 cellhv_core_operations::ErrorClass::NotFound => Status::not_found(err.to_string()),
                 cellhv_core_operations::ErrorClass::Conflict => {
@@ -7908,19 +8534,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let dispatch_started = Instant::now();
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "migrate_vm")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy live migration side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "migrate_vm is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
+        // Request-shape validation precedes the mode/authority gate so a
+        // degenerate payload is always typed InvalidArgument rather than a
+        // capability refusal (and never silently reaches the legacy lane).
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if let Some(authority) = self.migration_route_authority("migrate_vm")? {
+            return self.migrate_vm_core(&authority, &inner).await;
+        }
         let operation_id = meta.operation_id.clone();
 
         let my_node_id = {
@@ -9078,6 +9702,46 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         let kind = proto::CoreOperationKind::try_from(inner.kind).map_err(|_| {
             Status::invalid_argument(format!("unknown core operation kind {}", inner.kind))
         })?;
+        let mut migration_derived: Option<cellhv_core_types::OperationId> = None;
+        let migration_role_for_status =
+            |raw: i32,
+             expected: Option<cellhv_core_types::MigrationRole>,
+             field: &str|
+             -> Result<cellhv_core_types::MigrationRole, Status> {
+                let role = match proto::MigrationRole::try_from(raw) {
+                    Ok(proto::MigrationRole::Source) => cellhv_core_types::MigrationRole::Source,
+                    Ok(proto::MigrationRole::Destination) => {
+                        cellhv_core_types::MigrationRole::Destination
+                    }
+                    Ok(proto::MigrationRole::Unspecified) => {
+                        return Err(Status::invalid_argument(format!(
+                            "{field} is required for migration status observation"
+                        )));
+                    }
+                    Err(_) => {
+                        return Err(Status::invalid_argument(format!(
+                            "unknown migration role {raw}"
+                        )));
+                    }
+                };
+                if let Some(expected_role) = expected {
+                    if role != expected_role {
+                        return Err(Status::invalid_argument(format!(
+                            "{field} must be {} for this operation kind",
+                            expected_role.as_str()
+                        )));
+                    }
+                }
+                Ok(role)
+            };
+        let parse_status_migration_id = || -> Result<cellhv_core_types::MigrationId, Status> {
+            if !chv_common::is_safe_id(&inner.migration_id) {
+                return Err(Status::invalid_argument(
+                    "migration_id must be a safe ASCII identifier",
+                ));
+            }
+            cellhv_core_types::MigrationId::new(inner.migration_id.clone()).map_err(Status::from)
+        };
         let (expected_kind, subject) = match kind {
             proto::CoreOperationKind::SnapshotVolume => {
                 let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
@@ -9164,21 +9828,64 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }
             // Migration role operation ids are bound deterministically to
             // `(migration_id, role)` rather than to the legacy VM-subject
-            // identity this request carries. P7-4/P7-5 own the CP/agent
-            // migration observation parity; until then fail closed instead of
-            // deriving a legacy id that cannot name the migration row.
-            proto::CoreOperationKind::MigrateVmSource
-            | proto::CoreOperationKind::MigrateVmDestination
-            | proto::CoreOperationKind::CancelMigration => {
-                return Err(Status::unimplemented(
-                    "migration core operation status observation is not implemented yet",
-                ));
+            // identity this request carries. The caller must name the
+            // migration explicitly; absent fields never derive a legacy id.
+            proto::CoreOperationKind::MigrateVmSource => {
+                let migration_id = parse_status_migration_id()?;
+                let role = migration_role_for_status(
+                    inner.role,
+                    Some(cellhv_core_types::MigrationRole::Source),
+                    "role",
+                )?;
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                migration_derived = Some(cellhv_core_types::migration_operation_id(
+                    &migration_id,
+                    role,
+                )?);
+                (
+                    cellhv_core_types::OperationKind::MigrateVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
+            proto::CoreOperationKind::MigrateVmDestination => {
+                let migration_id = parse_status_migration_id()?;
+                let role = migration_role_for_status(
+                    inner.role,
+                    Some(cellhv_core_types::MigrationRole::Destination),
+                    "role",
+                )?;
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                migration_derived = Some(cellhv_core_types::migration_operation_id(
+                    &migration_id,
+                    role,
+                )?);
+                (
+                    cellhv_core_types::OperationKind::MigrateVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
+            proto::CoreOperationKind::CancelMigration => {
+                let migration_id = parse_status_migration_id()?;
+                let target_role = migration_role_for_status(inner.role, None, "role")?;
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                migration_derived = Some(cellhv_core_types::migration_cancel_operation_id(
+                    &migration_id,
+                    target_role,
+                )?);
+                (
+                    cellhv_core_types::OperationKind::CancelMigration,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
             }
             proto::CoreOperationKind::Unspecified => {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
                  DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, RESTORE_VOLUME, \
-                 RESTORE_SNAPSHOT, SNAPSHOT_VM, or UPDATE_VM)",
+                 RESTORE_SNAPSHOT, SNAPSHOT_VM, UPDATE_VM, MIGRATE_VM_SOURCE, \
+                 MIGRATE_VM_DESTINATION, or CANCEL_MIGRATION)",
                 ))
             }
         };
@@ -9189,23 +9896,26 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }
         // Exactly one id-derivation implementation: the same helpers the
         // dispatch path uses. The caller never supplies the Core id.
-        let derived = match &subject {
-            cellhv_core_types::OperationSubject::Volume(volume_id) => {
-                crate::legacy_core_adapter::legacy_volume_operation_id(
-                    &meta.target_node_id,
-                    volume_id,
-                    &meta.operation_id,
-                )
+        let derived = match migration_derived {
+            Some(derived) => derived,
+            None => match &subject {
+                cellhv_core_types::OperationSubject::Volume(volume_id) => {
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        &meta.target_node_id,
+                        volume_id,
+                        &meta.operation_id,
+                    )
+                }
+                cellhv_core_types::OperationSubject::Vm(vm_id) => {
+                    crate::legacy_core_adapter::legacy_operation_id(
+                        &meta.target_node_id,
+                        vm_id,
+                        &meta.operation_id,
+                    )
+                }
             }
-            cellhv_core_types::OperationSubject::Vm(vm_id) => {
-                crate::legacy_core_adapter::legacy_operation_id(
-                    &meta.target_node_id,
-                    vm_id,
-                    &meta.operation_id,
-                )
-            }
-        }
-        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            .map_err(|e| Status::invalid_argument(e.to_string()))?,
+        };
 
         let (node_id, observed_generation) = {
             let cache = self.cache.lock().await;
@@ -9359,18 +10069,26 @@ impl proto::migration_control_service_server::MigrationControlService for AgentS
         &self,
         req: Request<proto::CancelMigrationRequest>,
     ) -> Result<Response<proto::CancelMigrationResponse>, Status> {
-        // Mirror `migrate_vm`: legacy live migration cannot run behind the
-        // Core authority, so a cancel for it is not addressable either.
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "cancel_migration is unsupported in core-managed mode",
-            ));
-        }
-
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "cancel_migration")
             .await?;
 
         let inner = req.into_inner();
+        if !matches!(self.authority_mode, AgentAuthorityMode::Legacy) {
+            // Core-managed/Core-native routing: a structurally degenerate request
+            // must reach request validation (InvalidArgument) before the
+            // capability/authority gate; a qualified request commits to the
+            // Core lane and never touches the legacy task registry.
+            if inner.meta.is_none() {
+                return Err(Status::invalid_argument("missing meta"));
+            }
+            let Some(authority) = self.migration_route_authority("cancel_migration")? else {
+                return Err(migration_feature_unavailable("cancel_migration"));
+            };
+            return self.cancel_migration_core(&authority, &inner).await;
+        }
+        if self.core_authority.is_some() {
+            return Err(migration_authority_mismatch("cancel_migration"));
+        }
         if inner.operation_id.trim().is_empty() {
             return Err(Status::invalid_argument("operation_id is required"));
         }
@@ -9661,9 +10379,18 @@ mod tests {
     async fn spawn_agent_with_auth_and_server(
         auth: AgentAuth,
     ) -> (tempfile::TempDir, std::path::PathBuf, AgentServer) {
+        spawn_agent_with_auth_and_server_in_mode(auth, AgentAuthorityMode::default()).await
+    }
+
+    async fn spawn_agent_with_auth_and_server_in_mode(
+        auth: AgentAuth,
+        mode: AgentAuthorityMode,
+    ) -> (tempfile::TempDir, std::path::PathBuf, AgentServer) {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("agent.sock");
-        let server = test_server().with_agent_auth(auth);
+        let server = test_server()
+            .with_authority_mode(mode)
+            .with_agent_auth(auth);
         let serving = server.clone();
         let server_socket = socket.clone();
         tokio::spawn(async move {
@@ -9706,6 +10433,7 @@ mod tests {
             node_id: node_id.to_string(),
             operation_id: op_id.to_string(),
             migration_id: format!("mig-{op_id}"),
+            ..Default::default()
         }
     }
 
@@ -9713,11 +10441,14 @@ mod tests {
     /// (still success) once the registry entry is gone.
     #[tokio::test]
     async fn migration_control_service_cancels_tracked_task_over_uds() {
-        let (_dir, socket, server) = spawn_agent_with_auth_and_server(AgentAuth::new(
-            TEST_AGENT_TOKEN,
-            false,
-            vec![nix::unistd::geteuid().as_raw()],
-        ))
+        let (_dir, socket, server) = spawn_agent_with_auth_and_server_in_mode(
+            AgentAuth::new(
+                TEST_AGENT_TOKEN,
+                false,
+                vec![nix::unistd::geteuid().as_raw()],
+            ),
+            AgentAuthorityMode::Legacy,
+        )
         .await;
 
         // Keep the test fast while still exercising the cooperative-grace
@@ -9782,7 +10513,7 @@ mod tests {
     /// than auto-resuming a source VM under a live sender.
     #[tokio::test]
     async fn migration_control_returns_unavailable_when_task_keeps_running() {
-        let server = test_server();
+        let server = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
         // Prevent the delayed hard abort so the task is still tracked when
         // the confirmation deadline expires.
         server
@@ -9819,7 +10550,7 @@ mod tests {
     /// receives memory. It must stay tracked and report `Unavailable`.
     #[tokio::test]
     async fn migration_control_refuses_cancel_during_vmm_transfer() {
-        let server = test_server();
+        let server = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
         server
             .migration_tasks
             .set_cancel_grace(Duration::from_secs(60));
@@ -9856,7 +10587,7 @@ mod tests {
     /// before it can touch this agent's registry.
     #[tokio::test]
     async fn migration_control_rejects_misrouted_cancel() {
-        let server = test_server();
+        let server = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
 
         let err =
             proto::migration_control_service_server::MigrationControlService::cancel_migration(
@@ -9887,12 +10618,12 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
-    /// Core-managed mode has no legacy migration task to cancel, exactly like
-    /// `migrate_vm`; fail closed before touching the registry.
+    /// Core-managed mode with no attached Core authority must fail closed as
+    /// the compatibility-matrix `FEATURE_UNAVAILABLE` capability refusal —
+    /// never silently downgrade to the legacy task registry.
     #[tokio::test]
-    async fn migration_control_refuses_core_managed_mode() {
-        let server = test_server()
-            .with_core_authority(cellhv_core_operations::AuthorityHandle::disconnected());
+    async fn migration_control_core_managed_without_authority_fails_closed() {
+        let server = test_server();
 
         let err =
             proto::migration_control_service_server::MigrationControlService::cancel_migration(
@@ -9900,9 +10631,15 @@ mod tests {
                 Request::new(cancel_request("op-live", "node-1")),
             )
             .await
-            .expect_err("core-managed cancel must be refused");
+            .expect_err("core-managed cancel without authority must be refused");
         assert_eq!(err.code(), tonic::Code::Unimplemented);
-        assert!(err.message().contains("core-managed"));
+        assert!(err.message().contains("FEATURE_UNAVAILABLE"));
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("FEATURE_UNAVAILABLE")
+        );
     }
 
     /// The new service is registered behind the same auth interceptor as the
@@ -10474,7 +11211,7 @@ mod tests {
     /// off — even before any volume or stord call is considered.
     #[tokio::test]
     async fn migrate_vm_refuses_cp_tokenless_marker_without_agent_gate() {
-        let server = test_server();
+        let server = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
         assert!(
             !server.allow_insecure_migration_dispatch,
             "the test server must model a production agent"
@@ -10490,6 +11227,7 @@ mod tests {
                 allow_insecure_unauthenticated: true,
                 ..Default::default()
             }),
+            ..Default::default()
         };
         let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
             &server,
@@ -10525,6 +11263,7 @@ mod tests {
             None,
             std::path::PathBuf::from("/var/lib/chv/agent"),
         )
+        .with_authority_mode(AgentAuthorityMode::Legacy)
         .with_migration_advertise_addr(Some(std::net::Ipv4Addr::LOCALHOST));
 
         let req = proto::MigrateVmRequest {
@@ -10534,6 +11273,7 @@ mod tests {
             source_node_id: "node-2".to_string(),
             destination_node_id: "node-1".to_string(),
             config: None,
+            ..Default::default()
         };
         let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
             &server,
@@ -10602,7 +11342,8 @@ mod tests {
             std::path::PathBuf::from("/run/chv/nwd/api.sock"),
             None,
             std::path::PathBuf::from("/var/lib/chv/agent"),
-        );
+        )
+        .with_authority_mode(AgentAuthorityMode::Legacy);
         assert!(
             server.migration_advertise_addr.is_none(),
             "default construction must not invent a migration address"
@@ -10615,6 +11356,7 @@ mod tests {
             source_node_id: "node-2".to_string(),
             destination_node_id: "node-1".to_string(),
             config: None,
+            ..Default::default()
         };
         let status = proto::lifecycle_service_server::LifecycleService::migrate_vm(
             &server,
@@ -10644,7 +11386,7 @@ mod tests {
     /// node into the second writer the handoff exists to prevent.
     #[tokio::test]
     async fn migrate_vm_destination_refuses_a_guest_still_sending_here() {
-        let server = test_server();
+        let server = test_server().with_authority_mode(AgentAuthorityMode::Legacy);
         server
             .cache
             .lock()
@@ -10664,6 +11406,7 @@ mod tests {
             source_node_id: "node-2".to_string(),
             destination_node_id: "node-1".to_string(),
             config: None,
+            ..Default::default()
         };
         let status = proto::lifecycle_service_server::LifecycleService::migrate_vm(
             &server,
@@ -10723,7 +11466,8 @@ mod tests {
             std::path::PathBuf::from("/run/chv/nwd/api.sock"),
             None,
             dir.path().to_path_buf(),
-        );
+        )
+        .with_authority_mode(AgentAuthorityMode::Legacy);
 
         let req = proto::MigrateVmRequest {
             meta: Some(test_meta("1")),
@@ -10732,6 +11476,7 @@ mod tests {
             source_node_id: "node-1".to_string(),
             destination_node_id: "node-2".to_string(),
             config: None,
+            ..Default::default()
         };
         proto::lifecycle_service_server::LifecycleService::migrate_vm(&server, Request::new(req))
             .await
@@ -20489,7 +21234,7 @@ mod tests {
     }
 
     row89_effectors! {
-        // Row 8/9 legacy-only gRPC effectors (16): fail closed in core-managed.
+        // Row 8/9 legacy-only gRPC effectors (14): fail closed in core-managed.
         ApplyNodeDesiredState => ("apply_node_desired_state", "9", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         ApplyVolumeDesiredState => ("apply_volume_desired_state", "9", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         ApplyNetworkDesiredState => ("apply_network_desired_state", "8", "grpc-reconcile", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
@@ -20502,12 +21247,13 @@ mod tests {
         StartNetwork => ("start_network", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         StopNetwork => ("stop_network", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         RestartNetwork => ("restart_network", "8", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
-        MigrateVm => ("migrate_vm", "5", "grpc-lifecycle", FailClosedLegacyOnly, "fail closed gRPC unimplemented; Core migration/re-homing lane is row 5 work; legacy migration state machine retained", FAIL_CLOSED_EVIDENCE),
         UpdateOverlay => ("update_overlay", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
         SendGratuitousArp => ("send_gratuitous_arp", "9", "grpc-lifecycle", FailClosedLegacyOnly, FAIL_CLOSED_DECISION, FAIL_CLOSED_EVIDENCE),
-        CancelMigration => ("cancel_migration", "9", "grpc-migration-control", FailClosedLegacyOnly, "fail closed gRPC unimplemented; legacy cancel/reaper retained; Row 5 owns the Core migration/re-homing lane", FAIL_CLOSED_EVIDENCE),
 
-        // Core-routed compatibility handlers (20), including Row 9 pause/resume.
+        // Core-routed compatibility handlers (22), including Row 9 pause/resume
+        // and the P7-4 shared-storage migration/cancel lanes.
+        MigrateVm => ("migrate_vm", "5", "grpc-lifecycle", CoreRouted, "core-routed in core-managed for shared-storage memory migration (P7-4); destination ACK waits for durable receiver_ready_at, replays the durable URL, and fails closed on refused/rolled-back/NeedsAttention records; missing authority/unknown mode fail closed, explicit legacy mode retained", "core_managed_migrate_vm_routes_source_and_destination_to_core"),
+        CancelMigration => ("cancel_migration", "9", "grpc-migration-control", CoreRouted, "core-routed in core-managed as journaled cancellation control (P7-4); not_tracked for absent/terminal targets, bounded stop-confirmed cancelled only pre-send, UNAVAILABLE post-boundary/timeout without false confirmation; never signals the legacy task registry; missing authority fails closed, explicit legacy mode retained", "core_managed_cancel_migration_journals_control_without_legacy_registry"),
         ApplyVmDesiredState => ("apply_vm_desired_state", "baseline/7", "grpc-reconcile", CoreRouted, "core-routed in core-managed: generation 1 is baseline VM create, generation ≥ 2 is Row 7 compute-only UpdateVm; legacy implementation retained", CORE_ROUTED_EVIDENCE),
         CreateVm => ("create_vm", "baseline", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
         CreateVolume => ("create_volume", "1", "grpc-lifecycle", CoreRouted, CORE_ROUTED_DECISION, CORE_ROUTED_EVIDENCE),
@@ -20863,8 +21609,8 @@ mod tests {
                 .filter(|effector| effector.class() == class)
                 .count()
         };
-        assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 16);
-        assert_eq!(count(EffectorClass::CoreRouted), 20);
+        assert_eq!(count(EffectorClass::FailClosedLegacyOnly), 14);
+        assert_eq!(count(EffectorClass::CoreRouted), 22);
         assert_eq!(count(EffectorClass::CoreExecutorUnsupported), 2);
         assert_eq!(count(EffectorClass::SharedCarveOut), 7);
         assert_eq!(count(EffectorClass::CoreOnlyInverseGate), 1);
@@ -20939,7 +21685,7 @@ mod tests {
             );
         }
         assert_eq!(
-            checked, 16,
+            checked, 14,
             "all fail-closed Row 8/9 effectors must be exercised"
         );
     }
@@ -21225,7 +21971,7 @@ mod tests {
                 effector.name()
             );
         }
-        assert_eq!(checked, 20, "all Core-routed handlers must be exercised");
+        assert_eq!(checked, 22, "all Core-routed handlers must be exercised");
     }
 
     /// Shared carve-out and gate surfaces keep their explicit contracts:
@@ -22794,7 +23540,22 @@ mod tests {
             kind: kind as i32,
             subject_id: subject_id.to_string(),
             generation,
+            ..Default::default()
         }
+    }
+
+    fn core_migration_status_request(
+        operation_id: &str,
+        kind: proto::CoreOperationKind,
+        subject_id: &str,
+        generation: u64,
+        migration_id: &str,
+        role: proto::MigrationRole,
+    ) -> proto::GetOperationStatusRequest {
+        let mut request = core_status_request(operation_id, kind, subject_id, generation);
+        request.migration_id = migration_id.to_string();
+        request.role = role as i32;
+        request
     }
 
     async fn observe_core_status(
@@ -22813,6 +23574,194 @@ mod tests {
         cellhv_core_types::VolumeId::new(volume_id).unwrap()
     }
 
+    /// Seed one VM in the Core store for migration status fixtures. Source
+    /// roles need observed+requested Running; destination/cancel fixtures
+    /// accept a stopped VM. Returns the current VM resource version.
+    async fn ensure_status_vm(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        vm_id_text: &str,
+        running: bool,
+    ) -> cellhv_core_types::ResourceVersion {
+        let vm_id = cellhv_core_types::VmId::new(vm_id_text).unwrap();
+        match authority.vm(vm_id.clone()).await {
+            Ok(vm) => return vm.resource_version,
+            Err(cellhv_core_operations::AuthorityActorError::Service(error))
+                if error.class() == cellhv_core_operations::ErrorClass::NotFound => {}
+            Err(error) => panic!("status fixture vm read failed: {error}"),
+        }
+        let create_id =
+            cellhv_core_types::OperationId::new(format!("status-create-{vm_id_text}")).unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: create_id,
+                idempotency_scope: format!("status-tests/{vm_id_text}"),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                    "status-create-{vm_id_text}"
+                ))
+                .unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: format!("status-create-ext-{vm_id_text}"),
+                    request_unix_ms: 1,
+                    legacy_generation: None,
+                },
+                command: cellhv_core_operations::MutationCommand::CreateVm {
+                    definition: cellhv_core_types::VmDefinition {
+                        id: vm_id.clone(),
+                        name: format!("vm-{vm_id_text}"),
+                        boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+                        compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+                        storage: vec![],
+                        networks: vec![],
+                        requested_power_state: if running {
+                            cellhv_core_types::RequestedPowerState::Running
+                        } else {
+                            cellhv_core_types::RequestedPowerState::Stopped
+                        },
+                        observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+                        resource_version: cellhv_core_types::ResourceVersion::ONE,
+                        cloud_init_userdata: None,
+                        hypervisor_tuning: None,
+                        vsock: None,
+                    },
+                },
+            })
+            .await
+            .unwrap();
+        authority
+            .persist_observed_vm_state(
+                vm_id.clone(),
+                if running {
+                    cellhv_core_types::ObservedPowerState::Running
+                } else {
+                    cellhv_core_types::ObservedPowerState::Stopped
+                },
+            )
+            .await
+            .unwrap();
+        if running {
+            let expected = authority.vm(vm_id.clone()).await.unwrap().resource_version;
+            authority
+                .submit(cellhv_core_operations::SubmitMutation {
+                    operation_id: cellhv_core_types::OperationId::new(format!(
+                        "status-start-{vm_id_text}"
+                    ))
+                    .unwrap(),
+                    idempotency_scope: format!("status-tests/{vm_id_text}/start"),
+                    idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                        "status-start-{vm_id_text}"
+                    ))
+                    .unwrap(),
+                    expected_vm_version: Some(expected),
+                    metadata: cellhv_core_types::OperationRequestMetadata {
+                        requested_by: "test-requester".to_owned(),
+                        external_operation_id: format!("status-start-ext-{vm_id_text}"),
+                        request_unix_ms: 1,
+                        legacy_generation: None,
+                    },
+                    command: cellhv_core_operations::MutationCommand::StartVm {
+                        vm_id: vm_id.clone(),
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        authority.vm(vm_id).await.unwrap().resource_version
+    }
+
+    /// Submit a migration journal row whose deterministic operation id,
+    /// subject, external operation id, and legacy generation match the
+    /// migration status request identity.
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_migration_status_row(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        node_id: &str,
+        kind: proto::CoreOperationKind,
+        subject_id: &str,
+        external_operation_id: &str,
+        generation: u64,
+        migration_id: &str,
+        role: proto::MigrationRole,
+        expected_vm_version: cellhv_core_types::ResourceVersion,
+    ) -> cellhv_core_types::OperationId {
+        let _ = node_id;
+        let migration_id_value = cellhv_core_types::MigrationId::new(migration_id).unwrap();
+        let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+        let (operation_id, command) = match kind {
+            proto::CoreOperationKind::MigrateVmSource
+            | proto::CoreOperationKind::MigrateVmDestination => {
+                let migration_role = match role {
+                    proto::MigrationRole::Source => cellhv_core_types::MigrationRole::Source,
+                    proto::MigrationRole::Destination => {
+                        cellhv_core_types::MigrationRole::Destination
+                    }
+                    proto::MigrationRole::Unspecified => {
+                        panic!("migration status fixture needs an explicit role")
+                    }
+                };
+                (
+                    cellhv_core_types::migration_operation_id(&migration_id_value, migration_role)
+                        .unwrap(),
+                    cellhv_core_operations::MutationCommand::MigrateVm {
+                        migration_id: migration_id_value.clone(),
+                        vm_id,
+                        role: migration_role,
+                        peer_node_id: cellhv_core_types::HostId::new("peer-node-2").unwrap(),
+                        mode: cellhv_core_types::MigrationMode::SharedStorageMemory,
+                        expected_placement_generation: cellhv_core_types::ResourceVersion::new(3)
+                            .unwrap(),
+                        handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
+                        receiver_url: "tcp://10.0.0.2:49152".to_owned(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::CancelMigration => {
+                let target_role = match role {
+                    proto::MigrationRole::Source => cellhv_core_types::MigrationRole::Source,
+                    proto::MigrationRole::Destination => {
+                        cellhv_core_types::MigrationRole::Destination
+                    }
+                    proto::MigrationRole::Unspecified => {
+                        panic!("cancel status fixture needs an explicit target role")
+                    }
+                };
+                (
+                    cellhv_core_types::migration_cancel_operation_id(
+                        &migration_id_value,
+                        target_role,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::CancelMigration {
+                        migration_id: migration_id_value.clone(),
+                        vm_id,
+                        target_role,
+                        target_operation_id: cellhv_core_types::migration_operation_id(
+                            &migration_id_value,
+                            target_role,
+                        )
+                        .unwrap(),
+                        expected_placement_generation: cellhv_core_types::ResourceVersion::new(3)
+                            .unwrap(),
+                        handoff_epoch: cellhv_core_types::ResourceVersion::new(4).unwrap(),
+                    },
+                )
+            }
+            other => panic!("expected a migration status kind, got {other:?}"),
+        };
+        submit_status_row_raw(
+            authority,
+            operation_id.clone(),
+            command,
+            Some(expected_vm_version),
+            external_operation_id,
+            Some(generation),
+            &format!("{external_operation_id}-{migration_id}"),
+        )
+        .await;
+        operation_id
+    }
+
     /// Submit a journal row whose derived Core id, external operation id,
     /// subject, and legacy generation are exactly the identity the status
     /// read must bind to.
@@ -22824,6 +23773,35 @@ mod tests {
         external_operation_id: &str,
         generation: u64,
     ) -> cellhv_core_types::OperationId {
+        if matches!(
+            kind,
+            proto::CoreOperationKind::MigrateVmSource
+                | proto::CoreOperationKind::MigrateVmDestination
+                | proto::CoreOperationKind::CancelMigration
+        ) {
+            let migration_id = format!("mig-status-{subject_id}");
+            let (role, running) = match kind {
+                proto::CoreOperationKind::MigrateVmSource => (proto::MigrationRole::Source, true),
+                proto::CoreOperationKind::MigrateVmDestination => {
+                    (proto::MigrationRole::Destination, false)
+                }
+                proto::CoreOperationKind::CancelMigration => (proto::MigrationRole::Source, true),
+                _ => unreachable!(),
+            };
+            let expected_vm_version = ensure_status_vm(authority, subject_id, running).await;
+            return submit_migration_status_row(
+                authority,
+                node_id,
+                kind,
+                subject_id,
+                external_operation_id,
+                generation,
+                &migration_id,
+                role,
+                expected_vm_version,
+            )
+            .await;
+        }
         let (operation_id, command) = match kind {
             proto::CoreOperationKind::SnapshotVolume => {
                 let volume_id = status_volume(subject_id);
@@ -23032,7 +24010,7 @@ mod tests {
             proto::CoreOperationKind::MigrateVmSource
             | proto::CoreOperationKind::MigrateVmDestination
             | proto::CoreOperationKind::CancelMigration => {
-                panic!("migration status rows are not supported by the legacy status helper")
+                unreachable!("migration status kinds are handled above")
             }
             proto::CoreOperationKind::Unspecified => {
                 panic!("the test helper needs a concrete core operation kind")
@@ -23042,6 +24020,7 @@ mod tests {
             authority,
             operation_id.clone(),
             command,
+            None,
             external_operation_id,
             Some(generation),
             external_operation_id,
@@ -23057,6 +24036,7 @@ mod tests {
         authority: &cellhv_core_operations::AuthorityHandle,
         operation_id: cellhv_core_types::OperationId,
         command: cellhv_core_operations::MutationCommand,
+        expected_vm_version: Option<cellhv_core_types::ResourceVersion>,
         external_operation_id: &str,
         legacy_generation: Option<u64>,
         scope: &str,
@@ -23069,7 +24049,7 @@ mod tests {
                     "status-tests-{scope}"
                 ))
                 .unwrap(),
-                expected_vm_version: None,
+                expected_vm_version,
                 metadata: cellhv_core_types::OperationRequestMetadata {
                     requested_by: "test-requester".to_owned(),
                     external_operation_id: external_operation_id.to_owned(),
@@ -23565,6 +24545,7 @@ mod tests {
                 snapshot_name: "snap-status-ext".to_owned(),
                 source_generation: cellhv_core_types::ResourceVersion::ONE,
             },
+            None,
             "external-different",
             Some(3),
             "external",
@@ -23589,6 +24570,7 @@ mod tests {
             &authority,
             kind_id,
             fixture_command("vol-status-kind"),
+            None,
             "op-status-kind",
             Some(3),
             "kind",
@@ -23607,6 +24589,7 @@ mod tests {
             &authority,
             subject_id,
             fixture_command("vol-status-subject-b"),
+            None,
             "op-status-subject",
             Some(3),
             "subject",
@@ -27290,6 +28273,1776 @@ mod tests {
         assert_eq!(built.volume_authorizations.len(), 1);
         assert_eq!(built.dest_stord_endpoint, "https://10.0.0.2:50052");
         assert!(built.pause_first);
+    }
+    // ---------------------------------------------------------------------
+    // P7-4: Core-managed live-migration handler parity
+    // ---------------------------------------------------------------------
+
+    fn core_migrate_request(
+        operation_id: &str,
+        migration_id: &str,
+        vm_id: &str,
+        source_node_id: &str,
+        destination_node_id: &str,
+        role: proto::MigrationRole,
+        expected_vm_version: u64,
+    ) -> proto::MigrateVmRequest {
+        proto::MigrateVmRequest {
+            meta: Some(lifecycle_meta(operation_id, "3")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+            source_node_id: source_node_id.to_string(),
+            destination_node_id: destination_node_id.to_string(),
+            config: Some(proto::MigrationConfig {
+                mode: proto::MigrationMode::SharedStorageMemory as i32,
+                receiver_url: if role == proto::MigrationRole::Source {
+                    "tcp://10.0.0.2:49152".to_string()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            }),
+            migration_id: migration_id.to_string(),
+            expected_placement_generation: 3,
+            handoff_epoch: 4,
+            expected_vm_version,
+            role: role as i32,
+        }
+    }
+
+    fn core_cancel_request(
+        operation_id: &str,
+        original_operation_id: &str,
+        migration_id: &str,
+        vm_id: &str,
+        target_role: proto::MigrationRole,
+        expected_vm_version: u64,
+    ) -> proto::CancelMigrationRequest {
+        proto::CancelMigrationRequest {
+            meta: Some(lifecycle_meta(operation_id, "3")),
+            node_id: "node-1".to_string(),
+            operation_id: original_operation_id.to_string(),
+            migration_id: migration_id.to_string(),
+            vm_id: vm_id.to_string(),
+            target_role: target_role as i32,
+            expected_placement_generation: 3,
+            handoff_epoch: 4,
+            expected_vm_version,
+        }
+    }
+
+    fn install_core_destination_binder(
+        server: &mut AgentServer,
+    ) -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Option<u16>>>,
+    ) {
+        server.migration_advertise_addr = Some(std::net::Ipv4Addr::new(192, 0, 2, 10));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let port = Arc::new(std::sync::Mutex::new(None));
+        let calls_for_binder = calls.clone();
+        let port_for_binder = port.clone();
+        server.migration_receiver_test_binder = Some(Arc::new(move |_addr| {
+            calls_for_binder.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for candidate in 49152u16..=49200 {
+                if let Ok(listener) =
+                    std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, candidate))
+                {
+                    *port_for_binder.lock().unwrap() = Some(candidate);
+                    return Ok((candidate, listener));
+                }
+            }
+            Err("no free migration receiver port in the approved range".to_string())
+        }));
+        (calls, port)
+    }
+
+    async fn wait_for_core_migration_record(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        migration_id: &str,
+        role: cellhv_core_types::MigrationRole,
+    ) -> cellhv_core_operations::MigrationRecord {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let migration_id = cellhv_core_types::MigrationId::new(migration_id).unwrap();
+        loop {
+            if let Some(record) = authority
+                .migration_record(migration_id.clone(), role)
+                .await
+                .unwrap()
+            {
+                return record;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "migration record {migration_id} ({role:?}) was not journaled in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_core_migration_cancellation(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        cancel_operation_id: &str,
+    ) -> cellhv_core_operations::MigrationCancellation {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let cancel_operation_id = cellhv_core_types::OperationId::new(cancel_operation_id).unwrap();
+        loop {
+            if let Some(cancellation) = authority
+                .migration_cancellation(cancel_operation_id.clone())
+                .await
+                .unwrap()
+            {
+                return cancellation;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "migration cancellation marker {cancel_operation_id} was not journaled in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn spawn_core_destination_migrate(
+        server: &Arc<AgentServer>,
+        request: proto::MigrateVmRequest,
+    ) -> tokio::task::JoinHandle<Result<Response<proto::AckResponse>, Status>> {
+        let server = Arc::clone(server);
+        tokio::spawn(async move {
+            proto::lifecycle_service_server::LifecycleService::migrate_vm(
+                &*server,
+                Request::new(request),
+            )
+            .await
+        })
+    }
+
+    fn spawn_core_cancel_migration(
+        server: &Arc<AgentServer>,
+        request: proto::CancelMigrationRequest,
+    ) -> tokio::task::JoinHandle<Result<Response<proto::CancelMigrationResponse>, Status>> {
+        let server = Arc::clone(server);
+        tokio::spawn(async move {
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &*server,
+                Request::new(request),
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_routes_source_and_destination_to_core() {
+        // Source role: journaled as the deterministic source role operation.
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-src", true)
+            .await
+            .get();
+        let request = core_migrate_request(
+            "op-core-src",
+            "mig-core-src",
+            "vm-core-src",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request.clone()),
+        )
+        .await
+        .expect("source migration must be routed to Core")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        assert_eq!(ack.error_code, "");
+        assert_eq!(ack.receiver_url, "");
+        let record = authority
+            .migration_record(
+                cellhv_core_types::MigrationId::new("mig-core-src").unwrap(),
+                cellhv_core_types::MigrationRole::Source,
+            )
+            .await
+            .unwrap()
+            .expect("source migration record");
+        assert_eq!(
+            record.operation_id.as_str(),
+            "migration:mig-core-src:source"
+        );
+        assert_eq!(record.receiver_url, "tcp://10.0.0.2:49152");
+        assert_eq!(record.vm_id.as_str(), "vm-core-src");
+        assert!(server.migration_tasks.is_empty());
+        // Exact replay returns the same journaled operation without duplicating
+        // the durable migration record.
+        let replay = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect("exact source replay")
+        .into_inner()
+        .result
+        .expect("replay ack");
+        assert_eq!(replay.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        assert_eq!(authority.migration_records().await.unwrap().len(), 1);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        // Destination role: allocates on the advertised address, releases the
+        // probe listener, journals the durable URL, and returns it only after
+        // the durable receiver-ready marker exists.
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-dst", false)
+            .await
+            .get();
+        let (binder_calls, binder_port) = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let server = Arc::new(server);
+        let request = core_migrate_request(
+            "op-core-dst",
+            "mig-core-dst",
+            "vm-core-dst",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let task = spawn_core_destination_migrate(&server, request);
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-core-dst",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        assert!(
+            !task.is_finished(),
+            "destination must not ACK before durable receiver readiness"
+        );
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-core-dst").await;
+        authority
+            .record_migration_receiver_ready(
+                cellhv_core_types::MigrationId::new("mig-core-dst").unwrap(),
+                target_op.clone(),
+                Some(token),
+            )
+            .await
+            .unwrap();
+        let ack = task
+            .await
+            .unwrap()
+            .expect("destination migration must be routed to Core")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        let bound_port = binder_port.lock().unwrap().expect("binder recorded a port");
+        assert_eq!(ack.receiver_url, format!("tcp://192.0.2.10:{bound_port}"));
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The destination probe reservation must be released before Core
+        // submission so the spawned receiver can bind the exact port.
+        std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, bound_port))
+            .expect("probe listener must be dropped before the handler returns");
+        let record = authority
+            .migration_record(
+                cellhv_core_types::MigrationId::new("mig-core-dst").unwrap(),
+                cellhv_core_types::MigrationRole::Destination,
+            )
+            .await
+            .unwrap()
+            .expect("destination migration record");
+        assert_eq!(
+            record.operation_id.as_str(),
+            "migration:mig-core-dst:destination"
+        );
+        assert!(record.receiver_ready_at.is_some());
+        assert_eq!(record.receiver_url, ack.receiver_url);
+        assert!(server.migration_tasks.is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_destination_replay_reuses_durable_receiver_url() {
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-replay", false)
+            .await
+            .get();
+        let (binder_calls, _) = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let server = Arc::new(server);
+        let request = core_migrate_request(
+            "op-core-replay",
+            "mig-core-replay",
+            "vm-core-replay",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let task = spawn_core_destination_migrate(&server, request.clone());
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-core-replay",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-core-replay").await;
+        authority
+            .record_migration_receiver_ready(
+                cellhv_core_types::MigrationId::new("mig-core-replay").unwrap(),
+                target_op,
+                Some(token),
+            )
+            .await
+            .unwrap();
+        let first = task
+            .await
+            .unwrap()
+            .expect("fresh destination migration")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Exact replay must reuse the durable receiver URL without binding a
+        // second listener, and sees the durable ready marker immediately.
+        let replay = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &*server,
+            Request::new(request.clone()),
+        )
+        .await
+        .expect("exact destination replay")
+        .into_inner()
+        .result
+        .expect("replay ack");
+        assert_eq!(replay.receiver_url, first.receiver_url);
+        assert_eq!(replay.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(authority.migration_records().await.unwrap().len(), 1);
+
+        // A changed payload under the same operation/idempotency identity is a
+        // conflict, never a silent overwrite of the durable receiver endpoint.
+        let mut changed = request;
+        changed.expected_placement_generation = 4;
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &*server,
+            Request::new(changed),
+        )
+        .await
+        .expect_err("changed payload under the same key must conflict");
+        assert_eq!(err.code(), tonic::Code::AlreadyExists);
+        let record = authority
+            .migration_record(
+                cellhv_core_types::MigrationId::new("mig-core-replay").unwrap(),
+                cellhv_core_types::MigrationRole::Destination,
+            )
+            .await
+            .unwrap()
+            .expect("record survives conflict");
+        assert_eq!(record.receiver_url, first.receiver_url);
+        assert_eq!(record.placement_generation.get(), 3);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_destination_refuses_caller_receiver_url_and_unadvertised_bind()
+    {
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-dst-refuse", false)
+            .await
+            .get();
+        let (binder_calls, _) = install_core_destination_binder(&mut server);
+
+        let mut caller_url = core_migrate_request(
+            "op-core-dst-caller",
+            "mig-core-dst-caller",
+            "vm-core-dst-refuse",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        caller_url.config.as_mut().unwrap().receiver_url = "tcp://10.0.0.9:49152".to_string();
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(caller_url),
+        )
+        .await
+        .expect_err("destination must refuse a caller-supplied receiver URL");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(authority.migration_records().await.unwrap().is_empty());
+
+        server.migration_advertise_addr = None;
+        let request = core_migrate_request(
+            "op-core-dst-unadvertised",
+            "mig-core-dst-unadvertised",
+            "vm-core-dst-refuse",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect_err("destination must refuse without an advertised address");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("MIGRATION_NETWORK_UNISOLATED"));
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_NETWORK_UNISOLATED")
+        );
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(authority.migration_records().await.unwrap().is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_without_authority_fails_closed() {
+        let server = test_server();
+        let request = core_migrate_request(
+            "op-core-no-authority",
+            "mig-core-no-authority",
+            "vm-core-no-authority",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            2,
+        );
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect_err("Core-managed migrate without an authority must fail closed");
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert!(err.message().contains("FEATURE_UNAVAILABLE"));
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("FEATURE_UNAVAILABLE")
+        );
+        assert!(server.migration_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_mode_with_attached_authority_refuses_migration_authority_mismatch() {
+        let server = test_server()
+            .with_authority_mode(AgentAuthorityMode::Legacy)
+            .with_core_authority(cellhv_core_operations::AuthorityHandle::disconnected());
+        let migrate = core_migrate_request(
+            "op-core-mismatch",
+            "mig-core-mismatch",
+            "vm-core-mismatch",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            2,
+        );
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(migrate),
+        )
+        .await
+        .expect_err("Legacy mode behind an attached Core authority must fail closed");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        let cancel = core_cancel_request(
+            "op-core-mismatch-cancel",
+            "op-core-mismatch",
+            "mig-core-mismatch",
+            "vm-core-mismatch",
+            proto::MigrationRole::Source,
+            2,
+        );
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(cancel),
+            )
+            .await
+            .expect_err("Legacy cancel behind an attached Core authority must fail closed");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert!(server.migration_tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_rejects_unsupported_modes_before_journaling() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let base = || {
+            core_migrate_request(
+                "op-core-mode",
+                "mig-core-mode",
+                "vm-core-mode",
+                "node-1",
+                "node-2",
+                proto::MigrationRole::Source,
+                2,
+            )
+        };
+
+        let mut absent = base();
+        absent.config = None;
+        let mut unspecified = base();
+        unspecified.config.as_mut().unwrap().mode = proto::MigrationMode::Unspecified as i32;
+        let mut local_precopy = base();
+        local_precopy.config.as_mut().unwrap().mode = proto::MigrationMode::LocalPrecopy as i32;
+        let mut unknown = base();
+        unknown.config.as_mut().unwrap().mode = 99;
+        for (label, request) in [
+            ("absent config", absent),
+            ("unspecified mode", unspecified),
+            ("local_precopy", local_precopy),
+            ("unknown mode", unknown),
+        ] {
+            let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                err.code(),
+                tonic::Code::InvalidArgument,
+                "{label}: {}",
+                err.message()
+            );
+        }
+
+        let mut pause_first = base();
+        pause_first.config.as_mut().unwrap().pause_first = true;
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(pause_first),
+        )
+        .await
+        .expect_err("pause_first shared migration is unsupported");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("MIGRATION_PAUSE_FIRST_UNSUPPORTED"));
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_PAUSE_FIRST_UNSUPPORTED")
+        );
+
+        let mut volume_auths = base();
+        volume_auths
+            .config
+            .as_mut()
+            .unwrap()
+            .volume_authorizations
+            .push(proto::MigrationVolumeAuthorization {
+                volume_id: "vol-1".to_string(),
+                token: "token".to_string(),
+            });
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(volume_auths),
+        )
+        .await
+        .expect_err("shared storage mode must not carry per-volume auths");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let mut missing_receiver = base();
+        missing_receiver
+            .config
+            .as_mut()
+            .unwrap()
+            .receiver_url
+            .clear();
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(missing_receiver),
+        )
+        .await
+        .expect_err("source must carry the validated receiver URL");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_NETWORK_UNISOLATED")
+        );
+
+        assert!(authority.migration_records().await.unwrap().is_empty());
+        assert!(authority.operations().await.unwrap().is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_preflight_refusals_carry_contract_codes() {
+        // Source on a non-running VM: MIGRATION_VM_UNHEALTHY.
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-preflight-stopped", false)
+            .await
+            .get();
+        let request = core_migrate_request(
+            "op-core-unhealthy",
+            "mig-core-unhealthy",
+            "vm-preflight-stopped",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect_err("source migration requires a running VM");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_VM_UNHEALTHY")
+        );
+        assert!(authority.migration_records().await.unwrap().is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        // Destination onto an already-live VM: MIGRATION_DEST_CONFLICT.
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-preflight-running", true)
+            .await
+            .get();
+        let _ = install_core_destination_binder(&mut server);
+        let request = core_migrate_request(
+            "op-core-conflict",
+            "mig-core-conflict",
+            "vm-preflight-running",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect_err("destination migration requires a non-live VM");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_DEST_CONFLICT")
+        );
+        assert!(authority.migration_records().await.unwrap().is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_cancel_migration_journals_control_without_legacy_registry() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-cancel", false)
+            .await
+            .get();
+
+        // A legacy task with the same original operation id must not be
+        // signalled by a Core-routed cancel.
+        let legacy_token = CancellationToken::new();
+        let legacy_task = tokio::spawn(std::future::pending::<()>());
+        server.migration_tasks.insert(
+            "op-original-cancel".to_string(),
+            legacy_task.abort_handle(),
+            legacy_token.clone(),
+        );
+
+        let request = core_cancel_request(
+            "op-cancel-control",
+            "op-original-cancel",
+            "mig-core-cancel",
+            "vm-core-cancel",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let response =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(request.clone()),
+            )
+            .await
+            .expect("Core-routed cancel must be journaled")
+            .into_inner();
+        assert!(
+            !response.cancelled,
+            "no tracked target task may report cancelled=true"
+        );
+        assert_eq!(response.outcome, "not_tracked");
+        assert!(!legacy_token.is_cancelled());
+        assert!(server.migration_tasks.contains("op-original-cancel"));
+
+        let cancel_id =
+            cellhv_core_types::OperationId::new("migration:mig-core-cancel:cancel:source").unwrap();
+        let marker = authority
+            .migration_cancellation(cancel_id.clone())
+            .await
+            .unwrap()
+            .expect("durable cancellation marker");
+        assert_eq!(marker.migration_id.as_str(), "mig-core-cancel");
+        assert_eq!(marker.vm_id.as_str(), "vm-core-cancel");
+        assert_eq!(marker.target_role, cellhv_core_types::MigrationRole::Source);
+        assert_eq!(
+            marker.target_operation_id.as_str(),
+            "migration:mig-core-cancel:source"
+        );
+        let entry = authority.operation(cancel_id).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::CancelMigration
+        );
+
+        // Exact replay is idempotent and still never touches the legacy task.
+        let replay =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect("cancel replay")
+            .into_inner();
+        assert!(!replay.cancelled);
+        assert_eq!(replay.outcome, "not_tracked");
+        assert!(!legacy_token.is_cancelled());
+
+        legacy_task.abort();
+        let _ = legacy_task.await;
+        server.migration_tasks.remove("op-original-cancel");
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_cancel_migration_refusal_carries_code_metadata() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-cancel-refuse", true)
+            .await
+            .get();
+        let migrate = core_migrate_request(
+            "op-cancel-refuse-src",
+            "mig-cancel-refuse",
+            "vm-core-cancel-refuse",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(migrate),
+        )
+        .await
+        .expect("source migration accepted");
+
+        let mut cancel = core_cancel_request(
+            "op-cancel-refuse-control",
+            "op-cancel-refuse-src",
+            "mig-cancel-refuse",
+            "vm-core-cancel-refuse",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        cancel.handoff_epoch = 9;
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(cancel),
+            )
+            .await
+            .expect_err("cancel authority mismatch must be refused");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            err.metadata()
+                .get(chv_errors::REFUSAL_CODE_METADATA_KEY)
+                .and_then(|value| value.to_str().ok()),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        let cancel_id =
+            cellhv_core_types::OperationId::new("migration:mig-cancel-refuse:cancel:source")
+                .unwrap();
+        assert!(
+            authority
+                .migration_cancellation(cancel_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused cancel must not leave a durable marker"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_destination_ack_times_out_until_durable_receiver_ready() {
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-dst-timeout", false)
+            .await
+            .get();
+        let (binder_calls, _) = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_millis(60);
+        let request = core_migrate_request(
+            "op-core-dst-timeout",
+            "mig-core-dst-timeout",
+            "vm-core-dst-timeout",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let err = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request.clone()),
+        )
+        .await
+        .expect_err("unready destination must not ACK with a receiver URL");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err
+            .message()
+            .contains("receiver did not become durably ready"));
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-core-dst-timeout",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        assert!(record.receiver_ready_at.is_none());
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Once the durable readiness marker exists, replaying the same request
+        // reuses the durable URL without allocating a second receiver.
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-core-dst-timeout").await;
+        authority
+            .record_migration_receiver_ready(
+                cellhv_core_types::MigrationId::new("mig-core-dst-timeout").unwrap(),
+                target_op,
+                Some(token),
+            )
+            .await
+            .unwrap();
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let replay = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(request),
+        )
+        .await
+        .expect("ready destination replay")
+        .into_inner()
+        .result
+        .expect("replay ack");
+        assert_eq!(replay.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        assert_eq!(replay.receiver_url, record.receiver_url);
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_destination_terminal_failure_returns_journaled_code() {
+        // Journaled record refusal code/reason is preferred in the failed ack.
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-dst-refusal", false)
+            .await
+            .get();
+        let _ = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let server = Arc::new(server);
+        let request = core_migrate_request(
+            "op-core-dst-refusal",
+            "mig-core-dst-refusal",
+            "vm-core-dst-refusal",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let task = spawn_core_destination_migrate(&server, request);
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-core-dst-refusal",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-core-dst-refusal").await;
+        authority
+            .record_migration_refused(
+                cellhv_core_types::MigrationId::new("mig-core-dst-refusal").unwrap(),
+                cellhv_core_types::MigrationRole::Destination,
+                target_op.clone(),
+                "MIGRATION_DEST_CONFLICT".to_string(),
+                "destination standby VM already exists".to_string(),
+            )
+            .await
+            .unwrap();
+        finish_status_row(
+            &authority,
+            &target_op,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "MIGRATION_DEST_CONFLICT",
+            })),
+        )
+        .await;
+        let ack = task
+            .await
+            .unwrap()
+            .expect("terminal pre-ready failure returns an ack, not an RPC timeout")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(ack.error_code, "MIGRATION_DEST_CONFLICT");
+        assert!(ack
+            .human_summary
+            .contains("destination standby VM already exists"));
+        assert!(
+            ack.receiver_url.is_empty(),
+            "a failed destination ack must not advertise a receiver URL"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        // A rolled-back record has no refusal columns; the journaled operation
+        // error supplies the failed ack code/reason fallback.
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-dst-rollback", false)
+            .await
+            .get();
+        let _ = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let server = Arc::new(server);
+        let request = core_migrate_request(
+            "op-core-dst-rollback",
+            "mig-core-dst-rollback",
+            "vm-core-dst-rollback",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let task = spawn_core_destination_migrate(&server, request);
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-core-dst-rollback",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-core-dst-rollback").await;
+        authority
+            .record_migration_rolled_back(
+                cellhv_core_types::MigrationId::new("mig-core-dst-rollback").unwrap(),
+                cellhv_core_types::MigrationRole::Destination,
+                target_op.clone(),
+                "cancelled_pre_send".to_string(),
+            )
+            .await
+            .unwrap();
+        finish_status_row(
+            &authority,
+            &target_op,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "MIGRATION_PRECONDITION_FAILED",
+                "reason": "cancelled before receiver dispatch",
+            })),
+        )
+        .await;
+        let ack = task
+            .await
+            .unwrap()
+            .expect("rolled-back destination returns a failed ack")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(ack.error_code, "MIGRATION_PRECONDITION_FAILED");
+        assert!(ack
+            .human_summary
+            .contains("cancelled before receiver dispatch"));
+        assert!(ack.receiver_url.is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_migrate_vm_destination_needs_attention_fails_closed_on_replay() {
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-core-dst-attention", false)
+            .await
+            .get();
+        let (binder_calls, _) = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let server = Arc::new(server);
+        let request = core_migrate_request(
+            "op-core-dst-attention",
+            "mig-core-dst-attention",
+            "vm-core-dst-attention",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let task = spawn_core_destination_migrate(&server, request.clone());
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-core-dst-attention",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-core-dst-attention").await;
+        let migration_id = cellhv_core_types::MigrationId::new("mig-core-dst-attention").unwrap();
+        authority
+            .record_migration_receiver_ready(migration_id.clone(), target_op.clone(), Some(token))
+            .await
+            .unwrap();
+        authority
+            .record_migration_needs_attention(
+                migration_id,
+                cellhv_core_types::MigrationRole::Destination,
+                target_op.clone(),
+                Some("MIGRATION_CUTOVER_UNKNOWN".to_string()),
+                "cancellation after receiver readiness requires inspection".to_string(),
+            )
+            .await
+            .unwrap();
+        let ack = task
+            .await
+            .unwrap()
+            .expect("needs-attention destination returns a failed ack")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(ack.error_code, "MIGRATION_CUTOVER_UNKNOWN");
+        assert!(ack
+            .human_summary
+            .contains("cancellation after receiver readiness requires inspection"));
+        assert!(
+            ack.receiver_url.is_empty(),
+            "a quarantined destination must not advertise its receiver endpoint"
+        );
+
+        // Replay fails closed too, reuses no new receiver reservation, and
+        // leaves the operation non-terminal for inspection/forward completion.
+        let replay = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &*server,
+            Request::new(request),
+        )
+        .await
+        .expect("needs-attention destination replay returns an ack")
+        .into_inner()
+        .result
+        .expect("replay ack");
+        assert_eq!(replay.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(replay.error_code, "MIGRATION_CUTOVER_UNKNOWN");
+        assert!(replay.receiver_url.is_empty());
+        assert_eq!(binder_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            authority
+                .operation(target_op)
+                .await
+                .unwrap()
+                .operation
+                .status,
+            cellhv_core_types::OperationStatus::Running
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_cancel_migration_confirms_tracked_pre_send_rollback() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-cancel-tracked", true)
+            .await
+            .get();
+        let migrate = core_migrate_request(
+            "op-orig-tracked",
+            "mig-cancel-tracked",
+            "vm-cancel-tracked",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let ack = proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(migrate),
+        )
+        .await
+        .expect("source migration accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-cancel-tracked",
+            cellhv_core_types::MigrationRole::Source,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-cancel-tracked").await;
+
+        let server = Arc::new(server);
+        let cancel = core_cancel_request(
+            "op-cancel-tracked",
+            "op-orig-tracked",
+            "mig-cancel-tracked",
+            "vm-cancel-tracked",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let task = spawn_core_cancel_migration(&server, cancel.clone());
+        let marker = wait_for_core_migration_cancellation(
+            &authority,
+            "migration:mig-cancel-tracked:cancel:source",
+        )
+        .await;
+        assert!(marker.consumed_at.is_none());
+        assert!(
+            !task.is_finished(),
+            "cancel must wait for bounded stop confirmation of a tracked task"
+        );
+
+        authority
+            .record_migration_rolled_back(
+                cellhv_core_types::MigrationId::new("mig-cancel-tracked").unwrap(),
+                cellhv_core_types::MigrationRole::Source,
+                target_op.clone(),
+                "cancelled_pre_send".to_string(),
+            )
+            .await
+            .unwrap();
+        let response = task
+            .await
+            .unwrap()
+            .expect("tracked pre-send cancel confirms after durable rollback")
+            .into_inner();
+        assert!(response.cancelled);
+        assert_eq!(response.outcome, "cancelled");
+        assert!(server.migration_tasks.is_empty());
+        assert!(authority
+            .migration_cancellation(
+                cellhv_core_types::OperationId::new("migration:mig-cancel-tracked:cancel:source")
+                    .unwrap()
+            )
+            .await
+            .unwrap()
+            .expect("marker remains durable")
+            .consumed_at
+            .is_none());
+
+        finish_status_row(
+            &authority,
+            &target_op,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "MIGRATION_PRECONDITION_FAILED",
+            })),
+        )
+        .await;
+
+        // Replay after the target task is terminal is an idempotent
+        // not-tracked success and does not create a second durable marker.
+        let replay =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &*server,
+                Request::new(cancel),
+            )
+            .await
+            .expect("cancel replay")
+            .into_inner();
+        assert!(!replay.cancelled);
+        assert_eq!(replay.outcome, "not_tracked");
+        assert_eq!(
+            authority
+                .migration_cancellations_for_target(target_op)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_cancel_migration_refuses_false_confirmation_after_send_or_receiver_ready()
+    {
+        // Source send marker is durable: an active target operation is past the
+        // pre-send boundary and must never be falsely confirmed as cancelled.
+        let (server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-cancel-sent", true)
+            .await
+            .get();
+        let migrate = core_migrate_request(
+            "op-orig-sent",
+            "mig-cancel-sent",
+            "vm-cancel-sent",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(migrate),
+        )
+        .await
+        .expect("source migration accepted");
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-cancel-sent",
+            cellhv_core_types::MigrationRole::Source,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-cancel-sent").await;
+        let migration_id = cellhv_core_types::MigrationId::new("mig-cancel-sent").unwrap();
+        authority
+            .record_migration_source_intent(
+                migration_id.clone(),
+                target_op.clone(),
+                Some(token.clone()),
+            )
+            .await
+            .unwrap();
+        authority
+            .record_migration_send_invoked(migration_id, target_op.clone(), Some(token.clone()))
+            .await
+            .unwrap();
+        let cancel = core_cancel_request(
+            "op-cancel-sent",
+            "op-orig-sent",
+            "mig-cancel-sent",
+            "vm-cancel-sent",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(cancel.clone()),
+            )
+            .await
+            .expect_err("post-send active migration must not confirm cancel");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err.message().contains("not confirmed"));
+        let cancel_op =
+            cellhv_core_types::OperationId::new("migration:mig-cancel-sent:cancel:source").unwrap();
+        assert!(authority
+            .migration_cancellation(cancel_op)
+            .await
+            .unwrap()
+            .expect("cancel marker queued")
+            .consumed_at
+            .is_none());
+        assert_eq!(
+            authority
+                .operation(target_op.clone())
+                .await
+                .unwrap()
+                .operation
+                .status,
+            cellhv_core_types::OperationStatus::Running
+        );
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(cancel.clone()),
+            )
+            .await
+            .expect_err("cancel replay stays unconfirmed post-send");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            authority
+                .migration_cancellations_for_target(target_op.clone())
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "replay must not duplicate the durable cancellation marker"
+        );
+
+        // Even after the target operation turns terminally Failed post-send
+        // (for example an ambiguous source-resume failure), the durable
+        // boundary still forbids confirming the queued cancellation.
+        finish_status_row(
+            &authority,
+            &target_op,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "MIGRATION_CUTOVER_UNKNOWN",
+            })),
+        )
+        .await;
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(cancel),
+            )
+            .await
+            .expect_err("terminal post-send failure must not confirm cancel");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err.message().contains("not confirmed"));
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+
+        // Destination durable receiver_ready_at: even before receive_started_at
+        // the ACK boundary already authorizes source dispatch, so cancel must
+        // return UNAVAILABLE and leave the marker queued.
+        let (mut server, authority, _dir, join) = shim_server().await;
+        let vm_version = ensure_status_vm(&authority, "vm-cancel-ready", false)
+            .await
+            .get();
+        let _ = install_core_destination_binder(&mut server);
+        server.core_migration_ready_ack_timeout = Duration::from_secs(2);
+        let server = Arc::new(server);
+        let migrate = core_migrate_request(
+            "op-orig-ready",
+            "mig-cancel-ready",
+            "vm-cancel-ready",
+            "node-2",
+            "node-1",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let task = spawn_core_destination_migrate(&server, migrate);
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-cancel-ready",
+            cellhv_core_types::MigrationRole::Destination,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let token = claim_status_row(&authority, &target_op, "attempt-cancel-ready").await;
+        authority
+            .record_migration_receiver_ready(
+                cellhv_core_types::MigrationId::new("mig-cancel-ready").unwrap(),
+                target_op.clone(),
+                Some(token),
+            )
+            .await
+            .unwrap();
+        let ack = task
+            .await
+            .unwrap()
+            .expect("destination receiver ready ack")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(ack.receiver_url, record.receiver_url);
+        let cancel = core_cancel_request(
+            "op-cancel-ready",
+            "op-orig-ready",
+            "mig-cancel-ready",
+            "vm-cancel-ready",
+            proto::MigrationRole::Destination,
+            vm_version,
+        );
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &*server,
+                Request::new(cancel),
+            )
+            .await
+            .expect_err("post-receiver-ready destination must not confirm cancel");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        let cancel_op =
+            cellhv_core_types::OperationId::new("migration:mig-cancel-ready:cancel:destination")
+                .unwrap();
+        assert!(authority
+            .migration_cancellation(cancel_op)
+            .await
+            .unwrap()
+            .expect("cancel marker queued")
+            .consumed_at
+            .is_none());
+        assert_eq!(
+            authority
+                .operation(target_op)
+                .await
+                .unwrap()
+                .operation
+                .status,
+            cellhv_core_types::OperationStatus::Running
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_cancel_migration_timeout_keeps_request_queued() {
+        let (mut server, authority, _dir, join) = shim_server().await;
+        server.core_migration_cancel_confirm_timeout = Duration::from_millis(60);
+        let vm_version = ensure_status_vm(&authority, "vm-cancel-timeout", true)
+            .await
+            .get();
+        let migrate = core_migrate_request(
+            "op-orig-timeout",
+            "mig-cancel-timeout",
+            "vm-cancel-timeout",
+            "node-1",
+            "node-2",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        proto::lifecycle_service_server::LifecycleService::migrate_vm(
+            &server,
+            Request::new(migrate),
+        )
+        .await
+        .expect("source migration accepted");
+        let record = wait_for_core_migration_record(
+            &authority,
+            "mig-cancel-timeout",
+            cellhv_core_types::MigrationRole::Source,
+        )
+        .await;
+        let target_op = record.operation_id.clone();
+        let _token = claim_status_row(&authority, &target_op, "attempt-cancel-timeout").await;
+
+        let cancel = core_cancel_request(
+            "op-cancel-timeout",
+            "op-orig-timeout",
+            "mig-cancel-timeout",
+            "vm-cancel-timeout",
+            proto::MigrationRole::Source,
+            vm_version,
+        );
+        let err =
+            proto::migration_control_service_server::MigrationControlService::cancel_migration(
+                &server,
+                Request::new(cancel),
+            )
+            .await
+            .expect_err("unconfirmed stop must time out as UNAVAILABLE");
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(err.message().contains("did not stop within"));
+        let cancel_op =
+            cellhv_core_types::OperationId::new("migration:mig-cancel-timeout:cancel:source")
+                .unwrap();
+        assert!(authority
+            .migration_cancellation(cancel_op)
+            .await
+            .unwrap()
+            .expect("cancel marker remains queued")
+            .consumed_at
+            .is_none());
+        assert_eq!(
+            authority
+                .operation(target_op)
+                .await
+                .unwrap()
+                .operation
+                .status,
+            cellhv_core_types::OperationStatus::Running
+        );
+        assert!(server.migration_tasks.is_empty());
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_operation_status_observes_migration_role_and_cancel_kinds() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let node = "node-1";
+
+        // Source role: deterministic source operation id, identity-bound.
+        let source_version = ensure_status_vm(&authority, "vm-status-mig-src", true).await;
+        let source_id = submit_migration_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::MigrateVmSource,
+            "vm-status-mig-src",
+            "op-status-mig-src",
+            3,
+            "mig-status-src",
+            proto::MigrationRole::Source,
+            source_version,
+        )
+        .await;
+        let source_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_migration_status_request(
+                    "op-status-mig-src",
+                    proto::CoreOperationKind::MigrateVmSource,
+                    "vm-status-mig-src",
+                    3,
+                    "mig-status-src",
+                    proto::MigrationRole::Source,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(source_obs.state, proto::CoreOperationState::Accepted as i32);
+        assert_eq!(
+            source_obs.core_operation_id,
+            "migration:mig-status-src:source"
+        );
+        assert_eq!(source_obs.external_operation_id, "op-status-mig-src");
+        assert_eq!(
+            source_obs.kind,
+            proto::CoreOperationKind::MigrateVmSource as i32
+        );
+        assert_eq!(source_obs.subject_id, "vm-status-mig-src");
+        assert_eq!(source_obs.generation, 3);
+
+        // Restart-interrupted running row -> InspectRequired; terminal failure
+        // still carries the journaled failure code.
+        let token = claim_status_row(&authority, &source_id, "attempt-mig-status-src").await;
+        authority
+            .execution_handle()
+            .mark_operation_abandoned(source_id.clone(), "ambiguous".to_owned())
+            .await
+            .unwrap();
+        let inspect_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_migration_status_request(
+                    "op-status-mig-src",
+                    proto::CoreOperationKind::MigrateVmSource,
+                    "vm-status-mig-src",
+                    3,
+                    "mig-status-src",
+                    proto::MigrationRole::Source,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            inspect_obs.state,
+            proto::CoreOperationState::InspectRequired as i32
+        );
+        finish_status_row(
+            &authority,
+            &source_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "MIGRATION_ACTIVATION_FAILED",
+                "reason": "activation proof absent",
+            })),
+        )
+        .await;
+        let failed_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_migration_status_request(
+                    "op-status-mig-src",
+                    proto::CoreOperationKind::MigrateVmSource,
+                    "vm-status-mig-src",
+                    3,
+                    "mig-status-src",
+                    proto::MigrationRole::Source,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(failed_obs.state, proto::CoreOperationState::Failed as i32);
+        assert_eq!(failed_obs.error_code, "MIGRATION_ACTIVATION_FAILED");
+        assert!(failed_obs.error_message.contains("activation proof absent"));
+
+        // Destination role.
+        let dest_version = ensure_status_vm(&authority, "vm-status-mig-dst", false).await;
+        let _dest_id = submit_migration_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::MigrateVmDestination,
+            "vm-status-mig-dst",
+            "op-status-mig-dst",
+            3,
+            "mig-status-dst",
+            proto::MigrationRole::Destination,
+            dest_version,
+        )
+        .await;
+        let dest_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_migration_status_request(
+                    "op-status-mig-dst",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-mig-dst",
+                    3,
+                    "mig-status-dst",
+                    proto::MigrationRole::Destination,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(dest_obs.state, proto::CoreOperationState::Accepted as i32);
+        assert_eq!(
+            dest_obs.core_operation_id,
+            "migration:mig-status-dst:destination"
+        );
+        assert_eq!(
+            dest_obs.kind,
+            proto::CoreOperationKind::MigrateVmDestination as i32
+        );
+
+        // Cancel control kind bound to the target role.
+        let cancel_version = ensure_status_vm(&authority, "vm-status-cancel", false).await;
+        let _cancel_id = submit_migration_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::CancelMigration,
+            "vm-status-cancel",
+            "op-status-cancel",
+            3,
+            "mig-status-cancel",
+            proto::MigrationRole::Destination,
+            cancel_version,
+        )
+        .await;
+        let cancel_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_migration_status_request(
+                    "op-status-cancel",
+                    proto::CoreOperationKind::CancelMigration,
+                    "vm-status-cancel",
+                    3,
+                    "mig-status-cancel",
+                    proto::MigrationRole::Destination,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(cancel_obs.state, proto::CoreOperationState::Accepted as i32);
+        assert_eq!(
+            cancel_obs.core_operation_id,
+            "migration:mig-status-cancel:cancel:destination"
+        );
+        assert_eq!(
+            cancel_obs.kind,
+            proto::CoreOperationKind::CancelMigration as i32
+        );
+
+        // Anti-misattribution: wrong subject external id, or generation is an
+        // IdentityMismatch; missing/mismatched migration identity is InvalidArgument.
+        for (label, request) in [
+            (
+                "wrong external id",
+                core_migration_status_request(
+                    "op-status-wrong-external",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-mig-dst",
+                    3,
+                    "mig-status-dst",
+                    proto::MigrationRole::Destination,
+                ),
+            ),
+            (
+                "wrong subject",
+                core_migration_status_request(
+                    "op-status-mig-dst",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-cancel",
+                    3,
+                    "mig-status-dst",
+                    proto::MigrationRole::Destination,
+                ),
+            ),
+            (
+                "wrong generation",
+                core_migration_status_request(
+                    "op-status-mig-dst",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-mig-dst",
+                    4,
+                    "mig-status-dst",
+                    proto::MigrationRole::Destination,
+                ),
+            ),
+        ] {
+            let obs = observed_operation(observe_core_status(&server, request).await.unwrap());
+            assert_eq!(
+                obs.state,
+                proto::CoreOperationState::IdentityMismatch as i32,
+                "{label}"
+            );
+        }
+        for (label, request) in [
+            (
+                "missing migration id",
+                core_migration_status_request(
+                    "op-status-mig-dst",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-mig-dst",
+                    3,
+                    "",
+                    proto::MigrationRole::Destination,
+                ),
+            ),
+            (
+                "role mismatch",
+                core_migration_status_request(
+                    "op-status-mig-dst",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-mig-dst",
+                    3,
+                    "mig-status-dst",
+                    proto::MigrationRole::Source,
+                ),
+            ),
+            (
+                "unspecified role",
+                core_migration_status_request(
+                    "op-status-mig-dst",
+                    proto::CoreOperationKind::MigrateVmDestination,
+                    "vm-status-mig-dst",
+                    3,
+                    "mig-status-dst",
+                    proto::MigrationRole::Unspecified,
+                ),
+            ),
+        ] {
+            let err = observe_core_status(&server, request)
+                .await
+                .expect_err(label);
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{label}");
+        }
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 }
 

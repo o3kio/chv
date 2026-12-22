@@ -73,7 +73,45 @@ pub type StandbyOpenCall = (String, String, String, Option<String>);
 /// Recorded destination standby promotion call: `(volume_id, operation_id)`.
 pub type StandbyPromoteCall = (String, Option<String>);
 
-#[derive(Debug, Default)]
+/// Cached standby lease-hint state modeled by the mock controller.
+///
+/// Mirrors the production [`AgentResourceController`] preparation/promotion
+/// validation closely enough for runtime tests to exercise prepared,
+/// foreign, missing, and already-promoted hint outcomes without a real
+/// control-plane lease authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MockStandbyHintState {
+    /// No cached hint for this volume; production promotion returns
+    /// `StillPrepared` (`Ok(false)`).
+    Missing,
+    /// This node's own unactivated `handoff_prepare` ticket. Promotion is
+    /// `Ok(false)` until CP activation is observable, then idempotently
+    /// promotes to an active grant (`Ok(true)`).
+    Prepared,
+    /// Another node owns the cached prepared handoff ticket; fail closed
+    /// with `NFS_LEASE_FENCED`.
+    ForeignPrepared,
+    /// This node's prepared ticket, but CP `NFS_LEASE_HELD`/definitive-loss
+    /// refusal cannot validate the pending handoff row; fail closed with
+    /// `NFS_LEASE_FENCED`.
+    PreparedRefusalMismatch,
+    /// This node's prepared ticket, but the CP promotion returns a grant
+    /// with a mismatched owner/epoch once activation is observable; fail
+    /// closed with `NFS_LEASE_FENCED` (before activation it remains a
+    /// `StillPrepared` deferral).
+    PreparedGrantMismatch,
+    /// This node's active promoted write grant; repeated promotion re-verifies
+    /// it idempotently (`Ok(true)`).
+    Active,
+    /// Another node owns the active write grant; fail closed with
+    /// `NFS_LEASE_FENCED`.
+    ForeignActive,
+    /// The source handed the hint off; it is inert here and maps to
+    /// `StillPrepared` (`Ok(false)`).
+    HandedOff,
+}
+
+#[derive(Debug)]
 pub struct MockHostResourceController {
     /// Canonical log of controller invocations in call order.
     pub calls: Arc<Mutex<Vec<String>>>,
@@ -132,18 +170,30 @@ pub struct MockHostResourceController {
     pub migration_activation: Arc<Mutex<bool>>,
     /// One-shot typed `open_volume_standby` failure.
     pub next_standby_open_error: Arc<Mutex<Option<ChvError>>>,
+    /// Whether the mock models a configured volume lease authority. Defaults
+    /// true for compatibility; `false` makes standby open/activation fail
+    /// with the production configured-authority precondition errors.
+    pub volume_lease_authority_configured: Arc<Mutex<bool>>,
+    /// Per-volume cached standby lease hints. Opening a standby volume seeds
+    /// a `Prepared` hint; tests may override any state explicitly.
+    pub standby_hints: Arc<Mutex<HashMap<String, MockStandbyHintState>>>,
+    /// One-shot authority-acquire failure for `open_volume_standby`, wrapped
+    /// as `MIGRATION_LEASE_CONFLICT` like production stord/ticket preflight.
+    pub next_standby_open_authority_error: Arc<Mutex<Option<ChvError>>>,
+    /// One-shot raw authority error for `promote_standby_volume`, propagated
+    /// untouched like production promotion authority errors.
+    pub next_standby_promote_error: Arc<Mutex<Option<ChvError>>>,
+    /// Number of prepared-hint promotions that actually performed the mock
+    /// authority acquire. Re-verifying an already-active grant never increments
+    /// this counter.
+    pub standby_promote_acquires: Arc<Mutex<usize>>,
 }
 
-impl MockHostResourceController {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Inject a failure at the named step (e.g. `"open:2"`).
-    pub fn new_with_fail(fail_on: &str) -> Self {
+impl Default for MockHostResourceController {
+    fn default() -> Self {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
-            fail_next: Arc::new(Mutex::new(Some(fail_on.to_string()))),
+            fail_next: Arc::new(Mutex::new(None)),
             open_options: Arc::new(Mutex::new(Vec::new())),
             open_locators: Arc::new(Mutex::new(Vec::new())),
             open_read_only: Arc::new(Mutex::new(Vec::new())),
@@ -160,7 +210,25 @@ impl MockHostResourceController {
             standby_promote_calls: Arc::new(Mutex::new(Vec::new())),
             migration_activation: Arc::new(Mutex::new(false)),
             next_standby_open_error: Arc::new(Mutex::new(None)),
+            volume_lease_authority_configured: Arc::new(Mutex::new(true)),
+            standby_hints: Arc::new(Mutex::new(HashMap::new())),
+            next_standby_open_authority_error: Arc::new(Mutex::new(None)),
+            next_standby_promote_error: Arc::new(Mutex::new(None)),
+            standby_promote_acquires: Arc::new(Mutex::new(0)),
         }
+    }
+}
+
+impl MockHostResourceController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inject a failure at the named step (e.g. `"open:2"`).
+    pub fn new_with_fail(fail_on: &str) -> Self {
+        let controller = Self::default();
+        *controller.fail_next.lock().unwrap() = Some(fail_on.to_string());
+        controller
     }
 
     /// Model the control plane having committed destination activation.
@@ -168,9 +236,37 @@ impl MockHostResourceController {
         *self.migration_activation.lock().unwrap() = true;
     }
 
+    /// Model whether a volume lease authority is configured for class-`nfs`
+    /// standby open/activation.
+    pub fn set_volume_lease_authority_configured(&self, configured: bool) {
+        *self.volume_lease_authority_configured.lock().unwrap() = configured;
+    }
+
+    /// Override the cached standby lease hint state for `volume_id`.
+    pub fn set_standby_hint(&self, volume_id: &str, state: MockStandbyHintState) {
+        let mut hints = self.standby_hints.lock().unwrap();
+        if state == MockStandbyHintState::Missing {
+            hints.remove(volume_id);
+        } else {
+            hints.insert(volume_id.to_string(), state);
+        }
+    }
+
     /// Arm a one-shot typed standby-open failure.
     pub fn fail_next_standby_open_with(&self, error: ChvError) {
         *self.next_standby_open_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot standby-open authority failure. The mock wraps it as the
+    /// production `MIGRATION_LEASE_CONFLICT` precondition after validation.
+    pub fn fail_next_standby_open_authority_with(&self, error: ChvError) {
+        *self.next_standby_open_authority_error.lock().unwrap() = Some(error);
+    }
+
+    /// Arm a one-shot standby-promotion authority failure propagated raw by
+    /// the mock, matching production's unprefixed authority-error path.
+    pub fn fail_next_standby_promote_with(&self, error: ChvError) {
+        *self.next_standby_promote_error.lock().unwrap() = Some(error);
     }
 
     /// Register a live stord session for `(volume_id, vm_id)`, so a
@@ -228,6 +324,16 @@ impl MockHostResourceController {
     /// Record one successful step.
     fn record(&self, name: &str, detail: &str) {
         self.calls.lock().unwrap().push(format!("{name}:{detail}"));
+    }
+
+    fn standby_lease_refused(volume_id: &str, reason: &str) -> ChvError {
+        ChvError::LeaseRefused {
+            code: "NFS_LEASE_FENCED".to_string(),
+            volume_id: volume_id.to_string(),
+            message: format!(
+                "volume {volume_id} promoted write grant is not valid for this node: {reason}"
+            ),
+        }
     }
 }
 
@@ -318,6 +424,61 @@ impl HostResourceController for MockHostResourceController {
         _options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(String, String, String), ChvError> {
+        let operation_id = operation_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires a non-empty operation id"
+                ),
+            })?;
+        if backend_class != "nfs" {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_PRECONDITION_FAILED".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires backend class nfs, got {backend_class:?}"
+                ),
+            });
+        }
+        if !*self.volume_lease_authority_configured.lock().unwrap() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby open for volume {volume_id} requires a configured volume lease authority"
+                ),
+            });
+        }
+        if let Some(error) = self
+            .next_standby_open_authority_error
+            .lock()
+            .unwrap()
+            .take()
+        {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby ticket verification failed for volume {volume_id}: {error}"
+                ),
+            });
+        }
+        let existing = self.standby_hints.lock().unwrap().get(volume_id).copied();
+        if matches!(
+            existing,
+            Some(
+                MockStandbyHintState::ForeignPrepared
+                    | MockStandbyHintState::ForeignActive
+                    | MockStandbyHintState::PreparedRefusalMismatch
+                    | MockStandbyHintState::PreparedGrantMismatch
+            )
+        ) {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_LEASE_CONFLICT".to_string(),
+                reason: format!(
+                    "standby ticket verification failed for volume {volume_id}: cached handoff ticket is not valid for this node"
+                ),
+            });
+        }
         if let Some(error) = self.next_standby_open_error.lock().unwrap().take() {
             return Err(error);
         }
@@ -327,8 +488,12 @@ impl HostResourceController for MockHostResourceController {
             volume_id.to_string(),
             backend_class.to_string(),
             locator.to_string(),
-            operation_id.map(str::to_string),
+            Some(operation_id.to_string()),
         ));
+        self.standby_hints
+            .lock()
+            .unwrap()
+            .insert(volume_id.to_string(), MockStandbyHintState::Prepared);
         Ok((
             volume_id.to_string(),
             format!("standby-handle-{volume_id}"),
@@ -341,13 +506,101 @@ impl HostResourceController for MockHostResourceController {
         volume_id: &str,
         operation_id: Option<&str>,
     ) -> Result<bool, ChvError> {
+        let operation_id = operation_id
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "standby activation observation for volume {volume_id} requires an operation id"
+                ),
+            })?;
+        if !*self.volume_lease_authority_configured.lock().unwrap() {
+            return Err(ChvError::Precondition {
+                code: "MIGRATION_ACTIVATION_FAILED".to_string(),
+                reason: format!(
+                    "standby activation observation for volume {volume_id} requires a configured volume lease authority"
+                ),
+            });
+        }
         self.begin_step("promote_standby")?;
         self.record("promote_standby", volume_id);
         self.standby_promote_calls
             .lock()
             .unwrap()
-            .push((volume_id.to_string(), operation_id.map(str::to_string)));
-        Ok(*self.migration_activation.lock().unwrap())
+            .push((volume_id.to_string(), Some(operation_id.to_string())));
+        let hint = self
+            .standby_hints
+            .lock()
+            .unwrap()
+            .get(volume_id)
+            .copied()
+            .unwrap_or(MockStandbyHintState::Missing);
+        let activated = *self.migration_activation.lock().unwrap();
+        match hint {
+            // Production returns StillPrepared(false) without contacting the
+            // CP when there is no cached hint or the hint was handed off.
+            MockStandbyHintState::Missing | MockStandbyHintState::HandedOff => Ok(false),
+            MockStandbyHintState::ForeignPrepared | MockStandbyHintState::ForeignActive => {
+                Err(Self::standby_lease_refused(
+                    volume_id,
+                    "cached standby hint is owned by another node",
+                ))
+            }
+            MockStandbyHintState::Prepared
+            | MockStandbyHintState::PreparedRefusalMismatch
+            | MockStandbyHintState::PreparedGrantMismatch
+            | MockStandbyHintState::Active => {
+                if let Some(error) = self.next_standby_promote_error.lock().unwrap().take() {
+                    return Err(error);
+                }
+                match hint {
+                    MockStandbyHintState::Prepared => {
+                        if activated {
+                            *self.standby_promote_acquires.lock().unwrap() += 1;
+                            self.standby_hints
+                                .lock()
+                                .unwrap()
+                                .insert(volume_id.to_string(), MockStandbyHintState::Active);
+                            Ok(true)
+                        } else {
+                            // Pre-activation authority refusal with a valid
+                            // pending handoff row is the benign
+                            // StillPrepared(false) deferral.
+                            Ok(false)
+                        }
+                    }
+                    MockStandbyHintState::PreparedRefusalMismatch => {
+                        // The CP refused the prepared ticket as held/definitive
+                        // loss and the pending handoff row did not validate for
+                        // this node's ticket: always fail closed.
+                        Err(Self::standby_lease_refused(
+                            volume_id,
+                            "authority refused the prepared ticket as held but the pending handoff row mismatched this node's ticket",
+                        ))
+                    }
+                    MockStandbyHintState::PreparedGrantMismatch => {
+                        if activated {
+                            Err(Self::standby_lease_refused(
+                                volume_id,
+                                "promotion returned a grant with a mismatched owner/epoch",
+                            ))
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    MockStandbyHintState::Active => {
+                        // Already-promoted active grant: re-verify
+                        // idempotently without performing another authority
+                        // acquire.
+                        Ok(true)
+                    }
+                    MockStandbyHintState::Missing
+                    | MockStandbyHintState::HandedOff
+                    | MockStandbyHintState::ForeignPrepared
+                    | MockStandbyHintState::ForeignActive => unreachable!(),
+                }
+            }
+        }
     }
 
     async fn attach_volume_to_vm(
@@ -1622,5 +1875,325 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chv_hypervisor_api::resources::HostResourceController;
+
+    fn precondition_code(error: ChvError) -> (String, String) {
+        match error {
+            ChvError::Precondition { code, reason } => (code, reason),
+            other => panic!("expected precondition, got {other:?}"),
+        }
+    }
+
+    fn lease_refused_code(error: ChvError) -> (String, String) {
+        match error {
+            ChvError::LeaseRefused { code, message, .. } => (code, message),
+            other => panic!("expected lease refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_open_models_production_validation_and_wraps_authority_errors() {
+        let controller = MockHostResourceController::new();
+        let options = HashMap::new();
+
+        let (code, reason) = precondition_code(
+            controller
+                .open_volume_standby("vol-0", "nfs", "/mnt/vol-0.img", options.clone(), None)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_PRECONDITION_FAILED");
+        assert!(reason.contains("operation id"), "{reason}");
+        let (code, _) = precondition_code(
+            controller
+                .open_volume_standby(
+                    "vol-0",
+                    "nfs",
+                    "/mnt/vol-0.img",
+                    options.clone(),
+                    Some("   "),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_PRECONDITION_FAILED");
+
+        let (code, reason) = precondition_code(
+            controller
+                .open_volume_standby(
+                    "vol-0",
+                    "local",
+                    "/mnt/vol-0.img",
+                    options.clone(),
+                    Some("op-open"),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_PRECONDITION_FAILED");
+        assert!(reason.contains("backend class nfs"), "{reason}");
+        assert!(controller.standby_open_calls.lock().unwrap().is_empty());
+
+        controller.set_volume_lease_authority_configured(false);
+        let (code, reason) = precondition_code(
+            controller
+                .open_volume_standby(
+                    "vol-0",
+                    "nfs",
+                    "/mnt/vol-0.img",
+                    options.clone(),
+                    Some("op-open"),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_LEASE_CONFLICT");
+        assert!(
+            reason.contains("configured volume lease authority"),
+            "{reason}"
+        );
+        let (code, reason) = precondition_code(
+            controller
+                .promote_standby_volume("vol-0", Some("op-open"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_ACTIVATION_FAILED");
+        assert!(
+            reason.contains("configured volume lease authority"),
+            "{reason}"
+        );
+        controller.set_volume_lease_authority_configured(true);
+
+        controller.fail_next_standby_open_authority_with(ChvError::ControlPlaneUnavailable {
+            reason: "lease cp unavailable".to_string(),
+        });
+        let (code, reason) = precondition_code(
+            controller
+                .open_volume_standby(
+                    "vol-0",
+                    "nfs",
+                    "/mnt/vol-0.img",
+                    options.clone(),
+                    Some("op-open"),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_LEASE_CONFLICT");
+        assert!(reason.contains("lease cp unavailable"), "{reason}");
+        assert!(controller.standby_open_calls.lock().unwrap().is_empty());
+
+        controller.set_standby_hint("vol-0", MockStandbyHintState::ForeignPrepared);
+        let (code, reason) = precondition_code(
+            controller
+                .open_volume_standby(
+                    "vol-0",
+                    "nfs",
+                    "/mnt/vol-0.img",
+                    options.clone(),
+                    Some("op-open"),
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_LEASE_CONFLICT");
+        assert!(reason.contains("cached handoff ticket"), "{reason}");
+        controller.set_standby_hint("vol-0", MockStandbyHintState::Missing);
+
+        assert!(controller
+            .open_volume_standby("vol-0", "nfs", "/mnt/vol-0.img", options, Some("op-open"),)
+            .await
+            .is_ok());
+        assert_eq!(
+            controller.standby_open_calls.lock().unwrap().clone(),
+            vec![(
+                "vol-0".to_string(),
+                "nfs".to_string(),
+                "/mnt/vol-0.img".to_string(),
+                Some("op-open".to_string()),
+            )]
+        );
+        assert_eq!(
+            *controller
+                .standby_hints
+                .lock()
+                .unwrap()
+                .get("vol-0")
+                .unwrap(),
+            MockStandbyHintState::Prepared
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_promotion_models_prepared_active_and_authority_errors() {
+        let controller = MockHostResourceController::new();
+
+        let (code, reason) = precondition_code(
+            controller
+                .promote_standby_volume("vol-0", None)
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_ACTIVATION_FAILED");
+        assert!(reason.contains("operation id"), "{reason}");
+        let (code, _) = precondition_code(
+            controller
+                .promote_standby_volume("vol-0", Some("  "))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "MIGRATION_ACTIVATION_FAILED");
+        assert!(controller.standby_promote_calls.lock().unwrap().is_empty());
+
+        controller.set_standby_hint("vol-0", MockStandbyHintState::Prepared);
+        assert!(!controller
+            .promote_standby_volume("vol-0", Some("op-promote"))
+            .await
+            .unwrap());
+        assert_eq!(*controller.standby_promote_acquires.lock().unwrap(), 0);
+
+        controller.fail_next_standby_promote_with(ChvError::ControlPlaneUnavailable {
+            reason: "promotion authority unavailable".to_string(),
+        });
+        let propagated = controller
+            .promote_standby_volume("vol-0", Some("op-promote"))
+            .await
+            .unwrap_err();
+        match propagated {
+            ChvError::ControlPlaneUnavailable { reason } => {
+                assert!(
+                    reason.contains("promotion authority unavailable"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected raw control-plane error, got {other:?}"),
+        }
+        assert_eq!(*controller.standby_promote_acquires.lock().unwrap(), 0);
+
+        controller.activate_migration();
+        assert!(controller
+            .promote_standby_volume("vol-0", Some("op-promote"))
+            .await
+            .unwrap());
+        assert_eq!(*controller.standby_promote_acquires.lock().unwrap(), 1);
+        assert_eq!(
+            *controller
+                .standby_hints
+                .lock()
+                .unwrap()
+                .get("vol-0")
+                .unwrap(),
+            MockStandbyHintState::Active
+        );
+
+        // Re-verifying an already-promoted active grant is idempotent and
+        // never performs another authority acquire.
+        assert!(controller
+            .promote_standby_volume("vol-0", Some("op-promote"))
+            .await
+            .unwrap());
+        assert!(controller
+            .promote_standby_volume("vol-0", Some("op-promote"))
+            .await
+            .unwrap());
+        assert_eq!(*controller.standby_promote_acquires.lock().unwrap(), 1);
+        let promotes = controller.standby_promote_calls.lock().unwrap().clone();
+        assert_eq!(promotes.len(), 5);
+        assert!(promotes
+            .iter()
+            .all(|(vol, op)| vol == "vol-0" && op.as_deref() == Some("op-promote")));
+    }
+
+    #[tokio::test]
+    async fn standby_promotion_models_hint_state_mismatches() {
+        let controller = MockHostResourceController::new();
+
+        controller.set_standby_hint("missing", MockStandbyHintState::Missing);
+        assert!(!controller
+            .promote_standby_volume("missing", Some("op"))
+            .await
+            .unwrap());
+        controller.set_standby_hint("handed", MockStandbyHintState::HandedOff);
+        assert!(!controller
+            .promote_standby_volume("handed", Some("op"))
+            .await
+            .unwrap());
+
+        for volume in ["foreign-prepared", "foreign-active"] {
+            controller.set_standby_hint(
+                volume,
+                if volume == "foreign-prepared" {
+                    MockStandbyHintState::ForeignPrepared
+                } else {
+                    MockStandbyHintState::ForeignActive
+                },
+            );
+            let (code, reason) = lease_refused_code(
+                controller
+                    .promote_standby_volume(volume, Some("op"))
+                    .await
+                    .unwrap_err(),
+            );
+            assert_eq!(code, "NFS_LEASE_FENCED");
+            assert!(reason.contains("another node"), "{reason}");
+        }
+
+        controller.set_standby_hint(
+            "refusal-mismatch",
+            MockStandbyHintState::PreparedRefusalMismatch,
+        );
+        let (code, _) = lease_refused_code(
+            controller
+                .promote_standby_volume("refusal-mismatch", Some("op"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "NFS_LEASE_FENCED");
+        controller.activate_migration();
+        let (code, _) = lease_refused_code(
+            controller
+                .promote_standby_volume("refusal-mismatch", Some("op"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "NFS_LEASE_FENCED");
+
+        controller.set_standby_hint(
+            "grant-mismatch",
+            MockStandbyHintState::PreparedGrantMismatch,
+        );
+        // Before activation CP still reports the source-owned prepared row,
+        // so the promotion is deferred rather than failed.
+        let controller_unactivated = MockHostResourceController::new();
+        controller_unactivated.set_standby_hint(
+            "grant-mismatch",
+            MockStandbyHintState::PreparedGrantMismatch,
+        );
+        assert!(!controller_unactivated
+            .promote_standby_volume("grant-mismatch", Some("op"))
+            .await
+            .unwrap());
+        let (code, reason) = lease_refused_code(
+            controller
+                .promote_standby_volume("grant-mismatch", Some("op"))
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, "NFS_LEASE_FENCED");
+        assert!(reason.contains("mismatched owner/epoch"), "{reason}");
+
+        controller.set_standby_hint("active", MockStandbyHintState::Active);
+        assert!(controller
+            .promote_standby_volume("active", Some("op"))
+            .await
+            .unwrap());
+        assert_eq!(*controller.standby_promote_acquires.lock().unwrap(), 0);
     }
 }

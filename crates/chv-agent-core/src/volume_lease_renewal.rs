@@ -880,6 +880,7 @@ impl VolumeLeaseRenewer {
     pub async fn tick(&mut self, now_unix_ms: i64) -> RenewalTickReport {
         let mut prepared = Vec::new();
         let mut prepared_tickets = Vec::new();
+        let mut pending_prepared_releases = Vec::new();
         for (volume_id, hint) in self.manager.cached_leases().await {
             // Only class `nfs` opens ever acquire a hint. Guard anyway so a
             // corrupted/hand-written cache can never make this loop touch a
@@ -894,6 +895,11 @@ impl VolumeLeaseRenewer {
             if hint.is_prepared() {
                 if self.manager.has_prepared_open(&volume_id) {
                     prepared_tickets.push((volume_id, hint.epoch));
+                } else if self
+                    .manager
+                    .has_pending_prepared_release(&volume_id, hint.epoch)
+                {
+                    pending_prepared_releases.push((volume_id, hint.epoch));
                 }
                 continue;
             }
@@ -975,6 +981,55 @@ impl VolumeLeaseRenewer {
         ))
         .await;
         for delta in promotions {
+            report.merge(delta);
+        }
+
+        // Retry releasing prepared tickets left behind by a failed hint
+        // persist whose immediate rollback release also failed. This never
+        // touches a ticket with a live standby open and never renews/promotes
+        // it; only the orphaned ticket is released.
+        let prepared_release_results = futures_util::future::join_all(
+            pending_prepared_releases.into_iter().map(|(volume_id, epoch)| async move {
+                let mut delta = RenewalTickReport::default();
+                let attempt = manager.release_pending_prepared_ticket(
+                    &volume_id,
+                    epoch,
+                    REASON_PENDING_RELEASE_RETRY,
+                );
+                match tokio::time::timeout(LEASE_VOLUME_STEP_TIMEOUT, attempt).await {
+                    Ok(Ok(true)) => {
+                        delta.released_orphaned += 1;
+                        tracing::info!(
+                            volume_id,
+                            epoch,
+                            "released a prepared handoff ticket left by a failed hint persist"
+                        );
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(error)) => {
+                        delta.release_failed += 1;
+                        tracing::warn!(
+                            volume_id,
+                            epoch,
+                            error = %error,
+                            "failed to release a prepared handoff ticket left by a failed hint persist; retrying next tick"
+                        );
+                    }
+                    Err(_) => {
+                        delta.release_failed += 1;
+                        tracing::warn!(
+                            volume_id,
+                            epoch,
+                            timeout_ms = LEASE_VOLUME_STEP_TIMEOUT.as_millis() as u64,
+                            "releasing a prepared handoff ticket exceeded its deadline; retrying next tick"
+                        );
+                    }
+                }
+                delta
+            }),
+        )
+        .await;
+        for delta in prepared_release_results {
             report.merge(delta);
         }
 
@@ -1262,7 +1317,7 @@ mod tests {
     use control_plane_node_api::control_plane_node_api as proto;
 
     use crate::cache::{LeaseFenceAction, LeaseRecordHint, NodeCache};
-    use crate::volume_lease_client::{LeaseWitnessReleaser, VolumeLeaseAuthority};
+    use crate::volume_lease_client::{LeaseWitnessReleaser, Promotion, VolumeLeaseAuthority};
 
     #[derive(Clone, Debug)]
     enum RenewOutcome {
@@ -1286,6 +1341,8 @@ mod tests {
         release_error: StdMutex<Option<ChvError>>,
         reports: StdMutex<Vec<(String, u64, String, String)>>,
         renew_gate: StdMutex<Option<Arc<tokio::sync::Notify>>>,
+        get_row: StdMutex<Option<proto::VolumeLease>>,
+        get_error: StdMutex<Option<ChvError>>,
     }
 
     impl MockAuthority {
@@ -1298,6 +1355,8 @@ mod tests {
                 release_error: StdMutex::new(None),
                 reports: StdMutex::new(Vec::new()),
                 renew_gate: StdMutex::new(None),
+                get_row: StdMutex::new(None),
+                get_error: StdMutex::new(None),
             }
         }
 
@@ -1341,9 +1400,26 @@ mod tests {
             node_id: &str,
             volume_id: &str,
             _operation_id: &str,
-            _purpose: proto::VolumeLeasePurpose,
+            purpose: proto::VolumeLeasePurpose,
         ) -> Result<proto::VolumeLease, ChvError> {
             let epoch = self.acquire_epoch.load(Ordering::SeqCst);
+            if purpose == proto::VolumeLeasePurpose::HandoffPrepare {
+                return Ok(proto::VolumeLease {
+                    volume_id: volume_id.to_string(),
+                    owner_node_id: "node-source".to_string(),
+                    epoch: epoch.saturating_sub(1),
+                    state: proto::VolumeLeaseState::HandoffPrepared as i32,
+                    operation_id: "op-prepare".to_string(),
+                    purpose: proto::VolumeLeasePurpose::HandoffPrepare as i32,
+                    acquired_unix_ms: 1,
+                    renewed_unix_ms: 1,
+                    expires_unix_ms: chv_common::now_unix_ms()
+                        + crate::volume_lease_renewal::LEASE_TTL_MS,
+                    handoff_destination_node_id: Some(node_id.to_string()),
+                    handoff_epoch: Some(epoch),
+                    violation_reason: None,
+                });
+            }
             Ok(lease(volume_id, node_id, epoch, 1_700_000_030_000))
         }
 
@@ -1410,8 +1486,19 @@ mod tests {
             }
         }
 
-        async fn get(&self, _volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
-            unreachable!("renewal tests never get")
+        async fn get(&self, volume_id: &str) -> Result<Option<proto::VolumeLease>, ChvError> {
+            if let Some(error) = self.get_error.lock().unwrap().take() {
+                return Err(error);
+            }
+            if let Some(row) = self.get_row.lock().unwrap().clone() {
+                return Ok(Some(row));
+            }
+            Ok(Some(lease(
+                volume_id,
+                "node-1",
+                self.acquire_epoch.load(Ordering::SeqCst),
+                chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+            )))
         }
 
         async fn report_volume_lease_violation(
@@ -3151,6 +3238,272 @@ mod tests {
             Some(prepared),
             "the hint is left exactly as it was"
         );
+    }
+
+    /// E09 restart replay: a persisted promoted write hint plus the rebuilt
+    /// destination attachment projection must verify through CP `get` and
+    /// reconstruct a live open, so the renewal tick does not mistake the
+    /// active destination grant for an orphan and release it.
+    #[tokio::test]
+    async fn promoted_write_replay_after_restart_is_not_orphan_released() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        {
+            let mut cache = NodeCache::new("node-1");
+            cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+            cache
+                .volume_leases
+                .insert("vol-1".to_string(), hint("vol-1", 8, "nfs"));
+            cache.save(&cache_path).await.unwrap();
+        }
+        let cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        let authority = Arc::new(MockAuthority::new());
+        authority.acquire_epoch.store(8, Ordering::SeqCst);
+        *authority.get_row.lock().unwrap() = Some(lease(
+            "vol-1",
+            "node-1",
+            8,
+            chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+        ));
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            "node-1",
+            cache.clone(),
+            Some(cache_path),
+        );
+        let mut renewer = VolumeLeaseRenewer::new(manager, Arc::new(MockPauser::new()));
+        assert_eq!(
+            renewer.manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(8));
+
+        let report = renewer.tick(200_000).await;
+        assert_eq!(report.released_orphaned, 0);
+        assert_eq!(report.renewed, 1);
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "an active destination grant must not be orphan-released"
+        );
+        assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+    }
+
+    /// E09 restart promotion: a still-prepared durable ticket has no
+    /// in-process standby open after reload, but the attachment projection is
+    /// real proof of a destination open. The first promotion must establish a
+    /// non-zero live open so renewal renews rather than releasing the grant.
+    #[tokio::test]
+    async fn reloaded_prepared_hint_promotion_restores_live_authority_for_renewal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        {
+            let mut cache = NodeCache::new("node-1");
+            cache.observe_vm_attachment("vm-1", &["vol-1".to_string()], &[]);
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache.volume_leases.insert("vol-1".to_string(), prepared);
+            cache.save(&cache_path).await.unwrap();
+        }
+        let cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        let authority = Arc::new(MockAuthority::new());
+        authority.acquire_epoch.store(8, Ordering::SeqCst);
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            "node-1",
+            cache.clone(),
+            Some(cache_path),
+        );
+        let mut renewer = VolumeLeaseRenewer::new(manager, Arc::new(MockPauser::new()));
+        assert_eq!(
+            renewer.manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(8));
+        assert!(renewer.manager.has_live_open("vol-1"));
+
+        let report = renewer.tick(200_000).await;
+        assert_eq!(report.released_orphaned, 0);
+        assert_eq!(report.renewed, 1);
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| hint.is_prepared()),
+            Some(false)
+        );
+    }
+
+    /// E09 restart promotion with no attachment/open evidence: promotion must
+    /// not fabricate a zero-live grant, renewal must not orphan-release it, and
+    /// a later confirmed attach establishes live-open accounting so subsequent
+    /// verification/renewal continue without releasing the grant.
+    #[tokio::test]
+    async fn reloaded_prepared_promotion_without_evidence_renews_after_confirmed_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cache.json");
+        {
+            let mut cache = NodeCache::new("node-1");
+            let mut prepared = hint("vol-1", 8, "nfs");
+            prepared.purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+            cache.volume_leases.insert("vol-1".to_string(), prepared);
+            cache.save(&cache_path).await.unwrap();
+        }
+        let cache = Arc::new(Mutex::new(NodeCache::load(&cache_path).await.unwrap()));
+        let authority = Arc::new(MockAuthority::new());
+        authority.acquire_epoch.store(8, Ordering::SeqCst);
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            "node-1",
+            cache.clone(),
+            Some(cache_path),
+        );
+        let mut renewer = VolumeLeaseRenewer::new(manager, Arc::new(MockPauser::new()));
+        assert_eq!(
+            renewer.manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), None);
+        assert!(!renewer.manager.has_live_open("vol-1"));
+
+        let report = renewer.tick(200_000).await;
+        assert_eq!(report.released_orphaned, 0);
+        assert_eq!(report.renewed, 1);
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+
+        renewer.manager.mark_attached("vol-1", "vm-1");
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(8));
+        assert!(renewer.manager.has_live_open("vol-1"));
+        assert!(renewer.manager.is_attached("vol-1", "vm-1"));
+        let acquires_before = authority.calls.lock().unwrap().len();
+        *authority.get_row.lock().unwrap() = Some(lease(
+            "vol-1",
+            "node-1",
+            8,
+            chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+        ));
+        assert_eq!(
+            renewer
+                .manager
+                .promote_or_verify_prepared("vol-1", "op-activate")
+                .await
+                .unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(
+            authority.calls.lock().unwrap().len(),
+            acquires_before,
+            "verification never renews or acquires"
+        );
+        let next = renewer.tick(400_000).await;
+        assert_eq!(next.released_orphaned, 0);
+        assert_eq!(next.renewed, 1);
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
+    }
+
+    /// A prepared ticket left behind when both the hint persist and its
+    /// immediate rollback release failed must be retried by the renewal
+    /// worker without a local standby open and without renewing/fencing it.
+    #[tokio::test]
+    async fn renewal_retries_releasing_orphaned_prepared_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let cache_path = blocker.join("cache.json");
+        let cache = Arc::new(Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(MockAuthority::new());
+        authority.acquire_epoch.store(7, Ordering::SeqCst);
+        *authority.release_error.lock().unwrap() = Some(ChvError::ControlPlaneUnavailable {
+            reason: "cp down".to_string(),
+        });
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(MockWitness::default()),
+            "node-1",
+            cache.clone(),
+            Some(cache_path),
+        );
+        manager
+            .acquire_handoff_prepare("vol-1", "op-prepare")
+            .await
+            .expect_err("persist failure");
+        assert!(!manager.has_prepared_open("vol-1"));
+        assert!(manager.has_pending_prepared_release("vol-1", 7));
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .get("vol-1")
+                .map(|hint| (hint.epoch, hint.is_prepared())),
+            Some((7, true))
+        );
+
+        let mut renewer = VolumeLeaseRenewer::new(manager, Arc::new(MockPauser::new()));
+        let report = renewer.tick(200_000).await;
+        assert_eq!(report.released_orphaned, 1);
+        assert_eq!(report.renewed, 0);
+        assert_eq!(report.failed, 0);
+        assert!(report.enforcement_dispatched.is_empty());
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [
+                (
+                    "vol-1".to_string(),
+                    7,
+                    "lease_hint_persist_failed".to_string()
+                ),
+                (
+                    "vol-1".to_string(),
+                    7,
+                    REASON_PENDING_RELEASE_RETRY.to_string()
+                )
+            ]
+        );
+        assert!(!cache.lock().await.volume_leases.contains_key("vol-1"));
+        assert!(!renewer.manager.has_pending_prepared_release("vol-1", 7));
+    }
+
+    /// E09 renewal-worker race: the renewal pass promotes a prepared ticket
+    /// first; the activation observation that follows sees an already-promoted
+    /// write hint and must still re-verify as `Promoted` without a second
+    /// acquire or an orphan release on the next tick.
+    #[tokio::test]
+    async fn renewal_promotion_race_reverifies_and_renews_without_orphan_release() {
+        let (authority, _pauser, cache, mut renewer) = fixture(None).await;
+        authority.acquire_epoch.store(8, Ordering::SeqCst);
+        attach(&cache, "vm-1", "vol-1").await;
+        let mut prepared = hint("vol-1", 8, "nfs");
+        prepared.purpose = crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string();
+        put_hint(&cache, "vol-1", prepared).await;
+        renewer.manager.note_prepared_open("vol-1");
+        *authority.get_row.lock().unwrap() = Some(lease(
+            "vol-1",
+            "node-1",
+            8,
+            chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+        ));
+
+        let promoted = renewer.tick(1_000).await;
+        assert_eq!(promoted.promoted, 1);
+        assert_eq!(
+            renewer.manager.promote_prepared("vol-1").await.unwrap(),
+            Promotion::Promoted
+        );
+        assert_eq!(renewer.manager.current_open_epoch("vol-1"), Some(8));
+
+        let next = renewer.tick(2_000).await;
+        assert_eq!(next.released_orphaned, 0);
+        assert_eq!(next.renewed, 1);
+        assert!(authority.releases.lock().unwrap().is_empty());
+        assert!(cache.lock().await.volume_leases.contains_key("vol-1"));
     }
 
     /// E09: once the source has handed the volume off its cached E row is

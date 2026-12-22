@@ -1573,6 +1573,7 @@ impl NodeClient {
             kind: kind as i32,
             subject_id: subject_id.to_string(),
             generation,
+            ..Default::default()
         };
         let method = "get_operation_status";
         let span = tracing::info_span!("get_operation_status", operation_id);
@@ -2797,6 +2798,7 @@ impl NodeClient {
             source_node_id: source_node_id.to_string(),
             destination_node_id: destination_node_id.to_string(),
             config: Some(config),
+            ..Default::default()
         };
         let method = "migrate_vm";
         let span = tracing::info_span!("migrate_vm", operation_id);
@@ -2840,6 +2842,7 @@ impl NodeClient {
             node_id: node_id.to_string(),
             operation_id: operation_id.to_string(),
             migration_id: migration_id.to_string(),
+            ..Default::default()
         };
         let method = "cancel_migration";
         let span = tracing::info_span!("cancel_migration", operation_id, migration_id);

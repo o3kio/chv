@@ -2483,6 +2483,7 @@ mod tests {
             None,
             dir.path().join("runtime"),
         )
+        .with_authority_mode(chv_agent_core::config::AgentAuthorityMode::Legacy)
         .with_agent_auth(AgentAuth::new(TOKEN, false, vec![uid]));
         let serving = agent.clone();
         let serving_socket = socket.clone();
@@ -3196,6 +3197,7 @@ mod tests {
             None,
             dir.path().join("runtime"),
         )
+        .with_authority_mode(chv_agent_core::config::AgentAuthorityMode::Legacy)
         .with_agent_auth(AgentAuth::new(TOKEN, false, vec![uid]));
 
         let serving = agent.clone();

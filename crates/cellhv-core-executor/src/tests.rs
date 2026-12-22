@@ -3101,6 +3101,47 @@ fn migration_runtime_failure_codes_and_lock_subjects_are_explicit() {
             RuntimeFailure::MigrationSourceResumed,
             "MIGRATION_SOURCE_RESUMED",
         ),
+        (
+            RuntimeFailure::MigrationDiskSpecUnresolved,
+            "MIGRATION_DISK_SPEC_UNRESOLVED",
+        ),
+        (
+            RuntimeFailure::MigrationUnsupportedNat,
+            "MIGRATION_UNSUPPORTED_NAT",
+        ),
+        (
+            RuntimeFailure::MigrationCpuIncompatible,
+            "MIGRATION_CPU_INCOMPATIBLE",
+        ),
+        (
+            RuntimeFailure::MigrationDestPathMismatch,
+            "MIGRATION_DEST_PATH_MISMATCH",
+        ),
+        (
+            RuntimeFailure::MigrationPauseFirstUnsupported,
+            "MIGRATION_PAUSE_FIRST_UNSUPPORTED",
+        ),
+        (
+            RuntimeFailure::MigrationVmUnhealthy,
+            "MIGRATION_VM_UNHEALTHY",
+        ),
+        (RuntimeFailure::MigrationSeedLocal, "MIGRATION_SEED_LOCAL"),
+        (
+            RuntimeFailure::MigrationAntiAffinity,
+            "MIGRATION_ANTI_AFFINITY",
+        ),
+        (
+            RuntimeFailure::MigrationSourceUnreachable,
+            "MIGRATION_SOURCE_UNREACHABLE",
+        ),
+        (
+            RuntimeFailure::MigrationDestUnreachable,
+            "MIGRATION_DEST_UNREACHABLE",
+        ),
+        (
+            RuntimeFailure::MigrationDidNotConverge,
+            "MIGRATION_DID_NOT_CONVERGE",
+        ),
     ];
     for (failure, code) in expected {
         assert_eq!(failure.code(), code);

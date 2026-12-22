@@ -109,6 +109,132 @@ pub fn build_receiver_url(bind_addr: Ipv4Addr, port: u16) -> String {
     format!("tcp://{}:{}", bind_addr, port)
 }
 
+/// Validate the agent's configured `[migration] advertise_address` value.
+///
+/// The destination receiver binds exactly this address, never a wildcard or a
+/// guessed interface. Missing, non-canonical, port-embedded, or non-routable
+/// addresses fail closed with the contract's
+/// `MIGRATION_NETWORK_UNISOLATED` refusal.
+pub fn validate_migration_advertise_addr(
+    advertised: Option<Ipv4Addr>,
+) -> Result<Ipv4Addr, ChvError> {
+    let address = advertised.ok_or_else(|| ChvError::Precondition {
+        code: "MIGRATION_NETWORK_UNISOLATED".to_owned(),
+        reason: "shared-storage migration requires [migration] advertise_address; \
+                 this agent will not bind 0.0.0.0 or guess an interface address for the \
+                 migration receiver"
+            .to_owned(),
+    })?;
+    if address.is_unspecified()
+        || address.is_loopback()
+        || address.is_multicast()
+        || address.is_broadcast()
+        || address.is_link_local()
+    {
+        return Err(ChvError::Precondition {
+            code: "MIGRATION_NETWORK_UNISOLATED".to_owned(),
+            reason: format!(
+                "migration advertise_address {address} must be a routable IPv4 address"
+            ),
+        });
+    }
+    Ok(address)
+}
+
+/// Parse and validate a raw `[migration] advertise_address` string.
+///
+/// Accepts only the canonical dotted-quad IPv4 literal form: empty/whitespace,
+/// hostnames, IPv6, port-embedded values, leading zeros, and unroutable
+/// addresses are refused with `MIGRATION_NETWORK_UNISOLATED`.
+pub fn parse_migration_advertise_addr(raw: &str) -> Result<Ipv4Addr, ChvError> {
+    let address = raw.parse::<Ipv4Addr>().map_err(|_| ChvError::Precondition {
+        code: "MIGRATION_NETWORK_UNISOLATED".to_owned(),
+        reason: format!(
+            "migration advertise_address {raw:?} must be a canonical IPv4 literal              (not empty, a hostname, IPv6, or an address with an embedded port)"
+        ),
+    })?;
+    if address.to_string() != raw {
+        return Err(ChvError::Precondition {
+            code: "MIGRATION_NETWORK_UNISOLATED".to_owned(),
+            reason: format!(
+                "migration advertise_address {raw:?} is not in canonical IPv4 literal form"
+            ),
+        });
+    }
+    validate_migration_advertise_addr(Some(address))
+}
+
+/// A validated destination receiver endpoint and its bound port reservation.
+///
+/// `listener` is bound to exactly the validated advertised address on a port
+/// in the approved `49152..=49200` range. Dropping it releases the reservation
+/// before Cloud Hypervisor binds the actual receiver socket.
+pub struct PreparedMigrationReceiver {
+    pub bind_addr: Ipv4Addr,
+    pub port: u16,
+    pub receiver_url: String,
+    pub listener: TcpListener,
+}
+
+impl PreparedMigrationReceiver {
+    /// Borrow the canonical `tcp://<ipv4>:<port>` receiver URL.
+    pub fn receiver_url(&self) -> &str {
+        &self.receiver_url
+    }
+
+    /// Consume the reservation, returning the URL and bound listener.
+    pub fn into_parts(self) -> (String, TcpListener) {
+        (self.receiver_url, self.listener)
+    }
+}
+
+/// Validate the destination's advertised address, allocate a migration port
+/// bound exactly to it, and return the receiver URL with the port reservation.
+///
+/// This is the Core-managed destination counterpart to the legacy
+/// [`allocate_migration_port`] helper; the legacy function and its loopback
+/// test behavior remain unchanged. A `None` or unroutable address is refused
+/// with `MIGRATION_NETWORK_UNISOLATED`, and exhausting the range is reported as
+/// `ResourceExhausted`.
+pub fn prepare_destination_receiver(
+    advertised: Option<Ipv4Addr>,
+) -> Result<PreparedMigrationReceiver, ChvError> {
+    prepare_destination_receiver_with_binder(advertised, allocate_migration_port)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_destination_receiver_with_test_binder(
+    advertised: Option<Ipv4Addr>,
+    binder: impl FnOnce(Ipv4Addr) -> Result<(u16, TcpListener), String>,
+) -> Result<PreparedMigrationReceiver, ChvError> {
+    prepare_destination_receiver_with_binder(advertised, binder)
+}
+
+fn prepare_destination_receiver_with_binder(
+    advertised: Option<Ipv4Addr>,
+    binder: impl FnOnce(Ipv4Addr) -> Result<(u16, TcpListener), String>,
+) -> Result<PreparedMigrationReceiver, ChvError> {
+    let bind_addr = validate_migration_advertise_addr(advertised)?;
+    let (port, listener) = binder(bind_addr).map_err(|reason| ChvError::ResourceExhausted {
+        reason: format!("failed to allocate migration port: {reason}"),
+    })?;
+    if !(MIGRATION_PORT_RANGE_START..=MIGRATION_PORT_RANGE_END).contains(&port) {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "migration port allocator returned port {port} outside approved range \
+                 {MIGRATION_PORT_RANGE_START}..={MIGRATION_PORT_RANGE_END}"
+            ),
+        });
+    }
+    let receiver_url = build_receiver_url(bind_addr, port);
+    Ok(PreparedMigrationReceiver {
+        bind_addr,
+        port,
+        receiver_url,
+        listener,
+    })
+}
+
 /// Build a destination URL for the source agent to connect to.
 pub fn build_destination_url(dest_host: &str, port: u16) -> String {
     format!("tcp://{}:{}", dest_host, port)
@@ -2909,5 +3035,106 @@ mod tests {
             "Running",
             "the VM paused for disk pre-copy must be resumed"
         );
+    }
+
+    #[test]
+    fn advertised_address_validation_fails_closed_on_absent_or_unroutable() {
+        let error = validate_migration_advertise_addr(None)
+            .expect_err("missing advertise_address must fail closed");
+        assert!(
+            matches!(
+                error,
+                ChvError::Precondition { ref code, .. }
+                    if code == "MIGRATION_NETWORK_UNISOLATED"
+            ),
+            "{error:?}"
+        );
+
+        for address in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(169, 254, 1, 2),
+        ] {
+            let error = validate_migration_advertise_addr(Some(address))
+                .expect_err("unroutable advertise_address must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::Precondition { ref code, .. }
+                        if code == "MIGRATION_NETWORK_UNISOLATED"
+                ),
+                "{address}: {error:?}"
+            );
+            assert!(prepare_destination_receiver(Some(address)).is_err());
+        }
+        assert!(prepare_destination_receiver(None).is_err());
+    }
+
+    #[test]
+    fn advertised_address_parser_requires_canonical_routable_ipv4_literal() {
+        assert_eq!(
+            parse_migration_advertise_addr("10.44.0.11").unwrap(),
+            Ipv4Addr::new(10, 44, 0, 11)
+        );
+        for raw in [
+            "",
+            " ",
+            "node-a",
+            "::1",
+            "10.44.0.11:49152",
+            "010.044.000.011",
+            "10.44.0.11 ",
+            "10.44.0",
+            "0.0.0.0",
+            "127.0.0.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "169.254.1.2",
+        ] {
+            let error = parse_migration_advertise_addr(raw)
+                .expect_err("non-canonical or unroutable address must fail closed");
+            assert!(
+                matches!(
+                    error,
+                    ChvError::Precondition { ref code, .. }
+                        if code == "MIGRATION_NETWORK_UNISOLATED"
+                ),
+                "{raw:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_destination_receiver_binds_validated_address_and_builds_url() {
+        let validated = Ipv4Addr::new(10, 44, 0, 11);
+        let prepared = prepare_destination_receiver_with_binder(Some(validated), |bind_addr| {
+            assert_eq!(
+                bind_addr, validated,
+                "allocator must receive exactly the validated advertised address"
+            );
+            // The production binder calls allocate_migration_port(bind_addr),
+            // which binds exactly that address. Binding localhost here keeps
+            // the test runnable in CI without weakening address validation.
+            allocate_migration_port(Ipv4Addr::LOCALHOST)
+        })
+        .expect("validated advertised address must prepare a receiver");
+        assert_eq!(prepared.bind_addr, validated);
+        assert!(prepared.port >= MIGRATION_PORT_RANGE_START);
+        assert!(prepared.port <= MIGRATION_PORT_RANGE_END);
+        assert_eq!(
+            prepared.receiver_url(),
+            format!("tcp://{validated}:{}", prepared.port)
+        );
+        assert_eq!(
+            cellhv_core_types::parse_migration_receiver_url(prepared.receiver_url()).unwrap(),
+            (validated, prepared.port)
+        );
+        let local = prepared.listener.local_addr().unwrap();
+        assert_eq!(local.port(), prepared.port);
+        let (url, listener) = prepared.into_parts();
+        assert_eq!(url, format!("tcp://{validated}:{}", local.port()));
+        assert_eq!(listener.local_addr().unwrap().port(), local.port());
     }
 }

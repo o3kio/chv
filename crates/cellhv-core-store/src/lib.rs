@@ -54,6 +54,12 @@ const PAUSE_RESUME_OPERATIONS_MIGRATION_SQL: &str =
     include_str!("../migrations/0014_pause_resume_operations.sql");
 const MIGRATION_OPERATIONS_MIGRATION_SQL: &str =
     include_str!("../migrations/0015_migration_operations.sql");
+// Additive schema expansion for the two-phase pre-send cleanup window. The
+// migration lives in its own additive 0016 file so the 0015 ledger checksum
+// and P7-3 databases remain upgradeable without rewriting an already-published
+// migration.
+const MIGRATION_CLEANUP_PENDING_SQL: &str =
+    include_str!("../migrations/0016_migration_cleanup_pending.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -193,6 +199,7 @@ impl MigrationRecord {
                 if self.cutover_observed_at.is_some()
                     || self.receive_completed_at.is_some()
                     || self.activation_observed_at.is_some()
+                    || self.activated_at.is_some()
                     || matches!(
                         self.local_phase,
                         MigrationPhase::CutoverObserved
@@ -562,6 +569,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 15,
         name: "migration_operations",
         sql: MIGRATION_OPERATIONS_MIGRATION_SQL,
+    },
+    Migration {
+        version: 16,
+        name: "migration_cleanup_pending",
+        sql: MIGRATION_CLEANUP_PENDING_SQL,
     },
 ];
 
@@ -1371,6 +1383,11 @@ impl CoreStore {
                             .to_owned(),
                     ));
                 }
+                if migration_request_sets_pause_first(request.request, mode) {
+                    return Err(StoreError::InvalidDomain(
+                        "MIGRATION_PAUSE_FIRST_UNSUPPORTED: pause_first=true is not supported with mode=shared_storage_memory".to_owned(),
+                    ));
+                }
                 validate_positive_fence(placement_generation, "placement_generation")?;
                 validate_positive_fence(handoff_epoch, "handoff_epoch")?;
                 parse_migration_receiver_url(receiver_url).map_err(|reason| {
@@ -1574,7 +1591,7 @@ impl CoreStore {
         let raw: Option<RawMigrationRow> = self
             .conn
             .query_row(
-                &format!("{MIGRATION_RECORD_SELECT} WHERE r.vm_id=?1 AND r.role='source' AND r.intent_recorded_at IS NOT NULL AND r.intent_cleared_at IS NULL ORDER BY r.created_at DESC LIMIT 1"),
+                &format!("{MIGRATION_RECORD_SELECT} WHERE r.vm_id=?1 AND r.role='source' AND r.intent_recorded_at IS NOT NULL AND r.intent_cleared_at IS NULL ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1"),
                 [vm_id.as_str()],
                 raw_migration_row,
             )
@@ -1705,7 +1722,7 @@ impl CoreStore {
         })?;
         if existing.target_operation_id != *target_operation_id {
             return Err(StoreError::InvalidDomain(
-                "cancellation target operation differs from the durable marker".to_owned(),
+                "MIGRATION_PRECONDITION_FAILED: cancellation target operation differs from the durable marker".to_owned(),
             ));
         }
         let target_record =
@@ -1772,6 +1789,20 @@ impl CoreStore {
                 "source intent is only valid for the source role".to_owned(),
             ));
         }
+        if !record.active
+            || record.terminal_at.is_some()
+            || !matches!(
+                record.local_phase,
+                MigrationPhase::Accepted | MigrationPhase::Prepared
+            )
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (source intent requires an active pre-send source record)"
+                ),
+            });
+        }
         if record.send_invoked_at.is_some() {
             return Err(StoreError::Conflict {
                 kind: "migration",
@@ -1785,10 +1816,16 @@ impl CoreStore {
             });
         }
         if record.intent_recorded_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET intent_recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='prepared',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND intent_recorded_at IS NULL AND active=1",
+            let changed = tx.execute(
+                "UPDATE migration_records SET intent_recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='prepared',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND intent_recorded_at IS NULL AND active=1 AND terminal_at IS NULL AND local_phase IN ('accepted','prepared')",
                 [migration_id.as_str()],
             )?;
+            if changed != 1 {
+                return Err(StoreError::Conflict {
+                    kind: "migration",
+                    id: format!("{migration_id} (source intent transition raced)"),
+                });
+            }
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         tx.commit()?;
@@ -1816,11 +1853,31 @@ impl CoreStore {
                 id: format!("{migration_id} (source intent not recorded)"),
             });
         }
+        if !record.active
+            || record.terminal_at.is_some()
+            || !matches!(
+                record.local_phase,
+                MigrationPhase::Prepared | MigrationPhase::Transferring
+            )
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (source send requires an active pre-send source record)"
+                ),
+            });
+        }
         if record.send_invoked_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET send_invoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='transferring',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND send_invoked_at IS NULL AND active=1",
+            let changed = tx.execute(
+                "UPDATE migration_records SET send_invoked_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='transferring',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND send_invoked_at IS NULL AND active=1 AND terminal_at IS NULL AND local_phase IN ('prepared','transferring')",
                 [migration_id.as_str()],
             )?;
+            if changed != 1 {
+                return Err(StoreError::Conflict {
+                    kind: "migration",
+                    id: format!("{migration_id} (source send transition raced)"),
+                });
+            }
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         tx.commit()?;
@@ -1831,6 +1888,11 @@ impl CoreStore {
     /// resumed the source after a failed send. The source intent is cleared
     /// (the source is proven to be the live writer again), while the durable
     /// send-invoked marker is retained as evidence.
+    ///
+    /// The proof is only valid for an active, non-terminal source record in
+    /// `transferring` before cutover/activation evidence exists. Stale proofs
+    /// after cutover, NeedsAttention, cleanup, or terminalization fail closed
+    /// and never alter the record.
     pub fn record_migration_source_resumed(
         &mut self,
         migration_id: &MigrationId,
@@ -1841,46 +1903,85 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         require_migration_operation_binding(&tx, &record, operation_id, None)?;
-        if record.send_invoked_at.is_none() {
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::Transferring
+            || record.send_invoked_at.is_none()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+            || record.intent_recorded_at.is_none()
+            || record.intent_cleared_at.is_some()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (source resumed proof before send)"),
+                id: format!(
+                    "{migration_id} (source resumed proof requires an active transferring pre-cutover source with unresolved intent)"
+                ),
             });
         }
-        if record.intent_recorded_at.is_some() && record.intent_cleared_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason='source_resumed',local_phase='rolled_back',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND intent_cleared_at IS NULL",
-                [migration_id.as_str()],
-            )?;
+        let changed = tx.execute(
+            "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason='source_resumed',local_phase='rolled_back',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND active=1 AND terminal_at IS NULL AND local_phase='transferring' AND send_invoked_at IS NOT NULL AND cutover_observed_at IS NULL AND activation_observed_at IS NULL AND activated_at IS NULL AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (source resumed transition raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         tx.commit()?;
         Ok(updated)
     }
 
-    /// Clears a source intent only when send was provably never invoked.
+    /// Clears a source intent only when send was provably never invoked and
+    /// the record is still in an active pre-send `accepted`/`prepared` phase.
+    /// Active `cleanup_pending` and `needs_attention` records must use their
+    /// explicit cleanup/finalization paths instead of bypassing quarantine.
     pub fn clear_migration_source_intent_pre_send(
         &mut self,
         migration_id: &MigrationId,
         operation_id: &OperationId,
         reason: &str,
     ) -> Result<MigrationRecord> {
+        if reason.trim().is_empty() {
+            return Err(StoreError::InvalidDomain(
+                "pre-send source intent clear requires a non-empty reason".to_owned(),
+            ));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         require_migration_operation_binding(&tx, &record, operation_id, None)?;
-        if record.send_invoked_at.is_some() {
+        if !record.active
+            || record.terminal_at.is_some()
+            || !matches!(
+                record.local_phase,
+                MigrationPhase::Accepted | MigrationPhase::Prepared
+            )
+            || migration_pre_send_boundary_reached(&record)
+            || record.send_invoked_at.is_some()
+            || record.intent_recorded_at.is_none()
+            || record.intent_cleared_at.is_some()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (send invoked; no source resume)"),
+                id: format!(
+                    "{migration_id} (pre-send intent clear requires an active non-terminal pre-send source with unresolved intent)"
+                ),
             });
         }
-        if record.intent_recorded_at.is_some() && record.intent_cleared_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason=?1,local_phase='rolled_back',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?2 AND role='source' AND send_invoked_at IS NULL AND intent_cleared_at IS NULL",
-                params![reason, migration_id.as_str()],
-            )?;
+        let changed = tx.execute(
+            "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason=?1,local_phase='rolled_back',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?2 AND role='source' AND active=1 AND terminal_at IS NULL AND local_phase IN ('accepted','prepared') AND send_invoked_at IS NULL AND cutover_observed_at IS NULL AND activation_observed_at IS NULL AND activated_at IS NULL AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL",
+            params![reason, migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (pre-send source intent clear raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         tx.commit()?;
@@ -1916,6 +2017,7 @@ impl CoreStore {
                     | MigrationPhase::Completed
                     | MigrationPhase::Refused
                     | MigrationPhase::RolledBack
+                    | MigrationPhase::CleanupPending
                     | MigrationPhase::NeedsAttention
             )
         {
@@ -2036,11 +2138,32 @@ impl CoreStore {
                 "destination record cannot carry source send marker".to_owned(),
             ));
         }
-        if record.receive_completed_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET receive_completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),cutover_observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='cutover_observed',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND receive_completed_at IS NULL AND active=1",
-                [migration_id.as_str()],
-            )?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::Transferring
+            || record.receiver_ready_at.is_none()
+            || record.receive_started_at.is_none()
+            || record.receive_completed_at.is_some()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (receive completion requires an active transferring destination awaiting receive completion)"
+                ),
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE migration_records SET receive_completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),cutover_observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='cutover_observed',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND active=1 AND terminal_at IS NULL AND local_phase='transferring' AND receiver_ready_at IS NOT NULL AND receive_started_at IS NOT NULL AND receive_completed_at IS NULL AND cutover_observed_at IS NULL AND activation_observed_at IS NULL AND activated_at IS NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (receive completion transition raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         tx.commit()?;
@@ -2058,17 +2181,32 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         require_migration_operation_binding(&tx, &record, operation_id, attempt_token)?;
-        if record.send_invoked_at.is_none() {
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::Transferring
+            || record.send_invoked_at.is_none()
+            || record.cutover_observed_at.is_some()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+            || record.intent_recorded_at.is_none()
+            || record.intent_cleared_at.is_some()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (send not invoked)"),
+                id: format!(
+                    "{migration_id} (cutover observation requires an active transferring source after send)"
+                ),
             });
         }
-        if record.cutover_observed_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET cutover_observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='cutover_observed',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND cutover_observed_at IS NULL AND active=1",
-                [migration_id.as_str()],
-            )?;
+        let changed = tx.execute(
+            "UPDATE migration_records SET cutover_observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='cutover_observed',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND active=1 AND terminal_at IS NULL AND local_phase='transferring' AND send_invoked_at IS NOT NULL AND cutover_observed_at IS NULL AND activation_observed_at IS NULL AND activated_at IS NULL AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (cutover observation transition raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         tx.commit()?;
@@ -2090,17 +2228,29 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         require_migration_operation_binding(&tx, &record, operation_id, attempt_token)?;
-        if record.receive_completed_at.is_none() {
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::CutoverObserved
+            || record.receive_completed_at.is_none()
+            || record.activation_observed_at.is_some()
+            || record.activated_at.is_some()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (receive not complete)"),
+                id: format!(
+                    "{migration_id} (activation observation requires an active cutover-observed destination after receive completion)"
+                ),
             });
         }
-        if record.activation_observed_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET activation_observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='activated',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND activation_observed_at IS NULL AND receive_completed_at IS NOT NULL AND active=1",
-                [migration_id.as_str()],
-            )?;
+        let changed = tx.execute(
+            "UPDATE migration_records SET activation_observed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='activated',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND active=1 AND terminal_at IS NULL AND local_phase='cutover_observed' AND receive_completed_at IS NOT NULL AND activation_observed_at IS NULL AND activated_at IS NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (activation observation transition raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         tx.commit()?;
@@ -2118,17 +2268,29 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         require_migration_operation_binding(&tx, &record, operation_id, attempt_token)?;
-        if record.activation_observed_at.is_none() || record.receive_completed_at.is_none() {
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::Activated
+            || record.receive_completed_at.is_none()
+            || record.activation_observed_at.is_none()
+            || record.activated_at.is_some()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (activation not observed)"),
+                id: format!(
+                    "{migration_id} (activation requires an active activated destination with observed activation proof)"
+                ),
             });
         }
-        if record.activated_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET activated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='completed',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND activated_at IS NULL AND activation_observed_at IS NOT NULL AND receive_completed_at IS NOT NULL AND active=1",
-                [migration_id.as_str()],
-            )?;
+        let changed = tx.execute(
+            "UPDATE migration_records SET activated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),local_phase='completed',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination' AND active=1 AND terminal_at IS NULL AND local_phase='activated' AND activated_at IS NULL AND activation_observed_at IS NOT NULL AND receive_completed_at IS NOT NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (activation transition raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Destination)?;
         tx.commit()?;
@@ -2149,17 +2311,28 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         require_migration_operation_binding(&tx, &record, operation_id, attempt_token)?;
-        if record.cutover_observed_at.is_none() {
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::CutoverObserved
+            || record.send_invoked_at.is_none()
+            || record.cutover_observed_at.is_none()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
-                id: format!("{migration_id} (cutover proof missing)"),
+                id: format!(
+                    "{migration_id} (source completion requires an active cutover-observed source with send and cutover proof)"
+                ),
             });
         }
-        if record.terminal_at.is_none() {
-            tx.execute(
-                "UPDATE migration_records SET local_phase='completed',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND active=1",
-                [migration_id.as_str()],
-            )?;
+        let changed = tx.execute(
+            "UPDATE migration_records SET local_phase='completed',active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='source' AND active=1 AND terminal_at IS NULL AND local_phase='cutover_observed' AND send_invoked_at IS NOT NULL AND cutover_observed_at IS NOT NULL",
+            [migration_id.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (source completion transition raced)"),
+            });
         }
         let updated = require_migration_record(&tx, migration_id, MigrationRole::Source)?;
         tx.commit()?;
@@ -2258,6 +2431,105 @@ impl CoreStore {
         Ok(updated)
     }
 
+    /// Enters the durable two-phase cleanup window for a provably pre-send
+    /// refusal/rollback. The record remains active and non-terminal until the
+    /// destructive standby cleanup is confirmed by a terminal Refused or
+    /// RolledBack transition. Cleanup failure converges through
+    /// `record_migration_needs_attention` while keeping the record active and
+    /// resolvable.
+    pub fn record_migration_cleanup_pending(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        code: &str,
+        reason: &str,
+    ) -> std::result::Result<MigrationRecord, StoreError> {
+        if reason.trim().is_empty() || code.trim().is_empty() {
+            return Err(StoreError::InvalidDomain(
+                "cleanup-pending transition requires a non-empty reason and non-empty code"
+                    .to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = require_migration_record(&tx, migration_id, role)?;
+        require_migration_operation_binding(&tx, &record, operation_id, None)?;
+        if migration_pre_send_boundary_reached(&record) {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (post-send/post-receiver-ready cleanup pending forbidden)"
+                ),
+            });
+        }
+        if record.local_phase == MigrationPhase::CleanupPending {
+            if !record.active || record.terminal_at.is_some() {
+                return Err(StoreError::Conflict {
+                    kind: "migration",
+                    id: format!("{migration_id} (cleanup pending record is not active)"),
+                });
+            }
+            if record.refusal_code.as_deref() != Some(code)
+                || record.refusal_reason.as_deref() != Some(reason)
+            {
+                let changed = tx.execute(
+                    "UPDATE migration_records SET refusal_code=?1,refusal_reason=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?3 AND role=?4 AND local_phase='cleanup_pending' AND active=1 AND terminal_at IS NULL",
+                    params![code, reason, migration_id.as_str(), role.as_str()],
+                )?;
+                if changed != 1 {
+                    return Err(StoreError::Conflict {
+                        kind: "migration",
+                        id: format!("{migration_id} (cleanup pending refresh raced)"),
+                    });
+                }
+            }
+            let updated = require_migration_record(&tx, migration_id, role)?;
+            tx.commit()?;
+            return Ok(updated);
+        }
+        if !record.active
+            || record.terminal_at.is_some()
+            || !matches!(
+                record.local_phase,
+                MigrationPhase::Accepted
+                    | MigrationPhase::Prepared
+                    | MigrationPhase::NeedsAttention
+            )
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (cleanup pending requires an active pre-send accepted/prepared/needs_attention record)"
+                ),
+            });
+        }
+        // A provably pre-send NeedsAttention record (for example a failed
+        // standby cleanup) may re-enter the cleanup window. The boundary
+        // guard above keeps post-send/post-receiver-ready NeedsAttention
+        // quarantined. Clearing resolution evidence starts a fresh cleanup
+        // attempt; the prior resolution remains in the migration event log.
+        let changed = tx.execute(
+            "UPDATE migration_records SET local_phase='cleanup_pending',refusal_code=?1,refusal_reason=?2,resolution_note=NULL,resolution_completed=NULL,resolution_recorded_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?3 AND role=?4 AND active=1 AND terminal_at IS NULL AND local_phase IN ('accepted','prepared','needs_attention')",
+            params![code, reason, migration_id.as_str(), role.as_str()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (cleanup pending transition raced)"),
+            });
+        }
+        let updated = require_migration_record(&tx, migration_id, role)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Parks an active non-terminal migration in durable NeedsAttention. A
+    /// nullable code is retained in the signature for compatibility, but a
+    /// non-empty code and reason are required together so the paired refusal
+    /// columns can never be stored as (NULL, reason) or fail as a raw SQLite
+    /// constraint error.
     pub fn record_migration_needs_attention(
         &mut self,
         migration_id: &MigrationId,
@@ -2266,9 +2538,14 @@ impl CoreStore {
         code: Option<&str>,
         reason: &str,
     ) -> Result<MigrationRecord> {
-        if reason.trim().is_empty() || code.is_some_and(|value| value.trim().is_empty()) {
+        let Some(code) = code.filter(|value| !value.trim().is_empty()) else {
             return Err(StoreError::InvalidDomain(
-                "needs-attention transition requires a reason and non-empty code".to_owned(),
+                "needs-attention transition requires a non-empty code and reason".to_owned(),
+            ));
+        };
+        if reason.trim().is_empty() {
+            return Err(StoreError::InvalidDomain(
+                "needs-attention transition requires a non-empty code and reason".to_owned(),
             ));
         }
         let tx = self
@@ -2276,9 +2553,182 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, role)?;
         require_migration_operation_binding(&tx, &record, operation_id, None)?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || matches!(
+                record.local_phase,
+                MigrationPhase::Completed | MigrationPhase::Refused | MigrationPhase::RolledBack
+            )
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (needs_attention requires an active non-terminal record)"
+                ),
+            });
+        }
+        if record.local_phase == MigrationPhase::NeedsAttention
+            && record.refusal_code.as_deref() == Some(code)
+            && record.refusal_reason.as_deref() == Some(reason)
+        {
+            tx.commit()?;
+            return Ok(record);
+        }
+        let changed = if record.local_phase == MigrationPhase::NeedsAttention {
+            tx.execute(
+                "UPDATE migration_records SET refusal_code=?1,refusal_reason=?2,resolution_note=NULL,resolution_completed=NULL,resolution_recorded_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?3 AND role=?4 AND local_phase='needs_attention' AND active=1 AND terminal_at IS NULL",
+                params![code, reason, migration_id.as_str(), role.as_str()],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE migration_records SET local_phase='needs_attention',refusal_code=?1,refusal_reason=?2,resolution_note=NULL,resolution_completed=NULL,resolution_recorded_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?3 AND role=?4 AND active=1 AND terminal_at IS NULL AND local_phase NOT IN ('completed','refused','rolled_back')",
+                params![code, reason, migration_id.as_str(), role.as_str()],
+            )?
+        };
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (needs_attention transition raced)"),
+            });
+        }
+        let updated = require_migration_record(&tx, migration_id, role)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Explicit operator resolution of a provably pre-send NeedsAttention
+    /// record (for example a failed standby cleanup) to a terminal
+    /// non-success phase (`Refused` or `RolledBack`) with durable evidence.
+    ///
+    /// Guard conditions:
+    /// - `note` must be non-empty; `terminal_phase` must be `Refused` or
+    ///   `RolledBack`;
+    /// - the record must be the bound operation's active, non-terminal
+    ///   `NeedsAttention` record with paired refusal evidence;
+    /// - the role-appropriate post-send / receiver-ready markers must all be
+    ///   absent (`!migration_pre_send_boundary_reached`). Post-send or
+    ///   ambiguous NeedsAttention stays quarantined and can never be
+    ///   terminalized, resumed, or rolled back here.
+    ///
+    /// Preserves the original refusal code/reason, stores the operator note as
+    /// `resolution_note` with `resolution_completed = 0`, clears an unresolved
+    /// source intent only because the failure is proven pre-send, frees the
+    /// per-VM active slot, and emits a resolution event.
+    pub fn finalize_migration_needs_attention_pre_send(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        terminal_phase: MigrationPhase,
+        note: &str,
+    ) -> Result<MigrationRecord> {
+        if note.trim().is_empty() {
+            return Err(StoreError::InvalidDomain(
+                "pre-send needs-attention resolution requires a non-empty note".to_owned(),
+            ));
+        }
+        if !matches!(
+            terminal_phase,
+            MigrationPhase::Refused | MigrationPhase::RolledBack
+        ) {
+            return Err(StoreError::InvalidDomain(
+                "pre-send needs-attention resolution must finalize to refused or rolled_back"
+                    .to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = require_migration_record(&tx, migration_id, role)?;
+        require_migration_operation_binding(&tx, &record, operation_id, None)?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::NeedsAttention
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (resolution requires an active needs_attention record)"
+                ),
+            });
+        }
+        if migration_pre_send_boundary_reached(&record) {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (post-send/post-receiver-ready needs_attention is quarantined)"
+                ),
+            });
+        }
+        let has_refusal_evidence = record
+            .refusal_code
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+            && record
+                .refusal_reason
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        if !has_refusal_evidence {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (pre-send resolution requires paired refusal evidence)"
+                ),
+            });
+        }
+        let intent_clear_reason = match terminal_phase {
+            MigrationPhase::Refused => "refused_pre_send",
+            MigrationPhase::RolledBack => "rolled_back_pre_send",
+            _ => unreachable!("terminal phase validated above"),
+        };
+        let changed = tx.execute(
+            "UPDATE migration_records SET local_phase=?1,resolution_note=?2,resolution_completed=0,resolution_recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_cleared_at=CASE WHEN role='source' AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL AND send_invoked_at IS NULL THEN strftime('%Y-%m-%dT%H:%M:%fZ','now') ELSE intent_cleared_at END,intent_clear_reason=CASE WHEN role='source' AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL AND send_invoked_at IS NULL THEN ?3 ELSE intent_clear_reason END,active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?4 AND role=?5 AND local_phase='needs_attention' AND active=1 AND terminal_at IS NULL",
+            params![
+                terminal_phase.as_str(),
+                note,
+                intent_clear_reason,
+                migration_id.as_str(),
+                role.as_str()
+            ],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!("{migration_id} (needs_attention pre-send resolution raced)"),
+            });
+        }
+        let prior_events: i64 = tx.query_row(
+            "SELECT count(*) FROM events WHERE kind='migration.needs_attention_resolved' AND operation_id=?1",
+            [record.operation_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let payload = serde_json::json!({
+            "migration_id": migration_id.as_str(),
+            "role": role.as_str(),
+            "completed": false,
+            "terminal_phase": terminal_phase.as_str(),
+            "note": note,
+            "previous_local_phase": record.local_phase.as_str(),
+            "refusal_code": record.refusal_code,
+            "refusal_reason": record.refusal_reason,
+            "receive_started_at": record.receive_started_at,
+            "receive_completed_at": record.receive_completed_at,
+            "cutover_observed_at": record.cutover_observed_at,
+            "activation_observed_at": record.activation_observed_at,
+            "activated_at": record.activated_at,
+        });
         tx.execute(
-            "UPDATE migration_records SET local_phase='needs_attention',refusal_code=?1,refusal_reason=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?3 AND role=?4",
-            params![code, reason, migration_id.as_str(), role.as_str()],
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'migration.needs_attention_resolved',?4)",
+            params![
+                format!(
+                    "{}:migration-resolution:{}",
+                    record.operation_id.as_str(),
+                    prior_events + 1
+                ),
+                record.operation_id.as_str(),
+                record.vm_id.as_str(),
+                canonical_json(&payload)?,
+            ],
         )?;
         let updated = require_migration_record(&tx, migration_id, role)?;
         tx.commit()?;
@@ -2307,7 +2757,10 @@ impl CoreStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let record = require_migration_record(&tx, migration_id, role)?;
         require_migration_operation_binding(&tx, &record, operation_id, None)?;
-        if record.local_phase != MigrationPhase::NeedsAttention || !record.active {
+        if record.local_phase != MigrationPhase::NeedsAttention
+            || !record.active
+            || record.terminal_at.is_some()
+        {
             return Err(StoreError::Conflict {
                 kind: "migration",
                 id: format!(
@@ -2388,6 +2841,131 @@ impl CoreStore {
             ],
         )?;
         let updated = require_migration_record(&tx, migration_id, role)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Explicit forward-completion resolution for an active `NeedsAttention`
+    /// record whose durable post-cutover proof is already present and has been
+    /// re-verified by the caller.
+    ///
+    /// This is the only path that may turn a quarantined `NeedsAttention`
+    /// record into a terminal `Completed` record. Normal progress transitions
+    /// still reject active quarantine. Destination completion requires durable
+    /// `receive_completed_at` plus `activation_observed_at` proofs and records
+    /// `activated_at` if it was not already set; source completion requires
+    /// durable `send_invoked_at` plus `cutover_observed_at` proofs and always
+    /// retains the unresolved source intent (the source must never resume
+    /// after send). Original refusal evidence is preserved and an explicit
+    /// resolution event is emitted.
+    pub fn resolve_migration_needs_attention_forward_complete(
+        &mut self,
+        migration_id: &MigrationId,
+        role: MigrationRole,
+        operation_id: &OperationId,
+        note: &str,
+    ) -> Result<MigrationRecord> {
+        if note.trim().is_empty() {
+            return Err(StoreError::InvalidDomain(
+                "migration forward-completion resolution requires a non-empty note".to_owned(),
+            ));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let record = require_migration_record(&tx, migration_id, role)?;
+        require_migration_operation_binding(&tx, &record, operation_id, None)?;
+        if !record.active
+            || record.terminal_at.is_some()
+            || record.local_phase != MigrationPhase::NeedsAttention
+        {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (forward-completion requires an active needs_attention record)"
+                ),
+            });
+        }
+        match role {
+            MigrationRole::Destination
+                if record.receive_completed_at.is_none()
+                    || record.activation_observed_at.is_none() =>
+            {
+                return Err(StoreError::Conflict {
+                    kind: "migration",
+                    id: format!(
+                        "{migration_id} (destination forward-completion requires receive-completed and activation-observed proofs)"
+                    ),
+                });
+            }
+            MigrationRole::Source
+                if record.send_invoked_at.is_none()
+                    || record.cutover_observed_at.is_none()
+                    || record.intent_recorded_at.is_none()
+                    || record.intent_cleared_at.is_some()
+                    || record.intent_clear_reason.is_some() =>
+            {
+                return Err(StoreError::Conflict {
+                    kind: "migration",
+                    id: format!(
+                        "{migration_id} (source forward-completion requires send-invoked, cutover-observed, and unresolved source intent proofs)"
+                    ),
+                });
+            }
+            _ => {}
+        }
+        let changed = match role {
+            MigrationRole::Destination => tx.execute(
+                "UPDATE migration_records SET activated_at=coalesce(activated_at,strftime('%Y-%m-%dT%H:%M:%fZ','now')),local_phase='completed',resolution_note=?1,resolution_completed=1,resolution_recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?2 AND role='destination' AND local_phase='needs_attention' AND active=1 AND terminal_at IS NULL AND receive_completed_at IS NOT NULL AND activation_observed_at IS NOT NULL",
+                params![note, migration_id.as_str()],
+            )?,
+            MigrationRole::Source => tx.execute(
+                "UPDATE migration_records SET local_phase='completed',resolution_note=?1,resolution_completed=1,resolution_recorded_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?2 AND role='source' AND local_phase='needs_attention' AND active=1 AND terminal_at IS NULL AND send_invoked_at IS NOT NULL AND cutover_observed_at IS NOT NULL AND intent_recorded_at IS NOT NULL AND intent_cleared_at IS NULL AND intent_clear_reason IS NULL",
+                params![note, migration_id.as_str()],
+            )?,
+        };
+        if changed != 1 {
+            return Err(StoreError::Conflict {
+                kind: "migration",
+                id: format!(
+                    "{migration_id} (forward-completion resolution raced or was not active)"
+                ),
+            });
+        }
+        let updated = require_migration_record(&tx, migration_id, role)?;
+        let prior_events: i64 = tx.query_row(
+            "SELECT count(*) FROM events WHERE kind='migration.needs_attention_resolved' AND operation_id=?1",
+            [record.operation_id.as_str()],
+            |row| row.get(0),
+        )?;
+        let payload = serde_json::json!({
+            "migration_id": migration_id.as_str(),
+            "role": role.as_str(),
+            "completed": true,
+            "note": note,
+            "previous_local_phase": record.local_phase.as_str(),
+            "refusal_code": updated.refusal_code,
+            "refusal_reason": updated.refusal_reason,
+            "send_invoked_at": updated.send_invoked_at,
+            "receive_started_at": updated.receive_started_at,
+            "receive_completed_at": updated.receive_completed_at,
+            "cutover_observed_at": updated.cutover_observed_at,
+            "activation_observed_at": updated.activation_observed_at,
+            "activated_at": updated.activated_at,
+        });
+        tx.execute(
+            "INSERT INTO events (event_id,sequence,operation_id,vm_id,kind,payload_json) VALUES (?1,(SELECT coalesce(max(sequence),0)+1 FROM events),?2,?3,'migration.needs_attention_resolved',?4)",
+            params![
+                format!(
+                    "{}:migration-resolution:{}",
+                    record.operation_id.as_str(),
+                    prior_events + 1
+                ),
+                record.operation_id.as_str(),
+                record.vm_id.as_str(),
+                canonical_json(&payload)?,
+            ],
+        )?;
         tx.commit()?;
         Ok(updated)
     }
@@ -3576,6 +4154,57 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
     })
 }
 
+fn validate_migration_0016_compatibility(conn: &Connection) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT migration_id,role,local_phase,refusal_code,refusal_reason,active,terminal_at FROM migration_records ORDER BY migration_id,role",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, Option<String>>(3)?,
+            row.get::<_, Option<String>>(4)?,
+            row.get::<_, i64>(5)?,
+            row.get::<_, Option<String>>(6)?,
+        ))
+    })?;
+    for row in rows {
+        let (migration_id, role, local_phase, refusal_code, refusal_reason, active, terminal_at) =
+            row?;
+        let incompatibility = if refusal_code.is_some() != refusal_reason.is_some() {
+            Some("refusal code/reason pairing is incomplete".to_owned())
+        } else if refusal_code
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+            || refusal_reason
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+        {
+            Some("refusal code/reason must be non-empty when present".to_owned())
+        } else if matches!(local_phase.as_str(), "cleanup_pending" | "needs_attention")
+            && (active != 1 || terminal_at.is_some())
+        {
+            Some(
+                "terminal/inactive needs_attention (or cleanup_pending) cannot be safely normalized because its original terminal outcome is unrecoverable"
+                    .to_owned(),
+            )
+        } else if matches!(local_phase.as_str(), "cleanup_pending" | "needs_attention")
+            && refusal_code.is_none()
+        {
+            Some("paired refusal code/reason evidence is required".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = incompatibility {
+            return Err(StoreError::Integrity(format!(
+                "cannot upgrade to migration 0016: legacy migration record {migration_id} ({role}, phase {local_phase}) is incompatible: {reason}; repair the record and reopen"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn apply_pending_migrations(conn: &mut Connection) -> Result<()> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     with_foreign_keys_disabled(conn, |conn| {
@@ -3584,6 +4213,9 @@ fn apply_pending_migrations(conn: &mut Connection) -> Result<()> {
             .iter()
             .filter(|migration| migration.version > current)
         {
+            if migration.version == 16 {
+                validate_migration_0016_compatibility(&tx)?;
+            }
             tx.execute_batch(migration.sql)?;
             tx.pragma_update(None, "user_version", migration.version)?;
             let fingerprint = schema_fingerprint(&tx)?;
@@ -4323,6 +4955,24 @@ fn validate_migration_operation_rows(conn: &Connection) -> Result<()> {
                 "migration {migration_id} refusal details are incomplete"
             )));
         }
+        if refusal_code
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+            || refusal_reason
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+        {
+            return Err(StoreError::Integrity(format!(
+                "migration {migration_id} refusal details must be non-empty"
+            )));
+        }
+        if matches!(local_phase.as_str(), "cleanup_pending" | "needs_attention")
+            && refusal_code.is_none()
+        {
+            return Err(StoreError::Integrity(format!(
+                "migration {migration_id} {local_phase} requires paired refusal evidence"
+            )));
+        }
         let active_flag = active == 1;
         if active_flag != terminal_at.is_none() {
             return Err(StoreError::Integrity(format!(
@@ -4336,6 +4986,16 @@ fn validate_migration_operation_rows(conn: &Connection) -> Result<()> {
         {
             return Err(StoreError::Integrity(format!(
                 "migration {migration_id} terminal phase lacks terminal marker"
+            )));
+        }
+        if local_phase == "cleanup_pending" && (!active_flag || terminal_at.is_some()) {
+            return Err(StoreError::Integrity(format!(
+                "migration {migration_id} cleanup_pending must be active and non-terminal"
+            )));
+        }
+        if local_phase == "needs_attention" && (!active_flag || terminal_at.is_some()) {
+            return Err(StoreError::Integrity(format!(
+                "migration {migration_id} needs_attention must be active and non-terminal"
             )));
         }
         if resolution_note.is_some() != resolution_recorded_at.is_some()
@@ -4355,7 +5015,10 @@ fn validate_migration_operation_rows(conn: &Connection) -> Result<()> {
             let phase_valid = if resolved_completed {
                 local_phase == "completed" && !active_flag && terminal_at.is_some()
             } else {
-                local_phase == "needs_attention" && active_flag && terminal_at.is_none()
+                (local_phase == "needs_attention" && active_flag && terminal_at.is_none())
+                    || (matches!(local_phase.as_str(), "refused" | "rolled_back")
+                        && !active_flag
+                        && terminal_at.is_some())
             };
             if !phase_valid {
                 return Err(StoreError::Integrity(format!(
@@ -5610,17 +6273,40 @@ type RawMigrationRow = (
 /// the send-invoked marker; for the destination it is the durable receiver
 /// readiness marker (the completion ACK after which the control plane may
 /// dispatch the source), plus every later receive/cutover/activation marker.
+/// Detect a raw canonical migration request that smuggle-marks
+/// `pause_first=true` with the shared-storage live mode. The typed Core
+/// command intentionally has no such field; this store guard preserves the
+/// contract refusal code for any synthetic/raw request that reaches
+/// acceptance without the operations facade.
+fn migration_request_sets_pause_first(request: &serde_json::Value, mode: MigrationMode) -> bool {
+    let Some(command) = request.get("command").and_then(|value| value.as_object()) else {
+        return false;
+    };
+    command.get("command").and_then(|value| value.as_str()) == Some("migrate_vm")
+        && command.get("mode").and_then(|value| value.as_str()) == Some(mode.as_str())
+        && command.get("pause_first").and_then(|value| value.as_bool()) == Some(true)
+}
+
 fn migration_pre_send_boundary_reached(record: &MigrationRecord) -> bool {
-    let post_cutover_or_ambiguous = matches!(
+    // NeedsAttention is deliberately classified by its durable role-specific
+    // markers instead of by phase alone: a cleanup failure before send (no
+    // send/receiver-ready/receive markers) remains safely resolvable, while a
+    // post-send or post-receiver-ready NeedsAttention keeps its quarantine.
+    let progressed_phase = matches!(
         record.local_phase,
         MigrationPhase::Transferring
             | MigrationPhase::CutoverObserved
             | MigrationPhase::Activated
             | MigrationPhase::Completed
-            | MigrationPhase::NeedsAttention
     );
     match record.role {
-        MigrationRole::Source => record.send_invoked_at.is_some() || post_cutover_or_ambiguous,
+        MigrationRole::Source => {
+            record.send_invoked_at.is_some()
+                || record.cutover_observed_at.is_some()
+                || record.activation_observed_at.is_some()
+                || record.activated_at.is_some()
+                || progressed_phase
+        }
         MigrationRole::Destination => {
             record.receiver_ready_at.is_some()
                 || record.receive_started_at.is_some()
@@ -5628,7 +6314,7 @@ fn migration_pre_send_boundary_reached(record: &MigrationRecord) -> bool {
                 || record.cutover_observed_at.is_some()
                 || record.activation_observed_at.is_some()
                 || record.activated_at.is_some()
-                || post_cutover_or_ambiguous
+                || progressed_phase
         }
     }
 }
@@ -6567,6 +7253,112 @@ mod tests {
         .unwrap();
         tx.commit().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-15
+    /// shape so migration 0016 compatibility handling can be exercised from a
+    /// genuine P7-3 predecessor without touching the immutable 0015 SQL.
+    fn rewind_to_version_fifteen(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            r#"
+            CREATE TABLE migration_records_0015 (
+                migration_id TEXT NOT NULL CHECK (length(trim(migration_id)) > 0),
+                role TEXT NOT NULL CHECK (role IN ('source', 'destination')),
+                operation_id TEXT NOT NULL UNIQUE REFERENCES operations(operation_id) ON DELETE RESTRICT,
+                vm_id TEXT NOT NULL REFERENCES vms(vm_id) ON DELETE RESTRICT,
+                peer_node_id TEXT NOT NULL CHECK (length(trim(peer_node_id)) > 0),
+                mode TEXT NOT NULL CHECK (mode IN ('shared_storage_memory')),
+                placement_generation INTEGER NOT NULL CHECK (placement_generation >= 1),
+                handoff_epoch INTEGER NOT NULL CHECK (handoff_epoch >= 1),
+                receiver_url TEXT NOT NULL CHECK (length(trim(receiver_url)) > 0),
+                local_phase TEXT NOT NULL CHECK (local_phase IN (
+                    'accepted', 'prepared', 'transferring', 'cutover_observed',
+                    'activated', 'completed', 'refused', 'rolled_back', 'needs_attention'
+                )),
+                intent_recorded_at TEXT,
+                intent_cleared_at TEXT,
+                intent_clear_reason TEXT,
+                send_invoked_at TEXT,
+                receiver_ready_at TEXT,
+                receive_started_at TEXT,
+                receive_completed_at TEXT,
+                cutover_observed_at TEXT,
+                activation_observed_at TEXT,
+                activated_at TEXT,
+                refusal_code TEXT,
+                refusal_reason TEXT,
+                resolution_note TEXT,
+                resolution_completed INTEGER CHECK (
+                    resolution_completed IS NULL OR resolution_completed IN (0, 1)
+                ),
+                resolution_recorded_at TEXT,
+                terminal_at TEXT,
+                active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+                PRIMARY KEY (migration_id, role),
+                CHECK (
+                    role = 'source'
+                    OR (
+                        intent_recorded_at IS NULL
+                        AND intent_cleared_at IS NULL
+                        AND intent_clear_reason IS NULL
+                        AND send_invoked_at IS NULL
+                    )
+                ),
+                CHECK ((intent_cleared_at IS NULL) = (intent_clear_reason IS NULL)),
+                CHECK ((refusal_code IS NULL) = (refusal_reason IS NULL)),
+                CHECK ((resolution_note IS NULL) = (resolution_recorded_at IS NULL)),
+                CHECK ((resolution_note IS NULL) = (resolution_completed IS NULL))
+            ) STRICT;
+            INSERT INTO migration_records_0015 (
+                migration_id, role, operation_id, vm_id, peer_node_id, mode,
+                placement_generation, handoff_epoch, receiver_url, local_phase,
+                intent_recorded_at, intent_cleared_at, intent_clear_reason, send_invoked_at,
+                receiver_ready_at, receive_started_at, receive_completed_at,
+                cutover_observed_at, activation_observed_at, activated_at,
+                refusal_code, refusal_reason, resolution_note, resolution_completed,
+                resolution_recorded_at, terminal_at, active, created_at, updated_at
+            )
+            SELECT
+                migration_id, role, operation_id, vm_id, peer_node_id, mode,
+                placement_generation, handoff_epoch, receiver_url, local_phase,
+                intent_recorded_at, intent_cleared_at, intent_clear_reason, send_invoked_at,
+                receiver_ready_at, receive_started_at, receive_completed_at,
+                cutover_observed_at, activation_observed_at, activated_at,
+                refusal_code, refusal_reason, resolution_note, resolution_completed,
+                resolution_recorded_at, terminal_at, active, created_at, updated_at
+            FROM migration_records
+            ORDER BY rowid;
+            DROP TABLE migration_records;
+            ALTER TABLE migration_records_0015 RENAME TO migration_records;
+            CREATE UNIQUE INDEX migration_records_active_vm_idx
+            ON migration_records(vm_id) WHERE active = 1;
+            CREATE INDEX migration_records_vm_role_idx ON migration_records(vm_id, role);
+            CREATE INDEX migration_records_source_intent_idx
+            ON migration_records(vm_id, role, intent_recorded_at, intent_cleared_at);
+            CREATE INDEX migration_records_terminal_idx ON migration_records(active, terminal_at);
+            DELETE FROM schema_migrations WHERE version >= 16;
+            PRAGMA user_version = 15;
+            "#,
+        )
+        .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=15",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
     }
 
     fn host(id: &str, resource_version: u64) -> HostIdentity {
@@ -12291,34 +13083,101 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(wrong_id, StoreError::InvalidDomain(_)));
-        let invalid_url = store
+        for bad_url in [
+            "tcp://127.0.0.1:49152",
+            "tcp://255.255.255.255:49152",
+            "tcp://169.254.1.2:49152",
+            "tcp://10.0.0.2:+49152",
+            "tcp://10.0.0.2:049152",
+        ] {
+            let invalid_url = store
+                .accept_migration_operation(&AcceptMigration {
+                    operation: &migration_operation(
+                        "migration:m-url:source",
+                        OperationKind::MigrateVm,
+                        "vm-1",
+                        &serde_json::json!({"migration": "m-url"}),
+                    ),
+                    request: &serde_json::json!({"migration": "m-url"}),
+                    metadata: &metadata,
+                    idempotency_scope: "migration-tests",
+                    idempotency_key: &IdempotencyKey::new("key-url").unwrap(),
+                    expected_vm_version: Some(version(1)),
+                    migration: MigrationAccept::Migrate {
+                        migration_id: &MigrationId::new("m-url").unwrap(),
+                        vm_id: &vm_id,
+                        role: MigrationRole::Source,
+                        peer_node_id: &peer,
+                        mode: MigrationMode::SharedStorageMemory,
+                        placement_generation: version(3),
+                        handoff_epoch: version(4),
+                        receiver_url: bad_url,
+                    },
+                })
+                .unwrap_err();
+            assert!(
+                invalid_url
+                    .to_string()
+                    .contains("MIGRATION_NETWORK_UNISOLATED"),
+                "{bad_url}: {invalid_url:?}"
+            );
+        }
+
+        // A raw shared-storage request carrying pause_first=true is refused
+        // with the exact contract code before journaling.
+        let pause_request = serde_json::json!({
+            "command": {
+                "command": "migrate_vm",
+                "migration_id": "m-pause",
+                "vm_id": "vm-1",
+                "role": "source",
+                "peer_node_id": "peer-node-2",
+                "mode": "shared_storage_memory",
+                "expected_placement_generation": 3,
+                "handoff_epoch": 4,
+                "receiver_url": "tcp://10.0.0.2:49152",
+                "pause_first": true
+            },
+            "expected_vm_version": 1
+        });
+        let pause_operation = migration_operation(
+            "migration:m-pause:source",
+            OperationKind::MigrateVm,
+            "vm-1",
+            &pause_request,
+        );
+        let pause_refusal = store
             .accept_migration_operation(&AcceptMigration {
-                operation: &migration_operation(
-                    "migration:m-url:source",
-                    OperationKind::MigrateVm,
-                    "vm-1",
-                    &serde_json::json!({"migration": "m-url"}),
-                ),
-                request: &serde_json::json!({"migration": "m-url"}),
+                operation: &pause_operation,
+                request: &pause_request,
                 metadata: &metadata,
                 idempotency_scope: "migration-tests",
-                idempotency_key: &IdempotencyKey::new("key-url").unwrap(),
+                idempotency_key: &IdempotencyKey::new("key-pause").unwrap(),
                 expected_vm_version: Some(version(1)),
                 migration: MigrationAccept::Migrate {
-                    migration_id: &MigrationId::new("m-url").unwrap(),
+                    migration_id: &MigrationId::new("m-pause").unwrap(),
                     vm_id: &vm_id,
                     role: MigrationRole::Source,
                     peer_node_id: &peer,
                     mode: MigrationMode::SharedStorageMemory,
                     placement_generation: version(3),
                     handoff_epoch: version(4),
-                    receiver_url: "tcp://127.0.0.1:49152",
+                    receiver_url: "tcp://10.0.0.2:49152",
                 },
             })
             .unwrap_err();
-        assert!(invalid_url
-            .to_string()
-            .contains("MIGRATION_NETWORK_UNISOLATED"));
+        assert!(matches!(
+            pause_refusal,
+            StoreError::InvalidDomain(ref message)
+                if message.contains("MIGRATION_PAUSE_FIRST_UNSUPPORTED")
+        ));
+        assert!(store
+            .migration_record(&MigrationId::new("m-pause").unwrap(), MigrationRole::Source)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .operation(&OperationId::new("migration:m-pause:source").unwrap())
+            .is_err());
 
         // Legacy generation fence applies before journaling.
         store.create_vm(&vm("vm-legacy", 1)).unwrap();
@@ -12497,15 +13356,61 @@ mod tests {
         );
         assert!(store.unresolved_source_migration_intent(&vm_id).unwrap());
 
-        // Cutover proof completes the source while retaining the intent: the
-        // source must never be resumed by local start-family work afterward.
+        // Active NeedsAttention quarantine is never erased by progress
+        // markers or terminal completion, even with send evidence present.
+        assert!(matches!(
+            store.record_migration_cutover_observed(&migration_id, &op_id, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_source_completed(&migration_id, &op_id, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.terminal_at.is_none());
+        assert!(quarantined.cutover_observed_at.is_none());
+        assert!(quarantined.has_unresolved_source_intent());
+
+        // Normal cutover proof completes an active Transferring source while
+        // retaining the intent: the source must never resume afterward.
+        store.create_vm(&vm("vm-src-complete", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-src-complete",
+            "vm-src-complete",
+            "migration:m-src-complete:source",
+            "key-src-complete",
+            &serde_json::json!({"migration": "m-src-complete"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let completed_migration = MigrationId::new("m-src-complete").unwrap();
+        let completed_vm = VmId::new("vm-src-complete").unwrap();
+        let completed_op = OperationId::new("migration:m-src-complete:source").unwrap();
+        store
+            .claim_operation(&completed_op, "attempt-src-complete")
+            .unwrap();
+        store
+            .record_migration_source_intent(&completed_migration, &completed_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&completed_migration, &completed_op, None)
+            .unwrap();
         let record = store
-            .record_migration_cutover_observed(&migration_id, &op_id, None)
+            .record_migration_cutover_observed(&completed_migration, &completed_op, None)
             .unwrap();
         assert!(record.cutover_observed_at.is_some());
         assert_eq!(record.restart_class(), MigrationRestartClass::PostCutover);
         let record = store
-            .record_migration_source_completed(&migration_id, &op_id, None)
+            .record_migration_source_completed(&completed_migration, &completed_op, None)
             .unwrap();
         assert_eq!(record.local_phase, MigrationPhase::Completed);
         assert!(!record.active);
@@ -12513,7 +13418,7 @@ mod tests {
         assert!(record.has_unresolved_source_intent());
         assert_eq!(
             store
-                .migration_start_fence_for_vm(&vm_id)
+                .migration_start_fence_for_vm(&completed_vm)
                 .unwrap()
                 .unwrap()
                 .restart_class,
@@ -12824,6 +13729,2574 @@ mod tests {
             Err(StoreError::InvalidDomain(message))
                 if message.contains("MIGRATION_PRECONDITION_FAILED")
         ));
+        accept_cancel_migration(
+            &mut store,
+            "m-dst",
+            "vm-dst",
+            MigrationRole::Destination,
+            "key-cancel-match",
+            &serde_json::json!({"cancel": "m-dst"}),
+            1,
+            3,
+            4,
+        )
+        .unwrap();
+        let cancel_dst_op = migration_cancel_operation_id(
+            &MigrationId::new("m-dst").unwrap(),
+            MigrationRole::Destination,
+        )
+        .unwrap();
+        assert!(matches!(
+            store.consume_migration_cancellation(
+                &cancel_dst_op,
+                &OperationId::new("migration:m-dst:source").unwrap(),
+                MigrationCancellationOutcome::NeedsAttention,
+            ),
+            Err(StoreError::InvalidDomain(message))
+                if message.contains("MIGRATION_PRECONDITION_FAILED")
+        ));
+        assert!(store
+            .pending_migration_cancellation(
+                &OperationId::new("migration:m-dst:destination").unwrap()
+            )
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn migration_cleanup_pending_requires_pre_send_and_blocks_new_migration() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        store.create_vm(&vm("vm-clean", 1)).unwrap();
+        let request = serde_json::json!({"migration": "m-clean"});
+        accept_destination_migration(
+            &mut store,
+            "m-clean",
+            "vm-clean",
+            "migration:m-clean:destination",
+            "key-clean",
+            &request,
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-clean").unwrap();
+        let operation_id = OperationId::new("migration:m-clean:destination").unwrap();
+        store
+            .claim_operation(&operation_id, "attempt-clean")
+            .unwrap();
+        store
+            .record_migration_standby_preparing(&migration_id, &operation_id, None)
+            .unwrap();
+
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Destination,
+                &operation_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                " ",
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Destination,
+                &operation_id,
+                " ",
+                "standby cleanup pending",
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+
+        let pending = store
+            .record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Destination,
+                &operation_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        assert_eq!(pending.local_phase, MigrationPhase::CleanupPending);
+        assert!(pending.active);
+        assert!(pending.terminal_at.is_none());
+        assert_eq!(
+            pending.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            pending.refusal_reason.as_deref(),
+            Some("standby cleanup pending")
+        );
+        assert!(pending.intent_recorded_at.is_none());
+        assert!(pending.send_invoked_at.is_none());
+        assert!(pending.receiver_ready_at.is_none());
+        assert!(pending.receive_started_at.is_none());
+        assert!(pending.receive_completed_at.is_none());
+        assert!(pending.cutover_observed_at.is_none());
+        assert!(pending.activation_observed_at.is_none());
+        assert!(pending.activated_at.is_none());
+        assert!(pending.holds_start_fence());
+        assert_eq!(pending.restart_class(), MigrationRestartClass::PreCutover);
+        assert_eq!(
+            store
+                .prepared_destination_migration_for_vm(&VmId::new("vm-clean").unwrap())
+                .unwrap()
+                .expect("cleanup-pending destination remains visible to cleanup")
+                .migration_id,
+            migration_id
+        );
+        assert!(store
+            .migration_start_fence_for_vm(&VmId::new("vm-clean").unwrap())
+            .unwrap()
+            .is_some());
+
+        // Idempotent refresh returns the same active non-terminal state and
+        // may update refusal evidence without clearing the record.
+        let same = store
+            .record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Destination,
+                &operation_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        assert_eq!(same, pending);
+        let refreshed = store
+            .record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Destination,
+                &operation_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup still pending",
+            )
+            .unwrap();
+        assert_eq!(refreshed.local_phase, MigrationPhase::CleanupPending);
+        assert!(refreshed.active);
+        assert!(refreshed.terminal_at.is_none());
+        assert_eq!(
+            refreshed.refusal_reason.as_deref(),
+            Some("standby cleanup still pending")
+        );
+
+        // Reopen integrity validation accepts active cleanup_pending with
+        // paired refusal evidence.
+        drop(store);
+        let mut store = CoreStore::open_existing(&path).unwrap();
+        let reopened = store
+            .migration_record(&migration_id, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.local_phase, MigrationPhase::CleanupPending);
+        assert!(reopened.active);
+        assert!(reopened.terminal_at.is_none());
+        assert_eq!(
+            reopened.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            reopened.refusal_reason.as_deref(),
+            Some("standby cleanup still pending")
+        );
+
+        // Active cleanup_pending keeps the per-VM active migration slot
+        // occupied, so a new migration cannot start while standby cleanup is
+        // unresolved.
+        let second = accept_source_migration(
+            &mut store,
+            "m-clean-second",
+            "vm-clean",
+            "migration:m-clean-second:source",
+            "key-clean-second",
+            &serde_json::json!({"migration": "m-clean-second"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            second,
+            StoreError::Conflict {
+                kind: "migration",
+                ..
+            }
+        ));
+
+        // Destination receiver-ready is post-pre-send boundary: cleanup
+        // pending must be refused and leave the record unchanged.
+        store.create_vm(&vm("vm-clean-ready", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-clean-ready",
+            "vm-clean-ready",
+            "migration:m-clean-ready:destination",
+            "key-clean-ready",
+            &serde_json::json!({"migration": "m-clean-ready"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let ready_migration = MigrationId::new("m-clean-ready").unwrap();
+        let ready_op = OperationId::new("migration:m-clean-ready:destination").unwrap();
+        store
+            .claim_operation(&ready_op, "attempt-clean-ready")
+            .unwrap();
+        store
+            .record_migration_standby_preparing(&ready_migration, &ready_op, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&ready_migration, &ready_op, None)
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &ready_migration,
+                MigrationRole::Destination,
+                &ready_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "must not enter cleanup pending after receiver ready",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let ready = store
+            .migration_record(&ready_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.local_phase, MigrationPhase::Prepared);
+        assert!(ready.receiver_ready_at.is_some());
+
+        // Source send-invoked is post-pre-send boundary: cleanup pending must
+        // be refused and must not clear the send marker or intent.
+        store.create_vm(&vm("vm-clean-send", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-clean-send",
+            "vm-clean-send",
+            "migration:m-clean-send:source",
+            "key-clean-send",
+            &serde_json::json!({"migration": "m-clean-send"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let send_migration = MigrationId::new("m-clean-send").unwrap();
+        let send_op = OperationId::new("migration:m-clean-send:source").unwrap();
+        store
+            .claim_operation(&send_op, "attempt-clean-send")
+            .unwrap();
+        store
+            .record_migration_source_intent(&send_migration, &send_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&send_migration, &send_op, None)
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &send_migration,
+                MigrationRole::Source,
+                &send_op,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                "must not enter cleanup pending after send",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let sent = store
+            .migration_record(&send_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.local_phase, MigrationPhase::Transferring);
+        assert!(sent.send_invoked_at.is_some());
+        assert!(sent.has_unresolved_source_intent());
+
+        // A missing or whitespace-only code is rejected before any transition;
+        // cleanup_pending always carries paired refusal code/reason evidence.
+        store.create_vm(&vm("vm-clean-empty", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-clean-empty",
+            "vm-clean-empty",
+            "migration:m-clean-empty:destination",
+            "key-clean-empty",
+            &serde_json::json!({"migration": "m-clean-empty"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let empty_migration = MigrationId::new("m-clean-empty").unwrap();
+        let empty_op = OperationId::new("migration:m-clean-empty:destination").unwrap();
+        store
+            .claim_operation(&empty_op, "attempt-clean-empty")
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &empty_migration,
+                MigrationRole::Destination,
+                &empty_op,
+                "  ",
+                "cleanup pending without a code",
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        let unchanged = store
+            .migration_record(&empty_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::Accepted);
+        assert!(unchanged.refusal_code.is_none());
+        assert!(unchanged.refusal_reason.is_none());
+    }
+
+    #[test]
+    fn migration_source_cleanup_pending_stays_pre_send_and_blocks_send() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        store.create_vm(&vm("vm-clean-source", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-clean-source",
+            "vm-clean-source",
+            "migration:m-clean-source:source",
+            "key-clean-source",
+            &serde_json::json!({"migration": "m-clean-source"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-clean-source").unwrap();
+        let operation_id = OperationId::new("migration:m-clean-source:source").unwrap();
+        store
+            .claim_operation(&operation_id, "attempt-clean-source")
+            .unwrap();
+        store
+            .record_migration_source_intent(&migration_id, &operation_id, None)
+            .unwrap();
+        let pending = store
+            .record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "source cleanup pending",
+            )
+            .unwrap();
+        assert_eq!(pending.local_phase, MigrationPhase::CleanupPending);
+        assert!(pending.active);
+        assert!(pending.terminal_at.is_none());
+        assert!(pending.intent_recorded_at.is_some());
+        assert!(pending.send_invoked_at.is_none());
+        assert!(pending.holds_start_fence());
+        assert_eq!(pending.restart_class(), MigrationRestartClass::PreSend);
+        let fence = store
+            .migration_start_fence_for_vm(&VmId::new("vm-clean-source").unwrap())
+            .unwrap()
+            .expect("source cleanup pending retains unresolved intent fence");
+        assert_eq!(fence.phase, MigrationPhase::CleanupPending);
+        assert_eq!(fence.restart_class, MigrationRestartClass::PreSend);
+        assert!(matches!(
+            store.record_migration_send_invoked(&migration_id, &operation_id, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let finalized = store
+            .record_migration_rolled_back(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                "source cleanup complete",
+            )
+            .unwrap();
+        assert_eq!(finalized.local_phase, MigrationPhase::RolledBack);
+        assert!(!finalized.active);
+        assert!(finalized.terminal_at.is_some());
+        assert!(finalized.intent_cleared_at.is_some());
+        assert_eq!(
+            finalized.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            finalized.refusal_reason.as_deref(),
+            Some("source cleanup pending")
+        );
+        assert!(!finalized.has_unresolved_source_intent());
+        assert!(!finalized.holds_start_fence());
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened
+                .migration_record(&migration_id, MigrationRole::Source)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::RolledBack
+        );
+    }
+
+    #[test]
+    fn migration_cleanup_pending_finalizes_or_resolves_cleanup_failure() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        // Cleanup succeeded before a terminal pre-send refusal.
+        store.create_vm(&vm("vm-clean-refused", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-clean-refused",
+            "vm-clean-refused",
+            "migration:m-clean-refused:destination",
+            "key-clean-refused",
+            &serde_json::json!({"migration": "m-clean-refused"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let refused_migration = MigrationId::new("m-clean-refused").unwrap();
+        let refused_op = OperationId::new("migration:m-clean-refused:destination").unwrap();
+        store
+            .claim_operation(&refused_op, "attempt-clean-refused")
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &refused_migration,
+                MigrationRole::Destination,
+                &refused_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        let refused = store
+            .record_migration_refused(
+                &refused_migration,
+                MigrationRole::Destination,
+                &refused_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup complete; destination refused",
+            )
+            .unwrap();
+        assert_eq!(refused.local_phase, MigrationPhase::Refused);
+        assert!(!refused.active);
+        assert!(refused.terminal_at.is_some());
+        assert_eq!(
+            refused.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert!(!refused.holds_start_fence());
+        assert!(store
+            .active_migration_for_vm(&VmId::new("vm-clean-refused").unwrap())
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &refused_migration,
+                MigrationRole::Destination,
+                &refused_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "terminal record must not re-enter cleanup",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+
+        // Cleanup succeeded before a terminal pre-send rollback; paired
+        // cleanup refusal evidence remains integrity-valid.
+        store.create_vm(&vm("vm-clean-rolled", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-clean-rolled",
+            "vm-clean-rolled",
+            "migration:m-clean-rolled:destination",
+            "key-clean-rolled",
+            &serde_json::json!({"migration": "m-clean-rolled"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let rolled_migration = MigrationId::new("m-clean-rolled").unwrap();
+        let rolled_op = OperationId::new("migration:m-clean-rolled:destination").unwrap();
+        store
+            .claim_operation(&rolled_op, "attempt-clean-rolled")
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &rolled_migration,
+                MigrationRole::Destination,
+                &rolled_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        let rolled = store
+            .record_migration_rolled_back(
+                &rolled_migration,
+                MigrationRole::Destination,
+                &rolled_op,
+                "standby cleanup complete; destination rolled back",
+            )
+            .unwrap();
+        assert_eq!(rolled.local_phase, MigrationPhase::RolledBack);
+        assert!(!rolled.active);
+        assert!(rolled.terminal_at.is_some());
+        assert_eq!(
+            rolled.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            rolled.refusal_reason.as_deref(),
+            Some("standby cleanup pending")
+        );
+        assert!(!rolled.holds_start_fence());
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &rolled_migration,
+                MigrationRole::Destination,
+                &rolled_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "terminal record must not re-enter cleanup",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+
+        // Cleanup failed after entering cleanup_pending: NeedsAttention remains
+        // active and non-terminal, cannot complete without activation proof,
+        // and can be resolved for operator inspection.
+        store.create_vm(&vm("vm-clean-failed", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-clean-failed",
+            "vm-clean-failed",
+            "migration:m-clean-failed:destination",
+            "key-clean-failed",
+            &serde_json::json!({"migration": "m-clean-failed"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let failed_migration = MigrationId::new("m-clean-failed").unwrap();
+        let failed_op = OperationId::new("migration:m-clean-failed:destination").unwrap();
+        store
+            .claim_operation(&failed_op, "attempt-clean-failed")
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        let attention = store
+            .record_migration_needs_attention(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "standby cleanup failed",
+            )
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(attention.active);
+        assert!(attention.terminal_at.is_none());
+        assert!(attention.holds_start_fence());
+        assert!(store
+            .migration_start_fence_for_vm(&VmId::new("vm-clean-failed").unwrap())
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            store.resolve_migration_needs_attention(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                true,
+                "must not mark completed without activation proof",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let resolved = store
+            .resolve_migration_needs_attention(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                false,
+                "operator inspected failed standby cleanup",
+            )
+            .unwrap();
+        assert_eq!(resolved.local_phase, MigrationPhase::NeedsAttention);
+        assert!(resolved.active);
+        assert!(resolved.terminal_at.is_none());
+        assert_eq!(resolved.resolution_completed, Some(false));
+        let blocked = accept_source_migration(
+            &mut store,
+            "m-clean-failed-second",
+            "vm-clean-failed",
+            "migration:m-clean-failed-second:source",
+            "key-clean-failed-second",
+            &serde_json::json!({"migration": "m-clean-failed-second"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            blocked,
+            StoreError::Conflict {
+                kind: "migration",
+                ..
+            }
+        ));
+
+        // A pre-send cleanup-failure NeedsAttention can explicitly retry the
+        // cleanup window. The retry clears the superseded inspection note and
+        // keeps the record active/non-terminal.
+        let retried = store
+            .record_migration_cleanup_pending(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup retry pending",
+            )
+            .unwrap();
+        assert_eq!(retried.local_phase, MigrationPhase::CleanupPending);
+        assert!(retried.active);
+        assert!(retried.terminal_at.is_none());
+        assert!(retried.resolution_note.is_none());
+        assert_eq!(
+            retried.refusal_reason.as_deref(),
+            Some("standby cleanup retry pending")
+        );
+        // A second cleanup failure parks NeedsAttention again; the explicit
+        // pre-send finalize path then closes it as RolledBack with an operator
+        // evidence note while preserving refusal evidence and freeing the VM.
+        let second_attention = store
+            .record_migration_needs_attention(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "standby cleanup retry failed",
+            )
+            .unwrap();
+        assert_eq!(second_attention.local_phase, MigrationPhase::NeedsAttention);
+        let final_note = "operator confirmed pre-send standby cleanup failure";
+        let finalized = store
+            .finalize_migration_needs_attention_pre_send(
+                &failed_migration,
+                MigrationRole::Destination,
+                &failed_op,
+                MigrationPhase::RolledBack,
+                final_note,
+            )
+            .unwrap();
+        assert_eq!(finalized.local_phase, MigrationPhase::RolledBack);
+        assert!(!finalized.active);
+        assert!(finalized.terminal_at.is_some());
+        assert_eq!(finalized.resolution_note.as_deref(), Some(final_note));
+        assert_eq!(finalized.resolution_completed, Some(false));
+        assert_eq!(
+            finalized.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            finalized.refusal_reason.as_deref(),
+            Some("standby cleanup retry failed")
+        );
+        assert!(!finalized.holds_start_fence());
+        assert!(store
+            .active_migration_for_vm(&VmId::new("vm-clean-failed").unwrap())
+            .unwrap()
+            .is_none());
+
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let reopened_failed = reopened
+            .migration_record(&failed_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened_failed.local_phase, MigrationPhase::RolledBack);
+        assert_eq!(reopened_failed.resolution_note.as_deref(), Some(final_note));
+        assert_eq!(
+            reopened
+                .migration_record(&rolled_migration, MigrationRole::Destination)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::RolledBack
+        );
+    }
+
+    #[test]
+    fn migration_pre_send_needs_attention_finalize_clears_source_intent_and_frees_vm() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        store.create_vm(&vm("vm-resolve-src", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-resolve-src",
+            "vm-resolve-src",
+            "migration:m-resolve-src:source",
+            "key-resolve-src",
+            &serde_json::json!({"migration": "m-resolve-src"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-resolve-src").unwrap();
+        let operation_id = OperationId::new("migration:m-resolve-src:source").unwrap();
+        store
+            .claim_operation(&operation_id, "attempt-resolve-src")
+            .unwrap();
+        store
+            .record_migration_source_intent(&migration_id, &operation_id, None)
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "source cleanup pending",
+            )
+            .unwrap();
+        let attention = store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "source cleanup failed",
+            )
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(attention.active);
+        assert!(attention.terminal_at.is_none());
+        assert!(attention.has_unresolved_source_intent());
+        assert!(attention.holds_start_fence());
+        assert!(matches!(
+            store.record_migration_send_invoked(&migration_id, &operation_id, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let inspected = store
+            .resolve_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                false,
+                "operator inspected pre-send cleanup failure",
+            )
+            .unwrap();
+        assert_eq!(inspected.local_phase, MigrationPhase::NeedsAttention);
+        assert_eq!(inspected.resolution_completed, Some(false));
+        assert!(inspected.has_unresolved_source_intent());
+
+        for invalid_phase in [
+            MigrationPhase::Completed,
+            MigrationPhase::NeedsAttention,
+            MigrationPhase::CleanupPending,
+        ] {
+            assert!(matches!(
+                store.finalize_migration_needs_attention_pre_send(
+                    &migration_id,
+                    MigrationRole::Source,
+                    &operation_id,
+                    invalid_phase,
+                    "must only finalize to refused or rolled_back",
+                ),
+                Err(StoreError::InvalidDomain(_))
+            ));
+        }
+        assert!(matches!(
+            store.finalize_migration_needs_attention_pre_send(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                MigrationPhase::Refused,
+                " ",
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+
+        let note = "operator confirmed pre-send source cleanup complete";
+        let finalized = store
+            .finalize_migration_needs_attention_pre_send(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                MigrationPhase::Refused,
+                note,
+            )
+            .unwrap();
+        assert_eq!(finalized.local_phase, MigrationPhase::Refused);
+        assert!(!finalized.active);
+        assert!(finalized.terminal_at.is_some());
+        assert_eq!(finalized.resolution_note.as_deref(), Some(note));
+        assert_eq!(finalized.resolution_completed, Some(false));
+        assert_eq!(
+            finalized.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            finalized.refusal_reason.as_deref(),
+            Some("source cleanup failed")
+        );
+        assert_eq!(
+            finalized.intent_clear_reason.as_deref(),
+            Some("refused_pre_send")
+        );
+        assert!(finalized.intent_cleared_at.is_some());
+        assert!(!finalized.has_unresolved_source_intent());
+        assert!(!finalized.holds_start_fence());
+        assert!(store
+            .migration_start_fence_for_vm(&VmId::new("vm-resolve-src").unwrap())
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            store.finalize_migration_needs_attention_pre_send(
+                &migration_id,
+                MigrationRole::Source,
+                &operation_id,
+                MigrationPhase::RolledBack,
+                "second finalization must fail closed",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let payload_json: String = store
+            .conn
+            .query_row(
+                "SELECT payload_json FROM events WHERE kind='migration.needs_attention_resolved' AND operation_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [operation_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload["completed"], serde_json::json!(false));
+        assert_eq!(payload["terminal_phase"], serde_json::json!("refused"));
+        assert_eq!(payload["note"], serde_json::json!(note));
+        assert_eq!(
+            payload["refusal_code"],
+            serde_json::json!("MIGRATION_PRECONDITION_FAILED")
+        );
+
+        // Terminal pre-send refusal cleared the source intent and active slot,
+        // so a new migration for the same VM is accepted.
+        accept_source_migration(
+            &mut store,
+            "m-resolve-src-next",
+            "vm-resolve-src",
+            "migration:m-resolve-src-next:source",
+            "key-resolve-src-next",
+            &serde_json::json!({"migration": "m-resolve-src-next"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let persisted = reopened
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.local_phase, MigrationPhase::Refused);
+        assert!(!persisted.active);
+        assert_eq!(persisted.resolution_note.as_deref(), Some(note));
+        assert_eq!(persisted.resolution_completed, Some(false));
+        assert!(!persisted.has_unresolved_source_intent());
+    }
+
+    #[test]
+    fn migration_post_send_needs_attention_stays_quarantined() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        // Source post-send ambiguity: no cleanup retry, refusal, rollback,
+        // source resume, or pre-send finalization is permitted.
+        store.create_vm(&vm("vm-post-src", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-post-src",
+            "vm-post-src",
+            "migration:m-post-src:source",
+            "key-post-src",
+            &serde_json::json!({"migration": "m-post-src"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let src_migration = MigrationId::new("m-post-src").unwrap();
+        let src_op = OperationId::new("migration:m-post-src:source").unwrap();
+        store.claim_operation(&src_op, "attempt-post-src").unwrap();
+        store
+            .record_migration_source_intent(&src_migration, &src_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&src_migration, &src_op, None)
+            .unwrap();
+        let src_attention = store
+            .record_migration_needs_attention(
+                &src_migration,
+                MigrationRole::Source,
+                &src_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "post-send outcome ambiguous",
+            )
+            .unwrap();
+        assert_eq!(src_attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(src_attention.send_invoked_at.is_some());
+        assert!(src_attention.has_unresolved_source_intent());
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &src_migration,
+                MigrationRole::Source,
+                &src_op,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                "post-send must not enter cleanup pending",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_refused(
+                &src_migration,
+                MigrationRole::Source,
+                &src_op,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                "post-send needs_attention is not refused",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_rolled_back(
+                &src_migration,
+                MigrationRole::Source,
+                &src_op,
+                "post-send needs_attention is not rolled back",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        for terminal_phase in [MigrationPhase::Refused, MigrationPhase::RolledBack] {
+            assert!(matches!(
+                store.finalize_migration_needs_attention_pre_send(
+                    &src_migration,
+                    MigrationRole::Source,
+                    &src_op,
+                    terminal_phase,
+                    "post-send ambiguity cannot be finalized pre-send",
+                ),
+                Err(StoreError::Conflict { .. })
+            ));
+        }
+        assert!(matches!(
+            store.resolve_migration_needs_attention(
+                &src_migration,
+                MigrationRole::Source,
+                &src_op,
+                true,
+                "send without cutover cannot complete",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(&src_migration, &src_op, "not pre-send"),
+            Err(StoreError::Conflict { .. })
+        ));
+        let inspected = store
+            .resolve_migration_needs_attention(
+                &src_migration,
+                MigrationRole::Source,
+                &src_op,
+                false,
+                "inspection preserves post-send quarantine",
+            )
+            .unwrap();
+        assert_eq!(inspected.local_phase, MigrationPhase::NeedsAttention);
+        assert!(inspected.active);
+        assert!(inspected.has_unresolved_source_intent());
+        assert!(matches!(
+            accept_source_migration(
+                &mut store,
+                "m-post-src-next",
+                "vm-post-src",
+                "migration:m-post-src-next:source",
+                "key-post-src-next",
+                &serde_json::json!({"migration": "m-post-src-next"}),
+                1,
+                &metadata,
+                3,
+                4,
+            ),
+            Err(StoreError::Conflict {
+                kind: "migration",
+                ..
+            })
+        ));
+
+        // Destination post-receive NeesAttention: receiver_ready and receive
+        // markers quarantine every rollback/refusal/cleanup-finalization path.
+        store.create_vm(&vm("vm-post-dst", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-post-dst",
+            "vm-post-dst",
+            "migration:m-post-dst:destination",
+            "key-post-dst",
+            &serde_json::json!({"migration": "m-post-dst"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let dst_migration = MigrationId::new("m-post-dst").unwrap();
+        let dst_op = OperationId::new("migration:m-post-dst:destination").unwrap();
+        store.claim_operation(&dst_op, "attempt-post-dst").unwrap();
+        store
+            .record_migration_standby_preparing(&dst_migration, &dst_op, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&dst_migration, &dst_op, None)
+            .unwrap();
+        store
+            .record_migration_receive_started(&dst_migration, &dst_op, None)
+            .unwrap();
+        let dst_attention = store
+            .record_migration_needs_attention(
+                &dst_migration,
+                MigrationRole::Destination,
+                &dst_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "post-receive outcome ambiguous",
+            )
+            .unwrap();
+        assert_eq!(dst_attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(dst_attention.receiver_ready_at.is_some());
+        assert!(dst_attention.receive_started_at.is_some());
+        assert!(matches!(
+            store.record_migration_cleanup_pending(
+                &dst_migration,
+                MigrationRole::Destination,
+                &dst_op,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                "post-receive must not enter cleanup pending",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_refused(
+                &dst_migration,
+                MigrationRole::Destination,
+                &dst_op,
+                "MIGRATION_CUTOVER_UNKNOWN",
+                "post-receive needs_attention is not refused",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_rolled_back(
+                &dst_migration,
+                MigrationRole::Destination,
+                &dst_op,
+                "post-receive needs_attention is not rolled back",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.finalize_migration_needs_attention_pre_send(
+                &dst_migration,
+                MigrationRole::Destination,
+                &dst_op,
+                MigrationPhase::Refused,
+                "post-receive ambiguity cannot be finalized pre-send",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.resolve_migration_needs_attention(
+                &dst_migration,
+                MigrationRole::Destination,
+                &dst_op,
+                true,
+                "no activation proof",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened
+                .migration_record(&src_migration, MigrationRole::Source)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::NeedsAttention
+        );
+        assert!(reopened
+            .unresolved_source_migration_intent(&VmId::new("vm-post-src").unwrap())
+            .unwrap());
+        assert_eq!(
+            reopened
+                .migration_record(&dst_migration, MigrationRole::Destination)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::NeedsAttention
+        );
+    }
+
+    #[test]
+    fn migration_needs_attention_requires_active_record_and_stores_paired_refusal() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+        store.create_vm(&vm("vm-attn", 1)).unwrap();
+        accept_destination_migration(
+            &mut store,
+            "m-attn",
+            "vm-attn",
+            "migration:m-attn:destination",
+            "key-attn",
+            &serde_json::json!({"migration": "m-attn"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let migration_id = MigrationId::new("m-attn").unwrap();
+        let op_id = OperationId::new("migration:m-attn:destination").unwrap();
+        store.claim_operation(&op_id, "attempt-attn").unwrap();
+
+        // Missing/blank code or reason is a typed InvalidDomain, never a raw
+        // SQLite paired-column constraint failure.
+        for (code, reason) in [
+            (None, "reason with missing code"),
+            (Some(" "), "reason with blank code"),
+            (Some("MIGRATION_PRECONDITION_FAILED"), " "),
+        ] {
+            assert!(matches!(
+                store.record_migration_needs_attention(
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &op_id,
+                    code,
+                    reason,
+                ),
+                Err(StoreError::InvalidDomain(_))
+            ));
+        }
+        let unchanged = store
+            .migration_record(&migration_id, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::Accepted);
+        assert!(unchanged.refusal_code.is_none());
+        assert!(unchanged.refusal_reason.is_none());
+
+        let first = store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "first failure",
+            )
+            .unwrap();
+        assert!(
+            store
+                .record_migration_needs_attention(
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &op_id,
+                    Some("MIGRATION_PRECONDITION_FAILED"),
+                    "first failure",
+                )
+                .unwrap()
+                == first
+        );
+        let resolved = store
+            .resolve_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                false,
+                "operator inspected",
+            )
+            .unwrap();
+        let same_after_resolution = store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "first failure",
+            )
+            .unwrap();
+        assert_eq!(
+            same_after_resolution.resolution_note.as_deref(),
+            resolved.resolution_note.as_deref()
+        );
+        let changed = store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "second failure",
+            )
+            .unwrap();
+        assert_eq!(changed.local_phase, MigrationPhase::NeedsAttention);
+        assert!(changed.active);
+        assert!(changed.terminal_at.is_none());
+        assert!(changed.resolution_note.is_none());
+        assert_eq!(
+            changed.refusal_code.as_deref(),
+            Some("MIGRATION_CUTOVER_UNKNOWN")
+        );
+        assert_eq!(changed.refusal_reason.as_deref(), Some("second failure"));
+
+        // Pre-send refusal terminalizes from NeedsAttention; a terminal record
+        // can never be overwritten back to NeedsAttention.
+        let refused = store
+            .record_migration_refused(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "MIGRATION_PRECONDITION_FAILED",
+                "refused after inspection",
+            )
+            .unwrap();
+        assert_eq!(refused.local_phase, MigrationPhase::Refused);
+        assert!(!refused.active);
+        assert!(refused.terminal_at.is_some());
+        assert!(matches!(
+            store.record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "must not overwrite terminal record",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let persisted = store
+            .migration_record(&migration_id, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.local_phase, MigrationPhase::Refused);
+        assert!(!persisted.active);
+        assert_eq!(
+            persisted.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        assert_eq!(
+            persisted.refusal_reason.as_deref(),
+            Some("refused after inspection")
+        );
+    }
+
+    #[test]
+    fn migration_source_markers_reject_terminal_or_inactive_records() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        // Terminal source after typed resume: both marker writes fail closed
+        // instead of silently zero-row updating.
+        store.create_vm(&vm("vm-src-terminal", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-src-terminal",
+            "vm-src-terminal",
+            "migration:m-src-terminal:source",
+            "key-src-terminal",
+            &serde_json::json!({"migration": "m-src-terminal"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let terminal_migration = MigrationId::new("m-src-terminal").unwrap();
+        let terminal_op = OperationId::new("migration:m-src-terminal:source").unwrap();
+        store
+            .claim_operation(&terminal_op, "attempt-src-terminal")
+            .unwrap();
+        store
+            .record_migration_source_intent(&terminal_migration, &terminal_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&terminal_migration, &terminal_op, None)
+            .unwrap();
+        let resumed = store
+            .record_migration_source_resumed(&terminal_migration, &terminal_op)
+            .unwrap();
+        assert_eq!(resumed.local_phase, MigrationPhase::RolledBack);
+        assert!(!resumed.active);
+        assert!(matches!(
+            store.record_migration_source_intent(&terminal_migration, &terminal_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_send_invoked(&terminal_migration, &terminal_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let unchanged = store
+            .migration_record(&terminal_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::RolledBack);
+        assert!(!unchanged.active);
+
+        // Terminal pre-send source refusal: intent write cannot resurrect it.
+        store.create_vm(&vm("vm-src-refused", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-src-refused",
+            "vm-src-refused",
+            "migration:m-src-refused:source",
+            "key-src-refused",
+            &serde_json::json!({"migration": "m-src-refused"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let refused_migration = MigrationId::new("m-src-refused").unwrap();
+        let refused_op = OperationId::new("migration:m-src-refused:source").unwrap();
+        store
+            .claim_operation(&refused_op, "attempt-src-refused")
+            .unwrap();
+        store
+            .record_migration_source_intent(&refused_migration, &refused_op, None)
+            .unwrap();
+        store
+            .record_migration_refused(
+                &refused_migration,
+                MigrationRole::Source,
+                &refused_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "pre-send source refused",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_intent(&refused_migration, &refused_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_send_invoked(&refused_migration, &refused_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let unchanged = store
+            .migration_record(&refused_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::Refused);
+        assert!(!unchanged.active);
+
+        // Terminal refusal with no recorded intent: source_intent must not
+        // silently succeed with a zero-row update.
+        store.create_vm(&vm("vm-src-no-intent", 1)).unwrap();
+        accept_source_migration(
+            &mut store,
+            "m-src-no-intent",
+            "vm-src-no-intent",
+            "migration:m-src-no-intent:source",
+            "key-src-no-intent",
+            &serde_json::json!({"migration": "m-src-no-intent"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let no_intent_migration = MigrationId::new("m-src-no-intent").unwrap();
+        let no_intent_op = OperationId::new("migration:m-src-no-intent:source").unwrap();
+        store
+            .claim_operation(&no_intent_op, "attempt-src-no-intent")
+            .unwrap();
+        store
+            .record_migration_refused(
+                &no_intent_migration,
+                MigrationRole::Source,
+                &no_intent_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "refused before intent",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_intent(&no_intent_migration, &no_intent_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let unchanged = store
+            .migration_record(&no_intent_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::Refused);
+        assert!(unchanged.intent_recorded_at.is_none());
+    }
+
+    #[test]
+    fn migration_reopen_integrity_rejects_corrupt_attention_and_cleanup_phases() {
+        let metadata = migration_metadata(None);
+        let needs_attention_corruptions = [
+            (
+                "terminal needs_attention",
+                "UPDATE migration_records SET active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id='m-corrupt' AND role='destination'",
+            ),
+            (
+                "missing refusal evidence",
+                "UPDATE migration_records SET refusal_code=NULL,refusal_reason=NULL WHERE migration_id='m-corrupt' AND role='destination'",
+            ),
+            (
+                "empty refusal evidence",
+                "UPDATE migration_records SET refusal_code=' ',refusal_reason=' ' WHERE migration_id='m-corrupt' AND role='destination'",
+            ),
+        ];
+        for (label, corruption) in needs_attention_corruptions {
+            let (_directory, path, mut store) = new_store();
+            store.create_vm(&vm("vm-corrupt", 1)).unwrap();
+            accept_destination_migration(
+                &mut store,
+                "m-corrupt",
+                "vm-corrupt",
+                "migration:m-corrupt:destination",
+                "key-corrupt",
+                &serde_json::json!({"migration": "m-corrupt"}),
+                1,
+                &metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new("m-corrupt").unwrap();
+            let op_id = OperationId::new("migration:m-corrupt:destination").unwrap();
+            store.claim_operation(&op_id, "attempt-corrupt").unwrap();
+            store
+                .record_migration_needs_attention(
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &op_id,
+                    Some("MIGRATION_PRECONDITION_FAILED"),
+                    "valid attention before corruption",
+                )
+                .unwrap();
+            store
+                .conn
+                .pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            store.conn.execute_batch(corruption).unwrap();
+            drop(store);
+            let error = CoreStore::open_existing(&path)
+                .err()
+                .expect("corrupt needs_attention store must fail reopen");
+            assert!(
+                matches!(error, StoreError::Integrity(_)),
+                "{label}: expected Integrity, got {error:?}"
+            );
+        }
+
+        let cleanup_corruptions = [
+            (
+                "terminal cleanup_pending",
+                "UPDATE migration_records SET active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id='m-corrupt' AND role='destination'",
+            ),
+            (
+                "cleanup_pending without refusal evidence",
+                "UPDATE migration_records SET refusal_code=NULL,refusal_reason=NULL WHERE migration_id='m-corrupt' AND role='destination'",
+            ),
+            (
+                "cleanup_pending with empty refusal evidence",
+                "UPDATE migration_records SET refusal_code=' ',refusal_reason=' ' WHERE migration_id='m-corrupt' AND role='destination'",
+            ),
+        ];
+        for (label, corruption) in cleanup_corruptions {
+            let (_directory, path, mut store) = new_store();
+            store.create_vm(&vm("vm-corrupt", 1)).unwrap();
+            accept_destination_migration(
+                &mut store,
+                "m-corrupt",
+                "vm-corrupt",
+                "migration:m-corrupt:destination",
+                "key-corrupt",
+                &serde_json::json!({"migration": "m-corrupt"}),
+                1,
+                &metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new("m-corrupt").unwrap();
+            let op_id = OperationId::new("migration:m-corrupt:destination").unwrap();
+            store.claim_operation(&op_id, "attempt-corrupt").unwrap();
+            store
+                .record_migration_cleanup_pending(
+                    &migration_id,
+                    MigrationRole::Destination,
+                    &op_id,
+                    "MIGRATION_PRECONDITION_FAILED",
+                    "valid cleanup pending before corruption",
+                )
+                .unwrap();
+            store
+                .conn
+                .pragma_update(None, "ignore_check_constraints", true)
+                .unwrap();
+            store.conn.execute_batch(corruption).unwrap();
+            drop(store);
+            let error = CoreStore::open_existing(&path)
+                .err()
+                .expect("corrupt cleanup_pending store must fail reopen");
+            assert!(
+                matches!(error, StoreError::Integrity(_)),
+                "{label}: expected Integrity, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn migration_source_resumed_requires_active_transferring_pre_cutover_record() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_source(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:source");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_source_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        let (migration_id, op_id) = prepare_source(&mut store, "src-resume-cutover", &metadata);
+        store
+            .record_migration_source_intent(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&migration_id, &op_id, None)
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_resumed(&migration_id, &op_id),
+            Err(StoreError::Conflict { .. })
+        ));
+        let unchanged = store
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::CutoverObserved);
+        assert!(unchanged.active);
+        assert!(unchanged.terminal_at.is_none());
+        assert!(unchanged.cutover_observed_at.is_some());
+        assert!(unchanged.has_unresolved_source_intent());
+
+        let completed = store
+            .record_migration_source_completed(&migration_id, &op_id, None)
+            .unwrap();
+        assert_eq!(completed.local_phase, MigrationPhase::Completed);
+        assert!(matches!(
+            store.record_migration_source_resumed(&migration_id, &op_id),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.local_phase, MigrationPhase::Completed);
+        assert!(!terminal.active);
+        assert!(terminal.terminal_at.is_some());
+        assert!(terminal.intent_cleared_at.is_none());
+        assert!(terminal.has_unresolved_source_intent());
+
+        // A stale proof on a terminal pre-send rollback must not overwrite
+        // the already-cleared intent or terminal phase either.
+        let (pre_send_migration, pre_send_op) =
+            prepare_source(&mut store, "src-resume-pre-send", &metadata);
+        store
+            .record_migration_source_intent(&pre_send_migration, &pre_send_op, None)
+            .unwrap();
+        let pre_send_cleared = store
+            .clear_migration_source_intent_pre_send(
+                &pre_send_migration,
+                &pre_send_op,
+                "rolled_back_pre_send",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_resumed(&pre_send_migration, &pre_send_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let pre_send_terminal = store
+            .migration_record(&pre_send_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre_send_terminal, pre_send_cleared);
+        assert_eq!(pre_send_terminal.local_phase, MigrationPhase::RolledBack);
+        assert!(!pre_send_terminal.active);
+        assert!(pre_send_terminal.terminal_at.is_some());
+        assert_eq!(
+            pre_send_terminal.intent_clear_reason.as_deref(),
+            Some("rolled_back_pre_send")
+        );
+        assert!(!pre_send_terminal.has_unresolved_source_intent());
+
+        let (attention_migration, attention_op) =
+            prepare_source(&mut store, "src-resume-attention", &metadata);
+        store
+            .record_migration_source_intent(&attention_migration, &attention_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&attention_migration, &attention_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &attention_migration,
+                MigrationRole::Source,
+                &attention_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "send outcome unknown",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_resumed(&attention_migration, &attention_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&attention_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.terminal_at.is_none());
+        assert!(quarantined.send_invoked_at.is_some());
+        assert!(quarantined.cutover_observed_at.is_none());
+        assert!(quarantined.has_unresolved_source_intent());
+
+        let (cleanup_migration, cleanup_op) =
+            prepare_source(&mut store, "src-resume-cleanup", &metadata);
+        store
+            .record_migration_source_intent(&cleanup_migration, &cleanup_op, None)
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &cleanup_migration,
+                MigrationRole::Source,
+                &cleanup_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "source cleanup pending",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_resumed(&cleanup_migration, &cleanup_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let cleanup = store
+            .migration_record(&cleanup_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.local_phase, MigrationPhase::CleanupPending);
+        assert!(cleanup.active);
+        assert!(cleanup.has_unresolved_source_intent());
+
+        let (resumed_migration, resumed_op) =
+            prepare_source(&mut store, "src-resume-valid", &metadata);
+        store
+            .record_migration_source_intent(&resumed_migration, &resumed_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&resumed_migration, &resumed_op, None)
+            .unwrap();
+        let resumed = store
+            .record_migration_source_resumed(&resumed_migration, &resumed_op)
+            .unwrap();
+        assert_eq!(resumed.local_phase, MigrationPhase::RolledBack);
+        assert!(!resumed.active);
+        assert!(resumed.terminal_at.is_some());
+        assert!(resumed.send_invoked_at.is_some());
+        assert_eq!(
+            resumed.intent_clear_reason.as_deref(),
+            Some("source_resumed")
+        );
+        assert!(matches!(
+            store.record_migration_source_resumed(&resumed_migration, &resumed_op),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&resumed_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal, resumed);
+    }
+
+    #[test]
+    fn migration_clear_source_intent_pre_send_rejects_quarantine_and_noop() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_source(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:source");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_source_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        // Accepted with no recorded intent is a no-op, never success.
+        let (accepted_migration, accepted_op) =
+            prepare_source(&mut store, "clear-no-intent", &metadata);
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(
+                &accepted_migration,
+                &accepted_op,
+                "must-not-clear",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let accepted = store
+            .migration_record(&accepted_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted.local_phase, MigrationPhase::Accepted);
+        assert!(accepted.active);
+        assert!(accepted.intent_recorded_at.is_none());
+        assert!(accepted.intent_cleared_at.is_none());
+
+        // Blank reason is rejected as InvalidDomain.
+        let (blank_migration, blank_op) = prepare_source(&mut store, "clear-blank", &metadata);
+        store
+            .record_migration_source_intent(&blank_migration, &blank_op, None)
+            .unwrap();
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(&blank_migration, &blank_op, " "),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        assert!(store
+            .migration_record(&blank_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap()
+            .has_unresolved_source_intent());
+
+        // Active pre-send cleanup_pending cannot be bypassed.
+        let (cleanup_migration, cleanup_op) =
+            prepare_source(&mut store, "clear-cleanup", &metadata);
+        store
+            .record_migration_source_intent(&cleanup_migration, &cleanup_op, None)
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &cleanup_migration,
+                MigrationRole::Source,
+                &cleanup_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "source cleanup pending",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(
+                &cleanup_migration,
+                &cleanup_op,
+                "must-not-bypass-cleanup",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let cleanup = store
+            .migration_record(&cleanup_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.local_phase, MigrationPhase::CleanupPending);
+        assert!(cleanup.active);
+        assert!(cleanup.has_unresolved_source_intent());
+
+        // Active pre-send NeedsAttention cannot be bypassed.
+        let (attention_migration, attention_op) =
+            prepare_source(&mut store, "clear-attention", &metadata);
+        store
+            .record_migration_source_intent(&attention_migration, &attention_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &attention_migration,
+                MigrationRole::Source,
+                &attention_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "pre-send cleanup failed",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(
+                &attention_migration,
+                &attention_op,
+                "must-not-bypass-needs-attention",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let attention = store
+            .migration_record(&attention_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(attention.active);
+        assert!(attention.has_unresolved_source_intent());
+        assert_eq!(
+            attention.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+
+        // Active post-send NeedsAttention keeps its quarantine as well.
+        let (post_send_migration, post_send_op) =
+            prepare_source(&mut store, "clear-post-send", &metadata);
+        store
+            .record_migration_source_intent(&post_send_migration, &post_send_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&post_send_migration, &post_send_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &post_send_migration,
+                MigrationRole::Source,
+                &post_send_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "post-send ambiguity",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(
+                &post_send_migration,
+                &post_send_op,
+                "must-not-bypass-post-send",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let post_send = store
+            .migration_record(&post_send_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(post_send.local_phase, MigrationPhase::NeedsAttention);
+        assert!(post_send.active);
+        assert!(post_send.has_unresolved_source_intent());
+
+        // Valid pre-send clear succeeds once, then terminal replay conflicts
+        // instead of no-op succeeding.
+        let (clear_migration, clear_op) = prepare_source(&mut store, "clear-valid", &metadata);
+        store
+            .record_migration_source_intent(&clear_migration, &clear_op, None)
+            .unwrap();
+        let cleared = store
+            .clear_migration_source_intent_pre_send(
+                &clear_migration,
+                &clear_op,
+                "cancelled_pre_send",
+            )
+            .unwrap();
+        assert_eq!(cleared.local_phase, MigrationPhase::RolledBack);
+        assert!(!cleared.active);
+        assert!(cleared.terminal_at.is_some());
+        assert_eq!(
+            cleared.intent_clear_reason.as_deref(),
+            Some("cancelled_pre_send")
+        );
+        assert!(matches!(
+            store.clear_migration_source_intent_pre_send(&clear_migration, &clear_op, "again"),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&clear_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal, cleared);
+        assert_eq!(terminal.local_phase, MigrationPhase::RolledBack);
+    }
+
+    #[test]
+    fn migration_destination_progress_rejects_quarantine_terminal_and_noop() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_destination(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:destination");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_destination_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        let (happy_migration, happy_op) =
+            prepare_destination(&mut store, "dst-progress-happy", &metadata);
+        store
+            .record_migration_standby_preparing(&happy_migration, &happy_op, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&happy_migration, &happy_op, None)
+            .unwrap();
+        store
+            .record_migration_receive_started(&happy_migration, &happy_op, None)
+            .unwrap();
+        let received = store
+            .record_migration_receive_completed(&happy_migration, &happy_op, None)
+            .unwrap();
+        assert_eq!(received.local_phase, MigrationPhase::CutoverObserved);
+        assert!(matches!(
+            store.record_migration_receive_completed(&happy_migration, &happy_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let observed = store
+            .record_migration_activation_observed(&happy_migration, &happy_op, None)
+            .unwrap();
+        assert_eq!(observed.local_phase, MigrationPhase::Activated);
+        assert!(matches!(
+            store.record_migration_activation_observed(&happy_migration, &happy_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let activated = store
+            .record_migration_activated(&happy_migration, &happy_op, None)
+            .unwrap();
+        assert_eq!(activated.local_phase, MigrationPhase::Completed);
+        assert!(!activated.active);
+        assert!(matches!(
+            store.record_migration_activated(&happy_migration, &happy_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&happy_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.local_phase, MigrationPhase::Completed);
+        assert!(!terminal.active);
+        assert!(terminal.terminal_at.is_some());
+
+        // Active NeedsAttention after receive start blocks receive completion.
+        let (receive_attention_migration, receive_attention_op) =
+            prepare_destination(&mut store, "dst-receive-attention", &metadata);
+        store
+            .record_migration_standby_preparing(
+                &receive_attention_migration,
+                &receive_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receiver_ready(
+                &receive_attention_migration,
+                &receive_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receive_started(
+                &receive_attention_migration,
+                &receive_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &receive_attention_migration,
+                MigrationRole::Destination,
+                &receive_attention_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "receive error after start",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_receive_completed(
+                &receive_attention_migration,
+                &receive_attention_op,
+                None,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&receive_attention_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.receive_completed_at.is_none());
+        assert!(quarantined.cutover_observed_at.is_none());
+
+        // Active NeedsAttention after receive completion blocks activation
+        // observation and terminal activation.
+        let (cutover_attention_migration, cutover_attention_op) =
+            prepare_destination(&mut store, "dst-cutover-attention", &metadata);
+        store
+            .record_migration_standby_preparing(
+                &cutover_attention_migration,
+                &cutover_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receiver_ready(
+                &cutover_attention_migration,
+                &cutover_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receive_started(
+                &cutover_attention_migration,
+                &cutover_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receive_completed(
+                &cutover_attention_migration,
+                &cutover_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &cutover_attention_migration,
+                MigrationRole::Destination,
+                &cutover_attention_op,
+                Some("MIGRATION_ACTIVATION_FAILED"),
+                "activation not yet observable",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_activation_observed(
+                &cutover_attention_migration,
+                &cutover_attention_op,
+                None,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_activated(
+                &cutover_attention_migration,
+                &cutover_attention_op,
+                None,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&cutover_attention_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.receive_completed_at.is_some());
+        assert!(quarantined.activation_observed_at.is_none());
+        assert!(quarantined.activated_at.is_none());
+
+        // Active NeedsAttention in Activated phase blocks activation terminal
+        // even when both proof markers are already durable.
+        let (activated_attention_migration, activated_attention_op) =
+            prepare_destination(&mut store, "dst-activated-attention", &metadata);
+        store
+            .record_migration_standby_preparing(
+                &activated_attention_migration,
+                &activated_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receiver_ready(
+                &activated_attention_migration,
+                &activated_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receive_started(
+                &activated_attention_migration,
+                &activated_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_receive_completed(
+                &activated_attention_migration,
+                &activated_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_activation_observed(
+                &activated_attention_migration,
+                &activated_attention_op,
+                None,
+            )
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &activated_attention_migration,
+                MigrationRole::Destination,
+                &activated_attention_op,
+                Some("MIGRATION_ACTIVATION_FAILED"),
+                "running-state proof failed",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_activated(
+                &activated_attention_migration,
+                &activated_attention_op,
+                None,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&activated_attention_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.activation_observed_at.is_some());
+        assert!(quarantined.activated_at.is_none());
+
+        // Active cleanup_pending destination rejects every progress marker.
+        let (cleanup_migration, cleanup_op) =
+            prepare_destination(&mut store, "dst-cleanup", &metadata);
+        store
+            .record_migration_cleanup_pending(
+                &cleanup_migration,
+                MigrationRole::Destination,
+                &cleanup_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_receive_completed(&cleanup_migration, &cleanup_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_activation_observed(&cleanup_migration, &cleanup_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_activated(&cleanup_migration, &cleanup_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let cleanup = store
+            .migration_record(&cleanup_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.local_phase, MigrationPhase::CleanupPending);
+        assert!(cleanup.active);
+        assert!(cleanup.receive_completed_at.is_none());
+    }
+
+    #[test]
+    fn migration_source_progress_rejects_quarantine_terminal_and_noop() {
+        let (_directory, _path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_source(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:source");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_source_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        let (no_cutover_migration, no_cutover_op) =
+            prepare_source(&mut store, "src-progress-attention", &metadata);
+        store
+            .record_migration_source_intent(&no_cutover_migration, &no_cutover_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&no_cutover_migration, &no_cutover_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &no_cutover_migration,
+                MigrationRole::Source,
+                &no_cutover_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "post-send ambiguity",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_cutover_observed(&no_cutover_migration, &no_cutover_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_source_completed(&no_cutover_migration, &no_cutover_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&no_cutover_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.cutover_observed_at.is_none());
+
+        let (cutover_migration, cutover_op) =
+            prepare_source(&mut store, "src-progress-cutover", &metadata);
+        store
+            .record_migration_source_intent(&cutover_migration, &cutover_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&cutover_migration, &cutover_op, None)
+            .unwrap();
+        let cutover = store
+            .record_migration_cutover_observed(&cutover_migration, &cutover_op, None)
+            .unwrap();
+        assert_eq!(cutover.local_phase, MigrationPhase::CutoverObserved);
+        assert!(matches!(
+            store.record_migration_cutover_observed(&cutover_migration, &cutover_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        store
+            .record_migration_needs_attention(
+                &cutover_migration,
+                MigrationRole::Source,
+                &cutover_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "terminal completion failed",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_source_completed(&cutover_migration, &cutover_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let quarantined = store
+            .migration_record(&cutover_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(quarantined.local_phase, MigrationPhase::NeedsAttention);
+        assert!(quarantined.active);
+        assert!(quarantined.cutover_observed_at.is_some());
+        assert!(quarantined.terminal_at.is_none());
+        assert!(quarantined.has_unresolved_source_intent());
+
+        let (cleanup_migration, cleanup_op) =
+            prepare_source(&mut store, "src-progress-cleanup", &metadata);
+        store
+            .record_migration_source_intent(&cleanup_migration, &cleanup_op, None)
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &cleanup_migration,
+                MigrationRole::Source,
+                &cleanup_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "source cleanup pending",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.record_migration_cutover_observed(&cleanup_migration, &cleanup_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.record_migration_source_completed(&cleanup_migration, &cleanup_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let cleanup = store
+            .migration_record(&cleanup_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.local_phase, MigrationPhase::CleanupPending);
+        assert!(cleanup.active);
+        assert!(cleanup.cutover_observed_at.is_none());
+
+        let (happy_migration, happy_op) =
+            prepare_source(&mut store, "src-progress-happy", &metadata);
+        store
+            .record_migration_source_intent(&happy_migration, &happy_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&happy_migration, &happy_op, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&happy_migration, &happy_op, None)
+            .unwrap();
+        let completed = store
+            .record_migration_source_completed(&happy_migration, &happy_op, None)
+            .unwrap();
+        assert_eq!(completed.local_phase, MigrationPhase::Completed);
+        assert!(!completed.active);
+        assert!(matches!(
+            store.record_migration_source_completed(&happy_migration, &happy_op, None),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&happy_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal.local_phase, MigrationPhase::Completed);
+        assert!(!terminal.active);
+        assert!(terminal.terminal_at.is_some());
+        assert!(terminal.has_unresolved_source_intent());
+    }
+
+    #[test]
+    fn migration_0016_upgrades_valid_legacy_attention_and_refuses_terminal_attention_clearly() {
+        let metadata = migration_metadata(None);
+
+        // A valid active pre-send NeedsAttention legacy row upgrades cleanly.
+        let (_valid_directory, valid_path, mut valid_store) = new_store();
+        valid_store.create_vm(&vm("vm-legacy-valid", 1)).unwrap();
+        accept_destination_migration(
+            &mut valid_store,
+            "m-legacy-valid",
+            "vm-legacy-valid",
+            "migration:m-legacy-valid:destination",
+            "key-legacy-valid",
+            &serde_json::json!({"migration": "m-legacy-valid"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let valid_migration = MigrationId::new("m-legacy-valid").unwrap();
+        let valid_op = OperationId::new("migration:m-legacy-valid:destination").unwrap();
+        valid_store
+            .claim_operation(&valid_op, "attempt-legacy-valid")
+            .unwrap();
+        valid_store
+            .record_migration_needs_attention(
+                &valid_migration,
+                MigrationRole::Destination,
+                &valid_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "legacy active attention",
+            )
+            .unwrap();
+        drop(valid_store);
+        rewind_to_version_fifteen(&valid_path);
+        let upgraded = CoreStore::open_existing(&valid_path)
+            .expect("valid legacy active needs_attention must upgrade to 0016");
+        let user_version: i64 = upgraded
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        let record = upgraded
+            .migration_record(&valid_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+        assert!(record.active);
+        assert!(record.terminal_at.is_none());
+        assert_eq!(
+            record.refusal_code.as_deref(),
+            Some("MIGRATION_PRECONDITION_FAILED")
+        );
+        drop(upgraded);
+
+        // A legacy terminal NeedsAttention row (written by the old 0015
+        // overwrite bug) is refused with an explicit compatibility error
+        // instead of an opaque 0016 DDL CHECK failure, and repair is possible.
+        let (_terminal_directory, terminal_path, mut terminal_store) = new_store();
+        terminal_store
+            .create_vm(&vm("vm-legacy-terminal", 1))
+            .unwrap();
+        accept_destination_migration(
+            &mut terminal_store,
+            "m-legacy-terminal",
+            "vm-legacy-terminal",
+            "migration:m-legacy-terminal:destination",
+            "key-legacy-terminal",
+            &serde_json::json!({"migration": "m-legacy-terminal"}),
+            1,
+            &metadata,
+            3,
+            4,
+        )
+        .unwrap();
+        let terminal_migration = MigrationId::new("m-legacy-terminal").unwrap();
+        let terminal_op = OperationId::new("migration:m-legacy-terminal:destination").unwrap();
+        terminal_store
+            .claim_operation(&terminal_op, "attempt-legacy-terminal")
+            .unwrap();
+        terminal_store
+            .record_migration_needs_attention(
+                &terminal_migration,
+                MigrationRole::Destination,
+                &terminal_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "legacy attention",
+            )
+            .unwrap();
+        drop(terminal_store);
+        rewind_to_version_fifteen(&terminal_path);
+        let conn = Connection::open(&terminal_path).unwrap();
+        configure(&conn).unwrap();
+        conn.execute(
+            "UPDATE migration_records SET active=0,terminal_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE migration_id=?1 AND role='destination'",
+            [terminal_migration.as_str()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let error = CoreStore::open_existing(&terminal_path)
+            .err()
+            .expect("terminal legacy needs_attention must refuse upgrade clearly");
+        match error {
+            StoreError::Integrity(message) => {
+                assert!(
+                    message.contains("migration 0016"),
+                    "error must name migration 0016: {message}"
+                );
+                assert!(
+                    message.contains("m-legacy-terminal"),
+                    "error must identify the incompatible record: {message}"
+                );
+                assert!(
+                    message.contains("terminal/inactive needs_attention"),
+                    "error must explain compatibility failure: {message}"
+                );
+                assert!(
+                    !message.contains("CHECK constraint"),
+                    "error must not be an opaque SQLite CHECK failure: {message}"
+                );
+            }
+            other => panic!("expected Integrity compatibility refusal, got {other:?}"),
+        }
+        let conn = Connection::open(&terminal_path).unwrap();
+        configure(&conn).unwrap();
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            user_version, 15,
+            "failed compatibility refusal must roll back"
+        );
+        let ledger_16: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM schema_migrations WHERE version=16",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ledger_16, 0);
+        conn.execute(
+            "UPDATE migration_records SET active=1,terminal_at=NULL WHERE migration_id=?1 AND role='destination'",
+            [terminal_migration.as_str()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let repaired = CoreStore::open_existing(&terminal_path)
+            .expect("repaired legacy record must upgrade past compatibility refusal");
+        let record = repaired
+            .migration_record(&terminal_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.local_phase, MigrationPhase::NeedsAttention);
+        assert!(record.active);
+        assert!(record.terminal_at.is_none());
     }
 
     #[test]
@@ -13434,6 +16907,684 @@ mod tests {
         assert_eq!(persisted.resolution_note.as_deref(), Some(note));
         assert!(persisted.has_unresolved_source_intent());
         assert!(store
+            .migration_start_fence_for_vm(&vm_id)
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn migration_forward_completion_destination_requires_attention_and_proofs() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_destination(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:destination");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_destination_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        let note = "runtime re-verified destination activation";
+
+        // Non-needs-attention and blank-note calls fail closed.
+        let (accepted_migration, accepted_op) =
+            prepare_destination(&mut store, "fwd-dst-accepted", &metadata);
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &accepted_migration,
+                MigrationRole::Destination,
+                &accepted_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &accepted_migration,
+                MigrationRole::Destination,
+                &accepted_op,
+                " ",
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        assert_eq!(
+            store
+                .migration_record(&accepted_migration, MigrationRole::Destination)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::Accepted
+        );
+
+        // Active NeedsAttention without receive/activation proofs is rejected
+        // without recording a resolution.
+        store
+            .record_migration_needs_attention(
+                &accepted_migration,
+                MigrationRole::Destination,
+                &accepted_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "no durable activation proof",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &accepted_migration,
+                MigrationRole::Destination,
+                &accepted_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let missing = store
+            .migration_record(&accepted_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing.local_phase, MigrationPhase::NeedsAttention);
+        assert!(missing.active);
+        assert!(missing.terminal_at.is_none());
+        assert!(missing.resolution_note.is_none());
+        assert!(missing.resolution_completed.is_none());
+        assert!(missing.receive_completed_at.is_none());
+        assert!(missing.activation_observed_at.is_none());
+
+        // Active cleanup_pending is not forward-completable even when later
+        // proof fields are absent/present; it must use cleanup handling.
+        let (cleanup_migration, cleanup_op) =
+            prepare_destination(&mut store, "fwd-dst-cleanup", &metadata);
+        store
+            .record_migration_cleanup_pending(
+                &cleanup_migration,
+                MigrationRole::Destination,
+                &cleanup_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "standby cleanup pending",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &cleanup_migration,
+                MigrationRole::Destination,
+                &cleanup_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert_eq!(
+            store
+                .migration_record(&cleanup_migration, MigrationRole::Destination)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::CleanupPending
+        );
+
+        // Receive completion alone (no activation observation) is not enough.
+        let (partial_migration, partial_op) =
+            prepare_destination(&mut store, "fwd-dst-partial", &metadata);
+        store
+            .record_migration_standby_preparing(&partial_migration, &partial_op, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&partial_migration, &partial_op, None)
+            .unwrap();
+        store
+            .record_migration_receive_started(&partial_migration, &partial_op, None)
+            .unwrap();
+        store
+            .record_migration_receive_completed(&partial_migration, &partial_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &partial_migration,
+                MigrationRole::Destination,
+                &partial_op,
+                Some("MIGRATION_ACTIVATION_FAILED"),
+                "activation not observed",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &partial_migration,
+                MigrationRole::Destination,
+                &partial_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let partial = store
+            .migration_record(&partial_migration, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial.local_phase, MigrationPhase::NeedsAttention);
+        assert!(partial.receive_completed_at.is_some());
+        assert!(partial.activation_observed_at.is_none());
+        assert!(partial.resolution_note.is_none());
+
+        // Full durable proofs in active NeedsAttention resolve to Completed,
+        // set activated_at if absent, preserve refusal evidence, and emit the
+        // monotonic resolution event.
+        let (migration_id, op_id) = prepare_destination(&mut store, "fwd-dst-complete", &metadata);
+        store
+            .record_migration_standby_preparing(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_receiver_ready(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_receive_started(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_receive_completed(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_activation_observed(&migration_id, &op_id, None)
+            .unwrap();
+        let attention = store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                Some("MIGRATION_ACTIVATION_FAILED"),
+                "running-state observation failed before forward completion",
+            )
+            .unwrap();
+        assert_eq!(attention.local_phase, MigrationPhase::NeedsAttention);
+        assert!(attention.activated_at.is_none());
+        assert!(attention.receive_completed_at.is_some());
+        assert!(attention.activation_observed_at.is_some());
+
+        let wrong_op = OperationId::new("migration:m-other:destination").unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Destination,
+                &wrong_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Source,
+                &op_id,
+                note,
+            ),
+            Err(StoreError::NotFound {
+                kind: "migration",
+                ..
+            })
+        ));
+        let unchanged = store
+            .migration_record(&migration_id, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::NeedsAttention);
+        assert!(unchanged.active);
+        assert!(unchanged.resolution_note.is_none());
+
+        let completed = store
+            .resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                note,
+            )
+            .unwrap();
+        assert_eq!(completed.local_phase, MigrationPhase::Completed);
+        assert!(!completed.active);
+        assert!(completed.terminal_at.is_some());
+        assert!(completed.activated_at.is_some());
+        assert!(completed.receive_completed_at.is_some());
+        assert!(completed.activation_observed_at.is_some());
+        assert_eq!(completed.resolution_note.as_deref(), Some(note));
+        assert_eq!(completed.resolution_completed, Some(true));
+        assert!(completed.resolution_recorded_at.is_some());
+        assert_eq!(
+            completed.refusal_code.as_deref(),
+            Some("MIGRATION_ACTIVATION_FAILED")
+        );
+        assert_eq!(
+            completed.refusal_reason.as_deref(),
+            Some("running-state observation failed before forward completion")
+        );
+        assert!(!completed.holds_start_fence());
+        assert!(store
+            .active_migration_for_vm(&VmId::new("vm-fwd-dst-complete").unwrap())
+            .unwrap()
+            .is_none());
+
+        let (event_id, payload_json): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT event_id,payload_json FROM events WHERE kind='migration.needs_attention_resolved' AND operation_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [op_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            event_id,
+            format!("{}:migration-resolution:1", op_id.as_str())
+        );
+        let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload["completed"], serde_json::json!(true));
+        assert_eq!(payload["role"], serde_json::json!("destination"));
+        assert_eq!(payload["note"], serde_json::json!(note));
+        assert_eq!(
+            payload["previous_local_phase"],
+            serde_json::json!("needs_attention")
+        );
+        assert_eq!(
+            payload["refusal_code"],
+            serde_json::json!("MIGRATION_ACTIVATION_FAILED")
+        );
+        assert!(payload["receive_started_at"].is_string());
+        assert!(payload["receive_completed_at"].is_string());
+        assert!(payload["activation_observed_at"].is_string());
+        assert!(payload["cutover_observed_at"].is_string());
+        assert!(payload["activated_at"].is_string());
+        assert_eq!(
+            payload["activated_at"].as_str(),
+            completed.activated_at.as_deref()
+        );
+
+        // Replay/terminal completion conflicts and never mutates the record.
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                "second forward completion must fail closed",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&migration_id, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal, completed);
+
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let persisted = reopened
+            .migration_record(&migration_id, MigrationRole::Destination)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.local_phase, MigrationPhase::Completed);
+        assert_eq!(persisted.resolution_completed, Some(true));
+    }
+
+    #[test]
+    fn migration_forward_completion_source_requires_attention_and_proofs() {
+        let (_directory, path, mut store) = new_store();
+        let metadata = migration_metadata(None);
+
+        fn prepare_source(
+            store: &mut CoreStore,
+            suffix: &str,
+            metadata: &OperationRequestMetadata,
+        ) -> (MigrationId, OperationId) {
+            let vm_id = format!("vm-{suffix}");
+            let migration_id = format!("m-{suffix}");
+            let operation_id = format!("migration:{migration_id}:source");
+            store.create_vm(&vm(&vm_id, 1)).unwrap();
+            accept_source_migration(
+                store,
+                &migration_id,
+                &vm_id,
+                &operation_id,
+                &format!("key-{suffix}"),
+                &serde_json::json!({"migration": migration_id}),
+                1,
+                metadata,
+                3,
+                4,
+            )
+            .unwrap();
+            let migration_id = MigrationId::new(&migration_id).unwrap();
+            let operation_id = OperationId::new(&operation_id).unwrap();
+            store
+                .claim_operation(&operation_id, &format!("attempt-{suffix}"))
+                .unwrap();
+            (migration_id, operation_id)
+        }
+
+        let note = "runtime re-verified cutover and source completion";
+
+        // Pre-send NeedsAttention lacks send/cutover proofs.
+        let (pre_migration, pre_op) = prepare_source(&mut store, "fwd-src-pre", &metadata);
+        store
+            .record_migration_source_intent(&pre_migration, &pre_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &pre_migration,
+                MigrationRole::Source,
+                &pre_op,
+                Some("MIGRATION_PRECONDITION_FAILED"),
+                "pre-send quarantine",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &pre_migration,
+                MigrationRole::Source,
+                &pre_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let pre = store
+            .migration_record(&pre_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pre.local_phase, MigrationPhase::NeedsAttention);
+        assert!(pre.active);
+        assert!(pre.send_invoked_at.is_none());
+        assert!(pre.cutover_observed_at.is_none());
+        assert!(pre.resolution_note.is_none());
+        assert!(pre.has_unresolved_source_intent());
+
+        // Send-invoked alone (without cutover proof) is not enough.
+        let (no_cut_migration, no_cut_op) = prepare_source(&mut store, "fwd-src-nocut", &metadata);
+        store
+            .record_migration_source_intent(&no_cut_migration, &no_cut_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&no_cut_migration, &no_cut_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &no_cut_migration,
+                MigrationRole::Source,
+                &no_cut_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "send outcome ambiguous",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &no_cut_migration,
+                MigrationRole::Source,
+                &no_cut_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let no_cut = store
+            .migration_record(&no_cut_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(no_cut.local_phase, MigrationPhase::NeedsAttention);
+        assert!(no_cut.send_invoked_at.is_some());
+        assert!(no_cut.cutover_observed_at.is_none());
+        assert!(no_cut.resolution_note.is_none());
+        assert!(no_cut.has_unresolved_source_intent());
+
+        // Active cleanup_pending source is rejected.
+        let (cleanup_migration, cleanup_op) =
+            prepare_source(&mut store, "fwd-src-cleanup", &metadata);
+        store
+            .record_migration_source_intent(&cleanup_migration, &cleanup_op, None)
+            .unwrap();
+        store
+            .record_migration_cleanup_pending(
+                &cleanup_migration,
+                MigrationRole::Source,
+                &cleanup_op,
+                "MIGRATION_PRECONDITION_FAILED",
+                "source cleanup pending",
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &cleanup_migration,
+                MigrationRole::Source,
+                &cleanup_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert_eq!(
+            store
+                .migration_record(&cleanup_migration, MigrationRole::Source)
+                .unwrap()
+                .unwrap()
+                .local_phase,
+            MigrationPhase::CleanupPending
+        );
+
+        // A source NeedsAttention record with send/cutover proof but a cleared
+        // intent is not forward-completable: the unresolved source intent is a
+        // required proof and must never be recreated or overwritten.
+        let (cleared_migration, cleared_op) =
+            prepare_source(&mut store, "fwd-src-cleared-intent", &metadata);
+        store
+            .record_migration_source_intent(&cleared_migration, &cleared_op, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&cleared_migration, &cleared_op, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&cleared_migration, &cleared_op, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &cleared_migration,
+                MigrationRole::Source,
+                &cleared_op,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "source needs attention after proof",
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE migration_records SET intent_cleared_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),intent_clear_reason='test_cleared_intent' WHERE migration_id=?1 AND role='source'",
+                [cleared_migration.as_str()],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &cleared_migration,
+                MigrationRole::Source,
+                &cleared_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let cleared = store
+            .migration_record(&cleared_migration, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.local_phase, MigrationPhase::NeedsAttention);
+        assert!(cleared.active);
+        assert!(cleared.terminal_at.is_none());
+        assert!(cleared.send_invoked_at.is_some());
+        assert!(cleared.cutover_observed_at.is_some());
+        assert!(cleared.intent_cleared_at.is_some());
+        assert_eq!(
+            cleared.intent_clear_reason.as_deref(),
+            Some("test_cleared_intent")
+        );
+        assert!(cleared.resolution_note.is_none());
+        assert!(!cleared.has_unresolved_source_intent());
+
+        // Full send + cutover proofs in active NeedsAttention complete while
+        // retaining the unresolved source intent and post-cutover fence.
+        let (migration_id, op_id) = prepare_source(&mut store, "fwd-src-complete", &metadata);
+        let vm_id = VmId::new("vm-fwd-src-complete").unwrap();
+        store
+            .record_migration_source_intent(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_send_invoked(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_cutover_observed(&migration_id, &op_id, None)
+            .unwrap();
+        store
+            .record_migration_needs_attention(
+                &migration_id,
+                MigrationRole::Source,
+                &op_id,
+                Some("MIGRATION_CUTOVER_UNKNOWN"),
+                "cutover observed but source terminal transition failed",
+            )
+            .unwrap();
+        let wrong_op = OperationId::new("migration:m-other:source").unwrap();
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Source,
+                &wrong_op,
+                note,
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Destination,
+                &op_id,
+                note,
+            ),
+            Err(StoreError::NotFound {
+                kind: "migration",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Source,
+                &op_id,
+                " ",
+            ),
+            Err(StoreError::InvalidDomain(_))
+        ));
+        let unchanged = store
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.local_phase, MigrationPhase::NeedsAttention);
+        assert!(unchanged.active);
+        assert!(unchanged.resolution_note.is_none());
+
+        let completed = store
+            .resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Source,
+                &op_id,
+                note,
+            )
+            .unwrap();
+        assert_eq!(completed.local_phase, MigrationPhase::Completed);
+        assert!(!completed.active);
+        assert!(completed.terminal_at.is_some());
+        assert!(completed.send_invoked_at.is_some());
+        assert!(completed.cutover_observed_at.is_some());
+        assert!(completed.activation_observed_at.is_none());
+        assert!(completed.activated_at.is_none());
+        assert_eq!(completed.resolution_note.as_deref(), Some(note));
+        assert_eq!(completed.resolution_completed, Some(true));
+        assert!(completed.resolution_recorded_at.is_some());
+        assert_eq!(
+            completed.refusal_code.as_deref(),
+            Some("MIGRATION_CUTOVER_UNKNOWN")
+        );
+        assert_eq!(
+            completed.refusal_reason.as_deref(),
+            Some("cutover observed but source terminal transition failed")
+        );
+        assert!(completed.intent_recorded_at.is_some());
+        assert!(completed.intent_cleared_at.is_none());
+        assert!(completed.intent_clear_reason.is_none());
+        assert!(completed.has_unresolved_source_intent());
+        let fence = store
+            .migration_start_fence_for_vm(&vm_id)
+            .unwrap()
+            .expect("completed source retains post-cutover fence");
+        assert_eq!(fence.restart_class, MigrationRestartClass::PostCutover);
+
+        let (event_id, payload_json): (String, String) = store
+            .conn
+            .query_row(
+                "SELECT event_id,payload_json FROM events WHERE kind='migration.needs_attention_resolved' AND operation_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [op_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            event_id,
+            format!("{}:migration-resolution:1", op_id.as_str())
+        );
+        let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload["completed"], serde_json::json!(true));
+        assert_eq!(payload["role"], serde_json::json!("source"));
+        assert_eq!(payload["note"], serde_json::json!(note));
+        assert_eq!(
+            payload["previous_local_phase"],
+            serde_json::json!("needs_attention")
+        );
+        assert!(payload["send_invoked_at"].is_string());
+        assert!(payload["cutover_observed_at"].is_string());
+        assert_eq!(
+            payload["refusal_reason"],
+            serde_json::json!("cutover observed but source terminal transition failed")
+        );
+
+        // Replay/terminal completion conflicts and preserves the record.
+        assert!(matches!(
+            store.resolve_migration_needs_attention_forward_complete(
+                &migration_id,
+                MigrationRole::Source,
+                &op_id,
+                "second forward completion must fail closed",
+            ),
+            Err(StoreError::Conflict { .. })
+        ));
+        let terminal = store
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(terminal, completed);
+        assert!(terminal.has_unresolved_source_intent());
+
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let persisted = reopened
+            .migration_record(&migration_id, MigrationRole::Source)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.local_phase, MigrationPhase::Completed);
+        assert_eq!(persisted.resolution_completed, Some(true));
+        assert!(persisted.has_unresolved_source_intent());
+        assert!(reopened
             .migration_start_fence_for_vm(&vm_id)
             .unwrap()
             .is_some());

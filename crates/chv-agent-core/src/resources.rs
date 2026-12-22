@@ -237,11 +237,14 @@ impl HostResourceController for AgentResourceController {
                 "standby open for volume {volume_id} requires a configured volume lease authority"
             ),
             })?;
-        // Verify/acquire the destination's non-writable handoff ticket. This
+        // Verify/acquire the destination's non-writable handoff ticket and
+        // reserve this attempt's local standby-open reference atomically. This
         // returns no write grant; presenting one here would fence the live
-        // source at E.
+        // source at E. The reservation means a failed duplicate open can only
+        // release its own reference and can never decrement/release another
+        // live standby open's prepared ticket.
         if let Err(error) = manager
-            .acquire_handoff_prepare_with_options(
+            .reserve_handoff_prepare_with_options(
                 volume_id,
                 backend_class,
                 locator,
@@ -260,6 +263,8 @@ impl HostResourceController for AgentResourceController {
         let mut client = match StordClient::connect(&self.stord_socket).await {
             Ok(client) => client,
             Err(error) => {
+                // Drop this attempt's reserved reference. If another live
+                // standby open exists it remains counted and keeps the ticket.
                 if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
                     tracing::warn!(
                         volume_id,
@@ -283,13 +288,14 @@ impl HostResourceController for AgentResourceController {
             .await
         {
             Ok(opened) => {
-                manager.note_prepared_open(volume_id);
+                // The reservation taken at acquisition becomes the live
+                // standby open reference; do not count it a second time.
                 Ok(opened)
             }
             Err(error) => {
-                // No standby handle exists: release only the prepared ticket
-                // (the ticket release path never touches the source's E
-                // witness).
+                // No standby handle exists: drop only this attempt's reserved
+                // reference. When no other open remains this releases the
+                // prepared ticket (and never touches the source's E witness).
                 if let Err(release_error) = manager.release(volume_id, REASON_VM_DELETE).await {
                     tracing::warn!(
                         volume_id,
@@ -307,21 +313,24 @@ impl HostResourceController for AgentResourceController {
         volume_id: &str,
         operation_id: Option<&str>,
     ) -> Result<bool, ChvError> {
-        if operation_id.is_none_or(|value| value.trim().is_empty()) {
-            return Err(ChvError::Precondition {
+        let operation_id = operation_id
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| ChvError::Precondition {
                 code: "MIGRATION_ACTIVATION_FAILED".to_string(),
                 reason: format!(
                     "standby activation observation for volume {volume_id} requires an operation id"
                 ),
-            });
-        }
+            })?;
         let manager = self.volume_leases.as_ref().ok_or_else(|| ChvError::Precondition {
             code: "MIGRATION_ACTIVATION_FAILED".to_string(),
             reason: format!(
                 "standby activation observation for volume {volume_id} requires a configured volume lease authority"
             ),
         })?;
-        match manager.promote_prepared(volume_id).await? {
+        match manager
+            .promote_or_verify_prepared(volume_id, operation_id)
+            .await?
+        {
             Promotion::Promoted => Ok(true),
             Promotion::StillPrepared => Ok(false),
         }
@@ -1285,7 +1294,7 @@ fn validate_destroy_volume_request(
                 return Err(ChvError::InvalidArgument {
                     field: "migratable".to_string(),
                     reason: format!("must be 'true' or 'false', got {other:?}"),
-                })
+                });
             }
         };
         let expected = nfs_locator_options(mount, fsid, image, migratable).map_err(|reason| {
@@ -1623,6 +1632,7 @@ mod tests {
         restore_snapshot_calls: Arc<StdMutex<Vec<stord_proto::RestoreSnapshotRequest>>>,
         create_calls: Arc<StdMutex<Vec<stord_proto::CreateVolumeRequest>>>,
         create_response: Arc<StdMutex<Option<stord_proto::CreateVolumeResponse>>>,
+        open_error: Arc<StdMutex<Option<String>>>,
     }
 
     #[tonic::async_trait]
@@ -1667,6 +1677,9 @@ mod tests {
             &self,
             req: Request<stord_proto::OpenVolumeRequest>,
         ) -> Result<Response<stord_proto::OpenVolumeResponse>, Status> {
+            if let Some(message) = self.open_error.lock().unwrap().clone() {
+                return Err(Status::unavailable(message));
+            }
             let inner = req.into_inner();
             self.leases.lock().unwrap().push(inner.lease.clone());
             Ok(Response::new(stord_proto::OpenVolumeResponse {
@@ -2147,6 +2160,397 @@ mod tests {
             }
             other => panic!("expected ControlPlaneUnavailable, got {other:?}"),
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct PromotionAuthority {
+        rows: Arc<
+            StdMutex<HashMap<String, control_plane_node_api::control_plane_node_api::VolumeLease>>,
+        >,
+        acquires: Arc<std::sync::atomic::AtomicUsize>,
+        acquire_requests: Arc<StdMutex<Vec<(String, String, String)>>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for PromotionAuthority {
+        async fn acquire(
+            &self,
+            node_id: &str,
+            volume_id: &str,
+            operation_id: &str,
+            purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            self.acquires
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.acquire_requests.lock().unwrap().push((
+                node_id.to_string(),
+                volume_id.to_string(),
+                format!("{operation_id}:{:?}", purpose),
+            ));
+            Err(ChvError::LeaseRefused {
+                code: "NFS_LEASE_HELD".to_string(),
+                volume_id: volume_id.to_string(),
+                message: "source still owns the write lease".to_string(),
+            })
+        }
+
+        async fn renew(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected renew".to_string(),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _reason: &str,
+        ) -> Result<(), ChvError> {
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            Ok(self.rows.lock().unwrap().get(volume_id).cloned())
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            Ok(true)
+        }
+    }
+
+    fn resource_lease_row(
+        volume_id: &str,
+        owner: &str,
+        epoch: u64,
+        state: control_plane_node_api::control_plane_node_api::VolumeLeaseState,
+    ) -> control_plane_node_api::control_plane_node_api::VolumeLease {
+        control_plane_node_api::control_plane_node_api::VolumeLease {
+            volume_id: volume_id.to_string(),
+            owner_node_id: owner.to_string(),
+            epoch,
+            state: state as i32,
+            operation_id: "op-prepare".to_string(),
+            purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::Write
+                as i32,
+            acquired_unix_ms: 1,
+            renewed_unix_ms: 1,
+            expires_unix_ms: chv_common::now_unix_ms() + crate::volume_lease_renewal::LEASE_TTL_MS,
+            handoff_destination_node_id: None,
+            handoff_epoch: None,
+            violation_reason: None,
+        }
+    }
+
+    /// E09 activation observation through the resource adapter: the second
+    /// observation of an already-promoted write grant must still map to
+    /// `Ok(true)` (verified via CP `get`, never acquired again), while an
+    /// unactivated prepared row maps to `Ok(false)`.
+    #[tokio::test]
+    async fn promote_standby_volume_reverifies_promoted_and_defers_prepared_rows() {
+        use control_plane_node_api::control_plane_node_api::VolumeLeaseState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut cache = cache.lock().await;
+            cache.volume_leases.insert(
+                "vol-promoted".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 8,
+                    operation_id: "op-prepare".to_string(),
+                    expires_unix_ms: chv_common::now_unix_ms()
+                        + crate::volume_lease_renewal::LEASE_TTL_MS,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-promoted.img".to_string(),
+                    options: HashMap::new(),
+                    purpose: String::new(),
+                    handed_off: false,
+                },
+            );
+            let mut prepared = crate::cache::LeaseRecordHint {
+                node_id: "node-1".to_string(),
+                epoch: 8,
+                operation_id: "op-prepare".to_string(),
+                expires_unix_ms: chv_common::now_unix_ms()
+                    + crate::volume_lease_renewal::LEASE_TTL_MS,
+                backend_class: "nfs".to_string(),
+                locator: "/mnt/chv-shared/vol-prepared.img".to_string(),
+                options: HashMap::new(),
+                purpose: crate::cache::LEASE_HINT_PURPOSE_HANDOFF_PREPARE.to_string(),
+                handed_off: false,
+            };
+            prepared.node_id = "node-1".to_string();
+            cache
+                .volume_leases
+                .insert("vol-prepared".to_string(), prepared);
+        }
+        let authority = PromotionAuthority::default();
+        {
+            let mut rows = authority.rows.lock().unwrap();
+            rows.insert(
+                "vol-promoted".to_string(),
+                resource_lease_row("vol-promoted", "node-1", 8, VolumeLeaseState::Held),
+            );
+            let mut prepared_row = resource_lease_row(
+                "vol-prepared",
+                "node-source",
+                7,
+                VolumeLeaseState::HandoffPrepared,
+            );
+            prepared_row.handoff_destination_node_id = Some("node-1".to_string());
+            prepared_row.handoff_epoch = Some(8);
+            rows.insert("vol-prepared".to_string(), prepared_row);
+        }
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority.clone()),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache,
+            None,
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager);
+
+        assert!(controller
+            .promote_standby_volume("vol-promoted", Some("op-activate"))
+            .await
+            .unwrap());
+        assert!(controller
+            .promote_standby_volume("vol-promoted", Some("op-activate"))
+            .await
+            .unwrap());
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "re-verification of an already-promoted grant must not acquire"
+        );
+        assert!(!controller
+            .promote_standby_volume("vol-prepared", Some("op-activate"))
+            .await
+            .unwrap());
+        assert_eq!(
+            authority.acquires.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the still-prepared ticket retries its promotion acquire"
+        );
+        assert_eq!(
+            authority.acquire_requests.lock().unwrap().as_slice(),
+            [(
+                "node-1".to_string(),
+                "vol-prepared".to_string(),
+                "op-activate:Write".to_string(),
+            )],
+            "the caller operation id and write purpose reach the CP acquire request"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct StandbyOpenAuthority {
+        releases: Arc<StdMutex<Vec<(String, u64, String)>>>,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for StandbyOpenAuthority {
+        async fn acquire(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            _operation_id: &str,
+            purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            assert_eq!(
+                purpose,
+                control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::HandoffPrepare
+            );
+            let mut row = resource_lease_row(
+                volume_id,
+                "node-source",
+                7,
+                control_plane_node_api::control_plane_node_api::VolumeLeaseState::HandoffPrepared,
+            );
+            row.purpose =
+                control_plane_node_api::control_plane_node_api::VolumeLeasePurpose::HandoffPrepare
+                    as i32;
+            row.handoff_destination_node_id = Some("node-1".to_string());
+            row.handoff_epoch = Some(8);
+            Ok(row)
+        }
+
+        async fn renew(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected renew in standby open test".to_string(),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+            reason: &str,
+        ) -> Result<(), ChvError> {
+            self.releases
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), epoch, reason.to_string()));
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            _volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            Ok(None)
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            Ok(true)
+        }
+    }
+
+    /// A failed duplicate standby open must only abandon its own reserved
+    /// reference. It must not decrement the first live standby open or release
+    /// the prepared ticket/cached hint that live open still depends on, for
+    /// either a stord connect failure or a stord open failure.
+    #[tokio::test]
+    async fn failed_duplicate_standby_open_keeps_live_prepared_open_and_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let authority = Arc::new(StandbyOpenAuthority::default());
+        let manager = VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let opts = HashMap::new();
+        let locator = "/mnt/chv-shared/vol-1.img";
+        let sink = RecordingStord::default();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager.clone());
+        controller
+            .open_volume_standby("vol-1", "nfs", locator, opts.clone(), Some("op-standby-1"))
+            .await
+            .expect("first standby open establishes the live prepared open");
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        let live_hint_identity = cache.lock().await.volume_leases.get("vol-1").map(|hint| {
+            (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )
+        });
+        assert_eq!(
+            live_hint_identity,
+            Some(("node-1".to_string(), 8, true, locator.to_string())),
+            "the first standby open persisted the prepared ticket"
+        );
+        assert!(authority.releases.lock().unwrap().is_empty());
+
+        // Duplicate attempt 1: stord connect fails.
+        let failing_connect = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager.clone());
+        failing_connect
+            .open_volume_standby("vol-1", "nfs", locator, opts.clone(), Some("op-standby-2"))
+            .await
+            .expect_err("duplicate standby open with unreachable stord must fail");
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(manager.has_prepared_open("vol-1"));
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "a failed duplicate connect must not release the live CP ticket"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").map(|hint| (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )),
+            live_hint_identity,
+            "a failed duplicate connect must not clear the live prepared hint"
+        );
+
+        // Duplicate attempt 2: stord is reachable but refuses the open.
+        let failing_sink = RecordingStord::default();
+        *failing_sink.open_error.lock().unwrap() = Some("open refused".to_string());
+        let failing_socket = spawn_recording_stord(&dir, failing_sink).await;
+        let failing_open =
+            AgentResourceController::new(failing_socket, dir.path().join("nwd.sock"))
+                .with_volume_leases(manager.clone());
+        failing_open
+            .open_volume_standby("vol-1", "nfs", locator, opts, Some("op-standby-3"))
+            .await
+            .expect_err("duplicate standby open with stord refusal must fail");
+        assert_eq!(manager.prepared_open_count("vol-1"), 1);
+        assert!(manager.has_prepared_open("vol-1"));
+        assert!(
+            authority.releases.lock().unwrap().is_empty(),
+            "a failed duplicate open must not release the live CP ticket"
+        );
+        assert_eq!(
+            cache.lock().await.volume_leases.get("vol-1").map(|hint| (
+                hint.node_id.clone(),
+                hint.epoch,
+                hint.is_prepared(),
+                hint.locator.clone(),
+            )),
+            live_hint_identity,
+            "a failed duplicate open must not clear the live prepared hint"
+        );
+
+        // The original live open still owns the only reference and releases
+        // the ticket exactly once when it closes.
+        manager
+            .release("vol-1", REASON_VM_DELETE)
+            .await
+            .expect("closing the live standby open releases its ticket");
+        assert_eq!(manager.prepared_open_count("vol-1"), 0);
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-1".to_string(), 8, REASON_VM_DELETE.to_string())]
+        );
+        assert!(cache.lock().await.volume_leases.is_empty());
     }
 
     #[tokio::test]

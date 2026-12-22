@@ -7,7 +7,8 @@
 
 use crate::{
     AcceptedOperation, AttemptToken, ClaimResult, CompletionResult, HostRecord, LatestCreateState,
-    MigrationCancellation, MigrationCancellationOutcome, MigrationRecord, MigrationStartFence,
+    MigrationCancellation, MigrationCancellationOutcome, MigrationInspection, MigrationPhase,
+    MigrationRecord, MigrationRestartClass, MigrationStartFence, MigrationStatus,
     OperationJournalEntry, OperationService, OperationServiceError, RequeueCreateSubmission,
     RestartOperation, SubmitMutation, TerminalOutcome,
 };
@@ -65,8 +66,25 @@ enum Request {
     ClassifyRestartInterrupted(Reply<Vec<OperationId>>),
     MarkOperationAbandoned(OperationId, String, Reply<bool>),
     MigrationRecordByOperation(OperationId, Reply<Option<MigrationRecord>>),
+    MigrationRecord(MigrationId, MigrationRole, Reply<Option<MigrationRecord>>),
+    MigrationStatus(MigrationId, MigrationRole, Reply<Option<MigrationStatus>>),
+    MigrationRecords(Reply<Vec<MigrationRecord>>),
+    MigrationRestartClassification(
+        MigrationId,
+        MigrationRole,
+        Reply<Option<MigrationRestartClass>>,
+    ),
+    InspectMigration(
+        MigrationId,
+        MigrationRole,
+        Reply<Option<MigrationInspection>>,
+    ),
     ActiveMigrationForVm(VmId, Reply<Option<MigrationRecord>>),
+    SourceMigrationIntentForVm(VmId, Reply<Option<MigrationRecord>>),
+    UnresolvedSourceMigrationIntent(VmId, Reply<bool>),
+    PreparedDestinationMigrationForVm(VmId, Reply<Option<MigrationRecord>>),
     MigrationStartFence(VmId, Reply<Option<MigrationStartFence>>),
+    MigrationCancellationsForTarget(OperationId, Reply<Vec<MigrationCancellation>>),
     MigrationCancellation(OperationId, Reply<Option<MigrationCancellation>>),
     PendingMigrationCancellation(OperationId, Reply<Option<MigrationCancellation>>),
     ConsumeMigrationCancellation(
@@ -152,6 +170,14 @@ enum Request {
         String,
         Reply<MigrationRecord>,
     ),
+    RecordMigrationCleanupPending(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        String,
+        String,
+        Reply<MigrationRecord>,
+    ),
     RecordMigrationNeedsAttention(
         MigrationId,
         MigrationRole,
@@ -165,6 +191,21 @@ enum Request {
         MigrationRole,
         OperationId,
         bool,
+        String,
+        Reply<MigrationRecord>,
+    ),
+    ResolveMigrationNeedsAttentionForwardComplete(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        String,
+        Reply<MigrationRecord>,
+    ),
+    FinalizeMigrationNeedsAttentionPreSend(
+        MigrationId,
+        MigrationRole,
+        OperationId,
+        MigrationPhase,
         String,
         Reply<MigrationRecord>,
     ),
@@ -446,6 +487,67 @@ impl AuthorityHandle {
         .await
     }
 
+    pub async fn migration_record(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationRecord>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationRecord(migration_id, role, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn migration_status(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationStatus>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationStatus(migration_id, role, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn migration_records(&self) -> Result<Vec<MigrationRecord>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(&self.sender, Request::MigrationRecords(reply), receive).await
+    }
+
+    pub async fn migration_restart_classification(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationRestartClass>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationRestartClassification(migration_id, role, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn inspect_migration(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+    ) -> Result<Option<MigrationInspection>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::InspectMigration(migration_id, role, reply),
+            receive,
+        )
+        .await
+    }
+
     pub async fn active_migration_for_vm(&self, vm_id: VmId) -> Result<Option<MigrationRecord>> {
         let (reply, receive) = oneshot::channel();
         AuthorityHandle::send(
@@ -456,11 +558,60 @@ impl AuthorityHandle {
         .await
     }
 
+    pub async fn source_migration_intent_for_vm(
+        &self,
+        vm_id: VmId,
+    ) -> Result<Option<MigrationRecord>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::SourceMigrationIntentForVm(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn unresolved_source_migration_intent(&self, vm_id: VmId) -> Result<bool> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::UnresolvedSourceMigrationIntent(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn prepared_destination_migration_for_vm(
+        &self,
+        vm_id: VmId,
+    ) -> Result<Option<MigrationRecord>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::PreparedDestinationMigrationForVm(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
     pub async fn migration_start_fence(&self, vm_id: VmId) -> Result<Option<MigrationStartFence>> {
         let (reply, receive) = oneshot::channel();
         AuthorityHandle::send(
             &self.sender,
             Request::MigrationStartFence(vm_id, reply),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn migration_cancellations_for_target(
+        &self,
+        target_operation_id: OperationId,
+    ) -> Result<Vec<MigrationCancellation>> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::MigrationCancellationsForTarget(target_operation_id, reply),
             receive,
         )
         .await
@@ -757,6 +908,30 @@ impl AuthorityHandle {
         .await
     }
 
+    pub async fn record_migration_cleanup_pending(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        code: String,
+        reason: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::RecordMigrationCleanupPending(
+                migration_id,
+                role,
+                operation_id,
+                code,
+                reason,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
     pub async fn record_migration_needs_attention(
         &self,
         migration_id: MigrationId,
@@ -797,6 +972,52 @@ impl AuthorityHandle {
                 role,
                 operation_id,
                 completed,
+                note,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn resolve_migration_needs_attention_forward_complete(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        note: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::ResolveMigrationNeedsAttentionForwardComplete(
+                migration_id,
+                role,
+                operation_id,
+                note,
+                reply,
+            ),
+            receive,
+        )
+        .await
+    }
+
+    pub async fn finalize_migration_needs_attention_pre_send(
+        &self,
+        migration_id: MigrationId,
+        role: MigrationRole,
+        operation_id: OperationId,
+        terminal_phase: MigrationPhase,
+        note: String,
+    ) -> Result<MigrationRecord> {
+        let (reply, receive) = oneshot::channel();
+        AuthorityHandle::send(
+            &self.sender,
+            Request::FinalizeMigrationNeedsAttentionPreSend(
+                migration_id,
+                role,
+                operation_id,
+                terminal_phase,
                 note,
                 reply,
             ),
@@ -892,11 +1113,42 @@ impl AuthorityActor {
                         Request::MigrationRecordByOperation(id, reply) => {
                             let _ = reply.send(service.migration_record_by_operation(&id));
                         }
+                        Request::MigrationRecord(migration_id, role, reply) => {
+                            let _ = reply.send(service.migration_record(&migration_id, role));
+                        }
+                        Request::MigrationStatus(migration_id, role, reply) => {
+                            let _ = reply.send(service.migration_status(&migration_id, role));
+                        }
+                        Request::MigrationRecords(reply) => {
+                            let _ = reply.send(service.migration_records());
+                        }
+                        Request::MigrationRestartClassification(migration_id, role, reply) => {
+                            let _ = reply.send(
+                                service.migration_restart_classification(&migration_id, role),
+                            );
+                        }
+                        Request::InspectMigration(migration_id, role, reply) => {
+                            let _ = reply.send(service.inspect_migration(&migration_id, role));
+                        }
                         Request::ActiveMigrationForVm(vm_id, reply) => {
                             let _ = reply.send(service.active_migration_for_vm(&vm_id));
                         }
+                        Request::SourceMigrationIntentForVm(vm_id, reply) => {
+                            let _ = reply.send(service.source_migration_intent_for_vm(&vm_id));
+                        }
+                        Request::UnresolvedSourceMigrationIntent(vm_id, reply) => {
+                            let _ = reply.send(service.unresolved_source_migration_intent(&vm_id));
+                        }
+                        Request::PreparedDestinationMigrationForVm(vm_id, reply) => {
+                            let _ =
+                                reply.send(service.prepared_destination_migration_for_vm(&vm_id));
+                        }
                         Request::MigrationStartFence(vm_id, reply) => {
                             let _ = reply.send(service.migration_start_fence_for_vm(&vm_id));
+                        }
+                        Request::MigrationCancellationsForTarget(operation_id, reply) => {
+                            let _ = reply
+                                .send(service.migration_cancellations_for_target(&operation_id));
                         }
                         Request::MigrationCancellation(id, reply) => {
                             let _ = reply.send(service.migration_cancellation(&id));
@@ -1088,6 +1340,22 @@ impl AuthorityActor {
                                 &reason,
                             ));
                         }
+                        Request::RecordMigrationCleanupPending(
+                            migration_id,
+                            role,
+                            operation_id,
+                            code,
+                            reason,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.record_migration_cleanup_pending(
+                                &migration_id,
+                                role,
+                                &operation_id,
+                                &code,
+                                &reason,
+                            ));
+                        }
                         Request::RecordMigrationNeedsAttention(
                             migration_id,
                             role,
@@ -1119,6 +1387,39 @@ impl AuthorityActor {
                                 completed,
                                 &note,
                             ));
+                        }
+                        Request::ResolveMigrationNeedsAttentionForwardComplete(
+                            migration_id,
+                            role,
+                            operation_id,
+                            note,
+                            reply,
+                        ) => {
+                            let _ = reply.send(
+                                service.resolve_migration_needs_attention_forward_complete(
+                                    &migration_id,
+                                    role,
+                                    &operation_id,
+                                    &note,
+                                ),
+                            );
+                        }
+                        Request::FinalizeMigrationNeedsAttentionPreSend(
+                            migration_id,
+                            role,
+                            operation_id,
+                            terminal_phase,
+                            note,
+                            reply,
+                        ) => {
+                            let _ =
+                                reply.send(service.finalize_migration_needs_attention_pre_send(
+                                    &migration_id,
+                                    role,
+                                    &operation_id,
+                                    terminal_phase,
+                                    &note,
+                                ));
                         }
                         Request::Shutdown(reply) => {
                             receiver.close();

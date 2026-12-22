@@ -501,6 +501,7 @@ fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {
             chv_nwd_version: "1.0.0".into(),
             cloud_hypervisor_version: "40.0.0".into(),
             host_bundle_version: "1.2.3".into(),
+            feature_capabilities: Vec::new(),
         }),
     }
 }
