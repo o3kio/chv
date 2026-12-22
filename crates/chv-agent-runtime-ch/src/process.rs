@@ -24320,8 +24320,15 @@ mod tests {
             "PUT /api/v1/vm.resize-disk HTTP/1.1",
             "legacy disk resize must target the resize-disk endpoint"
         );
+        assert!(
+            !body.contains("new_size"),
+            "legacy disk resize must not send the old new_size field: {body}"
+        );
+        let parsed_body: serde_json::Value =
+            serde_json::from_str(&body).expect("resize-disk body must be valid JSON");
         assert_eq!(
-            body, r#"{"desired_size":4294967296,"id":"vol-resize"}"#,
+            parsed_body,
+            serde_json::json!({"id": "vol-resize", "desired_size": 4294967296u64}),
             "legacy disk resize must send the v53.0 VmResizeDisk schema"
         );
     }

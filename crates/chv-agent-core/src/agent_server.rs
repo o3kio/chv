@@ -6814,7 +6814,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     vm_id = %vm_id,
                     volume_id = %inner.volume_id,
                     error = %e,
-                    "vm.resize-zone failed; volume resized on disk but VM may need restart"
+                    "vm.resize-disk failed; volume resized on disk but VM may need restart"
                 );
             }
         }
