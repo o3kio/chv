@@ -7,7 +7,7 @@ import type { InstanceTreeItem } from '#lib/api/types.ts';
 /** Execute a direct lifecycle mutation from the sidebar instance menu. */
 export async function executeSidebarLifecycleAction(
 	inst: InstanceTreeItem,
-	action: 'start' | 'shutdown' | 'restart'
+	action: 'start' | 'pause' | 'resume' | 'shutdown' | 'restart'
 ): Promise<boolean> {
 	const token = getStoredToken() ?? undefined;
 	const apiAction = action === 'shutdown' ? 'stop' : action;

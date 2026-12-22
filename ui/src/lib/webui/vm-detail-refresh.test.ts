@@ -230,6 +230,40 @@ describe('VmDetailRefreshController', () => {
 		controller.destroy();
 	});
 
+	it('clears pending pause on observed Paused and pending resume on observed Running', async () => {
+		const running = {
+			power_state: 'running',
+			desired_power_state: 'running',
+			observed_power_state: 'running'
+		};
+		const paused = {
+			power_state: 'paused',
+			desired_power_state: 'paused',
+			observed_power_state: 'paused'
+		};
+		vi.mocked(getVm).mockResolvedValue(vmResponse(running));
+		const controller = createController(detailFrom(running));
+		controller.start();
+		expect(controller.beginAction('pause')).toBe(true);
+		await vi.advanceTimersByTimeAsync(DETAIL_TRANSITION_POLL_MS);
+		expect(controller.pendingAction).toBe('pause');
+
+		vi.mocked(getVm).mockResolvedValue(vmResponse(paused));
+		await vi.advanceTimersByTimeAsync(DETAIL_TRANSITION_POLL_MS);
+		expect(controller.pendingAction).toBeNull();
+		expect(controller.detail.summary.observed_power_state).toBe('paused');
+
+		expect(controller.beginAction('resume')).toBe(true);
+		await vi.advanceTimersByTimeAsync(DETAIL_TRANSITION_POLL_MS);
+		expect(controller.pendingAction).toBe('resume');
+
+		vi.mocked(getVm).mockResolvedValue(vmResponse(running));
+		await vi.advanceTimersByTimeAsync(DETAIL_TRANSITION_POLL_MS);
+		expect(controller.pendingAction).toBeNull();
+		expect(controller.detail.summary.observed_power_state).toBe('running');
+		controller.destroy();
+	});
+
 	it('clears pending on a correlated terminal task without waiting for the observation', async () => {
 		vi.mocked(getVm).mockResolvedValue(
 			vmResponse({

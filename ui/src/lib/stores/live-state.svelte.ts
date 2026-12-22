@@ -103,6 +103,8 @@ class LiveState {
 	private readonly taskPatternMap: Record<string, string> = {
 		CreateVm: 'vms:',
 		StartVm: 'vms:',
+		PauseVm: 'vms:',
+		ResumeVm: 'vms:',
 		StopVm: 'vms:',
 		ForceStopVm: 'vms:',
 		RebootVm: 'vms:',

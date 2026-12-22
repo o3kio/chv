@@ -303,7 +303,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(badge).toHaveAttribute('aria-label', /^Power state: stopped$/i);
 		await expect(badge).toHaveAttribute('role', 'img');
 		const start = page.locator(
-			'[role="group"][aria-label="Instance actions"] [data-action-id="start"]'
+			'[role="group"][aria-label="Power controls"] [data-action-id="start"]'
 		);
 		await expect(start).toBeEnabled();
 		await start.click();
@@ -393,7 +393,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.goto('/vms/vm-1');
 		await waitForHydration(page);
 		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
-		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
+		const actions = page.locator('[role="group"][aria-label="Power controls"]');
 		const start = actions.locator('[data-action-id="start"]');
 		const shutdown = actions.locator('[data-action-id="shutdown"]');
 		const restart = actions.locator('[data-action-id="restart"]');
@@ -501,6 +501,59 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		expect(navigations).toBe(navigationsBefore);
 	});
 
+	test('Pause and Resume send their own mutations and swap the state-aware control', async ({
+		page
+	}) => {
+		const runningDetail = vmDetail({
+			power_state: 'running',
+			desired_power_state: 'running',
+			observed_power_state: 'running'
+		});
+		const pausedDetail = vmDetail({
+			power_state: 'paused',
+			desired_power_state: 'paused',
+			observed_power_state: 'paused'
+		});
+		let currentDetail: unknown = runningDetail;
+		await baseMocks(page);
+		await page.route('**/v1/vms/get', async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(currentDetail)
+			});
+		});
+		const mutations = await captureMutation(page, '**/v1/vms/mutate', {
+			accepted: true,
+			task_id: 'task-pause-1',
+			vm_id: 'vm-1',
+			summary: 'Pause accepted'
+		});
+
+		await page.goto('/vms/vm-1');
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		const group = page.locator('[role="group"][aria-label="Power controls"]');
+		const pause = group.locator('[data-action-id="pause"]');
+		await expect(pause).toBeEnabled();
+		await expect(pause).toHaveAttribute('aria-label', 'Pause');
+		await pause.click();
+		await expect.poll(() => mutations.length).toBe(1);
+		expect(mutations[0]).toMatchObject({ vm_id: 'vm-1', action: 'pause', force: false });
+
+		currentDetail = pausedDetail;
+		await page.reload();
+		await waitForHydration(page);
+		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
+		await expect(group.locator('[data-action-id="pause"]')).toHaveCount(0);
+		const resume = group.locator('[data-action-id="resume"]');
+		await expect(resume).toBeEnabled();
+		await expect(resume).toHaveAttribute('aria-label', 'Resume');
+		await resume.click();
+		await expect.poll(() => mutations.length).toBe(2);
+		expect(mutations[1]).toMatchObject({ vm_id: 'vm-1', action: 'resume', force: false });
+	});
+
 	test('observed power source with no observation never renders as Running on list, detail, or host table', async ({
 		page
 	}) => {
@@ -572,10 +625,11 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(page.getByRole('heading', { name: 'unobserved-source' })).toBeVisible();
 		const detailBadge = page.locator('.inventory-page > header .domain-status').first();
 		await expectUnobservedBadge(detailBadge);
-		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
+		const actions = page.locator('[role="group"][aria-label="Power controls"]');
 		await expect(actions.locator('[data-action-id="start"]')).toBeEnabled();
 		await expect(actions.locator('[data-action-id="shutdown"]')).toBeDisabled();
-		await expect(actions.locator('[data-action-id="console"]')).toBeDisabled();
+		await expect(actions.locator('[data-action-id="pause"]')).toBeDisabled();
+		await expect(page.getByRole('button', { name: 'Console' })).toBeDisabled();
 
 		await page.goto('/nodes/node-1');
 		await expect(page.getByRole('heading', { name: 'hv-01' })).toBeVisible();
@@ -703,7 +757,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.goto('/vms/vm-1');
 		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
 
-		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
+		const actions = page.locator('[role="group"][aria-label="Power controls"]');
 		const shutdown = actions.locator('[data-action-id="shutdown"]');
 		const restart = actions.locator('[data-action-id="restart"]');
 		await expect(shutdown).toBeEnabled();
@@ -728,8 +782,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		});
 		await expect(shutdown).toBeEnabled();
 
-		await page.getByRole('button', { name: 'More actions' }).click();
-		await page.getByRole('menuitem', { name: 'Power Off' }).click();
+		await page.getByRole('button', { name: 'Power Off' }).click();
 		const dialog = page.getByRole('dialog');
 		await expect(
 			dialog.getByRole('heading', { name: /Power off instance "web-server"/ })
@@ -855,14 +908,30 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.goto('/vms/vm-1');
 		await expect(page.getByRole('heading', { name: 'web-server' })).toBeVisible();
 
-		const detailActions = page.locator('[role="group"][aria-label="Instance actions"]');
+		const detailActions = page.locator('[role="group"][aria-label="Power controls"]');
 		await expect(detailActions.locator('[data-action-id="start"]')).toBeEnabled();
-		await expect(detailActions.locator('[data-action-id="shutdown"]')).toBeDisabled();
-		await expect(page.getByText(/Shutdown:\s*Power state not observed/)).toBeVisible();
+		const detailShutdown = detailActions.locator('[data-action-id="shutdown"]');
+		await expect(detailShutdown).toBeDisabled();
+		await detailShutdown.focus();
+		const shutdownTooltipId = await detailShutdown.getAttribute('aria-describedby');
+		expect(shutdownTooltipId).toBeTruthy();
+		await expect(page.locator(`#${shutdownTooltipId}`)).toHaveClass(/tooltip-open/);
+		await expect(page.locator(`#${shutdownTooltipId}`)).toContainText(
+			'Shutdown — Power state not observed'
+		);
+		const detailPowerOff = page.getByRole('button', { name: 'Power Off' });
+		await expect(detailPowerOff).toBeDisabled();
+		await detailPowerOff.focus();
+		const powerOffTooltipId = await detailPowerOff.getAttribute('aria-describedby');
+		expect(powerOffTooltipId).toBeTruthy();
+		await expect(page.locator(`#${powerOffTooltipId}`)).toContainText(
+			'Power Off — Power state not observed'
+		);
 		await page.getByRole('button', { name: 'More actions' }).click();
 		const detailMenu = page.getByRole('menu', { name: /More actions for web-server/ });
 		await expect(detailMenu.locator('[data-action-id="delete"]')).toBeEnabled();
-		await expect(detailMenu.locator('[data-action-id="poweroff"]')).toBeDisabled();
+		await expect(detailMenu.locator('[data-action-id="migrate"]')).toBeDisabled();
+		await expect(detailMenu.locator('[data-action-id="poweroff"]')).toHaveCount(0);
 		await expect(detailMenu.getByText('Power state not observed').first()).toBeVisible();
 		await page.keyboard.press('Escape');
 
@@ -1070,14 +1139,11 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await expect(menu).toHaveAttribute('id', 'vm-detail-actions-menu');
 		await expect(trigger).toHaveAttribute('aria-controls', 'vm-detail-actions-menu');
 		await expect(trigger).toHaveAttribute('aria-expanded', 'true');
-		const powerOff = menu.getByRole('menuitem', { name: /Power Off/ });
 		const migrate = menu.getByRole('menuitem', { name: /Migrate/ });
 		const rename = menu.getByRole('menuitem', { name: /Rename/ });
 		const deleteItem = menu.getByRole('menuitem', { name: /Delete/ });
-		await expect(powerOff).toBeFocused();
-
-		await page.keyboard.press('ArrowDown');
 		await expect(migrate).toBeFocused();
+
 		await page.keyboard.press('ArrowDown');
 		await expect(rename).toBeFocused();
 		await expect(rename).toHaveAttribute('aria-disabled', 'true');
@@ -1086,7 +1152,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 		await page.keyboard.press('End');
 		await expect(deleteItem).toBeFocused();
 		await page.keyboard.press('Home');
-		await expect(powerOff).toBeFocused();
+		await expect(migrate).toBeFocused();
 		await page.keyboard.press('ArrowUp');
 		await expect(deleteItem).toBeFocused();
 
@@ -1098,7 +1164,7 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 		await page.keyboard.press('Enter');
 		await expect(menu).toBeVisible();
-		await expect(powerOff).toBeFocused();
+		await expect(migrate).toBeFocused();
 		await page.keyboard.press('Tab');
 		await expect(menu).toHaveCount(0);
 		await expect(trigger).not.toBeFocused();
@@ -1108,15 +1174,13 @@ test.describe('Lifecycle action confirmations and copy', () => {
 
 		await trigger.focus();
 		await page.keyboard.press('Enter');
-		await expect(powerOff).toBeFocused();
+		await expect(migrate).toBeFocused();
 		await page.keyboard.press('Shift+Tab');
 		await expect(menu).toHaveCount(0);
-		await expect(page.getByRole('button', { name: /^Restart$/ })).toBeFocused();
+		await expect(page.getByRole('button', { name: 'Power Off' })).toBeFocused();
 
 		await trigger.focus();
 		await page.keyboard.press('Enter');
-		await expect(powerOff).toBeFocused();
-		await page.keyboard.press('ArrowDown');
 		await expect(migrate).toBeFocused();
 		await page.keyboard.press('Enter');
 		const dialog = page.getByRole('dialog');

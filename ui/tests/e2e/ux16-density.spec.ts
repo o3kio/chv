@@ -337,7 +337,7 @@ async function measureInstanceDetail(page: Page) {
 		const main = document.querySelector('main#shell-main');
 		const header = heading?.closest('header') ?? null;
 		const actionButtons = Array.from(
-			document.querySelectorAll('[role="group"][aria-label="Instance actions"] button')
+			document.querySelectorAll('[role="group"][aria-label="Power controls"] button')
 		);
 		const disclosure = document.querySelector('details[data-testid="expert-disclosure"]');
 		const technical = disclosure?.querySelector('summary') ?? null;
@@ -888,7 +888,7 @@ test.describe('Epic #1175 compact density measurements', () => {
 			// expand to 40px and remain semantically addressable.
 			await gotoQualificationPage(page, '/vms/vm-047');
 			await expect(page.getByRole('heading', { name: 'checkout-api-047' })).toBeVisible();
-			await expect(page.getByRole('group', { name: 'Instance actions' })).toBeVisible();
+			await expect(page.getByRole('group', { name: 'Power controls' })).toBeVisible();
 			await expect(page.getByRole('navigation', { name: 'Detail sections' })).toBeVisible();
 			await expect(page.locator('.resource-detail-parent')).toHaveAttribute('href', '/vms');
 			await expectNoPageOverflow('detail surface at coarse pointer');
@@ -1106,7 +1106,7 @@ test.describe('Epic #1175 compact density measurements', () => {
 					await expect(page.locator('#mobile-nav-menu')).toBeHidden();
 				} else if (route === '/vms/vm-047') {
 					await expect(page.getByRole('heading', { name: 'checkout-api-047' })).toBeVisible();
-					await expect(page.getByRole('group', { name: 'Instance actions' })).toBeVisible();
+					await expect(page.getByRole('group', { name: 'Power controls' })).toBeVisible();
 					await expect(page.getByRole('navigation', { name: 'Detail sections' })).toBeVisible();
 					await expectTargets([
 						'.resource-detail-parent',

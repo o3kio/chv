@@ -8,7 +8,13 @@ import {
 import { vmOperationContext } from '#lib/webui/vm-operation-context.ts';
 import { normalizeMutationResponse } from '#lib/webui/operation-outcome.ts';
 
-export type DetailLifecycleAction = 'start' | 'shutdown' | 'restart' | 'poweroff';
+export type DetailLifecycleAction =
+	| 'start'
+	| 'pause'
+	| 'resume'
+	| 'shutdown'
+	| 'restart'
+	| 'poweroff';
 
 /** Read the non-credential role hint; the BFF remains authoritative. */
 export function readStoredRoleHint(): string | null {

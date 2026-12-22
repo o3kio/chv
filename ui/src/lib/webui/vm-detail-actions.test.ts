@@ -95,6 +95,45 @@ describe('vm detail operations', () => {
 		);
 	});
 
+	it('forwards pause and resume as their own mutate actions', async () => {
+		vi.mocked(mutateWithRefresh).mockImplementation(async (fn) => {
+			await fn();
+			return { accepted: true, task_id: ' task-pause-1 ' } as never;
+		});
+
+		await expect(
+			executeVmLifecycleActionDetailed('vm-1', 'web-server', 'pause')
+		).resolves.toEqual({ ok: true, taskId: 'task-pause-1', outcomePhase: null });
+		expect(mutateVm).toHaveBeenCalledWith(
+			{ vm_id: 'vm-1', action: 'pause', force: false },
+			'token'
+		);
+		expect(mutateWithRefresh).toHaveBeenLastCalledWith(
+			expect.any(Function),
+			expect.objectContaining({
+				operation: expect.objectContaining({
+					action: 'PauseVm',
+					actionLabel: 'Pause instance'
+				})
+			})
+		);
+
+		await executeVmLifecycleActionDetailed('vm-1', 'web-server', 'resume');
+		expect(mutateVm).toHaveBeenLastCalledWith(
+			{ vm_id: 'vm-1', action: 'resume', force: false },
+			'token'
+		);
+		expect(mutateWithRefresh).toHaveBeenLastCalledWith(
+			expect.any(Function),
+			expect.objectContaining({
+				operation: expect.objectContaining({
+					action: 'ResumeVm',
+					actionLabel: 'Resume instance'
+				})
+			})
+		);
+	});
+
 	it('maps a mutation outcome failure with an operation id', async () => {
 		vi.mocked(isMutationOutcomeError).mockReturnValue(true);
 		vi.mocked(mutateWithRefresh).mockRejectedValue({

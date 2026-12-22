@@ -15,6 +15,16 @@ const ACTION_META: Record<
 		actionLabel: ACTION_LABELS.startInstance,
 		pendingNote: 'The guest is not running until the task completes.'
 	},
+	pause: {
+		action: 'PauseVm',
+		actionLabel: ACTION_LABELS.pauseInstance,
+		pendingNote: 'The guest is not paused until the task completes.'
+	},
+	resume: {
+		action: 'ResumeVm',
+		actionLabel: ACTION_LABELS.resumeInstance,
+		pendingNote: 'The guest is not running until the task completes.'
+	},
 	stop: {
 		action: 'StopVm',
 		actionLabel: ACTION_LABELS.shutdownInstance,

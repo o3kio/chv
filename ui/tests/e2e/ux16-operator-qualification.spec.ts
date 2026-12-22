@@ -1460,10 +1460,15 @@ test.describe('UX16 operator qualification journeys', () => {
 
 		await gotoQualificationPage(page, '/vms/vm-047');
 		await expect(page.getByRole('heading', { name: 'checkout-api-047' })).toBeVisible();
-		const actions = page.locator('[role="group"][aria-label="Instance actions"]');
-		for (const actionId of ['start', 'shutdown', 'restart']) {
+		const actions = page.locator('[role="group"][aria-label="Power controls"]');
+		for (const actionId of ['start', 'pause', 'shutdown', 'restart']) {
 			await expect(actions.locator(`[data-action-id="${actionId}"]`)).toBeDisabled();
 		}
+		await expect(page.getByRole('button', { name: 'Console' })).toBeEnabled();
+		await expect(page.getByRole('button', { name: 'Power Off' })).toHaveAttribute(
+			'aria-disabled',
+			'true'
+		);
 		await page.getByRole('button', { name: 'More actions' }).click();
 		const menu = page.getByRole('menu', { name: /More actions for checkout-api-047/ });
 		await expect(menu).toBeVisible();
