@@ -1,0 +1,53 @@
+<script lang="ts">
+	interface Props {
+		message: string;
+		error: string;
+	}
+
+	let { message, error }: Props = $props();
+</script>
+
+<div class="recovery" role="alert" data-testid="add-disk-recovery">
+	<p class="recovery-message">{message}</p>
+	<p class="recovery-note">
+		The volume exists and was not deleted automatically. Retry the attach, or delete the volume
+		explicitly if it is no longer wanted.
+	</p>
+	{#if error}
+		<p class="form-error" role="alert" data-testid="add-disk-recovery-error">{error}</p>
+	{/if}
+</div>
+
+<style>
+	.recovery {
+		display: flex;
+		flex-direction: column;
+		gap: 0.75rem;
+	}
+
+	.recovery-message {
+		margin: 0;
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--color-danger);
+		border-radius: 0.3rem;
+		background: var(--color-danger-light);
+		color: var(--color-danger);
+		font-size: var(--chv-text-sm);
+	}
+
+	.recovery-note {
+		margin: 0;
+		font-size: var(--chv-text-sm);
+		color: var(--shell-text-muted);
+	}
+
+	.form-error {
+		padding: 0.5rem 0.75rem;
+		border: 1px solid var(--color-danger);
+		border-radius: 0.3rem;
+		background: var(--color-danger-light);
+		color: var(--color-danger);
+		font-size: var(--chv-text-sm);
+		margin: 0;
+	}
+</style>
