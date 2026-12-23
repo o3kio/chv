@@ -2270,21 +2270,24 @@ impl CloudHypervisorCoreRuntime {
                 }) {
                     let sidecar_entry = sidecar_for_mac(&nic.mac_address);
                     let legacy = from_mac(&nic.mac_address);
+                    let legacy_forwarded = legacy
+                        .as_ref()
+                        .map(|value| value.rollback_forwarded_addressing());
                     return Ok(Some(ResolvedNetworkAttachmentMetadata {
                         port_id: nic.nic_id.clone(),
                         network_id: nic.network_id.clone(),
                         mac_address: nic.mac_address.clone(),
                         ip_address: sidecar_entry
                             .map(|entry| entry.ip_address.clone())
-                            .or_else(|| legacy.as_ref().map(|value| value.0.clone()))
+                            .or_else(|| legacy.as_ref().map(|value| value.ip_address.clone()))
                             .unwrap_or_default(),
                         cidr: sidecar_entry
                             .map(|entry| entry.cidr.clone())
-                            .or_else(|| legacy.as_ref().map(|value| value.1.clone()))
+                            .or_else(|| legacy_forwarded.as_ref().map(|value| value.0.clone()))
                             .unwrap_or_default(),
                         gateway: sidecar_entry
                             .map(|entry| entry.gateway.clone())
-                            .or_else(|| legacy.as_ref().map(|value| value.2.clone()))
+                            .or_else(|| legacy_forwarded.as_ref().map(|value| value.1.clone()))
                             .unwrap_or_default(),
                     }));
                 }
@@ -2300,21 +2303,24 @@ impl CloudHypervisorCoreRuntime {
         {
             let sidecar_entry = sidecar_for_mac(&nic.mac_address);
             let legacy = from_mac(&nic.mac_address);
+            let legacy_forwarded = legacy
+                .as_ref()
+                .map(|value| value.rollback_forwarded_addressing());
             return Ok(Some(ResolvedNetworkAttachmentMetadata {
                 port_id: nic.nic_id.clone(),
                 network_id: nic.network_id.clone(),
                 mac_address: nic.mac_address.clone(),
                 ip_address: sidecar_entry
                     .map(|entry| entry.ip_address.clone())
-                    .or_else(|| legacy.as_ref().map(|value| value.0.clone()))
+                    .or_else(|| legacy.as_ref().map(|value| value.ip_address.clone()))
                     .unwrap_or_default(),
                 cidr: sidecar_entry
                     .map(|entry| entry.cidr.clone())
-                    .or_else(|| legacy.as_ref().map(|value| value.1.clone()))
+                    .or_else(|| legacy_forwarded.as_ref().map(|value| value.0.clone()))
                     .unwrap_or_default(),
                 gateway: sidecar_entry
                     .map(|entry| entry.gateway.clone())
-                    .or_else(|| legacy.as_ref().map(|value| value.2.clone()))
+                    .or_else(|| legacy_forwarded.as_ref().map(|value| value.1.clone()))
                     .unwrap_or_default(),
             }));
         }

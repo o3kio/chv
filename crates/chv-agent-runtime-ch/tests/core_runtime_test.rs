@@ -4300,6 +4300,101 @@ async fn legacy_id_less_seed_only_network_replace_without_seed_gateway_omits_inc
 }
 
 #[tokio::test]
+async fn legacy_seed_only_detach_preserves_unrouted_remaining_nic_prefix_in_rebuilt_seed() {
+    let vm_id = "vm-net-legacy-seed-remaining";
+    let source = TestAttachmentSource::new(ObservedVmAttachments {
+        volumes: Vec::new(),
+        nics: vec![
+            VmNicAttachmentRef {
+                nic_id: "nic-mutated::net-a".to_string(),
+                network_id: "net-a".to_string(),
+                mac_address: "02:00:00:00:00:71".to_string(),
+            },
+            VmNicAttachmentRef {
+                nic_id: "nic-retained::net-b".to_string(),
+                network_id: "net-b".to_string(),
+                mac_address: "02:00:00:00:00:72".to_string(),
+            },
+        ],
+    });
+    let h = harness_with(|rt| rt.with_observed_attachments(source));
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"mac": "02:00:00:00:00:71", "tap": "tap-a"},
+            {"mac": "02:00:00:00:00:72", "tap": "tap-b"}
+        ]),
+    );
+    seed_seed_network_config(
+        &h,
+        vm_id,
+        concat!(
+            "version: 2\n",
+            "ethernets:\n",
+            "  id0:\n",
+            "    match:\n",
+            "      macaddress: \"02:00:00:00:00:71\"\n",
+            "    dhcp4: false\n",
+            "    addresses:\n",
+            "      - 10.203.5.71/23\n",
+            "    routes:\n",
+            "      - to: default\n",
+            "        via: 10.203.4.1\n",
+            "  id1:\n",
+            "    match:\n",
+            "      macaddress: \"02:00:00:00:00:72\"\n",
+            "    dhcp4: false\n",
+            "    addresses:\n",
+            "      - 10.44.0.20/23\n",
+        ),
+    );
+    let vm_dir = vm_dir_path(&h, vm_id);
+    assert!(
+        !vm_dir.join("network-attachments.json").exists(),
+        "regression must exercise seed-only recovery without sidecar metadata"
+    );
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachNetwork,
+            vm_id,
+            "op-net-legacy-seed-remaining",
+            envelope(MutationCommand::DetachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-mutated".to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "seed-only detach must succeed while retaining the unrouted legacy NIC: {result:?}"
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    let net = config["net"].as_array().unwrap();
+    assert_eq!(net.len(), 1);
+    assert_eq!(net[0]["mac"], "02:00:00:00:00:72");
+    let rebuilt = std::fs::read_to_string(vm_dir.join("seed").join("network-config")).unwrap();
+    assert!(
+        rebuilt.contains("- 10.44.0.20/23"),
+        "retained unrouted legacy NIC must keep its original /23 prefix in the rebuilt seed: {rebuilt}"
+    );
+    assert!(
+        !rebuilt.contains("- 10.44.0.20/24"),
+        "rebuilt seed must not fall back to /24 for a legacy prefix: {rebuilt}"
+    );
+    assert!(
+        rebuilt.contains("macaddress: \"02:00:00:00:00:72\"")
+            && !rebuilt.contains("macaddress: \"02:00:00:00:00:71\""),
+        "rebuilt seed must contain only the retained NIC: {rebuilt}"
+    );
+}
+
+#[tokio::test]
 async fn replace_metadata_only_missing_config_entry_logs_context_and_fails_without_side_effects() {
     let h = harness(None);
     let vm_id = "vm-net-replace-missing-config";

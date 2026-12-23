@@ -5738,19 +5738,43 @@ fn seed_ipv4_subnet_cidr(ip: &str, prefix: &str) -> Option<String> {
     Some(format!("{network}/{prefix_len}"))
 }
 
+/// Addressing recovered from a legacy generated cloud-init `network-config`.
+///
+/// `cidr` always preserves the parsed prefix as the canonical subnet CIDR so a
+/// seed rebuild retains the legacy NIC's prefix even when no route/gateway was
+/// recorded. Rollback preflight must instead call
+/// [`Self::rollback_forwarded_addressing`] to omit incomplete forwarding tuples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecoveredSeedNetworkAddress {
+    pub ip_address: String,
+    pub cidr: String,
+    pub gateway: String,
+}
+
+impl RecoveredSeedNetworkAddress {
+    /// Return the `(cidr, gateway)` pair safe to forward to rollback-attach
+    /// preflight. A legacy seed without a route/gateway (or with a malformed
+    /// forwarding tuple) yields `("", "")` rather than an incomplete pair.
+    pub(crate) fn rollback_forwarded_addressing(&self) -> (String, String) {
+        if self.cidr.is_empty() || self.gateway.is_empty() {
+            return (String::new(), String::new());
+        }
+        if chv_common::validate_ipv4_addressing(&self.ip_address, &self.cidr, &self.gateway)
+            .is_err()
+        {
+            return (String::new(), String::new());
+        }
+        (self.cidr.clone(), self.gateway.clone())
+    }
+}
+
 /// Recover MAC-keyed addressing from an existing generated cloud-init
 /// `network-config` for legacy id-less attachments created before the sidecar
 /// existed. Best-effort parse that only recognizes the exact shape emitted by
 /// [`render_cloud_init_network_config`].
-///
-/// The returned tuple is `(ip, cidr, gateway)`. `cidr` is reconstructed as the
-/// actual subnet containing the guest IP, and the forwarded `(cidr, gateway)`
-/// pair is populated only when it forms a complete addressing tuple that nwd's
-/// rollback attach path accepts. A seed with no route/gateway therefore yields
-/// an empty CIDR and gateway rather than an incomplete pair.
 pub(crate) fn recover_seed_network_addressing(
     vm_dir: &Path,
-) -> std::collections::HashMap<String, (String, String, String)> {
+) -> std::collections::HashMap<String, RecoveredSeedNetworkAddress> {
     let path = vm_dir.join("seed").join("network-config");
     let Ok(body) = std::fs::read_to_string(path) else {
         return std::collections::HashMap::new();
@@ -5765,31 +5789,20 @@ pub(crate) fn recover_seed_network_addressing(
          ip: &mut String,
          prefix: &mut Option<String>,
          gateway: &mut String,
-         map: &mut std::collections::HashMap<String, (String, String, String)>| {
+         map: &mut std::collections::HashMap<String, RecoveredSeedNetworkAddress>| {
             if let Some(mac) = mac {
                 if !ip.is_empty() {
                     let ip_value = std::mem::take(ip);
                     let prefix_value = prefix.take().unwrap_or_default();
                     let gateway_value = std::mem::take(gateway);
-                    let mut forwarded_cidr = String::new();
-                    let mut forwarded_gateway = String::new();
-                    if !gateway_value.is_empty() {
-                        if let Some(cidr) = seed_ipv4_subnet_cidr(&ip_value, &prefix_value) {
-                            if chv_common::validate_ipv4_addressing(
-                                &ip_value,
-                                &cidr,
-                                &gateway_value,
-                            )
-                            .is_ok()
-                            {
-                                forwarded_cidr = cidr;
-                                forwarded_gateway = gateway_value;
-                            }
-                        }
-                    }
+                    let cidr = seed_ipv4_subnet_cidr(&ip_value, &prefix_value).unwrap_or_default();
                     map.insert(
                         mac.to_ascii_lowercase(),
-                        (ip_value, forwarded_cidr, forwarded_gateway),
+                        RecoveredSeedNetworkAddress {
+                            ip_address: ip_value,
+                            cidr,
+                            gateway: gateway_value,
+                        },
                     );
                 }
             }
@@ -5989,7 +6002,13 @@ fn seed_nics_from_persisted(
                 entry.gateway.clone(),
             ),
             _ => legacy_addr
-                .cloned()
+                .map(|entry| {
+                    (
+                        entry.ip_address.clone(),
+                        entry.cidr.clone(),
+                        entry.gateway.clone(),
+                    )
+                })
                 .unwrap_or_else(|| (String::new(), DEFAULT_NIC_CIDR.to_string(), String::new())),
         };
         nics.push(crate::adapter::VmNicConfig {
@@ -25997,7 +26016,7 @@ done
     }
 
     #[test]
-    fn recover_seed_network_addressing_reconstructs_cidr_and_omits_incomplete_forwarding() {
+    fn recover_seed_network_addressing_preserves_cidr_and_strips_incomplete_forwarding() {
         let dir = tempfile::tempdir().unwrap();
         let seed_dir = dir.path().join("seed");
         std::fs::create_dir_all(&seed_dir).unwrap();
@@ -26020,7 +26039,7 @@ done
                 "      macaddress: \"02:00:00:00:00:02\"\n",
                 "    dhcp4: false\n",
                 "    addresses:\n",
-                "      - 10.44.0.20/24\n",
+                "      - 10.44.0.20/23\n",
                 "  id2:\n",
                 "    match:\n",
                 "      macaddress: \"02:00:00:00:00:03\"\n",
@@ -26035,23 +26054,36 @@ done
         .unwrap();
 
         let recovered = super::recover_seed_network_addressing(dir.path());
+        let routed = recovered.get("02:00:00:00:00:01").unwrap();
+        assert_eq!(routed.ip_address, "10.43.2.10");
+        assert_eq!(routed.cidr, "10.43.2.0/23");
+        assert_eq!(routed.gateway, "10.43.2.1");
         assert_eq!(
-            recovered.get("02:00:00:00:00:01"),
-            Some(&(
-                "10.43.2.10".to_string(),
-                "10.43.2.0/23".to_string(),
-                "10.43.2.1".to_string(),
-            )),
+            routed.rollback_forwarded_addressing(),
+            ("10.43.2.0/23".to_string(), "10.43.2.1".to_string()),
             "route gateway must pair with the real subnet CIDR derived from ip/prefix"
         );
+
+        let unrouted = recovered.get("02:00:00:00:00:02").unwrap();
+        assert_eq!(unrouted.ip_address, "10.44.0.20");
         assert_eq!(
-            recovered.get("02:00:00:00:00:02"),
-            Some(&("10.44.0.20".to_string(), String::new(), String::new(),)),
+            unrouted.cidr, "10.44.0.0/23",
+            "parsed prefix must survive recovery for seed rebuilds even without a route"
+        );
+        assert_eq!(unrouted.gateway, "");
+        assert_eq!(
+            unrouted.rollback_forwarded_addressing(),
+            (String::new(), String::new()),
             "a seed without a route must not forward a CIDR-only incomplete tuple"
         );
+
+        let invalid_gateway = recovered.get("02:00:00:00:00:03").unwrap();
+        assert_eq!(invalid_gateway.ip_address, "10.45.0.20");
+        assert_eq!(invalid_gateway.cidr, "10.45.0.0/24");
+        assert_eq!(invalid_gateway.gateway, "10.99.0.1");
         assert_eq!(
-            recovered.get("02:00:00:00:00:03"),
-            Some(&("10.45.0.20".to_string(), String::new(), String::new(),)),
+            invalid_gateway.rollback_forwarded_addressing(),
+            (String::new(), String::new()),
             "an invalid gateway must not forward a malformed addressing tuple"
         );
     }
