@@ -231,13 +231,17 @@ into the freed id. `confirm` records the operator's consent; it is not proof
 that no copy is in flight. The operator must stop or remove any replayable
 operation and make the node quiescent before reclaiming.
 
-### 3.5.4 Online disk and NIC operations (ADR-053, design-only)
+### 3.5.4 Online disk and NIC operations (ADR-053; O2a volume resize default-off, disk/NIC design-only)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
-proposed contract for three running-VM operations without shutdown or restart:
-growing an attached volume, attaching an additional disk, and attaching a new
-network device. No implementation, capability token advertisement, or API
-route is added by this design; current stopped/offline behavior is unchanged.
+contract for three running-VM operations without shutdown or restart: growing
+an attached volume, attaching an additional disk, and attaching a new network
+device. O2a implements only the online volume-resize carrier/stord/runtime
+path behind a default-false internal gate, with no advertised/checked
+`online-volume-resize` token, no new native API route, no UI/CLI control, and
+no live-KVM qualification; default online resize is refused and current
+stopped/offline behavior is unchanged. Online disk attach and live NIC attach
+remain design-only.
 
 Target admission and response rules:
 

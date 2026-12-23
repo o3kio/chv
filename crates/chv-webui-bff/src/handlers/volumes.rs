@@ -818,25 +818,11 @@ pub async fn mutate_volume(
         .to_string();
     ticket.set_resource(Some("volume"), Some(&volume_id));
 
-    let mut conn = state
-        .pool
-        .acquire()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to acquire connection: {}", e)))?;
-    require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
-    // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
-    require_volume_not_deleting(&mut conn, &volume_id).await?;
-    // Do not hold a pool connection across the dispatch: the in-process
-    // adapter opens its own transaction, and a single-connection pool
-    // (tests, saturated deployments) would otherwise self-block.
-    drop(conn);
-
     let action = payload
         .get("action")
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing action".into()))?
         .to_string();
-
     let force = payload
         .get("force")
         .and_then(|v| v.as_bool())
@@ -854,16 +840,44 @@ pub async fn mutate_volume(
         .get("vm_id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let (online, attachment_id) = if action == "resize" {
+        parse_resize_online_fields(&payload)?
+    } else {
+        // ADR-053 O2a: online resize fields belong only to the resize action.
+        // Reject them at ingress rather than silently ignoring them on other
+        // volume verbs.
+        if payload.get("online").is_some() || payload.get("attachment_id").is_some() {
+            return Err(BffError::BadRequest(
+                "online/attachment_id are only valid for the volume resize action".into(),
+            ));
+        }
+        (false, None)
+    };
+
+    let mut conn = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to acquire connection: {}", e)))?;
+    require_volume_owner(&mut conn, &volume_id, &claims.sub, claims.role == "admin").await?;
+    // #522 DP8: a 'Deleting' volume is terminal for volume verbs.
+    require_volume_not_deleting(&mut conn, &volume_id).await?;
+    // Do not hold a pool connection across the dispatch: the in-process
+    // adapter opens its own transaction, and a single-connection pool
+    // (tests, saturated deployments) would otherwise self-block.
+    drop(conn);
 
     let response = state
         .mutations
-        .mutate_volume_with_audit(
+        .mutate_volume_with_online_and_audit(
             volume_id,
             action,
             force,
             resize_bytes,
             expected_generation,
             vm_id,
+            online,
+            attachment_id,
             claims.sub,
             ticket.as_ref(),
         )
@@ -877,6 +891,96 @@ pub async fn mutate_volume(
         "volume_id": response.volume_id,
         "summary": response.summary,
     })))
+}
+
+/// ADR-053 O2a: strict resize-action ingress for the additive online carrier.
+///
+/// Unknown/misspelled fields, malformed types, and partial online intent are
+/// refused before any journal or host side effect. `online` is optional and
+/// defaults to `false`; `attachment_id` is accepted only with `online = true`
+/// and must be a non-empty safe ASCII identifier (never derived here).
+fn parse_resize_online_fields(payload: &Value) -> Result<(bool, Option<String>), BffError> {
+    let object = payload.as_object().ok_or_else(|| {
+        BffError::BadRequest("volume mutate payload must be a JSON object".into())
+    })?;
+    const ALLOWED: &[&str] = &[
+        "volume_id",
+        "action",
+        "force",
+        "resize_bytes",
+        "expected_generation",
+        "vm_id",
+        "online",
+        "attachment_id",
+    ];
+    for key in object.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(BffError::BadRequest(format!(
+                "unknown field '{key}' for volume resize action"
+            )));
+        }
+    }
+    if let Some(force) = object.get("force") {
+        if !force.is_boolean() {
+            return Err(BffError::BadRequest(
+                "force must be a boolean for volume resize".into(),
+            ));
+        }
+    }
+    if let Some(resize_bytes) = object.get("resize_bytes") {
+        if resize_bytes.as_u64().filter(|value| *value > 0).is_none() {
+            return Err(BffError::BadRequest(
+                "resize_bytes must be a positive integer for volume resize".into(),
+            ));
+        }
+    }
+    if let Some(vm_id) = object.get("vm_id") {
+        if !vm_id.is_null() && vm_id.as_str().is_none() {
+            return Err(BffError::BadRequest(
+                "vm_id must be a string for volume resize".into(),
+            ));
+        }
+    }
+    let online = match object.get("online") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "online must be a boolean for volume resize".into(),
+            ))
+        }
+    };
+    let attachment_id = match object.get("attachment_id") {
+        None => None,
+        Some(Value::String(value)) => {
+            if value.is_empty() || !chv_common::is_safe_id(value) {
+                return Err(BffError::BadRequest(
+                    "attachment_id must be a non-empty safe ASCII identifier".into(),
+                ));
+            }
+            Some(value.clone())
+        }
+        Some(_) => {
+            return Err(BffError::BadRequest(
+                "attachment_id must be a string for volume resize".into(),
+            ))
+        }
+    };
+    match (online, attachment_id.as_deref()) {
+        (true, Some(_)) => {}
+        (true, None) => {
+            return Err(BffError::BadRequest(
+                "online volume resize requires a non-empty attachment_id".into(),
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(BffError::BadRequest(
+                "attachment_id requires online = true on volume resize".into(),
+            ))
+        }
+        (false, None) => {}
+    }
+    Ok((online, attachment_id))
 }
 
 /// cluster-1.0 E08: accept an offline local→nfs volume copy.
@@ -2022,5 +2126,85 @@ mod placement_error_tests {
             }
             other => panic!("unexpected error for stale facts: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod resize_online_ingress_parser_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assert_bad_request(payload: serde_json::Value) {
+        match parse_resize_online_fields(&payload) {
+            Ok(parsed) => panic!("expected BadRequest for {payload}, got {parsed:?}"),
+            Err(BffError::BadRequest(_)) => {}
+            Err(other) => panic!("expected BadRequest for {payload}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resize_parser_defaults_offline_and_accepts_explicit_online_pair() {
+        let base = json!({
+            "volume_id": "vol-1",
+            "action": "resize",
+            "resize_bytes": 2048,
+            "expected_generation": 1,
+        });
+        assert_eq!(
+            parse_resize_online_fields(&base).expect("offline default"),
+            (false, None)
+        );
+        let explicit_offline = json!({
+            "volume_id": "vol-1",
+            "action": "resize",
+            "resize_bytes": 2048,
+            "expected_generation": 1,
+            "online": false,
+            "force": false,
+            "vm_id": "vm-1",
+        });
+        assert_eq!(
+            parse_resize_online_fields(&explicit_offline).expect("explicit offline"),
+            (false, None)
+        );
+        let online = json!({
+            "volume_id": "vol-1",
+            "action": "resize",
+            "resize_bytes": 4096,
+            "expected_generation": 1,
+            "online": true,
+            "attachment_id": "disk-safe-1",
+            "force": false,
+            "vm_id": "vm-1",
+        });
+        assert_eq!(
+            parse_resize_online_fields(&online).expect("online pair"),
+            (true, Some("disk-safe-1".to_string()))
+        );
+    }
+
+    #[test]
+    fn resize_parser_refuses_malformed_partial_and_unknown_fields() {
+        for payload in [
+            json!({"volume_id":"v","action":"resize","online":true}),
+            json!({"volume_id":"v","action":"resize","online":true,"attachment_id":""}),
+            json!({"volume_id":"v","action":"resize","online":true,"attachment_id":"../disk"}),
+            json!({"volume_id":"v","action":"resize","online":true,"attachment_id":"disk 1"}),
+            json!({"volume_id":"v","action":"resize","online":true,"attachment_id":7}),
+            json!({"volume_id":"v","action":"resize","online":true,"attachment_id":null}),
+            json!({"volume_id":"v","action":"resize","online":"true","attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"resize","online":null}),
+            json!({"volume_id":"v","action":"resize","attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"resize","online":false,"attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"resize","onlin":true,"attachment_id":"disk-1"}),
+            json!({"volume_id":"v","action":"resize","online":true,"attachment_id":"disk-1","extra":1}),
+            json!({"volume_id":"v","action":"resize","resize_bytes":"2048"}),
+            json!({"volume_id":"v","action":"resize","resize_bytes":0}),
+            json!({"volume_id":"v","action":"resize","force":"false"}),
+            json!({"volume_id":"v","action":"resize","vm_id":1}),
+        ] {
+            assert_bad_request(payload);
+        }
+        assert_bad_request(json!(["not", "an", "object"]));
     }
 }

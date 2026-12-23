@@ -5743,6 +5743,8 @@ impl OperationRepository {
             }
         };
 
+        let partial_resize_pending = input.status == OperationStatus::Failed
+            && input.error_code.as_deref() == Some("RESIZE_STORAGE_GROWN_DEVICE_PENDING");
         if owned {
             if input.status == OperationStatus::Succeeded {
                 if let Some(new_size) = new_size_bytes {
@@ -5758,7 +5760,13 @@ impl OperationRepository {
                     .await?;
                 }
             }
-            if core_managed {
+            if partial_resize_pending {
+                // ADR-053 O2a: a proven-not-applied device resize after
+                // durable storage growth is a typed partial, not a plain
+                // failure: keep the owning resize marker so the same
+                // operation id can retry the device step and a new operation
+                // is refused until resolution.
+            } else if core_managed {
                 // A terminal Core resize (success or failure) releases only
                 // the marker it owns; a newer operation's marker/capacity is
                 // never touched.

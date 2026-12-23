@@ -64,6 +64,12 @@ const CORE_OPERATION_LONG_RUNNING_MESSAGE: &str =
 /// not a terminal state: only an explicit operator inspection may resolve the
 /// journal row, so the CP keeps polling and the snapshot intent stays set.
 const CORE_OPERATION_INSPECT_REQUIRED_MESSAGE: &str = "the node reports this operation requires operator inspection before it can complete; continuing to poll";
+/// ADR-053 O2a: typed terminal journal code for a proven-not-applied device
+/// resize after durable storage growth. The CP treats it as a non-terminal
+/// partial state for same-operation retry instead of terminal failure.
+const RESIZE_STORAGE_GROWN_DEVICE_PENDING_CODE: &str = "RESIZE_STORAGE_GROWN_DEVICE_PENDING";
+const CORE_OPERATION_PARTIAL_RESIZE_MESSAGE: &str =
+    "online resize storage is grown and the device resize is pending; retrying the same operation id";
 
 /// Error code written when a lifecycle operation is abandoned because a
 /// newer mutation for the same VM was accepted while this one was still
@@ -352,6 +358,12 @@ fn agent_ack_terminal(
     (final_status, error_code, error_message)
 }
 
+fn is_partial_resize_pending_error_code(row: &AcceptedOperationRow, code: Option<&str>) -> bool {
+    row.operation_type == "ResizeVolume"
+        && is_core_managed_resize_row(row)
+        && code == Some(RESIZE_STORAGE_GROWN_DEVICE_PENDING_CODE)
+}
+
 /// #947: the outcome of a `GetOperationStatus` read, as the execution poll
 /// may act on it.
 enum CoreOperationObservation {
@@ -365,6 +377,11 @@ enum CoreOperationObservation {
     /// The journal reports a restart-interrupted (`InspectRequired`)
     /// operation. Never terminal: only operator inspection resolves it.
     InspectRequired { assessment: String },
+    /// ADR-053 O2a: an online resize journal row terminally recorded the
+    /// typed partial state (storage grown, device pending). Never a plain
+    /// failure/success: keep the CP row non-terminal, retain its marker and
+    /// capacity, and re-dispatch the same operation id for device-only retry.
+    PartialResizePending { error_message: String },
     /// Non-terminal, not found, identity mismatch, unsupported observation,
     /// old agent, timeout, transport failure, or an unbuildable identity.
     /// The existing fail-closed poll continues unchanged.
@@ -683,14 +700,23 @@ fn resize_payload_size_and_authority<'a>(
     Some((i64::try_from(bytes).ok()?, authority))
 }
 
-fn resize_payload_size_authority_and_attached<'a>(
+type ResizePayloadDetails<'a> = (i64, Option<&'a str>, Option<&'a str>, bool, Option<&'a str>);
+
+/// ADR-053 O2a: full `ResizeVolume` dispatch payload including additive online
+/// intent and exact attachment id. Offline payloads decode to `online=false`.
+fn resize_payload_details<'a>(
     correlation_id: Option<&'a str>,
     idempotency_key: &'a str,
-) -> Option<(i64, Option<&'a str>, Option<&'a str>)> {
+) -> Option<ResizePayloadDetails<'a>> {
     let value = dispatch_payload_value(correlation_id, idempotency_key);
-    let (bytes, authority, attached) =
-        crate::dispatch_payload::resize_payload_size_and_authority_and_attached(value)?;
-    Some((i64::try_from(bytes).ok()?, authority, attached))
+    let payload = crate::dispatch_payload::resize_dispatch_payload(value)?;
+    Some((
+        i64::try_from(payload.size).ok()?,
+        payload.authority,
+        payload.attached_vm_id,
+        payload.online,
+        payload.attachment_id,
+    ))
 }
 
 fn resize_payload_bytes(correlation_id: Option<&str>, idempotency_key: &str) -> Option<i64> {
@@ -5121,11 +5147,13 @@ impl Orchestrator {
                     .await
             }
             "ResizeVolume" => {
-                let Some((new_size, accepted_authority, journaled_attached_vm_id)) =
-                    resize_payload_size_authority_and_attached(
-                        row.correlation_id.as_deref(),
-                        &row.idempotency_key,
-                    )
+                let Some((
+                    new_size,
+                    accepted_authority,
+                    journaled_attached_vm_id,
+                    journaled_online,
+                    journaled_attachment_id,
+                )) = resize_payload_details(row.correlation_id.as_deref(), &row.idempotency_key)
                 else {
                     return self
                         .fail_missing_dispatch_payload(
@@ -5134,6 +5162,37 @@ impl Orchestrator {
                         )
                         .await;
                 };
+                if journaled_online {
+                    // ADR-053 O2a: online intent is core-managed only. A
+                    // malformed row that pairs online markers with a legacy
+                    // authority marker must never fall through to the legacy
+                    // session-first / `resize_disk` branch.
+                    if accepted_authority
+                        != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "RESIZE_ONLINE_AUTHORITY_REFUSED".to_string(),
+                            reason: format!(
+                                "ResizeVolume operation {} carries online intent without a \
+                                 Core-managed authority marker; refusing legacy fallback",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    if journaled_attached_vm_id.is_none_or(|vm| !chv_common::is_safe_id(vm))
+                        || journaled_attachment_id.is_none_or(|id| !chv_common::is_safe_id(id))
+                    {
+                        return Err(ChvError::Precondition {
+                            code: "RESIZE_ONLINE_FIELDS_INVALID".to_string(),
+                            reason: format!(
+                                "ResizeVolume operation {} has malformed online intent \
+                                 (attached_vm_id={journaled_attached_vm_id:?}, \
+                                 attachment_id={journaled_attachment_id:?})",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                }
                 let node_domain =
                     NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
                         reason: format!("invalid node_id {node_id:?}: {e}"),
@@ -5144,6 +5203,23 @@ impl Orchestrator {
                     .map_err(|e| ChvError::Internal {
                         reason: format!("failed to read authority mode for node {node_id}: {e}"),
                     })?;
+                if journaled_online
+                    && mode.as_deref() != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
+                {
+                    return Err(ChvError::Precondition {
+                        code: "RESIZE_ONLINE_AUTHORITY_REFUSED".to_string(),
+                        reason: format!(
+                            "ResizeVolume operation {} carries online intent but node {node_id} \
+                             authority is {}; online resize requires explicit 'core-managed' \
+                             authority with no legacy fallback",
+                            row.operation_id,
+                            match mode.as_deref() {
+                                Some(value) => format!("'{value}'"),
+                                None => "missing/NULL".to_string(),
+                            }
+                        ),
+                    });
+                }
                 // Missing/NULL authority fails OPEN as legacy (pre-#378
                 // compatibility); explicit core-native/unknown fails closed.
                 let authority = match mode.as_deref() {
@@ -5326,11 +5402,35 @@ impl Orchestrator {
                                          during ResizeVolume dispatch: {e}"
                                     ),
                                 })?;
-                        if let Err(refusal) = crate::lifecycle::check_resize_attached_vm_state(
-                            present,
-                            desired_power_state.as_deref(),
-                            observed_power_state.as_deref(),
-                        ) {
+                        if journaled_online {
+                            if let Err(refusal) = crate::lifecycle::check_resize_online_vm_state(
+                                present,
+                                desired_power_state.as_deref(),
+                                observed_power_state.as_deref(),
+                            ) {
+                                let code = match refusal {
+                                    crate::lifecycle::ResizeOnlineVmRefusal::NotFound => {
+                                        "RESIZE_VM_NOT_FOUND"
+                                    }
+                                    crate::lifecycle::ResizeOnlineVmRefusal::Unobserved => {
+                                        "RESIZE_VM_STATE_UNOBSERVED"
+                                    }
+                                    crate::lifecycle::ResizeOnlineVmRefusal::NotRunning {
+                                        ..
+                                    } => "RESIZE_VM_NOT_RUNNING",
+                                };
+                                return Err(ChvError::Precondition {
+                                    code: code.to_string(),
+                                    reason: refusal.message(vm_id),
+                                });
+                            }
+                        } else if let Err(refusal) =
+                            crate::lifecycle::check_resize_attached_vm_state(
+                                present,
+                                desired_power_state.as_deref(),
+                                observed_power_state.as_deref(),
+                            )
+                        {
                             let code = match refusal {
                                 crate::lifecycle::ResizeAttachedVmRefusal::NotFound => {
                                     "RESIZE_VM_NOT_FOUND"
@@ -5347,6 +5447,15 @@ impl Orchestrator {
                                 reason: refusal.message(vm_id),
                             });
                         }
+                    }
+                    if journaled_online && durable_attached_vm_id.is_none() {
+                        return Err(ChvError::Precondition {
+                            code: "RESIZE_ATTACHED_VM_REQUIRED".to_string(),
+                            reason: format!(
+                                "online ResizeVolume operation {} requires durable attached_vm_id",
+                                row.operation_id
+                            ),
+                        });
                     }
                     let expected_generation = row
                         .expected_generation
@@ -5436,7 +5545,7 @@ impl Orchestrator {
                         }
                     }
                     client
-                        .resize_volume(
+                        .resize_volume_with_online(
                             node_id,
                             &row.resource_id,
                             &generation,
@@ -5451,6 +5560,12 @@ impl Orchestrator {
                             "data",
                             current_size as u64,
                             durable_attached_vm_id,
+                            journaled_online,
+                            if journaled_online {
+                                journaled_attachment_id
+                            } else {
+                                None
+                            },
                         )
                         .await
                 } else {
@@ -7011,6 +7126,18 @@ impl Orchestrator {
                 // collapsing to a generic `INTERNAL`/`DISPATCH_FAILED`.
                 let (final_status, error_code, error_message) =
                     agent_ack_terminal(result_meta.as_ref());
+                if is_partial_resize_pending_error_code(row, error_code.as_deref()) {
+                    info!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        node_id = %node_id,
+                        "online resize device step is pending after durable storage growth; keeping the operation non-terminal for same-operation retry"
+                    );
+                    return self
+                        .poll_core_operation_execution(row, CORE_OPERATION_PARTIAL_RESIZE_MESSAGE)
+                        .await
+                        .map_err(DispatchAckError::Store);
+                }
                 let status_update = OperationStatusUpdateInput {
                     operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
                         DispatchAckError::Store(ChvError::Internal {
@@ -7913,11 +8040,19 @@ impl Orchestrator {
                     receiver_url: String::new(),
                 };
                 let (status, error_code, error_message) = agent_ack_terminal(Some(&ack));
-                Some(CoreOperationObservation::Terminal {
-                    succeeded: status == OperationStatus::Succeeded,
-                    error_code: error_code.unwrap_or_default(),
-                    error_message: error_message.unwrap_or_default(),
-                })
+                if status == OperationStatus::Failed
+                    && is_partial_resize_pending_error_code(row, error_code.as_deref())
+                {
+                    Some(CoreOperationObservation::PartialResizePending {
+                        error_message: error_message.unwrap_or_default(),
+                    })
+                } else {
+                    Some(CoreOperationObservation::Terminal {
+                        succeeded: status == OperationStatus::Succeeded,
+                        error_code: error_code.unwrap_or_default(),
+                        error_message: error_message.unwrap_or_default(),
+                    })
+                }
             }
             CoreOperationState::InspectRequired => {
                 Some(CoreOperationObservation::InspectRequired {
@@ -8192,6 +8327,7 @@ impl Orchestrator {
         //   write. There is still no CP timeout and no terminalisation from
         //   elapsed time or absence.
         let mut inspect_required: Option<String> = None;
+        let mut partial_resize_pending: Option<String> = None;
         match self.observe_core_operation_status(row).await {
             Some(CoreOperationObservation::Terminal {
                 succeeded,
@@ -8204,6 +8340,9 @@ impl Orchestrator {
             }
             Some(CoreOperationObservation::InspectRequired { assessment }) => {
                 inspect_required = Some(assessment);
+            }
+            Some(CoreOperationObservation::PartialResizePending { error_message }) => {
+                partial_resize_pending = Some(error_message);
             }
             Some(CoreOperationObservation::NonTerminal) | None => {}
         }
@@ -8220,6 +8359,8 @@ impl Orchestrator {
             chv_common::datetime::format_rfc3339(now + time::Duration::seconds(interval));
         let message = if inspect_required.is_some() {
             CORE_OPERATION_INSPECT_REQUIRED_MESSAGE
+        } else if partial_resize_pending.is_some() {
+            CORE_OPERATION_PARTIAL_RESIZE_MESSAGE
         } else if degraded {
             CORE_OPERATION_LONG_RUNNING_MESSAGE
         } else {
@@ -8241,7 +8382,18 @@ impl Orchestrator {
                 ),
             })?;
 
-        if let Some(assessment) = inspect_required {
+        if let Some(detail) = partial_resize_pending {
+            metrics::counter!("orchestrator_core_operation_partial_resize_pending_total")
+                .increment(1);
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                retry_count,
+                next_retry_at = %next_retry_at,
+                detail = %detail,
+                "online resize storage is grown and device resize is pending; keeping the marker/capacity and scheduling the same operation id for device-only retry"
+            );
+        } else if let Some(assessment) = inspect_required {
             metrics::counter!("orchestrator_core_operation_inspect_required_total").increment(1);
             warn!(
                 operation_id = %row.operation_id,
@@ -33355,6 +33507,67 @@ mod tests {
         result.operation_id
     }
 
+    async fn seed_core_orch_online_resize_volume(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+    ) {
+        seed_core_orch_attached_resize_volume(pool, node_id, volume_id, vm_id).await;
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Running' WHERE vm_id = ?")
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .expect("mark online resize VM desired Running");
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Running', \
+             observed_power_state = 'Running' WHERE vm_id = ?",
+        )
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("mark online resize VM observed Running");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn accept_core_orch_online_resize(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        expected_generation: u64,
+        new_size_bytes: u64,
+        vm_id: &str,
+        attachment_id: &str,
+    ) -> String {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_volume_resize_enabled(true);
+        let mut request = core_orch_resize_request(
+            node_id,
+            volume_id,
+            operation_id,
+            expected_generation,
+            new_size_bytes,
+        );
+        request.attached_vm_id = vm_id.to_string();
+        request.attachment_id = attachment_id.to_string();
+        request.online = true;
+        let ack = lifecycle
+            .resize_volume(request, None)
+            .await
+            .expect("qualified online Core resize must be accepted");
+        let result = ack.result.expect("resize ack result");
+        assert_eq!(result.status, "OK");
+        result.operation_id
+    }
+
     fn spawn_mock_core_resize_services(
         pattern: &str,
         node_id: &str,
@@ -33618,6 +33831,278 @@ mod tests {
             .unwrap();
             assert_eq!(capacity, 1024, "case {idx}: refusal must not grow capacity");
         }
+    }
+
+    #[tokio::test]
+    async fn core_online_resize_dispatches_exact_carrier_and_completes() {
+        let pool = create_test_pool().await;
+        seed_core_orch_online_resize_volume(
+            &pool,
+            "node-orch-online",
+            "vol-orch-online",
+            "vm-orch-online",
+        )
+        .await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            "node-orch-online",
+            "vol-orch-online",
+            "op-orch-online",
+            1,
+            2048,
+            "vm-orch-online",
+            "attachment-online",
+        )
+        .await;
+        let correlation: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some(
+                "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-orch-online;online=true;attachment_id=attachment-online"
+            )
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-online",
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one online resize dispatch: {calls:?}");
+        let call = &calls[0];
+        assert_eq!(call.node_id, "node-orch-online");
+        assert_eq!(call.volume_id, "vol-orch-online");
+        assert_eq!(call.new_size_bytes, 2048);
+        assert_eq!(call.current_size_bytes, 1024);
+        assert_eq!(call.expected_generation, 1);
+        assert_eq!(call.attached_vm_id, "vm-orch-online");
+        assert_eq!(call.attachment_id, "attachment-online");
+        assert!(call.online, "online intent must reach the agent");
+        assert_eq!(call.backend_class, "local");
+        let meta = call.meta.as_ref().expect("dispatch meta");
+        assert_eq!(meta.operation_id, operation_id);
+
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert!(completed_at.is_some());
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-online'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 2048, "success converges capacity");
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-orch-online'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, None);
+        assert_eq!(resize_owner, None);
+    }
+
+    #[tokio::test]
+    async fn core_online_resize_partial_ack_and_status_stay_nonterminal_with_marker() {
+        let pool = create_test_pool().await;
+        seed_core_orch_online_resize_volume(
+            &pool,
+            "node-orch-online-p",
+            "vol-orch-online-p",
+            "vm-orch-online-p",
+        )
+        .await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            "node-orch-online-p",
+            "vol-orch-online-p",
+            "op-orch-online-p",
+            1,
+            2048,
+            "vm-orch-online-p",
+            "attachment-online-p",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_ack(
+            "resize_volume",
+            "failed",
+            "RESIZE_STORAGE_GROWN_DEVICE_PENDING",
+            "storage grown and device resize pending",
+        );
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-online-p",
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("partial ack tick");
+        assert_eq!(agent.resize_calls.lock().unwrap().len(), 1);
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(
+            status, "RetryPending",
+            "typed partial resize must not be a plain terminal failure"
+        );
+        assert_eq!(error_code, None, "partial keeps no terminal error code");
+        assert_eq!(
+            error_message.as_deref(),
+            Some(crate::orchestrator::CORE_OPERATION_PARTIAL_RESIZE_MESSAGE)
+        );
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-online-p'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 1024, "partial must not claim capacity advanced");
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-orch-online-p'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, Some(2048));
+        assert_eq!(resize_owner.as_deref(), Some(operation_id.as_str()));
+
+        // A status observation reporting the same typed partial also stays
+        // non-terminal and keeps the marker for same-operation retry.
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Failed,
+            error_code: "RESIZE_STORAGE_GROWN_DEVICE_PENDING".into(),
+            error_message: "storage grown and device resize pending".into(),
+            ..Default::default()
+        });
+        backdate_next_retry_at(&pool, &operation_id).await;
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("partial status tick");
+        assert_eq!(
+            agent.resize_calls.lock().unwrap().len(),
+            2,
+            "retry replays only the same operation id"
+        );
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, &operation_id).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_none());
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-orch-online-p'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, Some(2048));
+        assert_eq!(resize_owner.as_deref(), Some(operation_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn core_online_resize_dispatch_refuses_legacy_authority_without_fallback() {
+        let pool = create_test_pool().await;
+        seed_core_orch_online_resize_volume(
+            &pool,
+            "node-orch-online-auth",
+            "vol-orch-online-auth",
+            "vm-orch-online-auth",
+        )
+        .await;
+        let operation_id = accept_core_orch_online_resize(
+            &pool,
+            "node-orch-online-auth",
+            "vol-orch-online-auth",
+            "op-orch-online-auth",
+            1,
+            2048,
+            "vm-orch-online-auth",
+            "attachment-online-auth",
+        )
+        .await;
+        set_node_authority(&pool, "node-orch-online-auth", "legacy").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-online-auth",
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+        assert!(
+            agent.resize_calls.lock().unwrap().is_empty(),
+            "online resize must never fall back to legacy dispatch"
+        );
+        let (status, _, error_message, _, _, completed_at) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "RetryPending");
+        assert!(completed_at.is_none());
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("online resize requires explicit 'core-managed' authority"),
+            "unexpected refusal: {error_message:?}"
+        );
     }
 
     #[tokio::test]

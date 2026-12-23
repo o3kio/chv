@@ -364,6 +364,8 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         locator: &BackendLocator,
         expected_old_size_bytes: u64,
         new_size_bytes: u64,
+        online: bool,
+        attachment_id: Option<&str>,
     ) -> String {
         fn feed(hasher: &mut Sha256, bytes: &[u8]) {
             hasher.update((bytes.len() as u64).to_le_bytes());
@@ -375,6 +377,12 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         if let Some(attached_vm_id) = attached_vm_id.filter(|id| !id.is_empty()) {
             feed(&mut hasher, b"attached_vm_id");
             feed(&mut hasher, attached_vm_id.as_bytes());
+        }
+        if online {
+            feed(&mut hasher, b"online");
+            feed(&mut hasher, b"true");
+            feed(&mut hasher, b"attachment_id");
+            feed(&mut hasher, attachment_id.unwrap_or_default().as_bytes());
         }
         feed(&mut hasher, locator.backend_class.as_bytes());
         feed(&mut hasher, locator.locator.as_bytes());
@@ -627,6 +635,8 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             || !req.volume_kind.is_empty()
             || !req.image_type.is_empty()
             || !req.attached_vm_id.is_empty()
+            || req.online
+            || !req.attachment_id.is_empty()
     }
 
     fn validate_core_resize_locator(
@@ -1180,12 +1190,19 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         } else {
             Some(req.attached_vm_id.as_str())
         };
+        let attachment_id = if req.online {
+            Some(req.attachment_id.as_str())
+        } else {
+            None
+        };
         let parameter_digest = Self::resize_volume_parameter_digest(
             &req.volume_id,
             attached_vm_id,
             &locator,
             req.expected_old_size_bytes,
             req.new_size_bytes,
+            req.online,
+            attachment_id,
         );
 
         let prior = match store
@@ -1203,12 +1220,64 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         let mut pending_size = None;
         if let Some(claim) = prior {
             if claim.state == crate::store::VolumeMutationBegin::Committed {
+                if req.online {
+                    if let Err(error) = self.validate_online_resize_session(req, &locator) {
+                        return Ok(Response::new(error.to_proto_result()));
+                    }
+                    let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
+                        Ok(stat) => stat,
+                        Err(error) => return Ok(Response::new(error.to_proto_result())),
+                    };
+                    if !stat.exists
+                        || stat.part_in_flight
+                        || stat.size_bytes != claim.requested_size_bytes
+                    {
+                        let error = ChvError::Conflict {
+                            resource: "volume resize operation".to_string(),
+                            id: format!(
+                                "{operation_id} is committed and the carrier for {} does not prove the exact resized size {} (exists={}, part_in_flight={}, size={})",
+                                req.volume_id,
+                                claim.requested_size_bytes,
+                                stat.exists,
+                                stat.part_in_flight,
+                                stat.size_bytes
+                            ),
+                        };
+                        return Ok(Response::new(error.to_proto_result()));
+                    }
+                }
                 return Ok(Response::new(Self::ok_result()));
             }
             pending_size = Some(claim.requested_size_bytes);
         }
 
-        if let Err(error) = self.ensure_no_session_for_core_resize(&req.volume_id) {
+        match store
+            .has_other_pending_volume_mutation(
+                &operation_id,
+                &req.volume_id,
+                crate::store::VOLUME_MUTATION_RESIZE,
+            )
+            .await
+        {
+            Ok(false) => {}
+            Ok(true) => {
+                let error = ChvError::Conflict {
+                    resource: "volume resize operation".to_string(),
+                    id: format!(
+                        "volume {} has another pending resize claim; inspect/resolve it before retrying",
+                        req.volume_id
+                    ),
+                };
+                return Ok(Response::new(error.to_proto_result()));
+            }
+            Err(error) => return Ok(Response::new(error.to_proto_result())),
+        }
+
+        if req.online {
+            if let Err(error) = self.validate_online_resize_session(req, &locator) {
+                return Ok(Response::new(error.to_proto_result()));
+            }
+        } else if let Err(error) = self.ensure_no_session_for_core_resize(&req.volume_id) {
             return Ok(Response::new(error.to_proto_result()));
         }
 
@@ -1268,7 +1337,11 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             // exactly the requested new size. Anything else (including the
             // unchanged old size, i.e. crash before mutation) is ambiguous and
             // fails closed rather than mutating twice.
-            if let Err(error) = self.ensure_no_session_for_core_resize(&req.volume_id) {
+            if req.online {
+                if let Err(error) = self.validate_online_resize_session(req, &locator) {
+                    return Ok(Response::new(error.to_proto_result()));
+                }
+            } else if let Err(error) = self.ensure_no_session_for_core_resize(&req.volume_id) {
                 return Ok(Response::new(error.to_proto_result()));
             }
             let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
@@ -1351,6 +1424,29 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 reason: format!("'{}' is not a safe attached VM id", req.attached_vm_id),
             });
         }
+        if req.online {
+            if req.attached_vm_id.is_empty() {
+                return Err(ChvError::InvalidArgument {
+                    field: "attached_vm_id".to_string(),
+                    reason: "online resize requires a non-empty safe attached_vm_id".to_string(),
+                });
+            }
+            if req.attachment_id.is_empty() || !chv_common::is_safe_id(&req.attachment_id) {
+                return Err(ChvError::InvalidArgument {
+                    field: "attachment_id".to_string(),
+                    reason: format!(
+                        "'{}' is not a non-empty safe attachment id",
+                        req.attachment_id
+                    ),
+                });
+            }
+        } else if !req.attachment_id.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "attachment_id".to_string(),
+                reason: "attachment_id is only valid with explicit online=true resize intent"
+                    .to_string(),
+            });
+        }
         if !req.image_type.is_empty() {
             let image_type =
                 chv_hypervisor_api::resources::normalize_declared_image_type(req.image_type.trim())
@@ -1364,6 +1460,98 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                     reason: "core-managed local resize only qualifies raw artifacts".to_string(),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// ADR-053 O2a: an online resize requires exactly one active ordinary
+    /// session bound to `(volume_id, attachment_handle = attachment_id)` and
+    /// `vm_id == attached_vm_id`, serving the canonical local raw carrier.
+    /// The matching session is kept open by the resize; any extra/unbound/
+    /// copy/wrong-path/wrong-class/ambiguous session fails closed.
+    fn validate_online_resize_session(
+        &self,
+        req: &proto::ResizeVolumeRequest,
+        locator: &BackendLocator,
+    ) -> Result<(), ChvError> {
+        let sessions: Vec<_> = self
+            .sessions
+            .list()
+            .into_iter()
+            .filter(|session| session.volume_id == req.volume_id)
+            .collect();
+        if sessions.len() != 1 {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize for {} requires exactly one active session, found {}",
+                    req.volume_id,
+                    sessions.len()
+                ),
+            });
+        }
+        let session = &sessions[0];
+        if session.attachment_handle != req.attachment_id {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize attachment_id '{}' does not match active session handle '{}'",
+                    req.attachment_id, session.attachment_handle
+                ),
+            });
+        }
+        if session.vm_id.as_deref() != Some(req.attached_vm_id.as_str()) {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize attached_vm_id '{}' does not match active session owner '{}'",
+                    req.attached_vm_id,
+                    session.vm_id.as_deref().unwrap_or("<unbound>")
+                ),
+            });
+        }
+        if session.export_kind != "raw" {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize requires an ordinary raw disk session, got export kind '{}'",
+                    session.export_kind
+                ),
+            });
+        }
+        if session.backend_class != locator.backend_class || session.backend_class != "local" {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize session backend class '{}' does not match local resize class '{}'",
+                    session.backend_class, locator.backend_class
+                ),
+            });
+        }
+        let expected_path = self.create_volume_export_path(&locator.locator);
+        if session.export_path != expected_path {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize session export path '{}' is not canonical carrier path '{}'",
+                    session.export_path, expected_path
+                ),
+            });
+        }
+        if !matches!(session.runtime_status.as_str(), "open" | "attached") {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: format!(
+                    "online resize requires an active session, found status '{}'",
+                    session.runtime_status
+                ),
+            });
+        }
+        if session.copy_id.is_some() {
+            return Err(ChvError::Conflict {
+                resource: "volume resize operation".to_string(),
+                id: "online resize refuses an owning copy session".to_string(),
+            });
         }
         Ok(())
     }
@@ -8297,5 +8485,199 @@ mod tests {
         let record = read_witness(dir.path());
         assert_eq!(record.owner_node, "node-b");
         assert_eq!(record.epoch, 2);
+    }
+    fn core_online_resize_request(
+        operation_id: &str,
+        volume_id: &str,
+        attachment_id: &str,
+        old_size: u64,
+        new_size: u64,
+    ) -> proto::ResizeVolumeRequest {
+        let mut options = std::collections::HashMap::new();
+        options.insert("image_type".to_string(), "raw".to_string());
+        options.insert("migratable".to_string(), "true".to_string());
+        proto::ResizeVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: operation_id.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            new_size_bytes: new_size,
+            backend: Some(proto::BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options,
+            }),
+            expected_old_size_bytes: old_size,
+            expected_generation: 1,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+            image_type: "raw".to_string(),
+            attached_vm_id: "vm-1".to_string(),
+            attachment_id: attachment_id.to_string(),
+            online: true,
+        }
+    }
+
+    async fn call_online_resize(
+        svc: &StorageServiceImpl<LocalFileBackend>,
+        request: proto::ResizeVolumeRequest,
+    ) -> proto::Result {
+        proto::storage_service_server::StorageService::resize_volume(svc, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    /// ADR-053 O2a: online resize accepts only exactly one active ordinary raw
+    /// session keyed by `(volume_id, attachment_handle = attachment_id)` and
+    /// bound to the supplied VM, with canonical local/carrier path; every
+    /// mismatch refuses before a claim or mutation and the valid claim keeps
+    /// the matching session open.
+    #[tokio::test]
+    async fn core_resize_volume_online_requires_exact_matching_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let volume_id = "vol-online-session";
+        let carrier = dir.path().join(format!("{volume_id}.img"));
+        std::fs::write(&carrier, vec![0u8; 4096]).unwrap();
+        let handle = "handle-online";
+        let base_session = || Session {
+            volume_id: volume_id.to_string(),
+            vm_id: Some("vm-1".to_string()),
+            attachment_handle: handle.to_string(),
+            copy_id: None,
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().to_string(),
+            runtime_status: "attached".to_string(),
+            backend_class: "local".to_string(),
+        };
+        let request =
+            || core_online_resize_request("op-online-session", volume_id, handle, 4096, 8192);
+
+        let refused_cases: Vec<(&str, Vec<Session>)> = vec![
+            ("missing session", vec![]),
+            (
+                "unbound vm",
+                vec![Session {
+                    vm_id: None,
+                    ..base_session()
+                }],
+            ),
+            (
+                "wrong owner",
+                vec![Session {
+                    vm_id: Some("vm-2".to_string()),
+                    ..base_session()
+                }],
+            ),
+            (
+                "qcow2 export kind",
+                vec![Session {
+                    export_kind: "qcow2".to_string(),
+                    ..base_session()
+                }],
+            ),
+            (
+                "volume-copy export kind",
+                vec![Session {
+                    export_kind: "volume-copy".to_string(),
+                    ..base_session()
+                }],
+            ),
+            (
+                "copy owner",
+                vec![Session {
+                    copy_id: Some("copy-1".to_string()),
+                    ..base_session()
+                }],
+            ),
+            (
+                "wrong path",
+                vec![Session {
+                    export_path: dir.path().join("other.img").to_string_lossy().to_string(),
+                    ..base_session()
+                }],
+            ),
+            (
+                "wrong class",
+                vec![Session {
+                    backend_class: "nfs".to_string(),
+                    ..base_session()
+                }],
+            ),
+            (
+                "detached status",
+                vec![Session {
+                    runtime_status: "detached".to_string(),
+                    ..base_session()
+                }],
+            ),
+            (
+                "closed status",
+                vec![Session {
+                    runtime_status: "closed".to_string(),
+                    ..base_session()
+                }],
+            ),
+            (
+                "extra session",
+                vec![
+                    base_session(),
+                    Session {
+                        attachment_handle: "extra-handle".to_string(),
+                        ..base_session()
+                    },
+                ],
+            ),
+        ];
+        for (label, sessions) in refused_cases {
+            svc.sessions().list().into_iter().for_each(|session| {
+                svc.sessions()
+                    .remove(&session.volume_id, &session.attachment_handle);
+            });
+            for session in sessions {
+                svc.sessions().upsert(session);
+            }
+            let result = call_online_resize(&svc, request()).await;
+            let (status, code, summary) = result_fields(&result);
+            assert!(
+                !status.eq_ignore_ascii_case("ok"),
+                "{label} must be refused: {status} {code} {summary}"
+            );
+            assert_eq!(code, "CONFLICT", "{label}: {summary}");
+            assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 4096, "{label}");
+            assert_eq!(
+                store
+                    .probe_volume_mutation(
+                        "op-online-session",
+                        volume_id,
+                        crate::store::VOLUME_MUTATION_RESIZE,
+                        "unused-digest",
+                    )
+                    .await
+                    .unwrap(),
+                None,
+                "{label} must not write a claim"
+            );
+        }
+
+        // Matching single active session succeeds and keeps session open.
+        svc.sessions().list().into_iter().for_each(|session| {
+            svc.sessions()
+                .remove(&session.volume_id, &session.attachment_handle);
+        });
+        svc.sessions().upsert(base_session());
+        let result = call_online_resize(&svc, request()).await;
+        let (status, code, summary) = result_fields(&result);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "matching online session must succeed: {status} {code} {summary}"
+        );
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 8192);
+        let sessions = svc.sessions().list();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].attachment_handle, handle);
+        assert_eq!(sessions[0].runtime_status, "attached");
     }
 }

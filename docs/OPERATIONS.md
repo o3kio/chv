@@ -1555,22 +1555,29 @@ Hardware → Disks enables resize for stopped attached local raw `data` volumes,
 shows truthful disabled reasons, and notes that guest filesystem growth is the
 operator's job.
 
-**Online disk/NIC changes are design-only (ADR-053).**
-[ADR-053](specs/adr/053-online-volume-and-network-attachment.md) proposes
+**Online volume resize is O2a default-off/unqualified; online disk/NIC changes
+are design-only (ADR-053).**
+[ADR-053](specs/adr/053-online-volume-and-network-attachment.md) defines
 online attached volume growth, online disk attach, and live NIC attach for
 running VMs, with explicit additive online intent fields and default-off,
 unadvertised compatibility tokens `online-volume-resize`,
-`online-volume-attach`, and `online-nic-attach`. Nothing is implemented or
-qualified by that design: current Core resize still refuses active sessions and
-never calls `/vm.resize-disk`; current Core network attach remains stopped-only
-and returns `stop the VM or wait for live NIC hot-plug` for running VMs; and
-existing dynamic `AttachVolume` hotplug is not a live-KVM-qualified online
-claim. Do not attempt operator workarounds that stop/restart VMs, bypass
-tokens, or use legacy handlers on core-managed nodes; wait for separate
-implementation/lab qualification. Host exposure, when implemented, will not
-mean guest filesystem growth or guest NIC configuration. The stopped/offline
-`chvctl vm disk resize` and `chvctl vm nic ...` commands are not online
-controls and remain refused for running VMs.
+`online-volume-attach`, and `online-nic-attach`. O2a implements the online
+volume-resize carrier/stord/runtime path only behind an internal default-false
+gate: no token is advertised or checked, default online resize refuses
+`FEATURE_UNAVAILABLE` before journaling, no UI/CLI online control exists, and
+no live-KVM qualification is claimed. Default Core resize still refuses active
+sessions and never calls `/vm.resize-disk`; when the internal gate is enabled
+it grows storage first and calls `adapter.resize_disk` with the exact disk
+id/size, surfacing partial/ambiguous outcomes for inspection without stopping/
+restarting the VM or legacy fallback. Online disk attach and live NIC attach
+remain design-only: Core network attach remains stopped-only and returns
+`stop the VM or wait for live NIC hot-plug` for running VMs, and existing
+dynamic `AttachVolume` hotplug is not a live-KVM-qualified online claim. Do
+not attempt operator workarounds that stop/restart VMs, bypass gates, or use
+legacy handlers on core-managed nodes; wait for implementation/lab
+qualification. Host exposure does not mean guest filesystem growth or guest
+NIC configuration. The stopped/offline `chvctl vm disk resize` and `chvctl vm
+nic ...` commands are not online controls and remain refused for running VMs.
 
 Operational checks:
 

@@ -812,6 +812,17 @@ pub struct LifecycleServiceImplementation {
     /// every shared-storage request is refused (`MIGRATION_NETWORK_UNISOLATED`),
     /// matching the orchestrator's dispatch-time gate.
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    /// ADR-053 O2a internal/default-off online-volume-resize gate.
+    ///
+    /// Production leaves this `false` and advertises no `online-volume-resize`
+    /// compatibility token. Hermetic tests may enable it to exercise the
+    /// fail-closed admission ordering. When enabled, the control plane proves
+    /// durable volume/owner/class/format/attached-VM state and carries the
+    /// caller's explicit safe `attachment_id` into the Core carrier (never
+    /// deriving it from `volume_id`); the control-plane schema does not
+    /// independently prove attachment-id equality, so Core/stord/runtime
+    /// enforce the exact durable binding before growth or device resize.
+    online_volume_resize_enabled: bool,
 }
 
 /// Process-wide serialization for the five synchronous control-plane-only node
@@ -967,6 +978,114 @@ pub(crate) fn check_resize_attached_vm_state(
     Ok(())
 }
 
+/// ADR-053 O2a: why online attached-VM durable state evidence refused an
+/// online resize. Strict desired and observed `Running` is required; no
+/// stopped/paused/transitioning/unknown state is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResizeOnlineVmRefusal {
+    NotFound,
+    Unobserved,
+    NotRunning {
+        desired_power_state: Option<String>,
+        observed_power_state: Option<String>,
+    },
+}
+
+impl ResizeOnlineVmRefusal {
+    pub(crate) fn message(&self, vm_id: &str) -> String {
+        match self {
+            Self::NotFound => format!(
+                "attached VM {vm_id} was not found or has been deleted; online resize requires \
+                 a live VM proven Running"
+            ),
+            Self::Unobserved => format!(
+                "attached VM {vm_id} is unobserved; online resize requires explicit desired and \
+                 observed power state Running"
+            ),
+            Self::NotRunning {
+                desired_power_state,
+                observed_power_state,
+            } => format!(
+                "attached VM {vm_id} must be Running in both desired and observed state for \
+                 online resize (desired_power_state={desired_power_state:?}, \
+                 observed_power_state={observed_power_state:?})"
+            ),
+        }
+    }
+}
+
+pub(crate) fn check_resize_online_vm_state(
+    vm_present: bool,
+    desired_power_state: Option<&str>,
+    observed_power_state: Option<&str>,
+) -> Result<(), ResizeOnlineVmRefusal> {
+    if !vm_present {
+        return Err(ResizeOnlineVmRefusal::NotFound);
+    }
+    let normalize = |value: Option<&str>| {
+        value
+            .map(|state| state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+    };
+    let desired = normalize(desired_power_state);
+    let observed = normalize(observed_power_state);
+    let Some(desired) = desired else {
+        return Err(ResizeOnlineVmRefusal::Unobserved);
+    };
+    if desired != "running" {
+        return Err(ResizeOnlineVmRefusal::NotRunning {
+            desired_power_state: desired_power_state.map(str::to_string),
+            observed_power_state: observed_power_state.map(str::to_string),
+        });
+    }
+    let Some(observed) = observed else {
+        return Err(ResizeOnlineVmRefusal::Unobserved);
+    };
+    if observed == "unknown" {
+        return Err(ResizeOnlineVmRefusal::Unobserved);
+    }
+    if observed != "running" {
+        return Err(ResizeOnlineVmRefusal::NotRunning {
+            desired_power_state: desired_power_state.map(str::to_string),
+            observed_power_state: observed_power_state.map(str::to_string),
+        });
+    }
+    Ok(())
+}
+
+/// ADR-053 O2a: strict control-plane online-resize request field validation.
+/// Returns the trimmed `(attached_vm_id, attachment_id)` only when online
+/// intent and both safe identifiers are present. Offline requests must carry
+/// no `attachment_id`; malformed or partial online fields fail closed.
+pub(crate) fn validate_resize_online_fields(
+    online: bool,
+    attached_vm_id: &str,
+    attachment_id: &str,
+) -> Result<Option<(String, String)>, ControlPlaneServiceError> {
+    if !online {
+        if !attachment_id.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "attachment_id requires online = true on volume resize".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    if attached_vm_id.is_empty() || !chv_common::is_safe_id(attached_vm_id) {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume resize requires a non-empty safe attached_vm_id".into(),
+        ));
+    }
+    if attachment_id.is_empty() || !chv_common::is_safe_id(attachment_id) {
+        return Err(ControlPlaneServiceError::InvalidArgument(
+            "online volume resize requires a non-empty safe attachment_id".into(),
+        ));
+    }
+    Ok(Some((
+        attached_vm_id.to_string(),
+        attachment_id.to_string(),
+    )))
+}
+
 /// B3: load durable VM presence plus desired/observed power-state evidence.
 /// Observed evidence is the explicit `vm_observed_state.observed_power_state`
 /// column; NULL/unknown is never inferred from desired state or runtime_status.
@@ -1022,7 +1141,15 @@ impl LifecycleServiceImplementation {
             removal_poll_interval: Duration::from_millis(500),
             removal_graceful_timeout: Duration::from_secs(30),
             migration_network_cidr: None,
+            online_volume_resize_enabled: false,
         }
+    }
+
+    /// ADR-053 O2a hermetic-test hook for the default-off online-resize gate.
+    /// Production constructors leave the gate disabled and advertise no token.
+    pub fn with_online_volume_resize_enabled(mut self, enabled: bool) -> Self {
+        self.online_volume_resize_enabled = enabled;
+        self
     }
 
     /// E09: wires the declared migration segment so `migrate_vm` can run the
@@ -5553,6 +5680,54 @@ impl LifecycleServiceImplementation {
         Ok((core_managed, summary, node_id))
     }
 
+    /// ADR-053 O2a: resolve authority for an explicit online resize.
+    ///
+    /// Unlike the legacy/offline resolver, missing/NULL authority does not
+    /// fail open to legacy. Online intent requires an explicit, durable
+    /// `core-managed` authority and has no fallback to session-first or legacy
+    /// `resize_disk` handlers.
+    async fn resolve_online_volume_resize_authority(
+        &self,
+        volume_id: &ResourceId,
+    ) -> Result<(chv_controlplane_store::VolumeSummaryRow, NodeId), ControlPlaneServiceError> {
+        let summary = self
+            .desired_state_repo
+            .get_volume_summary(volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::NotFound(format!("volume {} not found", volume_id))
+            })?;
+        let node_id = summary
+            .node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no owning node; online resize authority cannot be \
+                     proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        if mode.as_deref() != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "online volume resize on node {node_id} requires explicit 'core-managed' \
+                 authority with no legacy fallback; found {}",
+                match mode.as_deref() {
+                    Some(value) => format!("'{value}'"),
+                    None => "missing/NULL".to_string(),
+                }
+            )));
+        }
+        Ok((summary, node_id))
+    }
+
     /// Whether a durable resize operation record was journaled under the
     /// Core-managed authority marker (as opposed to a legacy row, which may
     /// still carry `expected_generation` from the shared operation journal).
@@ -5634,7 +5809,29 @@ impl LifecycleServiceImplementation {
         Ok(())
     }
 
+    /// ADR-053 O2a: canonical Core resize idempotency discriminator. Offline
+    /// detached/attached bytes stay identical to the pre-O2a form; online
+    /// intent binds `online=true` and the exact safe attachment id.
+    fn core_resize_idempotency_discriminator(
+        new_size_bytes: u64,
+        online: bool,
+        attachment_id: Option<&str>,
+    ) -> String {
+        let size_discriminator = crate::dispatch_payload::resize_size_discriminator(new_size_bytes);
+        let mut discriminator = format!(
+            "{size_discriminator};{}{}",
+            chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX,
+            chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+        );
+        if online {
+            discriminator.push_str(";online=true;attachment_id=");
+            discriminator.push_str(attachment_id.unwrap_or_default());
+        }
+        discriminator
+    }
+
     /// Validate a durable resize replay row against the retried request.
+    #[allow(clippy::too_many_arguments)]
     fn validate_core_resize_replay(
         &self,
         record: chv_controlplane_store::ResizeVolumeReplayRecord,
@@ -5643,6 +5840,8 @@ impl LifecycleServiceImplementation {
         new_size_bytes: u64,
         expected_generation: u64,
         attached_vm_id: Option<&str>,
+        online: bool,
+        attachment_id: Option<&str>,
     ) -> Result<CoreResizeReplay, ControlPlaneServiceError> {
         if record.operation_type != "ResizeVolume" || record.resource_id.as_ref() != Some(volume_id)
         {
@@ -5666,34 +5865,46 @@ impl LifecycleServiceImplementation {
                 record.operation_id
             ))
         })?;
-        let Some((recorded_size, recorded_authority, recorded_attached)) =
-            crate::dispatch_payload::resize_payload_size_and_authority_and_attached(
-                recorded_correlation,
-            )
+        let Some(recorded) = crate::dispatch_payload::resize_dispatch_payload(recorded_correlation)
         else {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {} has a malformed resize dispatch payload",
                 record.operation_id
             )));
         };
-        if recorded_size != new_size_bytes {
+        if recorded.size != new_size_bytes {
             return Err(ControlPlaneServiceError::Conflict(format!(
-                "operation {} was journaled to resize volume {volume_id} to {recorded_size} \
+                "operation {} was journaled to resize volume {volume_id} to {} \
                  bytes, not {new_size_bytes}; refusing a changed replay",
-                record.operation_id
+                record.operation_id, recorded.size
             )));
         }
         let requested_attached = attached_vm_id
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        if recorded_attached != requested_attached {
+        if recorded.attached_vm_id != requested_attached {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {} was journaled with attached_vm_id {:?}, not {:?}; a replay must \
                  repeat the original attachment evidence",
-                record.operation_id, recorded_attached, requested_attached
+                record.operation_id, recorded.attached_vm_id, requested_attached
             )));
         }
-        if recorded_authority != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
+        if recorded.online != online {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled with online={}, not online={online}; a replay must \
+                 repeat the original online intent",
+                record.operation_id, recorded.online
+            )));
+        }
+        let requested_attachment = attachment_id.filter(|value| !value.is_empty());
+        if recorded.attachment_id != requested_attachment {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled with attachment_id {:?}, not {:?}; a replay must \
+                 repeat the original online attachment identity",
+                record.operation_id, recorded.attachment_id, requested_attachment
+            )));
+        }
+        if recorded.authority != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
             return Err(ControlPlaneServiceError::Conflict(format!(
                 "operation {} does not carry a Core-managed resize authority marker; it \
                  cannot be replayed as a Core-managed resize",
@@ -5764,6 +5975,7 @@ impl LifecycleServiceImplementation {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn lookup_core_resize_replay(
         &self,
         meta: &proto::RequestMeta,
@@ -5772,6 +5984,8 @@ impl LifecycleServiceImplementation {
         new_size_bytes: u64,
         expected_generation: u64,
         attached_vm_id: Option<&str>,
+        online: bool,
+        attachment_id: Option<&str>,
     ) -> Result<Option<CoreResizeReplay>, ControlPlaneServiceError> {
         if expected_generation == 0 {
             return Ok(None);
@@ -5800,13 +6014,8 @@ impl LifecycleServiceImplementation {
             matches.pop()
         } else {
             let dispatch_generation = Self::desired_generation_from_meta(meta)?;
-            let size_discriminator =
-                crate::dispatch_payload::resize_size_discriminator(new_size_bytes);
-            let discriminator = format!(
-                "{size_discriminator};{}{}",
-                chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX,
-                chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
-            );
+            let discriminator =
+                Self::core_resize_idempotency_discriminator(new_size_bytes, online, attachment_id);
             let key = format!(
                 "ResizeVolume:{}:{}:{}:{}",
                 volume_node_id, volume_id, dispatch_generation, discriminator
@@ -5824,6 +6033,8 @@ impl LifecycleServiceImplementation {
                     new_size_bytes,
                     expected_generation,
                     attached_vm_id,
+                    online,
+                    attachment_id,
                 )
             })
             .transpose()
@@ -6067,52 +6278,110 @@ impl LifecycleServiceImplementation {
             .filter(|value| !value.is_empty());
         let requested_attached =
             (!request_attached_vm_id.is_empty()).then_some(request_attached_vm_id);
-        match (durable_attached_vm_id, requested_attached) {
-            (None, Some(vm_id)) => {
+        if request.online {
+            let Some((requested_vm, attachment_id)) = validate_resize_online_fields(
+                true,
+                &request.attached_vm_id,
+                &request.attachment_id,
+            )?
+            else {
+                return Err(ControlPlaneServiceError::InvalidArgument(
+                    "online volume resize requires explicit online intent".into(),
+                ));
+            };
+            let Some(durable_vm) = durable_attached_vm_id else {
                 return Err(ControlPlaneServiceError::InvalidArgument(format!(
-                    "resize request supplied attached_vm_id '{vm_id}' for detached volume \
-                     {volume_id}; supplied-without-attachment is refused"
+                    "online volume resize refuses detached volume {volume_id}; durable attachment \
+                     ownership is required"
+                )));
+            };
+            if durable_vm != requested_vm {
+                return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                    "online resize request attached_vm_id '{requested_vm}' does not match durable \
+                     attachment owner '{durable_vm}' for volume {volume_id}"
                 )));
             }
-            (Some(durable), Some(requested)) if durable != requested => {
-                return Err(ControlPlaneServiceError::InvalidArgument(format!(
-                    "resize request attached_vm_id '{requested}' does not match durable \
-                     attachment owner '{durable}' for volume {volume_id}"
+            if !chv_common::is_safe_id(durable_vm) {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} durable attachment owner '{durable_vm}' is not a safe VM id"
                 )));
             }
-            (Some(durable), None) => {
-                return Err(ControlPlaneServiceError::InvalidArgument(format!(
-                    "offline attached resize of volume {volume_id} requires attached_vm_id \
-                     '{durable}' from durable attachment evidence"
-                )));
+            let (present, desired_power_state, observed_power_state) =
+                load_resize_attached_vm_state(self.desired_state_repo.pool(), durable_vm)
+                    .await
+                    .map_err(|e| {
+                        ControlPlaneServiceError::Internal(format!(
+                            "failed to read power state for attached VM {durable_vm}: {e}"
+                        ))
+                    })?;
+            if let Err(refusal) = check_resize_online_vm_state(
+                present,
+                desired_power_state.as_deref(),
+                observed_power_state.as_deref(),
+            ) {
+                return Err(match refusal {
+                    ResizeOnlineVmRefusal::NotFound => {
+                        ControlPlaneServiceError::NotFound(refusal.message(durable_vm))
+                    }
+                    _ => ControlPlaneServiceError::FailedPrecondition(refusal.message(durable_vm)),
+                });
             }
-            (None, None) => {}
-            (Some(durable), Some(_)) => {
-                if !chv_common::is_safe_id(durable) {
-                    return Err(ControlPlaneServiceError::FailedPrecondition(format!(
-                        "volume {volume_id} durable attachment owner '{durable}' is not a safe \
-                         VM id"
+            // ADR-053 O2a: the control-plane schema has no durable storage
+            // attachment handle, so admission proves durable volume/VM
+            // ownership and carries the caller's explicit safe attachment id
+            // into the Core carrier. Core/stord/runtime enforce exact
+            // attachment-id equality; never derive it from `volume_id`.
+            let _ = attachment_id;
+        } else {
+            match (durable_attached_vm_id, requested_attached) {
+                (None, Some(vm_id)) => {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "resize request supplied attached_vm_id '{vm_id}' for detached volume \
+                         {volume_id}; supplied-without-attachment is refused"
                     )));
                 }
-                let (present, desired_power_state, observed_power_state) =
-                    load_resize_attached_vm_state(self.desired_state_repo.pool(), durable)
-                        .await
-                        .map_err(|e| {
-                            ControlPlaneServiceError::Internal(format!(
-                                "failed to read power state for attached VM {durable}: {e}"
-                            ))
-                        })?;
-                if let Err(refusal) = check_resize_attached_vm_state(
-                    present,
-                    desired_power_state.as_deref(),
-                    observed_power_state.as_deref(),
-                ) {
-                    return Err(match refusal {
-                        ResizeAttachedVmRefusal::NotFound => {
-                            ControlPlaneServiceError::NotFound(refusal.message(durable))
-                        }
-                        _ => ControlPlaneServiceError::FailedPrecondition(refusal.message(durable)),
-                    });
+                (Some(durable), Some(requested)) if durable != requested => {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "resize request attached_vm_id '{requested}' does not match durable \
+                         attachment owner '{durable}' for volume {volume_id}"
+                    )));
+                }
+                (Some(durable), None) => {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "offline attached resize of volume {volume_id} requires attached_vm_id \
+                         '{durable}' from durable attachment evidence"
+                    )));
+                }
+                (None, None) => {}
+                (Some(durable), Some(_)) => {
+                    if !chv_common::is_safe_id(durable) {
+                        return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                            "volume {volume_id} durable attachment owner '{durable}' is not a \
+                             safe VM id"
+                        )));
+                    }
+                    let (present, desired_power_state, observed_power_state) =
+                        load_resize_attached_vm_state(self.desired_state_repo.pool(), durable)
+                            .await
+                            .map_err(|e| {
+                                ControlPlaneServiceError::Internal(format!(
+                                    "failed to read power state for attached VM {durable}: {e}"
+                                ))
+                            })?;
+                    if let Err(refusal) = check_resize_attached_vm_state(
+                        present,
+                        desired_power_state.as_deref(),
+                        observed_power_state.as_deref(),
+                    ) {
+                        return Err(match refusal {
+                            ResizeAttachedVmRefusal::NotFound => {
+                                ControlPlaneServiceError::NotFound(refusal.message(durable))
+                            }
+                            _ => ControlPlaneServiceError::FailedPrecondition(
+                                refusal.message(durable),
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -7434,6 +7703,28 @@ impl LifecycleService for LifecycleServiceImplementation {
         let request_node_id = Self::parse_node_id(request.node_id.clone())?;
         let volume_id = Self::parse_volume_id(request.volume_id.clone())?;
 
+        // ADR-053 O2a: validate explicit online intent/attachment fields
+        // before any durable lookup, gate, or journal write. Malformed or
+        // partial online fields fail closed.
+        let online_fields = validate_resize_online_fields(
+            request.online,
+            &request.attached_vm_id,
+            &request.attachment_id,
+        )?;
+        let online_attached_vm_id = online_fields.as_ref().map(|(vm, _)| vm.as_str());
+        let online_attachment_id = online_fields
+            .as_ref()
+            .map(|(_, attachment)| attachment.as_str());
+        if request.online && !self.online_volume_resize_enabled {
+            return Err(ControlPlaneServiceError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-volume-resize capability is disabled and not advertised on this \
+                          control plane; refusing online resize before journaling"
+                    .to_string(),
+            });
+        }
+
         // #935: the requested size is the dispatch payload, not only the
         // dedupe key. Keep the legacy payload byte-identical `size=<bytes>`;
         // Core rows append the authority marker so dispatch can refuse a mode
@@ -7441,8 +7732,14 @@ impl LifecycleService for LifecycleServiceImplementation {
         let size_discriminator =
             crate::dispatch_payload::resize_size_discriminator(request.new_size_bytes);
 
-        let (core_managed, volume_summary, volume_node_id) =
-            self.resolve_volume_resize_authority(&volume_id).await?;
+        let (core_managed, volume_summary, volume_node_id) = if request.online {
+            let (summary, node) = self
+                .resolve_online_volume_resize_authority(&volume_id)
+                .await?;
+            (true, summary, node)
+        } else {
+            self.resolve_volume_resize_authority(&volume_id).await?
+        };
         let mut replay_idempotency_key = None;
         let mut replay_generation = None;
         let mut dispatch_node_id = request_node_id.clone();
@@ -7456,13 +7753,27 @@ impl LifecycleService for LifecycleServiceImplementation {
                 chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX,
                 chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
             );
-            let request_attached_vm_id = request.attached_vm_id.trim();
-            correlation_payload = if request_attached_vm_id.is_empty() {
-                core_discriminator.clone()
+            let online_suffix = if request.online {
+                format!(
+                    ";online=true;attachment_id={}",
+                    online_attachment_id.unwrap_or_default()
+                )
             } else {
-                format!("{core_discriminator};attached_vm_id={request_attached_vm_id}")
+                String::new()
             };
-            idempotency_discriminator = core_discriminator;
+            let request_attached_vm_id = if request.online {
+                online_attached_vm_id.unwrap_or_default()
+            } else {
+                request.attached_vm_id.trim()
+            };
+            correlation_payload = if request_attached_vm_id.is_empty() {
+                format!("{core_discriminator}{online_suffix}")
+            } else {
+                format!(
+                    "{core_discriminator};attached_vm_id={request_attached_vm_id}{online_suffix}"
+                )
+            };
+            idempotency_discriminator = format!("{core_discriminator}{online_suffix}");
             let request_attached =
                 (!request_attached_vm_id.is_empty()).then_some(request_attached_vm_id);
             let replay = self
@@ -7473,6 +7784,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                     request.new_size_bytes,
                     request.expected_generation,
                     request_attached,
+                    request.online,
+                    online_attachment_id,
                 )
                 .await?;
             if let Some(replay) = replay {
@@ -7593,7 +7906,11 @@ impl LifecycleService for LifecycleServiceImplementation {
                          journal row is missing"
                     ))
                 })?;
-            let request_attached_vm_id = request.attached_vm_id.trim();
+            let request_attached_vm_id = if request.online {
+                online_attached_vm_id.unwrap_or_default()
+            } else {
+                request.attached_vm_id.trim()
+            };
             let replay = self.validate_core_resize_replay(
                 record,
                 &meta,
@@ -7601,6 +7918,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 request.new_size_bytes,
                 request.expected_generation,
                 (!request_attached_vm_id.is_empty()).then_some(request_attached_vm_id),
+                request.online,
+                online_attachment_id,
             )?;
             desired_generation = replay.desired_generation;
             match replay.status {

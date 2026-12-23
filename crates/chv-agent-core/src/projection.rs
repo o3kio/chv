@@ -1915,6 +1915,8 @@ mod tests {
             owner_id: "u-operator".to_string(),
             volume_kind: "data".to_string(),
             attached_vm_id: None,
+            online: false,
+            attachment_id: None,
         }
     }
 

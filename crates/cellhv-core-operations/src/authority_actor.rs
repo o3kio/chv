@@ -50,6 +50,14 @@ enum Request {
     Vms(Reply<Vec<VmDefinition>>),
     Operations(Reply<Vec<OperationJournalEntry>>),
     EventsAfter(u64, u32, Reply<Vec<OperationEvent>>),
+    AppendOperationEvent(
+        OperationId,
+        String,
+        String,
+        serde_json::Value,
+        Reply<OperationEvent>,
+    ),
+    ListOperationEvents(OperationId, Reply<Vec<OperationEvent>>),
     Host(Reply<HostRecord>),
     LatestCreateState(VmId, Reply<Option<LatestCreateState>>),
     LatestCreateStates(Reply<Vec<(VmId, Option<LatestCreateState>)>>),
@@ -308,6 +316,39 @@ impl AuthorityHandle {
         Self::send(
             &self.sender,
             Request::EventsAfter(sequence, limit, reply),
+            receive,
+        )
+        .await
+    }
+
+    /// Durably append one operation-scoped event using the existing `events`
+    /// table. The operation must already exist; replaying the same event id
+    /// and payload is idempotent and conflicting reuse fails closed.
+    pub async fn append_operation_event(
+        &self,
+        operation_id: OperationId,
+        event_id: String,
+        kind: String,
+        payload: serde_json::Value,
+    ) -> Result<OperationEvent> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(
+            &self.sender,
+            Request::AppendOperationEvent(operation_id, event_id, kind, payload, reply),
+            receive,
+        )
+        .await
+    }
+
+    /// List durable events for one operation in sequence order.
+    pub async fn list_operation_events(
+        &self,
+        operation_id: OperationId,
+    ) -> Result<Vec<OperationEvent>> {
+        let (reply, receive) = oneshot::channel();
+        Self::send(
+            &self.sender,
+            Request::ListOperationEvents(operation_id, reply),
             receive,
         )
         .await
@@ -1077,6 +1118,23 @@ impl AuthorityActor {
                         }
                         Request::EventsAfter(sequence, limit, reply) => {
                             let _ = reply.send(service.events_after(sequence, limit));
+                        }
+                        Request::AppendOperationEvent(
+                            operation_id,
+                            event_id,
+                            kind,
+                            payload,
+                            reply,
+                        ) => {
+                            let _ = reply.send(service.append_operation_event(
+                                &operation_id,
+                                &event_id,
+                                &kind,
+                                payload,
+                            ));
+                        }
+                        Request::ListOperationEvents(operation_id, reply) => {
+                            let _ = reply.send(service.list_operation_events(&operation_id));
                         }
                         Request::Host(reply) => {
                             let _ = reply.send(service.host());

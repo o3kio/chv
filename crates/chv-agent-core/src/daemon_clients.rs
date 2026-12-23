@@ -1228,8 +1228,8 @@ impl StordClient {
             volume_kind: request.volume_kind.clone(),
             image_type: request.image_type.clone().unwrap_or_default(),
             attached_vm_id: request.attached_vm_id.clone().unwrap_or_default(),
-            attachment_id: String::new(),
-            online: false,
+            attachment_id: request.attachment_id.clone().unwrap_or_default(),
+            online: request.online,
         };
         let span = tracing::info_span!(
             "resize_volume_scoped",

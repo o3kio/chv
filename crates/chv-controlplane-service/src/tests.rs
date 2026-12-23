@@ -27911,6 +27911,613 @@ async fn core_resize_volume_refuses_request_row_contradictions_and_nfs_spec() {
     }
 }
 
+async fn online_resize_test_service(
+) -> (crate::lifecycle::LifecycleServiceImplementation, StorePool) {
+    let (service, pool) = snapshot_family_test_service().await;
+    (service.with_online_volume_resize_enabled(true), pool)
+}
+
+async fn seed_core_online_resize_fixture(
+    pool: &StorePool,
+    node_id: &str,
+    mode: Option<&str>,
+    volume_id: &str,
+    vm_id: &str,
+) {
+    seed_node_with_authority_mode(pool, node_id, mode).await;
+    seed_volume_on_node(pool, volume_id, node_id).await;
+    sqlx::query(
+        "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
+         storage_class = 'local', owner_id = 'owner-core', image_type = 'raw', \
+         migratable = 1, export_ref = NULL WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    seed_resize_attached_vm(
+        pool,
+        vm_id,
+        node_id,
+        Some("Running"),
+        Some("Running"),
+        "Running",
+    )
+    .await;
+    sqlx::query("UPDATE volume_desired_state SET attached_vm_id = ? WHERE volume_id = ?")
+        .bind(vm_id)
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+fn online_core_resize_request(
+    node_id: &str,
+    volume_id: &str,
+    vm_id: &str,
+    attachment_id: &str,
+    operation_id: &str,
+    new_size_bytes: u64,
+    expected_generation: u64,
+) -> proto::ResizeVolumeRequest {
+    let mut request = core_resize_request(
+        node_id,
+        volume_id,
+        operation_id,
+        "auto",
+        new_size_bytes,
+        expected_generation,
+    );
+    request.attached_vm_id = vm_id.into();
+    request.attachment_id = attachment_id.into();
+    request.online = true;
+    request
+}
+
+#[tokio::test]
+async fn online_resize_default_off_gate_refuses_before_journal() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_core_online_resize_fixture(
+        &pool,
+        "node-online-off",
+        Some("core-managed"),
+        "vol-online-off",
+        "vm-online-off",
+    )
+    .await;
+    let before: (Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-off'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let request = online_core_resize_request(
+        "node-online-off",
+        "vol-online-off",
+        "vm-online-off",
+        "disk-online-off",
+        "req-online-off",
+        2048,
+        1,
+    );
+    let error = service
+        .resize_volume(request, None)
+        .await
+        .expect_err("default-off online gate must refuse");
+    match error {
+        ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!(status, 501);
+            assert_eq!(code, "FEATURE_UNAVAILABLE");
+            assert!(message.contains("online-volume-resize"));
+        }
+        other => panic!("expected FEATURE_UNAVAILABLE ClusterApi, got {other:?}"),
+    }
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "gate refusal must journal nothing");
+    let after: (Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-off'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after);
+    let capacity: i64 =
+        sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-online-off'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(capacity, 1024);
+}
+
+#[tokio::test]
+async fn online_resize_refuses_malformed_and_partial_fields_before_journal() {
+    type ResizeRequestCase<'a> = (&'a str, fn(&mut proto::ResizeVolumeRequest), &'a str);
+    let cases: Vec<ResizeRequestCase<'_>> = vec![
+        (
+            "online missing attachment_id",
+            |r| r.attachment_id.clear(),
+            "non-empty safe attachment_id",
+        ),
+        (
+            "online empty attachment_id",
+            |r| r.attachment_id = String::new(),
+            "non-empty safe attachment_id",
+        ),
+        (
+            "online unsafe attachment_id",
+            |r| r.attachment_id = "../disk".into(),
+            "non-empty safe attachment_id",
+        ),
+        (
+            "online missing attached_vm_id",
+            |r| r.attached_vm_id.clear(),
+            "non-empty safe attached_vm_id",
+        ),
+        (
+            "online empty attached_vm_id",
+            |r| r.attached_vm_id = String::new(),
+            "non-empty safe attached_vm_id",
+        ),
+        (
+            "online unsafe attached_vm_id",
+            |r| r.attached_vm_id = "../vm".into(),
+            "non-empty safe attached_vm_id",
+        ),
+        (
+            "attachment_id without online",
+            |r| r.online = false,
+            "attachment_id requires online = true",
+        ),
+    ];
+    for (label, mutate, needle) in cases {
+        let (service, pool) = online_resize_test_service().await;
+        seed_core_online_resize_fixture(
+            &pool,
+            "node-online-bad",
+            Some("core-managed"),
+            "vol-online-bad",
+            "vm-online-bad",
+        )
+        .await;
+        let mut request = online_core_resize_request(
+            "node-online-bad",
+            "vol-online-bad",
+            "vm-online-bad",
+            "disk-online-bad",
+            "req-online-bad",
+            2048,
+            1,
+        );
+        mutate(&mut request);
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-online-bad",
+            label,
+            "InvalidArgument",
+            needle,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn online_resize_gate_enabled_accepts_running_attached_and_binds_online_replay() {
+    let (service, pool) = online_resize_test_service().await;
+    seed_core_online_resize_fixture(
+        &pool,
+        "node-online-ok",
+        Some("core-managed"),
+        "vol-online-ok",
+        "vm-online-ok",
+    )
+    .await;
+    let request = online_core_resize_request(
+        "node-online-ok",
+        "vol-online-ok",
+        "vm-online-ok",
+        "disk-online-ok",
+        "req-online-ok",
+        2048,
+        1,
+    );
+    let ack = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("qualified online resize must accept");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    assert_eq!(
+        operation_id,
+        operation_id_for_request_key(&pool, "req-online-ok").await
+    );
+    let (operation_type, expected_generation, correlation_id, status, key, desired_generation): (
+        String,
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<i64>,
+    ) = sqlx::query_as(
+        "SELECT operation_type, expected_generation, correlation_id, status, idempotency_key, \
+                desired_generation FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "ResizeVolume");
+    assert_eq!(expected_generation, Some(1));
+    assert_eq!(
+        correlation_id.as_deref(),
+        Some("size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-online-ok;online=true;attachment_id=disk-online-ok")
+    );
+    assert_eq!(status, "Accepted");
+    assert_eq!(key, "request:req-online-ok");
+    let recorded_desired = desired_generation.expect("positive operation generation");
+    assert!(recorded_desired > 1);
+    let (marker, owner, vds_generation): (Option<i64>, Option<String>, i64) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-ok'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, Some(2048));
+    assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+    assert_eq!(vds_generation, recorded_desired);
+
+    let replay = service
+        .resize_volume(request.clone(), None)
+        .await
+        .expect("exact online replay must accept");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1, "replay must not journal a second operation");
+
+    let mut changed_attachment = request.clone();
+    changed_attachment.attachment_id = "disk-other".into();
+    assert_replay_conflict(
+        service.resize_volume(changed_attachment, None).await,
+        "changed online attachment_id replay",
+        &["attachment_id", "disk-online-ok", "disk-other"],
+    );
+    let mut changed_online = request.clone();
+    changed_online.online = false;
+    changed_online.attachment_id.clear();
+    assert_replay_conflict(
+        service.resize_volume(changed_online, None).await,
+        "changed online intent replay",
+        &["online=false", "online=true"],
+    );
+    let mut changed_vm = request;
+    changed_vm.attached_vm_id = "vm-online-other".into();
+    assert_replay_conflict(
+        service.resize_volume(changed_vm, None).await,
+        "changed online attached_vm_id replay",
+        &["attached_vm_id", "vm-online-ok", "vm-online-other"],
+    );
+    let op_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(op_count, 1, "refused online replays must journal nothing");
+}
+
+#[tokio::test]
+async fn online_resize_gate_enabled_refuses_non_core_managed_authority_without_fallback() {
+    for (label, mode, expected_found) in [
+        ("legacy", Some("legacy"), "'legacy'"),
+        ("NULL", None, "missing/NULL"),
+        ("core-native", Some("core-native"), "'core-native'"),
+        ("unknown", Some("bogus"), "'bogus'"),
+    ] {
+        let (service, pool) = online_resize_test_service().await;
+        seed_core_online_resize_fixture(
+            &pool,
+            "node-online-auth",
+            mode,
+            "vol-online-auth",
+            "vm-online-auth",
+        )
+        .await;
+        let request = online_core_resize_request(
+            "node-online-auth",
+            "vol-online-auth",
+            "vm-online-auth",
+            "disk-online-auth",
+            "req-online-auth",
+            2048,
+            1,
+        );
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-online-auth",
+            label,
+            "FailedPrecondition",
+            &format!("requires explicit 'core-managed' authority with no legacy fallback; found {expected_found}"),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn online_resize_gate_enabled_refuses_detached_vm_state_and_format_without_side_effects() {
+    struct Case {
+        name: &'static str,
+        setup: &'static [&'static str],
+        mutate: fn(&mut proto::ResizeVolumeRequest),
+        new_size: u64,
+        expected_generation: u64,
+        variant: &'static str,
+        needle: &'static str,
+    }
+    let cases = [
+        Case {
+            name: "detached volume",
+            setup: &["UPDATE volume_desired_state SET attached_vm_id = NULL \
+                      WHERE volume_id = 'vol-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "refuses detached volume",
+        },
+        Case {
+            name: "attached_vm request mismatch",
+            setup: &[],
+            mutate: |r| r.attached_vm_id = "vm-online-other".into(),
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "does not match durable attachment owner",
+        },
+        Case {
+            name: "desired stopped",
+            setup: &["UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+                      WHERE vm_id = 'vm-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state",
+        },
+        Case {
+            name: "desired paused",
+            setup: &["UPDATE vm_desired_state SET desired_power_state = 'Paused' \
+                      WHERE vm_id = 'vm-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state",
+        },
+        Case {
+            name: "observed paused",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = 'Paused', \
+                      runtime_status = 'Paused' WHERE vm_id = 'vm-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "FailedPrecondition",
+            needle: "must be Running in both desired and observed state",
+        },
+        Case {
+            name: "observed unknown label",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = 'unknown', \
+                      runtime_status = 'Unknown' WHERE vm_id = 'vm-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "FailedPrecondition",
+            needle: "is unobserved; online resize requires explicit desired and observed power state Running",
+        },
+        Case {
+            name: "observed null",
+            setup: &["UPDATE vm_observed_state SET observed_power_state = NULL \
+                      WHERE vm_id = 'vm-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "FailedPrecondition",
+            needle: "is unobserved; online resize requires explicit desired and observed power state Running",
+        },
+        Case {
+            name: "desired null",
+            setup: &["UPDATE vm_desired_state SET desired_power_state = NULL \
+                      WHERE vm_id = 'vm-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "FailedPrecondition",
+            needle: "is unobserved; online resize requires explicit desired and observed power state Running",
+        },
+        Case {
+            name: "non-local class",
+            setup: &["UPDATE volumes SET storage_class = 'lvm' \
+                      WHERE volume_id = 'vol-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "nfs class",
+            setup: &["UPDATE volumes SET storage_class = 'nfs' \
+                      WHERE volume_id = 'vol-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "only qualifies backend class 'local'",
+        },
+        Case {
+            name: "qcow2 image",
+            setup: &["UPDATE volumes SET image_type = 'qcow2' \
+                      WHERE volume_id = 'vol-online-refuse'"],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "only qualifies image_type 'raw'",
+        },
+        Case {
+            name: "nfs spec field",
+            setup: &[],
+            mutate: |r| {
+                r.volume_spec_json =
+                    br#"{"nfs":{"mount_path":"/mnt/x","fsid":"1"}}"#.to_vec()
+            },
+            new_size: 2048,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "refuses NFS/export spec field 'nfs'",
+        },
+        Case {
+            name: "equal size",
+            setup: &[],
+            mutate: |_| {},
+            new_size: 1024,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "growth-only",
+        },
+        Case {
+            name: "shrink",
+            setup: &[],
+            mutate: |_| {},
+            new_size: 512,
+            expected_generation: 1,
+            variant: "InvalidArgument",
+            needle: "growth-only",
+        },
+        Case {
+            name: "zero expected generation",
+            setup: &[],
+            mutate: |_| {},
+            new_size: 2048,
+            expected_generation: 0,
+            variant: "InvalidArgument",
+            needle: "requires a positive expected_generation",
+        },
+    ];
+    for case in cases {
+        let (service, pool) = online_resize_test_service().await;
+        seed_core_online_resize_fixture(
+            &pool,
+            "node-online-refuse",
+            Some("core-managed"),
+            "vol-online-refuse",
+            "vm-online-refuse",
+        )
+        .await;
+        for statement in case.setup {
+            sqlx::query(*statement).execute(&pool).await.unwrap();
+        }
+        let mut request = online_core_resize_request(
+            "node-online-refuse",
+            "vol-online-refuse",
+            "vm-online-refuse",
+            "disk-online-refuse",
+            "req-online-refuse",
+            case.new_size,
+            case.expected_generation,
+        );
+        (case.mutate)(&mut request);
+        assert_core_resize_refused_without_side_effects(
+            &service,
+            &pool,
+            request,
+            "vol-online-refuse",
+            case.name,
+            case.variant,
+            case.needle,
+        )
+        .await;
+    }
+
+    // Tombstoned/deleted VM row is a NotFound refusal before any journal write.
+    let (service, pool) = online_resize_test_service().await;
+    seed_core_online_resize_fixture(
+        &pool,
+        "node-online-refuse",
+        Some("core-managed"),
+        "vol-online-refuse",
+        "vm-online-refuse",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, desired_generation, requested_at, created_at, updated_at) \
+         VALUES ('op-online-refuse-vm-tomb', 'op-online-refuse-vm-tomb', 'vm', \
+                 'vm-online-refuse', 'DeleteVm', 'Succeeded', 'test', 1, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let request = online_core_resize_request(
+        "node-online-refuse",
+        "vol-online-refuse",
+        "vm-online-refuse",
+        "disk-online-refuse",
+        "req-online-refuse",
+        2048,
+        1,
+    );
+    let error = service
+        .resize_volume(request, None)
+        .await
+        .expect_err("tombstoned attached VM must refuse online resize");
+    assert!(
+        matches!(error, ControlPlaneServiceError::NotFound(_)),
+        "expected NotFound, got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("was not found or has been deleted; online resize requires a live VM"),
+        "unexpected refusal: {error}"
+    );
+    let resize_ops: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(resize_ops, 0);
+    let (marker, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT resize_to_bytes, resize_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-online-refuse'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, None);
+    assert_eq!(owner, None);
+}
+
 #[tokio::test]
 async fn core_resize_volume_refuses_pending_marker_owners_and_attached_state() {
     let (service, pool) = snapshot_family_test_service().await;

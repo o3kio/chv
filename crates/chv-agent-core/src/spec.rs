@@ -130,6 +130,11 @@ pub struct DiskSpec {
     /// without the field byte-identical to the pre-E09 shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_purpose: Option<String>,
+    /// Additive (ADR-053 O2a): stable Core attachment id projected from the
+    /// durable `StorageAttachmentRef` so online-resize evidence can prove the
+    /// exact attachment identity. Absent keeps pre-O2a spec bytes identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_id: Option<String>,
 }
 
 /// Validate and normalize the agent-side lease purpose carried by a disk
@@ -723,6 +728,7 @@ mod tests {
                 nfs: None,
                 direct: None,
                 lease_purpose: None,
+                attachment_id: None,
             }
         );
 
@@ -739,6 +745,7 @@ mod tests {
                 nfs: None,
                 direct: None,
                 lease_purpose: None,
+                attachment_id: None,
             }
         );
         // Re-parsing the same JSON is deterministic (same value back).
@@ -834,6 +841,7 @@ mod tests {
             nfs,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         }
     }
 

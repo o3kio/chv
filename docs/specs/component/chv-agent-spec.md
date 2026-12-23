@@ -142,8 +142,9 @@ is a read-only, node-scoped view of one Core journal row for the mapped
 `CoreOperationKind` values 1–10: volume kinds `SnapshotVolume`, `CloneVolume`,
 `DeleteVolume`, `DeleteVolumeSnapshot`, `CreateVolume`, `ResizeVolume`
   (detached local raw and, for B3 step 1, offline-attached local raw with a VM
-  proven `Stopped` in desired+observed state; no hot-plug; ADR-053 defines a
-  design-only online extension not implemented or advertised), and
+  proven `Stopped` in desired+observed state; no hot-plug; the ADR-053 O2a
+  online path is implemented only behind a default-off internal gate with no
+  advertised token or live-KVM qualification), and
 `RestoreVolume`; and VM kinds `SnapshotVm`, `UpdateVm`, and `RestoreSnapshot`.
 `PauseVm`/`ResumeVm` have no `CoreOperationKind`/`GetOperationStatus` mapping.
 The control plane's execution poll uses it to terminalise an operation whose
@@ -336,13 +337,16 @@ persist the terminal Core outcome; explicit `legacy` returns typed
 through the explicit Core network operations instead. `apply_network_policy`
 remains the shared firewall-policy carrier.
 
-## Online volume resize, disk attach, and NIC attach (ADR-053, design-only)
+## Online volume resize, disk attach, and NIC attach (ADR-053; O2a volume resize default-off, disk/NIC design-only)
 
 [ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
-proposed contract for growing an attached volume, attaching a disk, and
-attaching a NIC to a running VM without shutdown. It is design-only; none of
-the three online capabilities is implemented or advertised, and the existing
-stopped/offline behavior and row 8/16 boundaries remain unchanged.
+contract for growing an attached volume, attaching a disk, and attaching a NIC
+to a running VM without shutdown. O2a implements only the online volume-resize
+carrier/stord/runtime path behind a default-false internal gate, with no
+compatibility token advertised or checked, no UI/CLI, and no live-KVM
+qualification; default online resize requests are refused and existing
+stopped/offline behavior and row 8/16 boundaries remain unchanged. Online disk
+attach and live NIC attach remain design-only and unimplemented.
 
 The target agent/Core responsibilities are:
 

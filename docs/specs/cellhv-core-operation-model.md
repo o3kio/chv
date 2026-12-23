@@ -132,13 +132,26 @@ operation, idempotency mapping, and `operation.accepted` event.
 - Stale-version and validation failures leave no operation, mapping, event, or
   version reservation.
 
-### Online attachment/resize intent (ADR-053, design-only)
+### Online attachment/resize intent (ADR-053; O2a volume-resize default-off)
 
 [ADR-053](adr/053-online-volume-and-network-attachment.md) defines proposed
 online extensions for running VMs: attached volume growth via `ResizeVolume`,
 disk add/attach via the existing `AttachVolume`, and new NIC attach via
 `AttachNetwork`. No new operation authority or parallel executor is
-introduced. The target contract is:
+introduced. O2a implements only the online `ResizeVolume` carrier and
+execution path behind an internal default-false gate: when online, the
+canonical request binds `online`, `attached_vm_id`, and exact `attachment_id`
+(absent/default offline requests stay byte-compatible), volume+VM lock
+subjects apply, and durable step evidence reuses the existing operation-scoped
+`events` table (no new migration). Same-operation retry of typed
+storage-grown/device-pending (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`) revalidates
+the exact carrier size/claim and retries only the device step; ambiguous/
+outcome-unknown claims remain inspect-required; new different-size operations
+are refused until resolved; restart classifies in-flight online resize for
+inspection with no automatic retry loop. No compatibility token is advertised
+or checked and no nested-KVM qualification is claimed; default online requests
+remain refused, and online disk attach/live NIC attach are still design-only.
+The target contract for all three operations is:
 
 - online intent is explicit (`ResizeVolumeRequest.online`/`attachment_id`,
   `AttachNetworkRequest.online`; `AttachVolume` is classified online when the
@@ -156,8 +169,10 @@ introduced. The target contract is:
   Partial and ambiguous outcomes are typed and require retry inspection; no
   automatic destructive rollback or false success is allowed.
 
-This section records the design only; current command/journey semantics are
-unchanged until the separate implementation phases pass.
+Except for the O2a online volume-resize default-off slice described above,
+this section records design only; online disk attach/live NIC attach command
+and journey semantics remain unchanged until separate implementation phases
+pass, and no online capability is advertised or qualified.
 
 ## 5. State transitions and retry bound
 

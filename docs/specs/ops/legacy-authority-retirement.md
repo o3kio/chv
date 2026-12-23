@@ -63,7 +63,9 @@ family; non-local classes fail closed), `resize_volume` (B3 step 1: local raw
 detached or attached to a VM proven `Stopped` in durable desired and observed
 state with explicit matching `attached_vm_id`; non-local classes,
 qcow2/unknown images, and online/running/paused/unobserved attached volumes
-fail closed before side effects), `restore_volume` (Row 3: detached local raw `data`
+fail closed before side effects by default; the O2a online path exists only
+behind a default-off internal gate with no advertised compatibility token or
+qualification), `restore_volume` (Row 3: detached local raw `data`
 standalone volumes only with a positive matching `expected_generation`;
 non-local classes, qcow2/unknown images, attached volumes, and live/ambiguous
 leases are refused by Core, while the legacy direct-stord path remains only
@@ -322,7 +324,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 13 | Shared Controller-facing stack in core-managed (legacy gRPC `AgentServer`, enrollment/inventory, console server, metrics listener, stord/nwd supervisor, `apply_network_policy` carve-out) | Still composed in core-managed; some are not authority-specific. `apply_network_policy` is accepted by #355 M2.2b as a shared policy carrier, not a legacy mutation blocker | Decouple/keep product-required surfaces; retire only authority-specific legacy parts in the removal change; do not delete still-supported console/metrics/supervisor behavior or `apply_network_policy` blindly | **Retained — decouple at removal** |
 | 14 | Authority-mode branching in CP/BFF/agent (`legacy` vs `core-managed` special cases, config enum, inventory mapping) | Code branches exist for accept-time guards and mode reporting | Delete legacy branches with mode collapse; stale `legacy` config must fail closed with migration error; historical rows retained | **Retained — removal after gate** |
 | 15 | Release/rollback/migration gate (mode-matrix exit criteria 5–7) | v0.4.0 deprecation announcement planned/added in this change (see CHANGELOG); no published removal release; compatibility matrix lacks removal-era row; no maintainer removal record | Ship deprecation/migration guidance in released notes; update compatibility/rollback matrix to drop `legacy` rollback target; record maintainer removal decision/date and go/no-go evidence | **Open** |
-| 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | Legacy path unchanged for non-local/qcow2/online-attached cases. Core-managed resize is qualified **only** for local raw `data` standalone volumes with no NFS export linkage, safe IDs/owner, positive bounded growth-only size, and a positive caller `expected_generation`, either detached or attached to a VM proven `Stopped` in durable desired and observed state with explicit matching `attached_vm_id` (B3 step 1, #1203): fail-open missing/NULL authority as `legacy` plus explicit `legacy`/`core-managed` authority (explicit unknown/`core-native` and mode changes refuse pre-journal/pre-send) and durable-row provenance/attachment/power-state resolution, Core-journaled `ResizeVolume` (additive migration `0011_resize_volume_operation.sql`; CP migration `0102` persists `resize_operation_id`; no new B3 migration), Core VM-subject lock for attached resize, executor/projection, and stord operation-scoped resize with durable claims and no session/lease. Offline attached resize requires missing/running/paused/transitioning/unobserved/ambiguous evidence to fail closed typed and never hot-plugs or calls `vm.resize-disk`; shared delete/snapshot `any_attachment` remains fail-closed and a distinct resize oracle carries attachment/power evidence. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, online/running/paused/unobserved attached volumes, and `chvctl vm disk resize` (deferred C1b) remain refused or unimplemented; no claim of all-class/online/all-case retirement is made. Distinct from VM resize row 7 | Non-local classes and online attached resize still need backend-qualified Core implementations or an explicit unsupported disposition/removal before the legacy `resize_volume` handler can be deleted | **Open — local raw detached and offline-attached growth-only qualification** |
+| 16 | Standalone volume resize (`ResizeVolume` / AgentServer `resize_volume`; explicit BFF `mutate_volume` `action = "resize"`) | Legacy path unchanged for non-local/qcow2/online-attached cases. Core-managed resize is qualified **only** for local raw `data` standalone volumes with no NFS export linkage, safe IDs/owner, positive bounded growth-only size, and a positive caller `expected_generation`, either detached or attached to a VM proven `Stopped` in durable desired and observed state with explicit matching `attached_vm_id` (B3 step 1, #1203): fail-open missing/NULL authority as `legacy` plus explicit `legacy`/`core-managed` authority (explicit unknown/`core-native` and mode changes refuse pre-journal/pre-send) and durable-row provenance/attachment/power-state resolution, Core-journaled `ResizeVolume` (additive migration `0011_resize_volume_operation.sql`; CP migration `0102` persists `resize_operation_id`; no new B3 migration), Core VM-subject lock for attached resize, executor/projection, and stord operation-scoped resize with durable claims and no session/lease. Offline attached resize requires missing/running/paused/transitioning/unobserved/ambiguous evidence to fail closed typed and never hot-plugs or calls `vm.resize-disk`; shared delete/snapshot `any_attachment` remains fail-closed and a distinct resize oracle carries attachment/power evidence. Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, online/running/paused/unobserved attached volumes, and `chvctl vm disk resize` (deferred C1b) remain refused or unimplemented by default; no claim of all-class/online/all-case retirement is made. O2a adds an additive Core/stord/runtime online path behind an internal default-false CP/BFF gate only: no `online-volume-resize` compatibility token is advertised or checked, no UI/CLI control exists, and online remains unqualified pending nested-KVM O3 and token/UI/CLI O4. By default online intent is refused `FEATURE_UNAVAILABLE` before journaling and offline canonical requests/digests remain byte-compatible. CP admission validates durable volume/owner/kind/class/format/durable attachment-owner/VM evidence, strict desired+observed `Running`, and positive generation, but CP schema has no durable storage `attachment_id`, so it carries the caller's explicit safe `attachment_id`; Core durable attachment evidence, stord exact matching-session validation, and runtime evidence enforce exact equality and never derive the id from `volume_id`. Stord grows only the exact matching active session bound to `attached_vm_id` with file+parent sync, keeps it open, and binds online/VM/attachment/old+new sizes/options into the durable claim; runtime calls `adapter.resize_disk` with the exact disk id/size only after durable storage growth, records durable step events in the existing Core `events` table (no new migration), never stops/restarts/pauses/recreates the VM, and never falls back to legacy session-first resize or legacy `resize_disk`. Proven-not-applied device failure records typed partial state (`RESIZE_STORAGE_GROWN_DEVICE_PENDING`) with same-operation rearm retrying only the device step; ambiguous/lost replies retain the claim in `InspectRequired`/outcome-unknown with no truncate/rollback/blind resend; new different-size operations are refused until resolved/inspected; restart classifies in-flight online resize for inspection; success reports capacity exposed, not guest-grown. Distinct from VM resize row 7 | Non-local classes and online attached resize still need backend-qualified Core implementations or an explicit unsupported disposition/removal before the legacy `resize_volume` handler can be deleted; O2a online scope still requires nested-KVM qualification (O3) and token/durable attachment-identity enablement (O4) before any production qualification | **Open — local raw detached and offline-attached growth-only qualification; O2a online default-off/unqualified** |
 | 17 | Standalone volume snapshot delete (`DeleteVolumeSnapshot`) | Core-routed in core-managed mode (#1103, additive migration `0009_delete_volume_snapshot_operation.sql`) for detached, lease-clean standalone `data` volumes on the local carrier family: accept-time existence/ambiguity probe via read-only `StatVolumeSnapshot`, generation fencing/replay, authority/provenance checks, executor runtime, and stord operation-scoped pending/committed deletion records. Legacy direct-stord deletion is preserved; non-local classes, attached volumes, and invalid authority fail closed | Retain evidence; non-local carrier classes remain refused on core-managed nodes and legacy-only, consistent with their unqualified storage-class status | **Closed for local carrier family — #1103** |
 
 ## 3. Exit criteria traceability
@@ -338,17 +340,20 @@ map to this checklist as follows:
    blocked by checklist rows 1 (non-local classes remain legacy-only),
    3 (non-local/qcow2/attached restore remains legacy-only), 4 (narrow
    stopped-VM artifact qualification only), 5–6, 8–10, 13, and 16 (non-local
-   classes remain legacy-only; row 16 non-local classes and online attached
-   resize remain legacy-only).
+   classes remain legacy-only; row 16 non-local classes remain legacy-only and
+   online attached resize remains unqualified/default-off behind O2a's internal
+   gate with no advertised token).
 3. Compatibility adapter paths have replacement or documented intentionally
    unsupported status — blocked by rows 1 (non-local classes), 3 (non-local/
    qcow2/attached restore), 4 (narrow stopped-VM artifact qualification only),
-   5–6, 8–10, 13, and 16 (non-local and online attached resize).
+   5–6, 8–10, 13, and 16 (non-local resize classes remain legacy-only; online
+   attached resize is default-off/unqualified with no qualification claim).
 4. Remaining Core executor gaps implemented or explicitly out of scope —
    blocked by row 8 (network attach/detach), the non-local/qcow2/attached
    volume-restore qualification gap in row 3, the row 4 narrow stopped-VM
    artifact qualification gap, the non-local/online-attached volume-resize
-   qualification gap in row 16, and the other open lifecycle parity gaps.
+   qualification gap in row 16 (O2a online resize remains default-off and
+   unqualified pending O3/O4), and the other open lifecycle parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
    release notes for at least one published minor release — #1050 adds the
    unreleased announcement; a released minor still must ship it.
@@ -505,28 +510,74 @@ qualification, #1203):
   Design writeup:
   [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
 
-Row 16 online design note (2026-12-23, ADR-053 design-only; no implementation
-or removal claim):
+Row 16 online O2a update (2026-12-23, ADR-053 O2a default-off internal gate;
+unqualified; no capability advertisement or removal claim):
 
 - [`ADR-053`](../adr/053-online-volume-and-network-attachment.md) defines the
-  proposed contract for online growth of an attached volume on a running VM:
-  additive control-plane `ResizeVolumeRequest` fields `attachment_id = 12` and
-  `online = 13` (stord `attachment_id = 11`, `online = 12`), absent defaults
-  preserving existing detached/offline behavior, and a default-off,
-  unadvertised `online-volume-resize` compatibility token. Target admission
-  requires strict desired+observed `Running`, positive `expected_generation`,
-  growth-only local raw `data` bounds, and explicit matching attachment
-  evidence. Stord would keep its per-volume gate/durable resize claim but allow
-  only the exact matching active session `(volume_id,
-  attachment_handle = attachment_id)` bound to `attached_vm_id` (matching
-  local path/class/kind) while keeping the session open; only after durable
-  storage growth would the runtime call `adapter.resize_disk` with the exact
-  disk id/size. Partial storage-grown/device-pending and ambiguous/lost-reply
-  `InspectRequired` outcomes, no truncate/close/restart rollback, no legacy
-  downgrade, and nested-KVM qualification gates are specified. Nothing is
-  implemented by this design note: current Core resize remains detached/
-  offline-attached stopped-only and refuses active sessions; Row 16 remains
-  **Open — local raw detached and offline-attached growth-only qualification**.
+  online contract: additive control-plane `ResizeVolumeRequest` fields
+  `attachment_id = 12` and `online = 13` (stord `attachment_id = 11`,
+  `online = 12`), absent defaults preserving existing detached/offline
+  behavior, and a default-false, unadvertised `online-volume-resize`
+  compatibility token. O2a implements the online volume-resize carrier below
+  that internal default-false gate only; no token is advertised or admitted,
+  no UI/CLI control is added, and no nested-KVM/live qualification is claimed.
+  Default online requests refuse `FEATURE_UNAVAILABLE` before journaling and
+  legacy/NULL/`core-native`/unknown authority refuses before journaling with
+  no legacy fallback.
+- Core canonical `MutationCommand::ResizeVolume` binds online intent,
+  `attached_vm_id`, and exact `attachment_id` only when online, keeps detached
+  and offline-attached canonical bytes/fingerprints unchanged, rejects
+  malformed/partial online fields fail-closed, requires strict durable
+  desired+observed `Running`, matching durable attachment ownership/VM and
+  volume+VM lock subjects, and keeps resize local raw `data` growth-only with
+  positive bounded sizes/generations and no NFS/qcow2. CP/BFF ingress strictly
+  validates resize fields (types, safe non-empty `attachment_id`, complete
+  online pairing, unknown/misspelled field refusal) before lookup/journaling;
+  CP admission validates durable volume/owner/kind/class/format/attachment
+  VM/strict `Running`/generation and the default-off gate. CP schema has no
+  durable storage `attachment_id`; CP carries the caller's explicit safe id
+  and Core/stord/runtime enforce exact equality without deriving it from
+  `volume_id`.
+- Stord keeps its per-volume gate and durable resize claim but allows only the
+  exact matching active session `(volume_id, attachment_handle =
+  attachment_id)` bound to `attached_vm_id` with matching local raw/canonical
+  path/class, rejecting missing/extra/unbound/wrong-owner/wrong-path/
+  wrong-class/copy/volume-copy/ambiguous sessions and conflicting claims. It
+  grows only to the exact new size with file+parent-directory sync, keeps the
+  session open, binds online flag/VM/attachment/old+new sizes/options into the
+  claim, and recovers pending claims only on exact new size with no `.part`
+  sibling while never closing a live session. Offline resize stays
+  session-free and byte-compatible.
+- Only after durable stord growth does the runtime append durable
+  storage-grown evidence, verify VM/attachment authority under the VM lock,
+  and call the owning VMM adapter `resize_disk(vm_id, disk_id=attachment_id,
+  desired_size=new_size_bytes, operation_id)` against a reachable `Running`
+  VMM. It never stops/restarts/pauses/recreates the VMM, never uses the legacy
+  CP resize path or legacy fallback, and records durable device-resize
+  evidence before success. Step evidence uses the existing Core `events`
+  table; no new migration is added. Proven-not-applied device failure records
+  typed partial `RESIZE_STORAGE_GROWN_DEVICE_PENDING` (terminal `Failed` row
+  plus same-operation rearm because the status constraint has no partial
+  value) and retries only the device step after revalidating the exact carrier
+  size/claim; CP orchestrator treats that code as non-terminal partial pending
+  and keeps the operation/retry path pending. Ambiguous/lost replies retain
+  the claim in `InspectRequired`/outcome-unknown without destructive rollback,
+  truncate, session close, or blind resend; new different-size operations are
+  refused until resolved/inspected; success-ack loss replays via
+  `GetOperationStatus`/replay without second growth; restart classifies
+  in-flight online resize for inspection with no auto-retry loop. Success
+  reports capacity exposed, not guest-grown.
+- Hermetic fake tests cover canonical byte-compat/partial/malformed/replay,
+  shared lock subjects, durable attachment binding/running state, stord exact
+  grow/fsync/claim/recovery/session retention/offline byte-compat/digest,
+  runtime ordering/exact disk id/size/no lifecycle/partial retry/ambiguous/
+  ack-loss/new-size conflict, agent_server Core/partial/rearm/restart
+  inspection/legacy refusal, and CP/BFF gate/admission/ingress/no-journal/
+  no-fallback/partial non-terminal behavior. Row 16 remains **Open — local raw
+  detached and offline-attached growth-only qualification; O2a online
+  default-off/unqualified** pending nested-KVM O3 qualification, token/UI/CLI
+  O4 enablement, durable CP attachment-identity evidence, and legacy-handler
+  removal.
 
 Row 3 update (2026-12-18, local detached raw qualification):
 
@@ -1514,7 +1565,7 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `resume_vm` | 9 | Core-journaled `ResumeVm` (migration 0014) with non-clearing operation-scoped resume fence authorization; execution-acked replay; no `GetOperationStatus` kind mapping |
 | `attach_volume` | E07 | Core durable attach path |
 | `detach_volume` | E07 | Core durable detach path |
-| `resize_volume` | 16 | Local raw detached and offline-attached (VM desired+observed Stopped) growth-only qualification; online/non-local refused (ADR-053 design-only online extension not implemented or advertised) |
+| `resize_volume` | 16 | Local raw detached and offline-attached (VM desired+observed Stopped) growth-only qualification; non-local/qcow2 refused by default. ADR-053 O2a online carrier/stord/runtime/gate path is implemented only behind a default-false internal gate (unqualified, no token advertised, no UI/CLI); default online requests refuse `FEATURE_UNAVAILABLE` before journaling and legacy fallback is refused |
 | `snapshot_volume` | E04 | Core volume snapshot path |
 | `restore_volume` | 3 | Detached local raw qualification; unqualified classes/cases refused before side effects |
 | `delete_volume_snapshot` | 17 | Local-carrier-family standalone delete qualification |

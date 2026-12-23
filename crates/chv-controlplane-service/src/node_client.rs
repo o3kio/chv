@@ -1795,6 +1795,50 @@ impl NodeClient {
         current_size_bytes: u64,
         attached_vm_id: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.resize_volume_with_online(
+            node_id,
+            volume_id,
+            generation,
+            new_size_bytes,
+            operation_id,
+            requested_by,
+            expected_generation,
+            backend_class,
+            image_type,
+            migratable,
+            owner_id,
+            volume_kind,
+            current_size_bytes,
+            attached_vm_id,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// ADR-053 O2a: `ResizeVolume` dispatch carrying explicit online intent
+    /// and the exact safe attachment id. Absent/false/empty preserves the
+    /// pre-O2a offline wire shape.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resize_volume_with_online(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        new_size_bytes: u64,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        expected_generation: u64,
+        backend_class: Option<&str>,
+        image_type: Option<&str>,
+        migratable: Option<bool>,
+        owner_id: &str,
+        volume_kind: &str,
+        current_size_bytes: u64,
+        attached_vm_id: Option<&str>,
+        online: bool,
+        attachment_id: Option<&str>,
+    ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::ResizeVolumeRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1813,8 +1857,8 @@ impl NodeClient {
             volume_kind: volume_kind.to_string(),
             current_size_bytes,
             attached_vm_id: attached_vm_id.unwrap_or("").to_string(),
-            attachment_id: String::new(),
-            online: false,
+            attachment_id: attachment_id.unwrap_or("").to_string(),
+            online,
         };
         let method = "resize_volume";
         let span = tracing::info_span!("resize_volume", operation_id);

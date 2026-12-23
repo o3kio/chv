@@ -265,6 +265,10 @@ pub enum LegacyVolumeMutation {
         current_size_bytes: u64,
         new_size_bytes: u64,
         attached_vm_id: String,
+        /// ADR-053 O2a explicit online resize intent.
+        online: bool,
+        /// ADR-053 O2a disk/stord attachment handle (non-empty only online).
+        attachment_id: String,
     },
 }
 
@@ -1275,6 +1279,8 @@ pub fn adapt_legacy_volume_mutation(
             current_size_bytes,
             new_size_bytes,
             attached_vm_id,
+            online,
+            attachment_id,
         } => {
             cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
             let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
@@ -1330,6 +1336,31 @@ pub fn adapt_legacy_volume_mutation(
                 Some(VmId::new(attached_vm_id)?)
             };
             let spec = parse_resize_volume_spec(&volume_spec_json)?;
+            let attachment_id = match (online, attachment_id.as_str()) {
+                (true, value) => {
+                    if attached_vm_id.is_none() {
+                        return invalid(
+                            "attached_vm_id",
+                            "online resize requires a non-empty safe attached_vm_id",
+                        );
+                    }
+                    if value.is_empty() {
+                        return invalid(
+                            "attachment_id",
+                            "online resize requires a non-empty safe attachment_id",
+                        );
+                    }
+                    cellhv_core_types::require_safe_id(value, "attachment_id")?;
+                    Some(value.to_owned())
+                }
+                (false, "") => None,
+                (false, _) => {
+                    return invalid(
+                        "attachment_id",
+                        "attachment_id is only valid with explicit online=true resize intent",
+                    )
+                }
+            };
             (
                 volume_id.clone(),
                 MutationCommand::ResizeVolume {
@@ -1346,6 +1377,8 @@ pub fn adapt_legacy_volume_mutation(
                     owner_id,
                     volume_kind,
                     attached_vm_id,
+                    online,
+                    attachment_id,
                 },
             )
         }
@@ -2604,6 +2637,7 @@ mod tests {
             }),
             direct: Some(true),
             lease_purpose: None,
+            attachment_id: None,
         });
         // A later, non-`nfs` disk keeps the absent-identity/buffered shape.
         spec.disks.push(DiskSpec {
@@ -2615,6 +2649,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -2860,6 +2895,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         });
         // #379 PR 2 (A7 producer): a class-carrying disk (the shape the
         // CP's AgentDiskSpec emits once a volume has a storage class)
@@ -2873,6 +2909,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -2972,6 +3009,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         });
         let result = adapt_legacy_vm_mutation(
             &create_meta,
@@ -4034,6 +4072,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         });
         spec.nics.push(NicSpec {
             network_id: "network-a".into(),
@@ -4293,6 +4332,7 @@ mod tests {
             nfs: None,
             direct: None,
             lease_purpose: None,
+            attachment_id: None,
         });
         let definition = convert_create_spec("vm-a", spec).expect("conversion");
         assert_eq!(
@@ -4767,6 +4807,8 @@ mod tests {
                 current_size_bytes: current,
                 new_size_bytes: new,
                 attached_vm_id: String::new(),
+                online: false,
+                attachment_id: String::new(),
             },
         )
     }
@@ -4809,11 +4851,15 @@ mod tests {
             owner_id,
             volume_kind,
             attached_vm_id,
+            online,
+            attachment_id,
         } = result.submission.command
         else {
             panic!("expected ResizeVolume");
         };
         assert!(attached_vm_id.is_none());
+        assert!(!online);
+        assert!(attachment_id.is_none());
         assert_eq!(volume_id.as_str(), "vol-core-resize");
         assert_eq!(source_generation, version(7));
         assert_eq!(expected_generation, version(4));

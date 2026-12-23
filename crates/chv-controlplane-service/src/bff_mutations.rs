@@ -24,6 +24,9 @@ type ValidatedNicAttachmentRequest = (
 pub struct ControlPlaneMutationService {
     pool: StorePool,
     lifecycle_service: Arc<dyn LifecycleService>,
+    /// ADR-053 O2a internal/default-off online-volume-resize gate. Production
+    /// construction leaves this false and advertises no compatibility token.
+    online_volume_resize_enabled: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -85,7 +88,15 @@ impl ControlPlaneMutationService {
         Self {
             pool,
             lifecycle_service,
+            online_volume_resize_enabled: false,
         }
+    }
+
+    /// ADR-053 O2a hermetic-test hook for the default-off online-resize gate.
+    /// Production construction keeps the gate disabled and advertises no token.
+    pub fn with_online_volume_resize_enabled(mut self, enabled: bool) -> Self {
+        self.online_volume_resize_enabled = enabled;
+        self
     }
 
     fn now_ms() -> i64 {
@@ -538,9 +549,51 @@ impl ControlPlaneMutationService {
         resize_bytes: Option<u64>,
         expected_generation: Option<u64>,
         vm_id: Option<String>,
+        online: bool,
+        attachment_id: Option<String>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVolumeResponse, BffError> {
+        // ADR-053 O2a: enforce explicit online intent and the default-off gate
+        // before any lookup, audit/journal write, or host side effect. Online
+        // fields are legal only on the resize action and only as a complete
+        // safe pair (`online=true` + non-empty safe `attachment_id`).
+        let online_attachment_id = if action == "resize" {
+            if online {
+                match attachment_id.as_deref() {
+                    Some(value) if !value.is_empty() && chv_common::is_safe_id(value) => {
+                        value.to_string()
+                    }
+                    _ => {
+                        return Err(BffError::BadRequest(
+                            "online volume resize requires a non-empty safe attachment_id".into(),
+                        ))
+                    }
+                }
+            } else if attachment_id.is_some() {
+                return Err(BffError::BadRequest(
+                    "attachment_id requires online = true on volume resize".into(),
+                ));
+            } else {
+                String::new()
+            }
+        } else {
+            if online || attachment_id.is_some() {
+                return Err(BffError::BadRequest(
+                    "online/attachment_id are only valid for the volume resize action".into(),
+                ));
+            }
+            String::new()
+        };
+        if action == "resize" && online && !self.online_volume_resize_enabled {
+            return Err(BffError::ClusterApi {
+                status: 501,
+                code: "FEATURE_UNAVAILABLE".to_string(),
+                message: "online-volume-resize capability is disabled and not advertised on this \
+                          control plane; refusing online volume resize before journaling"
+                    .to_string(),
+            });
+        }
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         // Look up the volume's node_id from volumes and attachment/size from volume_desired_state/volumes.
@@ -815,6 +868,13 @@ impl ControlPlaneMutationService {
                         )));
                     }
                 };
+                if online && authority != chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED {
+                    return Err(BffError::BadRequest(format!(
+                        "online volume resize on node {} requires explicit 'core-managed' \
+                         authority with no legacy fallback; found '{}'",
+                        row.node_id, authority
+                    )));
+                }
                 if authority == chv_controlplane_store::AUTHORITY_MODE_LEGACY {
                     // Legacy resize keeps the pre-Row-16 request shape and
                     // direct-stord behavior. `expected_generation` is
@@ -916,14 +976,30 @@ impl ControlPlaneMutationService {
                                         .message(vm_id),
                                 ));
                             }
-                            if let Err(refusal) = crate::lifecycle::check_resize_attached_vm_state(
-                                true,
-                                row.attached_desired_power_state.as_deref(),
-                                row.attached_observed_power_state.as_deref(),
-                            ) {
+                            if online {
+                                if let Err(refusal) = crate::lifecycle::check_resize_online_vm_state(
+                                    true,
+                                    row.attached_desired_power_state.as_deref(),
+                                    row.attached_observed_power_state.as_deref(),
+                                ) {
+                                    return Err(BffError::BadRequest(refusal.message(vm_id)));
+                                }
+                            } else if let Err(refusal) =
+                                crate::lifecycle::check_resize_attached_vm_state(
+                                    true,
+                                    row.attached_desired_power_state.as_deref(),
+                                    row.attached_observed_power_state.as_deref(),
+                                )
+                            {
                                 return Err(BffError::BadRequest(refusal.message(vm_id)));
                             }
                             vm_id.to_string()
+                        }
+                        None if online => {
+                            return Err(BffError::BadRequest(format!(
+                                "online volume resize refuses detached volume {volume_id}; durable \
+                                 attachment ownership is required"
+                            )));
                         }
                         None => String::new(),
                     };
@@ -983,8 +1059,8 @@ impl ControlPlaneMutationService {
                                 volume_kind: "data".to_string(),
                                 current_size_bytes: row.size_bytes as u64,
                                 attached_vm_id,
-                                attachment_id: String::new(),
-                                online: false,
+                                attachment_id: online_attachment_id,
+                                online,
                             },
                             coupling.as_ref(),
                         )
@@ -2096,6 +2172,8 @@ impl MutationService for ControlPlaneMutationService {
             resize_bytes,
             expected_generation,
             vm_id,
+            false,
+            None,
             requested_by,
             None,
         )
@@ -2120,6 +2198,36 @@ impl MutationService for ControlPlaneMutationService {
             resize_bytes,
             expected_generation,
             vm_id,
+            false,
+            None,
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
+    async fn mutate_volume_with_online_and_audit(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
+        vm_id: Option<String>,
+        online: bool,
+        attachment_id: Option<String>,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        self.mutate_volume_inner(
+            volume_id,
+            action,
+            force,
+            resize_bytes,
+            expected_generation,
+            vm_id,
+            online,
+            attachment_id,
             requested_by,
             audit,
         )
@@ -5076,6 +5184,532 @@ mod tests {
             operations, 1,
             "in-flight refusal must not journal a second operation"
         );
+    }
+
+    async fn seed_bff_online_running_volume(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        vm_id: &str,
+    ) {
+        seed_bff_core_resize_volume(pool, node_id, volume_id).await;
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(node_id)
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_desired_state \
+             (vm_id, desired_generation, desired_power_state, target_node_id) \
+             VALUES (?, 1, 'Running', ?)",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, health_status, node_id, \
+              observed_power_state) \
+             VALUES (?, 1, 'Running', 'healthy', ?, 'Running')",
+        )
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE volume_desired_state SET attached_vm_id = ? WHERE volume_id = ?")
+            .bind(vm_id)
+            .bind(volume_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_resize_default_off_gate_refuses_before_journal() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_running_volume(
+            &pool,
+            "node-bff-online-off",
+            "vol-bff-online-off",
+            "vm-bff-online-off",
+        )
+        .await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-bff-online-off");
+        let error = service
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-online-off".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                true,
+                Some("disk-online".into()),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect_err("default-off online resize gate must refuse");
+        match error {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 501);
+                assert_eq!(code, "FEATURE_UNAVAILABLE");
+                assert!(message.contains("online-volume-resize"));
+            }
+            other => panic!("expected FEATURE_UNAVAILABLE ClusterApi, got {other:?}"),
+        }
+        assert!(!ticket.was_committed());
+        assert_eq!(outbox_rows(&pool).await, 0);
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, 0, "default-off refusal must journal nothing");
+        let (marker, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-bff-online-off'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker, None);
+        assert_eq!(owner, None);
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_resize_refuses_malformed_and_partial_fields_before_lookup() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_running_volume(
+            &pool,
+            "node-bff-online-bad",
+            "vol-bff-online-bad",
+            "vm-bff-online-bad",
+        )
+        .await;
+        let service = power_service(&pool).with_online_volume_resize_enabled(true);
+        let cases: Vec<(&str, String, bool, Option<String>)> = vec![
+            ("online missing attachment_id", "resize".into(), true, None),
+            (
+                "online empty attachment_id",
+                "resize".into(),
+                true,
+                Some(String::new()),
+            ),
+            (
+                "online unsafe attachment_id",
+                "resize".into(),
+                true,
+                Some("../disk".into()),
+            ),
+            (
+                "attachment_id without online",
+                "resize".into(),
+                false,
+                Some("disk-online".into()),
+            ),
+            (
+                "online on attach action",
+                "attach".into(),
+                true,
+                Some("disk-online".into()),
+            ),
+            (
+                "attachment_id on snapshot action",
+                "snapshot".into(),
+                false,
+                Some("disk-online".into()),
+            ),
+        ];
+        for (label, action, online, attachment_id) in cases {
+            let ticket = audit_ticket("volume.resize", "volume", "vol-bff-online-bad");
+            let error = service
+                .mutate_volume_with_online_and_audit(
+                    "vol-bff-online-bad".into(),
+                    action,
+                    false,
+                    Some(2048),
+                    Some(1),
+                    None,
+                    online,
+                    attachment_id,
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(&error, BffError::BadRequest(message) if message.contains("online") || message.contains("attachment_id")),
+                "{label}: expected BadRequest online-field refusal, got {error:?}"
+            );
+            assert!(!ticket.was_committed(), "{label}: no audit commit");
+            assert_eq!(outbox_rows(&pool).await, 0, "{label}: no outbox row");
+        }
+        // Validation happens before lookup: malformed online fields on a missing
+        // volume are still a BadRequest, never a lookup/NotFound side effect.
+        let missing = service
+            .mutate_volume_with_online_and_audit(
+                "vol-missing".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                true,
+                None,
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect_err("malformed online fields on missing volume");
+        assert!(matches!(missing, BffError::BadRequest(_)));
+        assert_bff_core_resize_refused_without_side_effects(
+            &pool,
+            "vol-bff-online-bad",
+            BffError::BadRequest(String::new()),
+            false,
+            1024,
+            None,
+            None,
+            "malformed online fields",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_resize_gate_enabled_forwards_exact_fields_and_journals() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_online_running_volume(
+            &pool,
+            "node-bff-online-ok",
+            "vol-bff-online-ok",
+            "vm-bff-online-ok",
+        )
+        .await;
+        let resize_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recording = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                attach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_network_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                replace_network_attachment_calls: std::sync::Arc::new(std::sync::Mutex::new(
+                    Vec::new(),
+                )),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: resize_calls.clone(),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
+            }),
+        )
+        .with_online_volume_resize_enabled(true);
+        recording
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-online-ok".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                true,
+                Some("disk-online-ok".into()),
+                "user-1".into(),
+                None,
+            )
+            .await
+            .expect("gate-enabled online resize forwards to lifecycle");
+        let calls = resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert!(call.online);
+        assert_eq!(call.attachment_id, "disk-online-ok");
+        assert_eq!(call.attached_vm_id, "vm-bff-online-ok");
+        assert_eq!(call.new_size_bytes, 2048);
+        assert_eq!(call.current_size_bytes, 1024);
+        assert_eq!(call.expected_generation, 1);
+        assert_eq!(call.backend_class, "local");
+        assert_eq!(call.owner_id, "owner-core");
+        assert_eq!(call.volume_kind, "data");
+
+        let online_lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(pool.clone()),
+            chv_controlplane_store::OperationRepository::new(pool.clone()),
+            chv_controlplane_store::EventRepository::new(pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+        )
+        .with_online_volume_resize_enabled(true);
+        let service =
+            ControlPlaneMutationService::new(pool.clone(), std::sync::Arc::new(online_lifecycle))
+                .with_online_volume_resize_enabled(true);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-bff-online-ok");
+        let response = service
+            .mutate_volume_with_online_and_audit(
+                "vol-bff-online-ok".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                true,
+                Some("disk-online-ok".into()),
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("gate-enabled online resize journals");
+        assert!(response.accepted);
+        assert!(ticket.was_committed());
+        let (operation_id, correlation): (String, Option<String>) = sqlx::query_as(
+            "SELECT operation_id, correlation_id FROM operations \
+             WHERE operation_type = 'ResizeVolume' AND resource_id = 'vol-bff-online-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            correlation.as_deref(),
+            Some(
+                "size=2048;volume-resize-authority=core-managed;attached_vm_id=vm-bff-online-ok;online=true;attachment_id=disk-online-ok"
+            )
+        );
+        let (marker, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-bff-online-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker, Some(2048));
+        assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_online_resize_gate_enabled_refuses_authority_state_and_format() {
+        struct Case {
+            name: &'static str,
+            setup: &'static [&'static str],
+            expected_generation: Option<u64>,
+            resize_bytes: u64,
+        }
+        let cases = [
+            Case {
+                name: "legacy authority",
+                setup: &["UPDATE node_inventory SET authority_mode = 'legacy' \
+                          WHERE node_id = 'node-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "NULL authority",
+                setup: &["UPDATE node_inventory SET authority_mode = NULL \
+                          WHERE node_id = 'node-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "core-native authority",
+                setup: &["UPDATE node_inventory SET authority_mode = 'core-native' \
+                          WHERE node_id = 'node-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "unknown authority",
+                setup: &["UPDATE node_inventory SET authority_mode = 'bogus' \
+                          WHERE node_id = 'node-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "detached volume",
+                setup: &["UPDATE volume_desired_state SET attached_vm_id = NULL \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "desired stopped",
+                setup: &[
+                    "UPDATE vm_desired_state SET desired_power_state = 'Stopped' \
+                          WHERE vm_id = 'vm-bff-online-refuse'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "observed paused",
+                setup: &[
+                    "UPDATE vm_observed_state SET observed_power_state = 'Paused', \
+                          runtime_status = 'Paused' WHERE vm_id = 'vm-bff-online-refuse'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "observed unknown",
+                setup: &[
+                    "UPDATE vm_observed_state SET observed_power_state = 'unknown' \
+                          WHERE vm_id = 'vm-bff-online-refuse'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "observed null",
+                setup: &["UPDATE vm_observed_state SET observed_power_state = NULL \
+                          WHERE vm_id = 'vm-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "missing attached VM row",
+                setup: &["DELETE FROM vms WHERE vm_id = 'vm-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "non-local class",
+                setup: &["UPDATE volumes SET storage_class = 'lvm' \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "nfs class",
+                setup: &["UPDATE volumes SET storage_class = 'nfs' \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "qcow2 image",
+                setup: &["UPDATE volumes SET image_type = 'qcow2' \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "export provenance",
+                setup: &["UPDATE volumes SET export_ref = 'exp-online' \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "boot kind",
+                setup: &["UPDATE volumes SET volume_kind = 'boot' \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "equal size",
+                setup: &[],
+                expected_generation: Some(1),
+                resize_bytes: 1024,
+            },
+            Case {
+                name: "shrink",
+                setup: &[],
+                expected_generation: Some(1),
+                resize_bytes: 512,
+            },
+            Case {
+                name: "missing expected_generation",
+                setup: &[],
+                expected_generation: None,
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "zero expected_generation",
+                setup: &[],
+                expected_generation: Some(0),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "stale expected_generation",
+                setup: &[],
+                expected_generation: Some(2),
+                resize_bytes: 2048,
+            },
+            Case {
+                name: "pending resize marker",
+                setup: &["UPDATE volume_desired_state SET resize_to_bytes = 2048 \
+                          WHERE volume_id = 'vol-bff-online-refuse'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+            },
+        ];
+        for case in cases {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            seed_bff_online_running_volume(
+                &pool,
+                "node-bff-online-refuse",
+                "vol-bff-online-refuse",
+                "vm-bff-online-refuse",
+            )
+            .await;
+            for statement in case.setup {
+                sqlx::query(*statement).execute(&pool).await.unwrap();
+            }
+            let (capacity_before, marker_before, owner_before): (i64, Option<i64>, Option<String>) =
+                sqlx::query_as(
+                    "SELECT v.capacity_bytes, vds.resize_to_bytes, vds.resize_operation_id \
+                     FROM volumes v JOIN volume_desired_state vds \
+                       ON v.volume_id = vds.volume_id \
+                     WHERE v.volume_id = 'vol-bff-online-refuse'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let service = power_service(&pool).with_online_volume_resize_enabled(true);
+            let ticket = audit_ticket("volume.resize", "volume", "vol-bff-online-refuse");
+            let error = service
+                .mutate_volume_with_online_and_audit(
+                    "vol-bff-online-refuse".into(),
+                    "resize".into(),
+                    false,
+                    Some(case.resize_bytes),
+                    case.expected_generation,
+                    None,
+                    true,
+                    Some("disk-online".into()),
+                    "user-1".into(),
+                    Some(&ticket),
+                )
+                .await
+                .expect_err(case.name);
+            assert!(
+                matches!(error, BffError::BadRequest(_) | BffError::Conflict(_)),
+                "{}: expected BadRequest/Conflict, got {error:?}",
+                case.name
+            );
+            assert!(!ticket.was_committed(), "{}: no audit commit", case.name);
+            assert_eq!(outbox_rows(&pool).await, 0, "{}: no outbox", case.name);
+            assert_bff_core_resize_refused_without_side_effects(
+                &pool,
+                "vol-bff-online-refuse",
+                BffError::BadRequest(String::new()),
+                false,
+                capacity_before,
+                marker_before,
+                owner_before.as_deref(),
+                case.name,
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

@@ -1328,6 +1328,26 @@ fn core_resize_parameter_digest_with_attached(
     expected_old_size_bytes: u64,
     new_size_bytes: u64,
 ) -> String {
+    core_resize_parameter_digest_with_binding(
+        volume_id,
+        attached_vm_id,
+        locator,
+        expected_old_size_bytes,
+        new_size_bytes,
+        false,
+        None,
+    )
+}
+
+fn core_resize_parameter_digest_with_binding(
+    volume_id: &str,
+    attached_vm_id: Option<&str>,
+    locator: &BackendLocator,
+    expected_old_size_bytes: u64,
+    new_size_bytes: u64,
+    online: bool,
+    attachment_id: Option<&str>,
+) -> String {
     use sha2::{Digest as _, Sha256};
     fn feed(hasher: &mut Sha256, bytes: &[u8]) {
         hasher.update((bytes.len() as u64).to_le_bytes());
@@ -1339,6 +1359,12 @@ fn core_resize_parameter_digest_with_attached(
     if let Some(attached_vm_id) = attached_vm_id.filter(|id| !id.is_empty()) {
         feed(&mut hasher, b"attached_vm_id");
         feed(&mut hasher, attached_vm_id.as_bytes());
+    }
+    if online {
+        feed(&mut hasher, b"online");
+        feed(&mut hasher, b"true");
+        feed(&mut hasher, b"attachment_id");
+        feed(&mut hasher, attachment_id.unwrap_or_default().as_bytes());
     }
     feed(&mut hasher, locator.backend_class.as_bytes());
     feed(&mut hasher, locator.locator.as_bytes());
@@ -1502,6 +1528,448 @@ async fn core_resize_volume_attached_stopped_local_and_replay() {
                 4096,
                 8192,
             ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// ADR-053 O2a: online resize grows only the canonical local raw carrier,
+/// binds online intent + attached VM id + attachment id into the durable
+/// claim, keeps the matching live session open, and revalidates exact size
+/// and session on committed replay.
+#[tokio::test]
+async fn core_resize_volume_online_local_grows_keeps_session_and_replays() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-online";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open.attachment_handle;
+    client
+        .attach_volume_to_vm(AttachVolumeToVmRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            vm_id: "vm-online".to_string(),
+            attachment_handle: handle.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let request = || {
+        let mut request = core_resize_request("op-online-grow", volume_id, 4096, 8192);
+        request.attached_vm_id = "vm-online".to_string();
+        request.attachment_id = handle.clone();
+        request.online = true;
+        request
+    };
+
+    let resp = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(resp.status, "OK", "{resp:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    let sessions = client
+        .list_volume_sessions(ListVolumeSessionsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(sessions.sessions.len(), 1);
+    assert_eq!(sessions.sessions[0].attachment_handle, handle);
+    assert_eq!(sessions.sessions[0].vm_id, "vm-online");
+    assert_eq!(sessions.sessions[0].runtime_status, "attached");
+
+    let store = SessionStore::new(&db_path).unwrap();
+    let digest = core_resize_parameter_digest_with_binding(
+        volume_id,
+        Some("vm-online"),
+        request().backend.as_ref().unwrap(),
+        4096,
+        8192,
+        true,
+        Some(&handle),
+    );
+    let claim = store
+        .probe_volume_mutation(
+            "op-online-grow",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+
+    let replay = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(replay.status, "OK", "{replay:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    assert_eq!(
+        client
+            .list_volume_sessions(ListVolumeSessionsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .len(),
+        1,
+        "online grow/replay must keep the matching session open"
+    );
+
+    // Committed online replay revalidates exact new size and absence of .part.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4096)
+        .unwrap();
+    let wrong_size = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(wrong_size.status, "error");
+    assert_eq!(wrong_size.error_code, "CONFLICT");
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let part = dir.path().join(format!(".{volume_id}.img.7.part"));
+    std::fs::write(&part, b"part").unwrap();
+    let part_conflict = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(part_conflict.status, "error");
+    assert_eq!(part_conflict.error_code, "CONFLICT");
+    std::fs::remove_file(&part).unwrap();
+
+    // Changing online binding under the same operation id is a conflict
+    // because the durable digest binds attached_vm_id + attachment_id.
+    let mut changed_attachment = request();
+    changed_attachment.attachment_id = "other-handle".to_string();
+    let binding_conflict = client
+        .resize_volume(changed_attachment)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(binding_conflict.status, "error");
+    assert_eq!(binding_conflict.error_code, "CONFLICT");
+    let mut changed_vm = request();
+    changed_vm.attached_vm_id = "vm-other".to_string();
+    let vm_conflict = client.resize_volume(changed_vm).await.unwrap().into_inner();
+    assert_eq!(vm_conflict.status, "error");
+    assert_eq!(vm_conflict.error_code, "CONFLICT");
+
+    // Offline and online digests are distinct: an offline replay using the
+    // same operation id conflicts rather than silently accepting online intent.
+    let mut offline = request();
+    offline.online = false;
+    offline.attachment_id = String::new();
+    let mode_conflict = client.resize_volume(offline).await.unwrap().into_inner();
+    assert_eq!(mode_conflict.status, "error");
+    assert_eq!(mode_conflict.error_code, "CONFLICT");
+}
+
+/// ADR-053 O2a: online resize refuses missing/mismatched/unbound/inactive
+/// sessions and malformed partial online fields before any claim or mutation.
+#[tokio::test]
+async fn core_resize_volume_online_refuses_unbound_missing_and_partial_fields() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-online-refuse";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let store = SessionStore::new(&db_path).unwrap();
+
+    let mut online = core_resize_request("op-online-refuse", volume_id, 4096, 8192);
+    online.attached_vm_id = "vm-online".to_string();
+    online.attachment_id = "handle-online".to_string();
+    online.online = true;
+
+    let missing_session = client
+        .resize_volume(online.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(missing_session.status, "error");
+    assert_eq!(missing_session.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open.attachment_handle;
+
+    let mut wrong_handle = online.clone();
+    wrong_handle.attachment_id = "different-handle".to_string();
+    let refused_handle = client
+        .resize_volume(wrong_handle)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(refused_handle.status, "error");
+    assert_eq!(refused_handle.error_code, "CONFLICT");
+
+    // Open-but-unbound session has no vm_id owner.
+    let mut matching_handle = online.clone();
+    matching_handle.attachment_id = handle.clone();
+    let unbound = client
+        .resize_volume(matching_handle.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(unbound.status, "error");
+    assert_eq!(unbound.error_code, "CONFLICT");
+
+    client
+        .attach_volume_to_vm(AttachVolumeToVmRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            vm_id: "vm-other".to_string(),
+            attachment_handle: handle.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let wrong_owner = client
+        .resize_volume(matching_handle.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(wrong_owner.status, "error");
+    assert_eq!(wrong_owner.error_code, "CONFLICT");
+
+    client
+        .detach_volume_from_vm(DetachVolumeFromVmRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            vm_id: "vm-other".to_string(),
+            force: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let detached = client
+        .resize_volume(matching_handle.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(detached.status, "error");
+    assert_eq!(detached.error_code, "CONFLICT");
+
+    // Partial/unsafe online field combinations fail closed.
+    let mut partial_empty_attachment = online.clone();
+    partial_empty_attachment.attachment_id = String::new();
+    let empty_attachment = client
+        .resize_volume(partial_empty_attachment)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty_attachment.status, "error");
+    assert_eq!(empty_attachment.error_code, "INVALID_ARGUMENT");
+    let mut partial_empty_vm = matching_handle.clone();
+    partial_empty_vm.attached_vm_id = String::new();
+    let empty_vm = client
+        .resize_volume(partial_empty_vm)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(empty_vm.status, "error");
+    assert_eq!(empty_vm.error_code, "INVALID_ARGUMENT");
+    let mut unsafe_attachment = matching_handle.clone();
+    unsafe_attachment.attachment_id = "../bad".to_string();
+    let unsafe_id = client
+        .resize_volume(unsafe_attachment)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(unsafe_id.status, "error");
+    assert_eq!(unsafe_id.error_code, "INVALID_ARGUMENT");
+    let mut offline_with_attachment = core_resize_request("op-offline-att", volume_id, 4096, 8192);
+    offline_with_attachment.attached_vm_id = "vm-online".to_string();
+    offline_with_attachment.attachment_id = handle.clone();
+    let offline_att = client
+        .resize_volume(offline_with_attachment)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(offline_att.status, "error");
+    assert_eq!(offline_att.error_code, "INVALID_ARGUMENT");
+
+    let digest = core_resize_parameter_digest_with_binding(
+        volume_id,
+        Some("vm-online"),
+        matching_handle.backend.as_ref().unwrap(),
+        4096,
+        8192,
+        true,
+        Some(&handle),
+    );
+    assert!(
+        store
+            .probe_volume_mutation(
+                "op-online-refuse",
+                volume_id,
+                chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+                &digest,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "refused online requests must leave no durable claim"
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+}
+
+/// ADR-053 O2a: pending online recovery commits only on exact new carrier size
+/// with no `.part`, requires the live matching session (never closing it), and
+/// refuses a conflicting pending claim for another operation.
+#[tokio::test]
+async fn core_resize_volume_online_recovery_and_conflicting_claim() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-online-pending";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open.attachment_handle;
+    client
+        .attach_volume_to_vm(AttachVolumeToVmRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            vm_id: "vm-online".to_string(),
+            attachment_handle: handle.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let request = || {
+        let mut request = core_resize_request("op-online-pending", volume_id, 4096, 8192);
+        request.attached_vm_id = "vm-online".to_string();
+        request.attachment_id = handle.clone();
+        request.online = true;
+        request
+    };
+    let store = SessionStore::new(&db_path).unwrap();
+    let digest = core_resize_parameter_digest_with_binding(
+        volume_id,
+        Some("vm-online"),
+        request().backend.as_ref().unwrap(),
+        4096,
+        8192,
+        true,
+        Some(&handle),
+    );
+    store
+        .begin_volume_mutation(
+            "op-online-pending",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+            8192,
+        )
+        .await
+        .unwrap();
+
+    // Yet another pending resize claim for this volume refuses before mutation.
+    let other_request = {
+        let mut request = core_resize_request("op-online-other", volume_id, 4096, 12288);
+        request.attached_vm_id = "vm-online".to_string();
+        request.attachment_id = handle.clone();
+        request.online = true;
+        request
+    };
+    let conflicting = client
+        .resize_volume(other_request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(conflicting.status, "error");
+    assert_eq!(conflicting.error_code, "CONFLICT");
+
+    // Old size is ambiguous pending evidence: fail closed, do not mutate again.
+    let ambiguous = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(ambiguous.status, "error");
+    assert_eq!(ambiguous.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+
+    // Exact new size plus a stray part still fails closed.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let part = dir.path().join(format!(".{volume_id}.img.3.part"));
+    std::fs::write(&part, b"part").unwrap();
+    let with_part = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(with_part.status, "error");
+    assert_eq!(with_part.error_code, "CONFLICT");
+    std::fs::remove_file(&part).unwrap();
+
+    // Exact new size and no part, with live matching session: commit and keep
+    // the session open.
+    let recovered = client.resize_volume(request()).await.unwrap().into_inner();
+    assert_eq!(recovered.status, "OK", "{recovered:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let sessions = client
+        .list_volume_sessions(ListVolumeSessionsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(sessions.sessions.len(), 1);
+    assert_eq!(sessions.sessions[0].attachment_handle, handle);
+    assert_eq!(sessions.sessions[0].runtime_status, "attached");
+    let claim = store
+        .probe_volume_mutation(
+            "op-online-pending",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
         )
         .await
         .unwrap()

@@ -256,7 +256,10 @@ fn convert_vm(
             }
         };
         storage.push(StorageAttachmentRef {
-            attachment_id: legacy_storage_attachment_id(&disk.volume_id),
+            attachment_id: disk
+                .attachment_id
+                .clone()
+                .unwrap_or_else(|| legacy_storage_attachment_id(&disk.volume_id)),
             storage_ref: disk.volume_id,
             read_only: disk.read_only,
             size_bytes: disk.size_bytes,
@@ -740,6 +743,11 @@ struct LegacyDisk {
     /// block's value and must agree with it.
     #[serde(default)]
     image_type: Option<String>,
+    /// O2a: additive Core attachment id projected into VM fragments. Declared
+    /// here because `deny_unknown_fields` would otherwise reject caches from
+    /// post-O2a agents; absent falls back to the legacy volume-id convention.
+    #[serde(default)]
+    attachment_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

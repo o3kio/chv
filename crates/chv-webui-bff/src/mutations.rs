@@ -322,6 +322,39 @@ pub trait MutationService: Send + Sync {
         .await
     }
 
+    /// `mutate_volume_with_audit` plus the ADR-053 online-resize carrier.
+    ///
+    /// `online`/`attachment_id` are additive and default to `false`/`None`
+    /// for every existing caller. Adapters that do not model online intent
+    /// keep the historical behavior through this default and the control
+    /// plane performs the fail-closed capability/admission checks.
+    async fn mutate_volume_with_online_and_audit(
+        &self,
+        volume_id: String,
+        action: String,
+        force: bool,
+        resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
+        vm_id: Option<String>,
+        online: bool,
+        attachment_id: Option<String>,
+        requested_by: String,
+        audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateVolumeResponse, BffError> {
+        let _ = (online, attachment_id);
+        self.mutate_volume_with_audit(
+            volume_id,
+            action,
+            force,
+            resize_bytes,
+            expected_generation,
+            vm_id,
+            requested_by,
+            audit,
+        )
+        .await
+    }
+
     async fn snapshot_volume(
         &self,
         volume_id: String,

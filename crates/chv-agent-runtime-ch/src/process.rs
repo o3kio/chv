@@ -12114,8 +12114,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             "desired_size": new_size_bytes,
         })
         .to_string();
-        let status =
-            Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.resize-disk", Some(&body)).await?;
+        // ADR-053 O2a: a connection failure before delivery stays a pre-send
+        // error, while any write/read/timeout/malformed reply after delivery
+        // maps to `OutcomeUnknown` so the runtime enters InspectRequired and
+        // never blindly resends or truncates storage.
+        let status = Self::ch_api_mutating_request(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.resize-disk",
+            Some(&body),
+            "vm.resize-disk",
+        )
+        .await?;
         Self::expect_status(status, "vm.resize-disk")?;
         Ok(())
     }

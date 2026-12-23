@@ -1001,6 +1001,118 @@ impl VolumeInUseOracle for NodeCacheVolumeInUse {
             observed_power_state,
         }
     }
+
+    async fn resize_online_attachment(
+        &self,
+        volume_id: &str,
+        attachment_id: &str,
+    ) -> ResizeAttachmentEvidence {
+        let cache = self.cache.lock().await;
+        if let Some(handle) = cache.volume_handles.get(volume_id) {
+            if handle != attachment_id {
+                return ResizeAttachmentEvidence::ActiveHandle {
+                    owner: format!("cached-volume-handle:{handle}"),
+                };
+            }
+        }
+        let mut owners = std::collections::BTreeSet::new();
+        for (vm_id, state) in &cache.vm_attachments {
+            if state.volume_ids.iter().any(|id| id == volume_id) {
+                owners.insert(vm_id.clone());
+            }
+        }
+        let mut matched_projection = false;
+        for (vm_id, fragment) in &cache.vm_fragments {
+            let Some(spec) = std::str::from_utf8(&fragment.spec_json)
+                .ok()
+                .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+            else {
+                return ResizeAttachmentEvidence::Ambiguous {
+                    reason: format!(
+                        "VM fragment {vm_id} could not be parsed; online attachment ownership is unverifiable"
+                    ),
+                };
+            };
+            let matching: Vec<_> = spec
+                .disks
+                .iter()
+                .filter(|disk| disk.volume_id == volume_id)
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            if matching.len() > 1 {
+                return ResizeAttachmentEvidence::Ambiguous {
+                    reason: format!(
+                        "VM fragment {vm_id} carries multiple disks for volume {volume_id}"
+                    ),
+                };
+            }
+            let disk = matching[0];
+            match disk.attachment_id.as_deref() {
+                Some(id) if id == attachment_id => {
+                    matched_projection = true;
+                    owners.insert(vm_id.clone());
+                }
+                Some(other) => {
+                    return ResizeAttachmentEvidence::Ambiguous {
+                        reason: format!(
+                            "volume {volume_id} projected attachment id '{other}' does not match requested '{attachment_id}'"
+                        ),
+                    };
+                }
+                None => {
+                    return ResizeAttachmentEvidence::Refused {
+                        reason: format!(
+                            "volume {volume_id} projected disk in VM {vm_id} has no durable attachment_id"
+                        ),
+                    };
+                }
+            }
+        }
+        if owners.len() > 1 {
+            return ResizeAttachmentEvidence::Ambiguous {
+                reason: format!(
+                    "volume {volume_id} has multiple projected attachment owners for online resize: {}",
+                    owners.into_iter().collect::<Vec<_>>().join(", ")
+                ),
+            };
+        }
+        let Some(vm_id) = owners.into_iter().next() else {
+            return ResizeAttachmentEvidence::Detached;
+        };
+        if !matched_projection {
+            return ResizeAttachmentEvidence::Refused {
+                reason: format!(
+                    "volume {volume_id} has no projected disk binding attachment_id '{attachment_id}'"
+                ),
+            };
+        }
+        let evidence = cache.vm_power_state_evidence(&vm_id);
+        let spec_desired = cache.vm_fragments.get(&vm_id).and_then(|fragment| {
+            std::str::from_utf8(&fragment.spec_json)
+                .ok()
+                .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+                .map(|spec| spec.desired_state)
+        });
+        let desired_power_state = evidence
+            .map(|state| state.desired_power_state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty())
+            .or_else(|| {
+                spec_desired
+                    .map(|state| state.trim().to_ascii_lowercase())
+                    .filter(|state| !state.is_empty())
+            });
+        let observed_power_state = evidence
+            .map(|state| state.observed_power_state.trim().to_ascii_lowercase())
+            .filter(|state| !state.is_empty());
+        ResizeAttachmentEvidence::OnlineAttached {
+            vm_id,
+            attachment_id: attachment_id.to_string(),
+            desired_power_state,
+            observed_power_state,
+        }
+    }
 }
 
 /// #1080 F1: production [`VolumeGenerationOracle`] over the NodeCache's
@@ -1261,6 +1373,38 @@ fn validate_resize_volume_request(request: &VolumeResizeRequest) -> Result<(), C
                 ),
             });
         }
+    }
+    match (request.online, request.attachment_id.as_deref()) {
+        (true, Some(attachment_id)) => {
+            if request.attached_vm_id.is_none() {
+                return Err(ChvError::InvalidArgument {
+                    field: "attached_vm_id".to_string(),
+                    reason: "online resize requires a non-empty safe attached_vm_id".to_string(),
+                });
+            }
+            if attachment_id.is_empty() || !chv_common::is_safe_id(attachment_id) {
+                return Err(ChvError::InvalidArgument {
+                    field: "attachment_id".to_string(),
+                    reason: format!(
+                        "'{attachment_id}' is not a safe attachment id (must be a single path component)"
+                    ),
+                });
+            }
+        }
+        (true, None) => {
+            return Err(ChvError::InvalidArgument {
+                field: "attachment_id".to_string(),
+                reason: "online resize requires a non-empty safe attachment_id".to_string(),
+            });
+        }
+        (false, Some(_)) => {
+            return Err(ChvError::InvalidArgument {
+                field: "attachment_id".to_string(),
+                reason: "attachment_id is only valid with explicit online=true resize intent"
+                    .to_string(),
+            });
+        }
+        (false, None) => {}
     }
     let max = MAX_VOLUME_BYTES as u64;
     for (field, value) in [
@@ -3787,6 +3931,8 @@ mod tests {
     fn valid_resize_request() -> VolumeResizeRequest {
         VolumeResizeRequest {
             attached_vm_id: None,
+            online: false,
+            attachment_id: None,
             volume_id: "vol-resize".to_string(),
             backend_class: "local".to_string(),
             locator: "vol-resize.img".to_string(),

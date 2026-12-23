@@ -163,6 +163,10 @@ pub struct MockHostResourceController {
     pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
     /// Validated requests passed to `resize_volume` (row 16), in call order.
     pub resize_calls: Arc<Mutex<Vec<VolumeResizeRequest>>>,
+    /// ADR-053 O2a: one-shot typed online/offline resize failure returned after
+    /// the request is recorded and validated, modelling a lost/ambiguous
+    /// stord reply after the storage step may have reached the backend.
+    pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
     /// `(volume_id, backend_class, locator, operation_id)` passed to
     /// `open_volume_standby`, in call order.
     pub standby_open_calls: Arc<Mutex<Vec<StandbyOpenCall>>>,
@@ -218,6 +222,7 @@ impl Default for MockHostResourceController {
             restore_snapshot_fences: Arc::new(Mutex::new(Vec::new())),
             provision_calls: Arc::new(Mutex::new(Vec::new())),
             resize_calls: Arc::new(Mutex::new(Vec::new())),
+            next_resize_error: Arc::new(Mutex::new(None)),
             standby_open_calls: Arc::new(Mutex::new(Vec::new())),
             standby_promote_calls: Arc::new(Mutex::new(Vec::new())),
             migration_activation: Arc::new(Mutex::new(false)),
@@ -308,6 +313,11 @@ impl MockHostResourceController {
                 attachment_handle: attachment_handle.to_string(),
                 runtime_status: "detached".to_string(),
             });
+    }
+
+    /// ADC-053 O2a: arm a one-shot typed resize failure after validation.
+    pub fn fail_next_resize_with(&self, error: ChvError) {
+        *self.next_resize_error.lock().unwrap() = Some(error);
     }
 
     pub fn add_volume_session(&self, volume_id: &str, vm_id: &str, attachment_handle: &str) {
@@ -401,17 +411,50 @@ impl HostResourceController for MockHostResourceController {
         self.begin_step("resize")?;
         self.record("resize", &request.volume_id);
         self.resize_calls.lock().unwrap().push(request.clone());
-        if self
+        let sessions: Vec<_> = self
             .volume_sessions
             .lock()
             .unwrap()
             .iter()
-            .any(|session| session.volume_id == request.volume_id)
-        {
+            .filter(|session| session.volume_id == request.volume_id)
+            .cloned()
+            .collect();
+        if request.online {
+            let Some(attachment_id) = request.attachment_id.as_deref() else {
+                return Err(ChvError::Conflict {
+                    resource: "volume resize operation".to_string(),
+                    id: "online resize requires an attachment_id".to_string(),
+                });
+            };
+            let Some(vm_id) = request.attached_vm_id.as_deref() else {
+                return Err(ChvError::Conflict {
+                    resource: "volume resize operation".to_string(),
+                    id: "online resize requires an attached_vm_id".to_string(),
+                });
+            };
+            let exact = sessions.len() == 1
+                && sessions[0].attachment_handle == attachment_id
+                && sessions[0].vm_id == vm_id
+                && matches!(sessions[0].runtime_status.as_str(), "open" | "attached");
+            if !exact {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: request.volume_id,
+                    reason: format!(
+                        "online resize requires exactly one active session bound to ({}, {}), found {} session(s)",
+                        vm_id,
+                        attachment_id,
+                        sessions.len()
+                    ),
+                });
+            }
+        } else if !sessions.is_empty() {
             return Err(ChvError::VolumeInUse {
                 volume_id: request.volume_id,
                 reason: "a live session still exists for the volume".to_string(),
             });
+        }
+        if let Some(error) = self.next_resize_error.lock().unwrap().take() {
+            return Err(error);
         }
         Ok(())
     }
@@ -933,6 +976,7 @@ impl HostResourceController for MockHostResourceController {
 
 /// `(vm_id, snapshot_dir, operation_id)` recorded for a fresh restore call.
 pub type RestoreSnapshotFreshCall = (String, String, Option<String>);
+pub type ResizeDiskCall = (String, String, u64, Option<String>);
 
 /// Broadcast wakeup used by mock migration receive controls to model the
 /// standby VMM deletion interrupting an in-flight receive/readiness wait.
@@ -1178,6 +1222,12 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a post-send ambiguous resize keeps its typed outcome
     /// through the legacy RPC surface.
     pub next_resize_error: Arc<Mutex<Option<ChvError>>>,
+    /// ADR-053 O2a: recorded live device resize calls
+    /// `(vm_id, disk_id, desired_size_bytes, operation_id)` in call order.
+    pub resize_disk_calls: Arc<Mutex<Vec<ResizeDiskCall>>>,
+    /// One-shot typed `resize_disk` failure (proven-not-applied refusal or
+    /// ambiguous/lost-reply `OutcomeUnknown`). Consumed on use.
+    pub next_resize_disk_error: Arc<Mutex<Option<ChvError>>>,
     /// `(vm_id, snapshot_dir, operation_id)` passed to
     /// `restore_snapshot_fresh`, in call order (Row 4 Core-managed restore).
     pub restore_snapshot_fresh_calls: Arc<Mutex<Vec<RestoreSnapshotFreshCall>>>,
@@ -1272,6 +1322,14 @@ impl MockCloudHypervisorAdapter {
     /// Arm a one-shot typed legacy `resize_vm` failure.
     pub fn fail_next_resize_with(&self, error: ChvError) {
         *self.next_resize_error.lock().unwrap() = Some(error);
+    }
+
+    /// ADR-053 O2a: arm a one-shot typed live `resize_disk` failure. The call
+    /// is still recorded in `resize_disk_calls` so tests can prove ordering
+    /// and exact disk id/size even when the device outcome is partial or
+    /// ambiguous.
+    pub fn fail_next_resize_disk_with(&self, error: ChvError) {
+        *self.next_resize_disk_error.lock().unwrap() = Some(error);
     }
 
     /// Configure the runtime root used for durable restore-marker writes.
@@ -1704,11 +1762,20 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn resize_disk(
         &self,
-        _vm_id: &str,
-        _disk_id: &str,
-        _new_size_bytes: u64,
-        _operation_id: Option<&str>,
+        vm_id: &str,
+        disk_id: &str,
+        new_size_bytes: u64,
+        operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.resize_disk_calls.lock().unwrap().push((
+            vm_id.to_string(),
+            disk_id.to_string(),
+            new_size_bytes,
+            operation_id.map(str::to_string),
+        ));
+        if let Some(error) = self.next_resize_disk_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(())
     }
 
