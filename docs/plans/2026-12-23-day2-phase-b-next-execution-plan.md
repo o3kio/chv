@@ -141,12 +141,15 @@ reload through existing A1/task refresh.
   stored definition before dispatch, and the classification must not perturb
   the canonical request/fingerprint comparison performed by
   `resolve_idempotency`. Store the classification in a replay-safe additive
-  Core journal location outside `operation.request` (reserve Core migration
-  `0018_update_vm_effect.sql` for an optional operation-effect column or
-  operation-scoped aux row/event, pinned in the migration fixture, returned
-  through the operation-journal read path for executor/runtime), with legacy
-  rows lacking it falling back to the existing compute path. Reject
-  inconsistent classification fail-closed. In `core_runtime.rs` (which
+  Core journal location outside `operation.request` without a new migration on
+  the independent branch (for example an operation-scoped existing `events`
+  row/payload written atomically at acceptance and returned through the
+  operation-journal read path for executor/runtime), with legacy rows lacking
+  it falling back to the existing compute path. If no existing journal storage
+  can carry it atomically, stop B2 implementation until PR #1224 with Core
+  `0017` is merged, rebase onto `origin/main`, and add the next sequential Core
+  migration rather than applying `0018` over `0016`. Reject inconsistent
+  classification fail-closed. In `core_runtime.rs` (which
   currently calls `update_vm_compute` unconditionally), when the authoritative
   classification proves compute unchanged and only metadata changed, converge
   without calling `adapter.update_vm_compute`, without reading Cloud Hypervisor
