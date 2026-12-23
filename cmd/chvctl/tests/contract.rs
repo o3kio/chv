@@ -195,7 +195,9 @@ use chv_controlplane_store::{
     NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
     OperationRepository, TopologyRepository,
 };
-use chv_webui_bff::mutations::{MutationService, ReclaimCloneTargetResponse};
+use chv_webui_bff::mutations::{
+    MutationService, ReclaimCloneTargetResponse, VmNicAttachmentRequest,
+};
 use chv_webui_bff::{AppState, BffError};
 use chvctl::client::{BffClient, CliError};
 use chvctl::commands::{auth, health, image, migrate, network, node, task, user, vm, volume};
@@ -216,6 +218,9 @@ struct RecordingMutations {
     /// Optional replacement for the default completed
     /// `volume_migration_status` fixture (failure/timeout wait tests).
     migration_status: Mutex<Option<Value>>,
+    /// Optional server-side refusal for `mutate_volume` (the B3
+    /// stopped-VM-only refusal pass-through test).
+    mutate_volume_error: Mutex<Option<String>>,
 }
 
 impl RecordingMutations {
@@ -238,6 +243,10 @@ impl RecordingMutations {
 
     fn set_migration_status(&self, status: Value) {
         *self.migration_status.lock().unwrap() = Some(status);
+    }
+
+    fn set_mutate_volume_error(&self, message: &str) {
+        *self.mutate_volume_error.lock().unwrap() = Some(message.to_string());
     }
 }
 
@@ -411,7 +420,55 @@ impl MutationService for RecordingMutations {
         self.record(format!(
             "mutate_volume_options:resize_bytes={resize_bytes:?}:expected_generation={expected_generation:?}:vm_id={vm_id:?}"
         ));
+        if let Some(message) = self.mutate_volume_error.lock().unwrap().clone() {
+            return Err(BffError::BadRequest(message));
+        }
         Ok(volume_response(&volume_id))
+    }
+
+    async fn attach_vm_nic(
+        &self,
+        request: VmNicAttachmentRequest,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "attach_vm_nic:{}:{}:{}:{}",
+            request.vm_id,
+            request.attachment_id,
+            request.network_id.unwrap_or_default(),
+            request.mac_address.unwrap_or_default()
+        ));
+        Ok(vm_response(&request.vm_id))
+    }
+
+    async fn detach_vm_nic(
+        &self,
+        request: VmNicAttachmentRequest,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "detach_vm_nic:{}:{}",
+            request.vm_id, request.attachment_id
+        ));
+        Ok(vm_response(&request.vm_id))
+    }
+
+    async fn replace_vm_nic(
+        &self,
+        request: VmNicAttachmentRequest,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        self.record(format!(
+            "replace_vm_nic:{}:{}:{}:{}",
+            request.vm_id,
+            request.attachment_id,
+            request.network_id.unwrap_or_default(),
+            request.mac_address.unwrap_or_default()
+        ));
+        Ok(vm_response(&request.vm_id))
     }
     async fn snapshot_volume(
         &self,
@@ -1138,6 +1195,22 @@ impl Harness {
         .expect("seed network desired state");
     }
 
+    /// One desired-state NIC row for `vm nic list` (the BFF `get_vm`
+    /// detail projection joins the network name and IPAM mode).
+    async fn seed_nic(&self, nic_id: &str, vm_id: &str, network_id: &str) {
+        sqlx::query(
+            "INSERT INTO vm_nic_desired_state \
+             (nic_id, vm_id, network_id, mac_address, ip_address, nic_model) \
+             VALUES (?, ?, ?, '02:00:00:00:00:21', '10.70.0.21', 'virtio')",
+        )
+        .bind(nic_id)
+        .bind(vm_id)
+        .bind(network_id)
+        .execute(&self.pool)
+        .await
+        .expect("seed nic desired state");
+    }
+
     async fn seed_image(&self, image_id: &str) {
         sqlx::query(
             "INSERT INTO images \
@@ -1785,6 +1858,10 @@ fn destructive_confirmation_targets_row() {
             Some(("detach disk", "vol-1")),
         ),
         (
+            vec!["chvctl", "vm", "nic", "remove", "vm-1", "nic-1"],
+            Some(("remove NIC", "nic-1")),
+        ),
+        (
             vec!["chvctl", "vm", "snapshot", "delete", "snap-1"],
             Some(("delete snapshot", "snap-1")),
         ),
@@ -1859,6 +1936,39 @@ fn destructive_confirmation_targets_row() {
         (vec!["chvctl", "vm", "list"], None),
         (
             vec!["chvctl", "vm", "disk", "attach", "vm-1", "vol-1"],
+            None,
+        ),
+        (
+            vec![
+                "chvctl",
+                "vm",
+                "disk",
+                "resize",
+                "vm-1",
+                "vol-1",
+                "--size",
+                "10",
+                "--expected-generation",
+                "4",
+            ],
+            None,
+        ),
+        (vec!["chvctl", "vm", "nic", "list", "vm-1"], None),
+        (
+            vec!["chvctl", "vm", "nic", "add", "vm-1", "--network", "net-1"],
+            None,
+        ),
+        (
+            vec![
+                "chvctl",
+                "vm",
+                "nic",
+                "set",
+                "vm-1",
+                "nic-1",
+                "--network",
+                "net-2",
+            ],
             None,
         ),
         (
@@ -2206,6 +2316,33 @@ async fn destructive_confirmation_vm_disk_detach_matrix_row() {
         )
         .await;
         mode.assert_result("vm disk detach", result, &h);
+    }
+}
+
+#[tokio::test]
+async fn destructive_confirmation_vm_nic_remove_matrix_row() {
+    for mode in ConfirmMode::ALL {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        h.seed_network("net-1").await;
+        h.seed_nic("nic-1", "vm-1", "net-1").await;
+        let token = h.seed_jwt_as("operator").await;
+        let result = vm::execute_with_confirmation(
+            &h.client(Some(token)),
+            vm::VmCommands::Nic {
+                command: vm::VmNicCommands::Remove {
+                    vm_id: "vm-1".to_string(),
+                    attachment_id: "nic-1".to_string(),
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &mode.confirmation("nic-1"),
+        )
+        .await;
+        mode.assert_result("vm nic remove", result, &h);
     }
 }
 
@@ -6322,6 +6459,220 @@ fn vm_restart_alias_parses_row() {
     }
 }
 
+/// Help text exposes the C1b surfaces, and clap parses every new verb with
+/// its required flags/positions (`vm disk resize` requires
+/// `--expected-generation`; `vm nic` exposes list/add/remove/set).
+#[test]
+fn vm_nic_and_disk_resize_help_and_parse_row() {
+    let nic_help = match chvctl::cli::Cli::try_parse_from(["chvctl", "vm", "nic", "--help"]) {
+        Ok(_) => panic!("--help must exit before parsing a command"),
+        Err(err) => err,
+    };
+    let nic_help = nic_help.to_string();
+    for expected in ["list", "add", "remove", "set"] {
+        assert!(
+            nic_help.contains(expected),
+            "vm nic --help missing {expected:?}: {nic_help}"
+        );
+    }
+    let disk_help = match chvctl::cli::Cli::try_parse_from(["chvctl", "vm", "disk", "--help"]) {
+        Ok(_) => panic!("--help must exit before parsing a command"),
+        Err(err) => err,
+    };
+    assert!(
+        disk_help.to_string().contains("resize"),
+        "vm disk --help missing resize: {disk_help}"
+    );
+
+    let cli = chvctl::cli::Cli::try_parse_from(["chvctl", "vm", "nic", "list", "vm-1"])
+        .expect("vm nic list parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm {
+            command:
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::List { vm_id },
+                },
+        } => assert_eq!(vm_id, "vm-1"),
+        _ => panic!("vm nic list must map to VmNicCommands::List"),
+    }
+
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl",
+        "vm",
+        "nic",
+        "add",
+        "vm-1",
+        "--network",
+        "net-1",
+        "--mac",
+        "02:00:00:00:00:AB",
+        "--attachment-id",
+        "nic-explicit",
+        "--wait",
+        "--timeout",
+        "30",
+    ])
+    .expect("vm nic add parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm {
+            command:
+                vm::VmCommands::Nic {
+                    command:
+                        vm::VmNicCommands::Add {
+                            vm_id,
+                            network,
+                            mac,
+                            attachment_id,
+                            wait,
+                            timeout,
+                        },
+                },
+        } => {
+            assert_eq!(vm_id, "vm-1");
+            assert_eq!(network, "net-1");
+            assert_eq!(mac.as_deref(), Some("02:00:00:00:00:AB"));
+            assert_eq!(attachment_id.as_deref(), Some("nic-explicit"));
+            assert!(wait);
+            assert_eq!(timeout, 30);
+        }
+        _ => panic!("vm nic add must map to VmNicCommands::Add"),
+    }
+
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl", "vm", "nic", "remove", "vm-1", "nic-1", "--wait",
+    ])
+    .expect("vm nic remove parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm {
+            command:
+                vm::VmCommands::Nic {
+                    command:
+                        vm::VmNicCommands::Remove {
+                            vm_id,
+                            attachment_id,
+                            wait,
+                            timeout,
+                        },
+                },
+        } => {
+            assert_eq!(vm_id, "vm-1");
+            assert_eq!(attachment_id, "nic-1");
+            assert!(wait);
+            assert_eq!(timeout, 900);
+        }
+        _ => panic!("vm nic remove must map to VmNicCommands::Remove"),
+    }
+
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl",
+        "vm",
+        "nic",
+        "set",
+        "vm-1",
+        "nic-1",
+        "--network",
+        "net-2",
+        "--wait",
+        "--timeout",
+        "45",
+    ])
+    .expect("vm nic set parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm {
+            command:
+                vm::VmCommands::Nic {
+                    command:
+                        vm::VmNicCommands::Set {
+                            vm_id,
+                            attachment_id,
+                            network,
+                            wait,
+                            timeout,
+                        },
+                },
+        } => {
+            assert_eq!(vm_id, "vm-1");
+            assert_eq!(attachment_id, "nic-1");
+            assert_eq!(network, "net-2");
+            assert!(wait);
+            assert_eq!(timeout, 45);
+        }
+        _ => panic!("vm nic set must map to VmNicCommands::Set"),
+    }
+
+    let cli = chvctl::cli::Cli::try_parse_from([
+        "chvctl",
+        "vm",
+        "disk",
+        "resize",
+        "vm-1",
+        "vol-1",
+        "--size",
+        "10",
+        "--expected-generation",
+        "4",
+        "--wait",
+        "--timeout",
+        "60",
+    ])
+    .expect("vm disk resize parses");
+    match cli.command {
+        chvctl::cli::Commands::Vm {
+            command:
+                vm::VmCommands::Disk {
+                    command:
+                        vm::VmDiskCommands::Resize {
+                            vm_id,
+                            volume_id,
+                            size,
+                            expected_generation,
+                            wait,
+                            timeout,
+                        },
+                },
+        } => {
+            assert_eq!(vm_id, "vm-1");
+            assert_eq!(volume_id, "vol-1");
+            assert_eq!(size, 10);
+            assert_eq!(expected_generation, 4);
+            assert!(wait);
+            assert_eq!(timeout, 60);
+        }
+        _ => panic!("vm disk resize must map to VmDiskCommands::Resize"),
+    }
+
+    let missing_generation = match chvctl::cli::Cli::try_parse_from([
+        "chvctl", "vm", "disk", "resize", "vm-1", "vol-1", "--size", "10",
+    ]) {
+        Ok(_) => panic!("vm disk resize requires --expected-generation"),
+        Err(err) => err,
+    };
+    assert!(
+        missing_generation
+            .to_string()
+            .contains("--expected-generation"),
+        "{missing_generation}"
+    );
+    for invalid in ["-1", "abc"] {
+        assert!(
+            chvctl::cli::Cli::try_parse_from([
+                "chvctl",
+                "vm",
+                "disk",
+                "resize",
+                "vm-1",
+                "vol-1",
+                "--size",
+                "10",
+                "--expected-generation",
+                invalid,
+            ])
+            .is_err(),
+            "vm disk resize must reject --expected-generation {invalid:?} locally"
+        );
+    }
+}
+
 /// `chvctl vm disk list <vm_id>` — reads `/v1/vms/get` and prints the
 /// attached-volume columns from `summary.attached_volumes`.
 #[tokio::test]
@@ -6651,6 +7002,528 @@ async fn vm_disk_detach_row() {
     );
     h.mutations
         .assert_recorded("mutate_volume:vol-1:detach:false");
+}
+
+/// `chvctl vm disk resize <vm_id> <volume_id>` — preflights the VM/volume
+/// relation via `/v1/volumes/get`, then routes to the B3 volume-resize
+/// mutation with GiB→bytes and the required expected generation.
+#[tokio::test]
+async fn vm_disk_resize_preflight_and_route_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_data_volume("vol-1", Some("vm-1")).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Resize {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-1".to_string(),
+                size: 10,
+                expected_generation: 4,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm disk resize");
+    assert_eq!(
+        h.request_routes(),
+        vec![
+            ("POST".to_string(), "/v1/volumes/get".to_string()),
+            ("POST".to_string(), "/v1/volumes/mutate".to_string()),
+        ]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/get"),
+        vec![serde_json::json!({ "volume_id": "vol-1" })]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate"),
+        vec![serde_json::json!({
+            "volume_id": "vol-1",
+            "action": "resize",
+            "force": false,
+            "resize_bytes": 10i64 * 1024 * 1024 * 1024,
+            "expected_generation": 4,
+        })]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume:vol-1:resize:false");
+    h.mutations.assert_recorded(
+        "mutate_volume_options:resize_bytes=Some(10737418240):expected_generation=Some(4):vm_id=None",
+    );
+}
+
+/// `vm disk resize` refuses a detached or mismatched VM/volume relation
+/// locally after the read preflight and before any mutation request; a
+/// missing volume surfaces the read route's 404 with no mutation request.
+#[tokio::test]
+async fn vm_disk_resize_vm_relation_refusals_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm("vm-2").await;
+    h.seed_data_volume("vol-detached", None).await;
+    h.seed_data_volume("vol-other", Some("vm-2")).await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+    let yes = Confirmation::assume_yes();
+
+    for (volume_id, needle) in [
+        ("vol-detached", "detached"),
+        ("vol-other", "attached to VM vm-2"),
+    ] {
+        let err = vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::Disk {
+                command: vm::VmDiskCommands::Resize {
+                    vm_id: "vm-1".to_string(),
+                    volume_id: volume_id.to_string(),
+                    size: 2,
+                    expected_generation: 1,
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("detached/mismatched relation must be refused before mutation");
+        assert!(matches!(err, CliError::Usage(_)), "{volume_id}: {err:?}");
+        let message = err.to_string();
+        assert!(message.contains(needle), "{volume_id}: {message}");
+    }
+    let missing = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Resize {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-missing".to_string(),
+                size: 2,
+                expected_generation: 1,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await;
+    assert_api_error(missing, 404);
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/get").len(),
+        3,
+        "each refusal must come from the read-only relation preflight"
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/volumes/mutate").len(),
+        0,
+        "relation refusal must never send the resize mutation"
+    );
+    assert!(
+        h.mutations.calls().is_empty(),
+        "mutation service must not be called on relation refusal: {:?}",
+        h.mutations.calls()
+    );
+}
+
+/// Server stopped-VM-only refusal text is surfaced verbatim through the CLI.
+#[tokio::test]
+async fn vm_disk_resize_preserves_server_stopped_refusal_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_data_volume("vol-1", Some("vm-1")).await;
+    let refusal = "attached VM vm-1 must be Stopped in both desired and observed state before offline resize (desired_power_state=Some(\"Running\"), observed_power_state=Some(\"Running\"))";
+    h.mutations.set_mutate_volume_error(refusal);
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    let result = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Resize {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-1".to_string(),
+                size: 2,
+                expected_generation: 1,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await;
+    match result.expect_err("server stopped-VM refusal must fail the command") {
+        CliError::Api {
+            status: 400,
+            message,
+        } => {
+            assert!(
+                message.starts_with(refusal),
+                "server stopped-VM refusal must be surfaced verbatim, got {message:?}"
+            );
+            assert!(
+                message.contains("BAD_REQUEST"),
+                "server refused code must remain visible, got {message:?}"
+            );
+        }
+        other => panic!("expected the server refusal verbatim, got {other:?}"),
+    }
+    assert_eq!(
+        h.request_routes(),
+        vec![
+            ("POST".to_string(), "/v1/volumes/get".to_string()),
+            ("POST".to_string(), "/v1/volumes/mutate".to_string()),
+        ]
+    );
+    h.mutations
+        .assert_recorded("mutate_volume:vol-1:resize:false");
+}
+
+/// `chvctl vm nic list <vm_id>` — reads `/v1/vms/get` and prints the
+/// attached-NIC columns from `summary.attached_nics`.
+#[tokio::test]
+async fn vm_nic_list_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_network("net-1").await;
+    h.seed_nic("nic-1", "vm-1", "net-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::List {
+                vm_id: "vm-1".to_string(),
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm nic list against POST /v1/vms/get");
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/get"),
+        vec![serde_json::json!({ "vm_id": "vm-1" })]
+    );
+    let detail = client
+        .post("/v1/vms/get", &serde_json::json!({ "vm_id": "vm-1" }))
+        .await
+        .expect("vm detail through harness");
+    let items = detail
+        .pointer("/summary/attached_nics")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_columns_present(
+        &items,
+        &[
+            "nic_id",
+            "network_id",
+            "network_name",
+            "mac_address",
+            "ip_address",
+            "nic_model",
+            "addressing_mode",
+        ],
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["nic_id"], "nic-1");
+    assert_eq!(items[0]["network_id"], "net-1");
+    assert_eq!(items[0]["network_name"], "net net-1");
+    assert_eq!(items[0]["mac_address"], "02:00:00:00:00:21");
+    assert_eq!(items[0]["ip_address"], "10.70.0.21");
+    assert_eq!(items[0]["addressing_mode"], "internal");
+}
+
+/// `chvctl vm nic add <vm_id> --network <network> [--mac <mac>]
+/// [--attachment-id <id>]` — posts to `/v1/vms/nics/attach`; explicit
+/// attachment ids propagate for retry-safe idempotency, while omitted
+/// optional fields are not fabricated into the body.
+#[tokio::test]
+async fn vm_nic_add_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_network("net-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Add {
+                vm_id: "vm-1".to_string(),
+                network: " net-1 ".to_string(),
+                mac: Some("02:00:00:00:00:AB".to_string()),
+                attachment_id: Some(" nic-explicit ".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm nic add with explicit attachment id");
+    vm::execute(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Add {
+                vm_id: "vm-1".to_string(),
+                network: "net-1".to_string(),
+                mac: None,
+                attachment_id: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm nic add with server-assigned attachment id");
+    assert_eq!(
+        h.request_routes(),
+        vec![
+            ("POST".to_string(), "/v1/vms/nics/attach".to_string()),
+            ("POST".to_string(), "/v1/vms/nics/attach".to_string()),
+        ]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/nics/attach"),
+        vec![
+            serde_json::json!({
+                "vm_id": "vm-1",
+                "network_id": "net-1",
+                "attachment_id": "nic-explicit",
+                "mac_address": "02:00:00:00:00:ab",
+            }),
+            serde_json::json!({
+                "vm_id": "vm-1",
+                "network_id": "net-1",
+            }),
+        ]
+    );
+    h.mutations
+        .assert_recorded("attach_vm_nic:vm-1:nic-explicit:net-1:02:00:00:00:00:ab");
+    let default_mac = chv_common::default_attach_mac_address("vm-1", "net-1", "vm-1-net-1");
+    h.mutations.assert_recorded(&format!(
+        "attach_vm_nic:vm-1:vm-1-net-1:net-1:{default_mac}"
+    ));
+}
+
+/// `chvctl vm nic remove <vm_id> <attachment_id>` — confirmation-gated
+/// detach route with only `vm_id` + `attachment_id`.
+#[tokio::test]
+async fn vm_nic_remove_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_network("net-1").await;
+    h.seed_nic("nic-1", "vm-1", "net-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Remove {
+                vm_id: "vm-1".to_string(),
+                attachment_id: "nic-1".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &Confirmation::assume_yes(),
+    )
+    .await
+    .expect("chvctl vm nic remove");
+    assert_eq!(
+        h.request_routes(),
+        vec![("POST".to_string(), "/v1/vms/nics/detach".to_string())]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/nics/detach"),
+        vec![serde_json::json!({
+            "vm_id": "vm-1",
+            "attachment_id": "nic-1",
+        })]
+    );
+    assert_eq!(
+        h.mutations.calls(),
+        vec!["detach_vm_nic:vm-1:nic-1"],
+        "remove must issue one detach mutation, never an attach/replace chain"
+    );
+}
+
+/// `chvctl vm nic set <vm_id> <attachment_id> --network <network>` — posts
+/// to `/v1/vms/nics/replace` as one mutation; it never chains detach+attach.
+#[tokio::test]
+async fn vm_nic_set_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_network("net-1").await;
+    h.seed_network("net-2").await;
+    h.seed_nic("nic-1", "vm-1", "net-1").await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    vm::execute(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_id: "nic-1".to_string(),
+                network: " net-2 ".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm nic set");
+    assert_eq!(
+        h.request_routes(),
+        vec![("POST".to_string(), "/v1/vms/nics/replace".to_string())]
+    );
+    assert_eq!(
+        h.request_bodies("POST", "/v1/vms/nics/replace"),
+        vec![serde_json::json!({
+            "vm_id": "vm-1",
+            "attachment_id": "nic-1",
+            "network_id": "net-2",
+        })]
+    );
+    assert_eq!(
+        h.mutations.calls(),
+        vec!["replace_vm_nic:vm-1:nic-1:net-2:02:00:00:00:00:21"],
+        "set must be one replace mutation, not detach+attach"
+    );
+}
+
+/// Every new mutating verb supports the shared bounded `--wait` watch
+/// contract and polls the accepted task id.
+#[tokio::test]
+async fn vm_nic_and_disk_resize_wait_rows() {
+    for label in [
+        "vm disk resize",
+        "vm nic add",
+        "vm nic remove",
+        "vm nic set",
+    ] {
+        let h = Harness::start().await;
+        h.seed_node().await;
+        h.seed_vm("vm-1").await;
+        h.seed_network("net-1").await;
+        h.seed_network("net-2").await;
+        h.seed_nic("nic-1", "vm-1", "net-1").await;
+        h.seed_data_volume("vol-1", Some("vm-1")).await;
+        h.seed_operation("op-vm-1").await;
+        h.seed_operation("op-vol-1").await;
+        let token = h.seed_jwt_as("operator").await;
+        let client = h.client(Some(token));
+        let yes = Confirmation::assume_yes();
+        let result = match label {
+            "vm disk resize" => {
+                vm::execute_with_confirmation(
+                    &client,
+                    vm::VmCommands::Disk {
+                        command: vm::VmDiskCommands::Resize {
+                            vm_id: "vm-1".to_string(),
+                            volume_id: "vol-1".to_string(),
+                            size: 2,
+                            expected_generation: 1,
+                            wait: true,
+                            timeout: 30,
+                        },
+                    },
+                    &OutputFormat::Json,
+                    &yes,
+                )
+                .await
+            }
+            "vm nic add" => {
+                vm::execute_with_confirmation(
+                    &client,
+                    vm::VmCommands::Nic {
+                        command: vm::VmNicCommands::Add {
+                            vm_id: "vm-1".to_string(),
+                            network: "net-1".to_string(),
+                            mac: None,
+                            attachment_id: None,
+                            wait: true,
+                            timeout: 30,
+                        },
+                    },
+                    &OutputFormat::Json,
+                    &yes,
+                )
+                .await
+            }
+            "vm nic remove" => {
+                vm::execute_with_confirmation(
+                    &client,
+                    vm::VmCommands::Nic {
+                        command: vm::VmNicCommands::Remove {
+                            vm_id: "vm-1".to_string(),
+                            attachment_id: "nic-1".to_string(),
+                            wait: true,
+                            timeout: 30,
+                        },
+                    },
+                    &OutputFormat::Json,
+                    &yes,
+                )
+                .await
+            }
+            "vm nic set" => {
+                vm::execute_with_confirmation(
+                    &client,
+                    vm::VmCommands::Nic {
+                        command: vm::VmNicCommands::Set {
+                            vm_id: "vm-1".to_string(),
+                            attachment_id: "nic-1".to_string(),
+                            network: "net-2".to_string(),
+                            wait: true,
+                            timeout: 30,
+                        },
+                    },
+                    &OutputFormat::Json,
+                    &yes,
+                )
+                .await
+            }
+            other => panic!("unexpected wait case {other}"),
+        };
+        result.unwrap_or_else(|e| panic!("{label} --wait should succeed: {e}"));
+        let expected_task = if label == "vm disk resize" {
+            "op-vol-1"
+        } else {
+            "op-vm-1"
+        };
+        assert_eq!(
+            h.request_bodies("POST", "/v1/tasks/get"),
+            vec![serde_json::json!({ "task_id": expected_task })],
+            "{label}: accepted task id must be polled"
+        );
+        assert!(
+            h.task_polls.load(Ordering::SeqCst) >= 1,
+            "{label}: --wait must poll the task"
+        );
+    }
 }
 
 /// `chvctl volume attach <volume_id> --vm <vm_id>` — body carries `vm_id`,
@@ -7491,6 +8364,66 @@ async fn vm_console_exits_promptly_when_server_closes_with_open_stdin_row() {
     server.await.expect("console server task");
 }
 
+/// Binary-level: `vm disk resize --output json` emits one machine document
+/// on stdout and the truthful operator guest-filesystem-growth note on
+/// stderr.
+#[tokio::test]
+async fn cli_vm_disk_resize_machine_stderr_note_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_data_volume("vol-1", Some("vm-1")).await;
+    let token = h.seed_jwt_as("operator").await;
+
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_chvctl"))
+        .env("XDG_CONFIG_HOME", "/nonexistent/chvctl-disk-resize-test")
+        .args([
+            "--server",
+            &h.url,
+            "--token",
+            &token,
+            "--allow-version-mismatch",
+            "--output",
+            "json",
+            "vm",
+            "disk",
+            "resize",
+            "vm-1",
+            "vol-1",
+            "--size",
+            "10",
+            "--expected-generation",
+            "4",
+        ])
+        .output()
+        .await
+        .expect("run chvctl vm disk resize");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let doc: Value = serde_json::from_str(&stdout).expect("one JSON document");
+    assert_eq!(doc["volume_id"], "vol-1", "{doc}");
+    assert_eq!(doc["task_id"], "op-vol-1", "{doc}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "resizing grows the virtual disk only; expanding the guest filesystem is the operator's job."
+        ),
+        "guest-filesystem-growth note missing from stderr: {stderr}"
+    );
+    assert_eq!(
+        h.request_routes(),
+        vec![
+            ("GET".to_string(), "/api/v1/version".to_string()),
+            ("POST".to_string(), "/v1/volumes/get".to_string()),
+            ("POST".to_string(), "/v1/volumes/mutate".to_string()),
+        ]
+    );
+}
+
 /// Every new mutating `--wait` command validates an overflowing `--timeout`
 /// with the shared deadline helper before any request.
 #[tokio::test]
@@ -7545,6 +8478,79 @@ async fn new_wait_commands_timeout_overflow_sends_no_request() {
                     command: vm::VmDiskCommands::Detach {
                         vm_id: "vm-1".to_string(),
                         volume_id: "vol-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm disk resize",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Disk {
+                    command: vm::VmDiskCommands::Resize {
+                        vm_id: "vm-1".to_string(),
+                        volume_id: "vol-1".to_string(),
+                        size: 2,
+                        expected_generation: 1,
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm nic add",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::Add {
+                        vm_id: "vm-1".to_string(),
+                        network: "net-1".to_string(),
+                        mac: None,
+                        attachment_id: None,
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm nic remove",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::Remove {
+                        vm_id: "vm-1".to_string(),
+                        attachment_id: "nic-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &yes,
+            )
+            .await,
+        ),
+        (
+            "vm nic set",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::Set {
+                        vm_id: "vm-1".to_string(),
+                        attachment_id: "nic-1".to_string(),
+                        network: "net-2".to_string(),
                         wait: true,
                         timeout: u64::MAX,
                     },
@@ -7781,6 +8787,173 @@ async fn new_commands_local_validation_sends_no_request() {
     .expect_err("zero expected_generation must be rejected locally");
     assert_no_request(&h, "volume resize generation", err, "--expected-generation");
 
+    for size in [0_i64, -1, 65537] {
+        let err = vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::Disk {
+                command: vm::VmDiskCommands::Resize {
+                    vm_id: "vm-1".to_string(),
+                    volume_id: "vol-1".to_string(),
+                    size,
+                    expected_generation: 1,
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("invalid disk-resize GiB size must be rejected locally");
+        assert_no_request(&h, "vm disk resize size", err, "--size");
+    }
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Disk {
+            command: vm::VmDiskCommands::Resize {
+                vm_id: "vm-1".to_string(),
+                volume_id: "vol-1".to_string(),
+                size: 2,
+                expected_generation: 0,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("zero disk-resize expected_generation must be rejected locally");
+    assert_no_request(
+        &h,
+        "vm disk resize generation",
+        err,
+        "--expected-generation",
+    );
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::List {
+                vm_id: "bad/id".to_string(),
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid vm_id must be rejected locally");
+    assert_no_request(&h, "vm nic list id", err, "vm_id");
+
+    for network in ["", "bad/id"] {
+        let err = vm::execute_with_confirmation(
+            &client,
+            vm::VmCommands::Nic {
+                command: vm::VmNicCommands::Add {
+                    vm_id: "vm-1".to_string(),
+                    network: network.to_string(),
+                    mac: None,
+                    attachment_id: None,
+                    wait: false,
+                    timeout: 900,
+                },
+            },
+            &OutputFormat::Json,
+            &yes,
+        )
+        .await
+        .expect_err("invalid --network must be rejected locally");
+        assert_no_request(&h, "vm nic add network", err, "--network");
+    }
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Add {
+                vm_id: "vm-1".to_string(),
+                network: "net-1".to_string(),
+                mac: Some("not-a-mac".to_string()),
+                attachment_id: None,
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid --mac must be rejected locally");
+    assert_no_request(&h, "vm nic add mac", err, "--mac");
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Add {
+                vm_id: "vm-1".to_string(),
+                network: "net-1".to_string(),
+                mac: None,
+                attachment_id: Some("bad/id".to_string()),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid --attachment-id must be rejected locally");
+    assert_no_request(&h, "vm nic add attachment id", err, "--attachment-id");
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Remove {
+                vm_id: "vm-1".to_string(),
+                attachment_id: "bad/id".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid attachment_id on remove must be rejected locally");
+    assert_no_request(&h, "vm nic remove attachment id", err, "attachment_id");
+
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_id: "bad/id".to_string(),
+                network: "net-2".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid attachment_id on set must be rejected locally");
+    assert_no_request(&h, "vm nic set attachment id", err, "attachment_id");
+    let err = vm::execute_with_confirmation(
+        &client,
+        vm::VmCommands::Nic {
+            command: vm::VmNicCommands::Set {
+                vm_id: "vm-1".to_string(),
+                attachment_id: "nic-1".to_string(),
+                network: "bad/id".to_string(),
+                wait: false,
+                timeout: 900,
+            },
+        },
+        &OutputFormat::Json,
+        &yes,
+    )
+    .await
+    .expect_err("invalid --network on set must be rejected locally");
+    assert_no_request(&h, "vm nic set network", err, "--network");
+
     let err = vm::execute_with_confirmation(
         &client,
         vm::VmCommands::Snapshot {
@@ -7904,6 +9077,42 @@ async fn destructive_local_validation_precedes_confirmation_row() {
                         snapshot_id: "snap-1".to_string(),
                         wait: true,
                         timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &non_tty,
+            )
+            .await,
+        ),
+        (
+            "vm nic remove timeout",
+            "--timeout",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::Remove {
+                        vm_id: "vm-1".to_string(),
+                        attachment_id: "nic-1".to_string(),
+                        wait: true,
+                        timeout: u64::MAX,
+                    },
+                },
+                &OutputFormat::Json,
+                &non_tty,
+            )
+            .await,
+        ),
+        (
+            "vm nic remove attachment id",
+            "attachment_id",
+            vm::execute_with_confirmation(
+                &client,
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::Remove {
+                        vm_id: "vm-1".to_string(),
+                        attachment_id: "bad/id".to_string(),
+                        wait: false,
+                        timeout: 900,
                     },
                 },
                 &OutputFormat::Json,
