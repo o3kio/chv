@@ -231,6 +231,43 @@ into the freed id. `confirm` records the operator's consent; it is not proof
 that no copy is in flight. The operator must stop or remove any replayable
 operation and make the node quiescent before reclaiming.
 
+### 3.5.4 Online disk and NIC operations (ADR-053, design-only)
+
+[ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
+proposed contract for three running-VM operations without shutdown or restart:
+growing an attached volume, attaching an additional disk, and attaching a new
+network device. No implementation, capability token advertisement, or API
+route is added by this design; current stopped/offline behavior is unchanged.
+
+Target admission and response rules:
+
+- **Explicit online intent.** Running-VM resize/NIC attach requires explicit
+  additive online intent (`ResizeVolumeRequest.online` + `attachment_id`,
+  `AttachNetworkRequest.online`); running-VM disk attach uses the existing
+  dedicated `AttachVolume` operation classified as online by the target's
+  strict desired+observed `Running` state. Absent/false preserves stopped/
+  offline behavior. The CP/BFF refuses an online request before journaling
+  when the node lacks the corresponding token (`online-volume-resize`,
+  `online-volume-attach`, `online-nic-attach`) or when the target is not
+  strictly `Running`, or when durable attachment/ownership/class/format/
+  generation evidence is missing or contradictory.
+- **No shutdown or fallback.** An accepted online operation is a Core-journaled
+  operation with VM/volume locks and must not stop, restart, recreate, or
+  legacy-downgrade the VM. A partial failure (for example storage grown but
+  device resize not applied) is reported as a distinct partial/pending state;
+  an ambiguous/lost-reply outcome is `InspectRequired`/outcome-unknown and is
+  resolved by operator inspection, not blind resend or destructive rollback.
+- **Truthful success wording.** Success means the host exposed the resource
+  and observed the device/attachment; the guest must still rescan/detect the
+  disk or NIC, grow filesystems, or configure addressing. API/UI/CLI responses
+  must not claim guest utilization, filesystem growth, or NIC-online state from
+  host evidence alone.
+- **Network scope.** Live NIC scope is add/attach only. Existing
+  `DetachNetwork`/`ReplaceNetworkAttachment` remain stopped-only until a
+  separate design and qualification. Old agents/CP peers that ignore online
+  intent fail closed on existing stopped/active-session checks; they never
+  silently degrade.
+
 ### 3.6 Placement
 
 `POST /v1/vms` and template instantiation accept a placement block:
@@ -332,13 +369,16 @@ every dimension MUST carry the age of its observation.
 | `QUORUM_LOST` | Membership decision requires D-CL4 quorum and quorum is absent (never a CP replication/promotion quorum) | `Conflict` | `FAILED_PRECONDITION` | 409 |
 | `PLACEMENT_UNSATISFIABLE` | No node satisfies explicit/derived constraints | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | 409 |
 | `TOPOLOGY_MISMATCH` | Declared `deployment.topology` contradicts configured listeners or the peer's declared topology | `InvalidArgument` | `FAILED_PRECONDITION` | 409 |
+| `FEATURE_UNAVAILABLE` | Required feature token (`online-volume-resize`, `online-volume-attach`, `online-nic-attach`, etc.) absent on CP/agent/operator enablement | `Unimplemented` | `UNIMPLEMENTED` | 501 |
 
 Rules:
 
-1. `NODE_UNREACHABLE` is retryable with bounded backoff; the other six are
-   terminal and MUST NOT be retried by a reaper. `TOPOLOGY_MISMATCH` MUST be
-   raised at startup where possible and at dispatch otherwise; it is never a
-   warning.
+1. `NODE_UNREACHABLE` is retryable with bounded backoff; the other codes in
+   the table are terminal and MUST NOT be retried by a reaper.
+   `TOPOLOGY_MISMATCH` MUST be raised at startup where possible and at dispatch
+   otherwise; it is never a warning. `FEATURE_UNAVAILABLE` is terminal for the
+   operation but is not a node failure; the node remains schedulable for other
+   work.
 
 ## 6. Idempotency and retries
 

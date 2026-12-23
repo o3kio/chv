@@ -424,6 +424,8 @@ async fn resize_volume_smoke() {
             volume_kind: String::new(),
             image_type: String::new(),
             attached_vm_id: String::new(),
+            attachment_id: String::new(),
+            online: false,
         })
         .await
         .unwrap()
@@ -541,6 +543,8 @@ async fn resize_volume_missing_session_returns_not_found() {
             volume_kind: String::new(),
             image_type: String::new(),
             attached_vm_id: String::new(),
+            attachment_id: String::new(),
+            online: false,
         })
         .await
         .unwrap()
@@ -1297,6 +1301,8 @@ fn core_resize_request(
         volume_kind: "data".to_string(),
         image_type: "raw".to_string(),
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     }
 }
 
@@ -1636,6 +1642,8 @@ async fn core_resize_volume_refuses_open_session_but_legacy_path_still_works() {
             volume_kind: String::new(),
             image_type: String::new(),
             attached_vm_id: String::new(),
+            attachment_id: String::new(),
+            online: false,
         })
         .await
         .unwrap()

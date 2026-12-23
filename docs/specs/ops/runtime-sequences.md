@@ -30,6 +30,51 @@
 5. `chv-agent` performs the VMM hotplug action
 6. result is reported through telemetry
 
+The existing attach path can hot-plug a reachable VMM and stages
+`vm-config.json` when the VMM is absent, but it is not a qualified live-KVM
+online-attach claim and is not token-gated. See ADR-053 below for the proposed
+online contract and boundaries.
+
+## Online volume resize / disk attach / NIC attach (ADR-053, target only)
+
+These sequences are **proposed design (not implemented or advertised)**. They
+require the corresponding default-off compatibility token
+(`online-volume-resize`, `online-volume-attach`, `online-nic-attach`) and
+strict desired+observed `Running` admission before journaling; absent token or
+unqualified state fails closed, and no path may stop/restart the VM or fall
+back to stopped/legacy effectors.
+
+1. **Online volume resize.** CP/BFF admits explicit online resize with durable
+   `attached_vm_id` + exact `attachment_id`, positive generation, growth-only
+   local raw `data` bounds. Core journals `ResizeVolume` with volume+VM locks.
+   Stord grows the exact local carrier under the per-volume gate/durable claim
+   while allowing only the matching active session `(volume_id,
+   attachment_handle = attachment_id)` bound to the VM and keeps it open. Only
+   after durable storage growth does the runtime call `adapter.resize_disk` for
+   the exact disk id/size on the reachable running VMM. Both steps must be
+   observed before success; proven-not-applied device failure records a
+   storage-grown/device-pending partial state; ambiguous/lost-reply enters
+   `InspectRequired`; no truncate/close/restart rollback. Guest must rescan/
+   detect capacity and grow filesystems.
+2. **Online disk attach.** CP/BFF classifies `AttachVolume` as online for a
+   strictly Running target and gates the token. Core journals the desired
+   attachment with VM lock. Runtime opens/attaches the stord session with the
+   exact attachment/disk id and calls `adapter.add_disk` on the reachable VMM;
+   VMM `NotFound`/unreachable fails closed under online intent (no
+   `vm-config.json` next-boot staging). Proven `AttachDiskNotApplied` unwinds
+   detach/close; ambiguous failure preserves the session and surfaces typed
+   failure/`InspectRequired`. Guest must enumerate the new disk.
+3. **Live NIC attach.** CP/BFF admits `AttachNetworkRequest.online` only for a
+   strictly Running target with the token. Core journals a distinct live
+   operation with VM lock. nwd transactionally attaches the port/tap/DHCP under
+   its per-network serialization; runtime then presents the exact NIC via
+   `adapter.add_net`/Cloud Hypervisor `/vm.add-net` on the running VMM and
+   converges `vm-config.json` atomically with durable step recovery. Proven
+   pre-device failure rolls back the new port; ambiguous VMM outcome preserves
+   the port and enters `InspectRequired`; no duplicate NIC/port or stopped
+   mutation fallback. Guest must discover/configure the NIC. Live detach and
+   replace remain stopped-only.
+
 After Volvisor integration, new Volvisor-owned volumes use the agent's
 Volvisor adapter for storage preparation and attachment fencing. The agent
 still performs VMM hotplug and reports the observed attachment phase. Legacy

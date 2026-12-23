@@ -142,7 +142,8 @@ is a read-only, node-scoped view of one Core journal row for the mapped
 `CoreOperationKind` values 1–10: volume kinds `SnapshotVolume`, `CloneVolume`,
 `DeleteVolume`, `DeleteVolumeSnapshot`, `CreateVolume`, `ResizeVolume`
   (detached local raw and, for B3 step 1, offline-attached local raw with a VM
-  proven `Stopped` in desired+observed state; no hot-plug), and
+  proven `Stopped` in desired+observed state; no hot-plug; ADR-053 defines a
+  design-only online extension not implemented or advertised), and
 `RestoreVolume`; and VM kinds `SnapshotVm`, `UpdateVm`, and `RestoreSnapshot`.
 `PauseVm`/`ResumeVm` have no `CoreOperationKind`/`GetOperationStatus` mapping.
 The control plane's execution poll uses it to terminalise an operation whose
@@ -334,6 +335,49 @@ persist the terminal Core outcome; explicit `legacy` returns typed
 `core-managed`; the control plane routes stopped-VM core-managed requests
 through the explicit Core network operations instead. `apply_network_policy`
 remains the shared firewall-policy carrier.
+
+## Online volume resize, disk attach, and NIC attach (ADR-053, design-only)
+
+[ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
+proposed contract for growing an attached volume, attaching a disk, and
+attaching a NIC to a running VM without shutdown. It is design-only; none of
+the three online capabilities is implemented or advertised, and the existing
+stopped/offline behavior and row 8/16 boundaries remain unchanged.
+
+The target agent/Core responsibilities are:
+
+- **Explicit online intent and capability gate.** Running-VM resize/NIC attach
+  uses additive online intent (`ResizeVolumeRequest.online`/`attachment_id`,
+  `AttachNetworkRequest.online`); running-VM disk attach uses dedicated
+  `AttachVolume` classified as online. The agent/runtime must require the
+  corresponding default-off token (`online-volume-resize`,
+  `online-volume-attach`, `online-nic-attach`) before journaling or side
+  effects and must fail closed rather than downgrade to stopped staging,
+  legacy `add_disk`/`resize_disk`/`add_net`, or stopped network mutation.
+- **Serialization and durable evidence.** Each online operation is a
+  Core-journaled operation with VM/volume lock subjects and durable step
+  evidence. It must not stop/restart/recreate the VMM. Replay must not repeat a
+  side effect; partial (storage grown/device pending, port created/device
+  pending) and ambiguous/lost-reply outcomes surface typed partial or
+  `InspectRequired` states, never false success or destructive rollback.
+- **Resize path.** For online resize, only after stord reports the exact grown
+  carrier with the matching bound active session does the runtime call
+  `adapter.resize_disk` for the exact attachment/disk id and desired size
+  against the reachable running VMM. The runtime never derives the disk id
+  from `volume_id`, never closes the live session on ambiguity, and never
+  calls legacy `vm.resize-disk` paths.
+- **Disk attach path.** Existing `AttachVolume` hotplug (`adapter.add_disk`) is
+  the substrate, but online intent must reject VMM `NotFound`/unreachable
+  instead of staging `vm-config.json`, unwind only on proven
+  `AttachDiskNotApplied`, and preserve the stord session on ambiguous failure.
+- **NIC attach path.** Live NIC attach needs a distinct Core/runtime path that
+  keeps nwd's transactional port attach and serialization, presents the new
+  NIC through `adapter.add_net`/Cloud Hypervisor `/vm.add-net` on the running
+  VMM, and atomically converges `vm-config.json` with durable step recovery.
+  Existing stopped-only `apply_stopped_network_mutation` and
+  `DetachNetwork`/`ReplaceNetworkAttachment` are not changed or reused as a
+  live path. The existing `running/paused/unproven -> Unsupported("stop the VM
+  or wait for live NIC hot-plug")` behavior stays truthful until qualification.
 
 ## Required capabilities
 - idempotent reconcile loop

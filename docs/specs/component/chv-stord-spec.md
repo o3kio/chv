@@ -34,6 +34,29 @@ attach/open/serve and lifecycle hooks.
 - no control-plane client responsibilities
 - no VM lifecycle management
 
+## Online resize contract (ADR-053, design-only)
+
+[ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
+proposed online attached-resize extension; it is not implemented and no online
+capability is advertised. Current Core-managed `ResizeVolume` remains
+session-free and refuses any open/ambiguous session
+(`ensure_no_session_for_core_resize`); only explicit legacy session-first
+requests use a session.
+
+When implemented, the online path must keep the per-volume `mutation_guard`
+and durable `volume_mutation_claims` kind `resize` but bind the online intent,
+owning `attached_vm_id`, and exact `attachment_id` into the claim digest.
+It must accept **only** the single active session keyed by
+`(volume_id, attachment_handle = attachment_id)` whose `vm_id` equals the
+attached VM and whose export path/class/kind match the canonical local raw
+`data` carrier; missing, extra, unbound, wrong-owner, mismatched, or
+copy/volume-copy sessions fail closed. It grows the backing artifact to exact
+new size with file+parent sync while keeping that session open, never closes/
+detaches/reports the device resize, and its pending recovery commits only on
+exact new-size/no-`.part` evidence. Old/offline callers (absent/false online)
+retain the session-free refusal and byte-compatible digests. See the ADR-053
+ordering and partial/ambiguous-outcome rules.
+
 ## Required properties
 - typed local API over Unix socket
 - idempotent open/close behavior for repeated desired attachment intent

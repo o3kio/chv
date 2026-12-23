@@ -9043,6 +9043,8 @@ async fn test_resize_volume_persists_resize_to_bytes() {
         volume_kind: String::new(),
         current_size_bytes: 0,
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     };
 
     service.resize_volume(req, None).await.unwrap();
@@ -9105,6 +9107,8 @@ async fn test_resize_volume_preserves_existing_volume_shape() {
         volume_kind: String::new(),
         current_size_bytes: 0,
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     };
 
     service.resize_volume(req, None).await.unwrap();
@@ -9557,6 +9561,8 @@ async fn test_resize_volume_payload_changes_affect_idempotency() {
         volume_kind: String::new(),
         current_size_bytes: 0,
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     };
 
     let req_two = proto::ResizeVolumeRequest {
@@ -9653,6 +9659,8 @@ async fn test_resize_volume_rejects_missing_volume() {
         volume_kind: String::new(),
         current_size_bytes: 0,
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     };
 
     match service.resize_volume(req, None).await {
@@ -12753,6 +12761,8 @@ async fn same_rpc_replay_on_a_different_resource_is_refused() {
         volume_kind: String::new(),
         current_size_bytes: 0,
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     };
     service
         .resize_volume(resize("vol-leg-1"), None)
@@ -26775,6 +26785,8 @@ fn core_resize_request(
         volume_kind: "data".into(),
         current_size_bytes: 1024,
         attached_vm_id: String::new(),
+        attachment_id: String::new(),
+        online: false,
     }
 }
 
@@ -30218,6 +30230,7 @@ fn attach_network_request(
         node_id: node_id.into(),
         vm_id: vm_id.into(),
         attachment: Some(attachment),
+        online: false,
     }
 }
 

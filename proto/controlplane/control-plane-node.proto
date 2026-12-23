@@ -538,6 +538,15 @@ message AttachNetworkRequest {
   string node_id = 2;
   string vm_id = 3;
   NetworkAttachmentSpec attachment = 4;
+  // Additive (ADR-053, design-only): explicit live NIC attach intent for a
+  // running VM. Absent/false preserves B1 step 1 stopped-VM behavior. When
+  // true, requires strict desired+observed Running target and the advertised
+  // `online-nic-attach` capability token (default false, not advertised until
+  // qualified), uses a distinct Core/runtime live path (never the stopped
+  // seam or legacy AddNet/add_net), and old agents ignore the field and must
+  // fail closed on their stopped-only path. Online detach/replace are not
+  // implied.
+  bool online = 5;
 }
 
 message DetachNetworkRequest {
@@ -602,6 +611,12 @@ message AttachVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   VolumeMutationSpec volume = 3;
+  // ADR-053 (design-only): dynamic disk attach carrier. When the target VM is
+  // running, admission requires the `online-volume-attach` capability token
+  // and the runtime must present the disk via the running VMM without shutdown
+  // (no stopped/next-boot staging fallback). No new wire field is required;
+  // absent token refuses online intent with FEATURE_UNAVAILABLE before
+  // journaling. The existing stopped/next-boot attach behavior is unchanged.
 }
 
 message DetachVolumeRequest {
@@ -639,6 +654,20 @@ message ResizeVolumeRequest {
   // Additive (B3): durable attached VM id for an offline attached resize.
   // Absent/empty preserves the detached path.
   string attached_vm_id = 11;
+  // Additive (ADR-053, design-only): Cloud Hypervisor disk / stord attachment
+  // handle for an online resize. Required non-empty when `online` is true;
+  // never derived from `volume_id`. Absent/empty preserves detached/offline
+  // behavior.
+  string attachment_id = 12;
+  // Additive (ADR-053, design-only): explicit online growth intent for an
+  // attached volume on a running VM. Absent/false preserves existing
+  // stopped/offline behavior. When true, requires `attached_vm_id`,
+  // `attachment_id`, strict desired+observed Running target, exact matching
+  // active attachment session, and the advertised `online-volume-resize`
+  // capability token (default false, not advertised until qualified). Old
+  // agents ignore unknown fields and must fail closed on the active-session
+  // check rather than silently downgrade.
+  bool online = 13;
 }
 
 message SnapshotVolumeRequest {
@@ -945,7 +974,10 @@ service LifecycleService {
   rpc RemoveDevice(RemoveDeviceRequest) returns (AckResponse);
   rpc AddNet(AddNetRequest) returns (AckResponse);
   // B1 (#1201): stopped-VM network attachment operations on core-managed
-  // nodes. The legacy AddNet/RemoveDevice carriers stay unchanged.
+  // nodes. The legacy AddNet/RemoveDevice carriers stay unchanged. ADR-053
+  // (design-only) adds the additive `AttachNetworkRequest.online` intent for a
+  // qualified running-VM live NIC attach path; detach/replace remain
+  // stopped-only and no capability is advertised today.
   rpc AttachNetwork(AttachNetworkRequest) returns (AckResponse);
   rpc DetachNetwork(DetachNetworkRequest) returns (AckResponse);
   rpc ReplaceNetworkAttachment(ReplaceNetworkAttachmentRequest) returns (AckResponse);
