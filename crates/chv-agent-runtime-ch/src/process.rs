@@ -5715,10 +5715,39 @@ fn apply_network_metadata_change(
     next
 }
 
+/// Reconstruct the canonical subnet CIDR for a seed address (`ip/prefix`) by
+/// clearing host bits. Returns `None` when the IP or prefix is not canonical.
+fn seed_ipv4_subnet_cidr(ip: &str, prefix: &str) -> Option<String> {
+    if prefix.is_empty()
+        || !prefix.bytes().all(|b| b.is_ascii_digit())
+        || (prefix.len() > 1 && prefix.starts_with('0'))
+    {
+        return None;
+    }
+    let prefix_len: u32 = prefix.parse().ok()?;
+    if prefix_len > 32 {
+        return None;
+    }
+    let ip = chv_common::parse_canonical_ipv4_address(ip).ok()?;
+    let mask = if prefix_len == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix_len)
+    };
+    let network = std::net::Ipv4Addr::from(u32::from(ip) & mask);
+    Some(format!("{network}/{prefix_len}"))
+}
+
 /// Recover MAC-keyed addressing from an existing generated cloud-init
 /// `network-config` for legacy id-less attachments created before the sidecar
 /// existed. Best-effort parse that only recognizes the exact shape emitted by
 /// [`render_cloud_init_network_config`].
+///
+/// The returned tuple is `(ip, cidr, gateway)`. `cidr` is reconstructed as the
+/// actual subnet containing the guest IP, and the forwarded `(cidr, gateway)`
+/// pair is populated only when it forms a complete addressing tuple that nwd's
+/// rollback attach path accepts. A seed with no route/gateway therefore yields
+/// an empty CIDR and gateway rather than an incomplete pair.
 pub(crate) fn recover_seed_network_addressing(
     vm_dir: &Path,
 ) -> std::collections::HashMap<String, (String, String, String)> {
@@ -5729,28 +5758,43 @@ pub(crate) fn recover_seed_network_addressing(
     let mut recovered = std::collections::HashMap::new();
     let mut current_mac: Option<String> = None;
     let mut current_ip = String::new();
-    let mut current_cidr = String::new();
+    let mut current_prefix: Option<String> = None;
     let mut current_gateway = String::new();
     let flush =
         |mac: &Option<String>,
          ip: &mut String,
-         cidr: &mut String,
+         prefix: &mut Option<String>,
          gateway: &mut String,
          map: &mut std::collections::HashMap<String, (String, String, String)>| {
             if let Some(mac) = mac {
                 if !ip.is_empty() {
+                    let ip_value = std::mem::take(ip);
+                    let prefix_value = prefix.take().unwrap_or_default();
+                    let gateway_value = std::mem::take(gateway);
+                    let mut forwarded_cidr = String::new();
+                    let mut forwarded_gateway = String::new();
+                    if !gateway_value.is_empty() {
+                        if let Some(cidr) = seed_ipv4_subnet_cidr(&ip_value, &prefix_value) {
+                            if chv_common::validate_ipv4_addressing(
+                                &ip_value,
+                                &cidr,
+                                &gateway_value,
+                            )
+                            .is_ok()
+                            {
+                                forwarded_cidr = cidr;
+                                forwarded_gateway = gateway_value;
+                            }
+                        }
+                    }
                     map.insert(
                         mac.to_ascii_lowercase(),
-                        (
-                            std::mem::take(ip),
-                            std::mem::take(cidr),
-                            std::mem::take(gateway),
-                        ),
+                        (ip_value, forwarded_cidr, forwarded_gateway),
                     );
                 }
             }
             ip.clear();
-            cidr.clear();
+            *prefix = None;
             gateway.clear();
         };
     for line in body.lines() {
@@ -5759,7 +5803,7 @@ pub(crate) fn recover_seed_network_addressing(
             flush(
                 &current_mac,
                 &mut current_ip,
-                &mut current_cidr,
+                &mut current_prefix,
                 &mut current_gateway,
                 &mut recovered,
             );
@@ -5767,8 +5811,8 @@ pub(crate) fn recover_seed_network_addressing(
         } else if let Some(rest) = trimmed.strip_prefix("- ") {
             if current_ip.is_empty() {
                 if let Some((ip, prefix)) = rest.trim().split_once('/') {
-                    current_ip = ip.to_string();
-                    current_cidr = format!("0.0.0.0/{}", prefix.trim());
+                    current_ip = ip.trim().to_string();
+                    current_prefix = Some(prefix.trim().to_string());
                 }
             }
         } else if let Some(rest) = trimmed.strip_prefix("via:") {
@@ -5778,7 +5822,7 @@ pub(crate) fn recover_seed_network_addressing(
     flush(
         &current_mac,
         &mut current_ip,
-        &mut current_cidr,
+        &mut current_prefix,
         &mut current_gateway,
         &mut recovered,
     );
@@ -25950,6 +25994,66 @@ done
         let fallback = super::render_cloud_init_network_config(&[]);
         assert!(fallback.contains("driver: virtio*"));
         assert!(fallback.contains("dhcp4: true"));
+    }
+
+    #[test]
+    fn recover_seed_network_addressing_reconstructs_cidr_and_omits_incomplete_forwarding() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed_dir = dir.path().join("seed");
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::write(
+            seed_dir.join("network-config"),
+            concat!(
+                "version: 2\n",
+                "ethernets:\n",
+                "  id0:\n",
+                "    match:\n",
+                "      macaddress: \"02:00:00:00:00:01\"\n",
+                "    dhcp4: false\n",
+                "    addresses:\n",
+                "      - 10.43.2.10/23\n",
+                "    routes:\n",
+                "      - to: default\n",
+                "        via: 10.43.2.1\n",
+                "  id1:\n",
+                "    match:\n",
+                "      macaddress: \"02:00:00:00:00:02\"\n",
+                "    dhcp4: false\n",
+                "    addresses:\n",
+                "      - 10.44.0.20/24\n",
+                "  id2:\n",
+                "    match:\n",
+                "      macaddress: \"02:00:00:00:00:03\"\n",
+                "    dhcp4: false\n",
+                "    addresses:\n",
+                "      - 10.45.0.20/24\n",
+                "    routes:\n",
+                "      - to: default\n",
+                "        via: 10.99.0.1\n",
+            ),
+        )
+        .unwrap();
+
+        let recovered = super::recover_seed_network_addressing(dir.path());
+        assert_eq!(
+            recovered.get("02:00:00:00:00:01"),
+            Some(&(
+                "10.43.2.10".to_string(),
+                "10.43.2.0/23".to_string(),
+                "10.43.2.1".to_string(),
+            )),
+            "route gateway must pair with the real subnet CIDR derived from ip/prefix"
+        );
+        assert_eq!(
+            recovered.get("02:00:00:00:00:02"),
+            Some(&("10.44.0.20".to_string(), String::new(), String::new(),)),
+            "a seed without a route must not forward a CIDR-only incomplete tuple"
+        );
+        assert_eq!(
+            recovered.get("02:00:00:00:00:03"),
+            Some(&("10.45.0.20".to_string(), String::new(), String::new(),)),
+            "an invalid gateway must not forward a malformed addressing tuple"
+        );
     }
 
     #[tokio::test]

@@ -3710,6 +3710,13 @@ fn seed_sidecar_metadata(h: &Harness, vm_id: &str, attachments: serde_json::Valu
     .expect("write sidecar metadata");
 }
 
+fn seed_seed_network_config(h: &Harness, vm_id: &str, network_config: &str) {
+    let seed_dir = vm_dir_path(h, vm_id).join("seed");
+    std::fs::create_dir_all(&seed_dir).expect("seed dir");
+    std::fs::write(seed_dir.join("network-config"), network_config)
+        .expect("write seed network-config");
+}
+
 struct MockMutationProbe {
     calls: Arc<std::sync::atomic::AtomicUsize>,
     lock_was_held: Arc<std::sync::atomic::AtomicBool>,
@@ -4125,6 +4132,170 @@ async fn legacy_id_less_network_replace_resolves_by_mac_and_replaces_config_and_
                 .iter()
                 .any(|call| call == "detach_nic:nic-legacy::net-a"),
         "legacy replace must swap nwd ports: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_id_less_seed_only_network_detach_recovers_real_cidr_from_seed() {
+    let vm_id = "vm-net-legacy-seed-detach";
+    let source = TestAttachmentSource::new(ObservedVmAttachments {
+        volumes: Vec::new(),
+        nics: vec![VmNicAttachmentRef {
+            nic_id: "nic-legacy::net-legacy".to_string(),
+            network_id: "net-legacy".to_string(),
+            mac_address: "02:00:00:00:00:61".to_string(),
+        }],
+    });
+    let h = harness_with(|rt| rt.with_observed_attachments(source));
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"mac": "02:00:00:00:00:61", "tap": "tap-legacy"}
+        ]),
+    );
+    seed_seed_network_config(
+        &h,
+        vm_id,
+        concat!(
+            "version: 2\n",
+            "ethernets:\n",
+            "  id0:\n",
+            "    match:\n",
+            "      macaddress: \"02:00:00:00:00:61\"\n",
+            "    dhcp4: false\n",
+            "    addresses:\n",
+            "      - 10.203.5.61/23\n",
+            "    routes:\n",
+            "      - to: default\n",
+            "        via: 10.203.4.1\n",
+        ),
+    );
+    let vm_dir = vm_dir_path(&h, vm_id);
+    assert!(
+        !vm_dir.join("network-attachments.json").exists(),
+        "regression must exercise the seed-only recovery path without sidecar metadata"
+    );
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::DetachNetwork,
+            vm_id,
+            "op-net-legacy-seed-detach",
+            envelope(MutationCommand::DetachNetwork {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-legacy".to_string(),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "seed-only legacy detach must reconstruct the real 10.203.4.0/23 subnet for preflight: {result:?}"
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config["net"].as_array().map(Vec::len), Some(0));
+    let log = calls(&h.controller);
+    assert!(
+        log.iter()
+            .any(|call| call == "detach_nic:nic-legacy::net-legacy"),
+        "seed-resolved legacy port must be detached through nwd: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn legacy_id_less_seed_only_network_replace_without_seed_gateway_omits_incomplete_addressing()
+{
+    let vm_id = "vm-net-legacy-seed-replace";
+    let source = TestAttachmentSource::new(ObservedVmAttachments {
+        volumes: Vec::new(),
+        nics: vec![VmNicAttachmentRef {
+            nic_id: "nic-legacy::net-legacy".to_string(),
+            network_id: "net-legacy".to_string(),
+            mac_address: "02:00:00:00:00:62".to_string(),
+        }],
+    });
+    let h = harness_with(|rt| rt.with_observed_attachments(source));
+    seed_network_config(
+        &h,
+        vm_id,
+        "Stopped",
+        serde_json::json!([
+            {"mac": "02:00:00:00:00:62", "tap": "tap-legacy"}
+        ]),
+    );
+    seed_seed_network_config(
+        &h,
+        vm_id,
+        concat!(
+            "version: 2\n",
+            "ethernets:\n",
+            "  id0:\n",
+            "    match:\n",
+            "      macaddress: \"02:00:00:00:00:62\"\n",
+            "    dhcp4: false\n",
+            "    addresses:\n",
+            "      - 10.204.0.62/24\n",
+        ),
+    );
+    let vm_dir = vm_dir_path(&h, vm_id);
+    assert!(
+        !vm_dir.join("network-attachments.json").exists(),
+        "regression must exercise the seed-only recovery path without sidecar metadata"
+    );
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::ReplaceNetworkAttachment,
+            vm_id,
+            "op-net-legacy-seed-replace",
+            envelope(MutationCommand::ReplaceNetworkAttachment {
+                vm_id: VmId::new(vm_id).expect("vm id"),
+                attachment_id: "nic-legacy".to_string(),
+                attachment: network_attachment_with_addressing(
+                    "nic-legacy",
+                    "net-new",
+                    "02:00:00:00:00:63",
+                    "10.205.0.63",
+                    "10.205.0.0/24",
+                    "10.205.0.1",
+                ),
+            }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "seed-only legacy replace without a seed route must omit the incomplete CIDR/gateway tuple: {result:?}"
+    );
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap())
+            .unwrap();
+    let net = config["net"].as_array().unwrap();
+    assert_eq!(net.len(), 1);
+    assert_eq!(net[0]["id"], "nic-legacy::net-new");
+    assert_eq!(net[0]["mac"], "02:00:00:00:00:63");
+    let metadata: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(vm_dir.join("network-attachments.json"))
+            .expect("read network attachments metadata"),
+    )
+    .expect("parse network attachments metadata");
+    let metadata = metadata["attachments"]
+        .as_array()
+        .expect("attachments array");
+    assert_eq!(metadata.len(), 1);
+    assert_eq!(metadata[0]["network_id"], "net-new");
+    let log = calls(&h.controller);
+    assert!(
+        log.iter()
+            .any(|call| call == "attach_nic:nic-legacy::net-new")
+            && log
+                .iter()
+                .any(|call| call == "detach_nic:nic-legacy::net-legacy"),
+        "seed-resolved legacy replace must swap nwd ports: {log:?}"
     );
 }
 
