@@ -16275,6 +16275,8 @@ mod tests {
             volume_kind: volume_kind.to_string(),
             current_size_bytes,
             attached_vm_id: String::new(),
+            attachment_id: String::new(),
+            online: false,
         }
     }
 

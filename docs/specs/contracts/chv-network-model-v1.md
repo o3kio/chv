@@ -111,6 +111,43 @@ For `vlan_id != null`, nwd MUST:
 
 If `vlan_id` is null, the tap attaches to the bridge directly.
 
+### 3.4 Live NIC attach (ADR-053, design-only)
+
+[ADR-053](../adr/053-online-volume-and-network-attachment.md) defines the
+proposed contract for adding a new NIC to a **running** VM without shutdown or
+restart. This is design-only; implementation and nested-KVM qualification are
+pending and no feature token is advertised today.
+
+- **Explicit online intent.** Control-plane `AttachNetworkRequest` adds an
+  additive `online` flag (field 5). Absent/false preserves the B1 step 1
+  stopped-VM path and its existing prove-stopped/teardown semantics. When
+  `online = true`, admission requires strict desired+observed `Running`, the
+  `online-nic-attach` capability token, canonical safe attachment/network/VM
+  ids and valid addressing, and a live Core/runtime path distinct from
+  `apply_stopped_network_mutation` and the legacy `AddNet`/`add_net` handler.
+  Old agents ignore the field and their stopped-only path must fail closed on a
+  running VM; CP capability negotiation refuses before dispatch/journal.
+- **No live detach/replace claim.** `DetachNetwork` and
+  `ReplaceNetworkAttachment` remain stopped-only. Only adding/attaching a new
+  NIC is in scope.
+- **nwd port transaction and VMM presentation.** The live path keeps nwd's
+  per-network serialization, lock ordering, canonical
+  `<attachment_id>::<network_ref>` port identity, transactional
+  `AttachVmNic` tap/DHCP/policy rollback, and `tap_created` ownership rules.
+  After the nwd port succeeds, the Core runtime presents the exact NIC/tap/MAC
+  on the reachable running VMM (`add_net`/Cloud Hypervisor `/vm.add-net`) and
+  observes it; it never stops/restarts the VM, never duplicates an existing NIC
+  id/MAC, and never falls back to stopped mutation or legacy `add_net`.
+- **Config and failure truth.** After device observation the runtime atomically
+  upserts the `net` entry in persisted `vm-config.json`; crash recovery uses
+  durable operation step evidence to complete config idempotently without
+  duplicating the device or silently removing a live NIC. A proven pre-device
+  failure rolls back the newly created port; an ambiguous/lost-reply VMM
+  outcome preserves the port and enters `InspectRequired`. Rollback failures
+  remain typed `NetworkAttachmentRollbackFailed` preserving original and
+  rollback causes. The guest must discover/configure the NIC (DHCP/static); host
+  port existence is not guest-online proof.
+
 ## 4. Data model and invariants
 
 ### 4.1 Access-mode invariants
@@ -213,6 +250,11 @@ runtime refusal means the live node rejected the intent.
    an untagged bridge, preserving single-host behaviour.
 5. `l2_segment_id` is operator data. Changing it is a network identity change
    and MUST be treated as a new network for migration purposes.
+6. Live NIC attach (`AttachNetworkRequest.online`, ADR-053 design-only) is
+   additive and default false; absent/false preserves stopped-VM behavior.
+   A v1 implementation without the `online-nic-attach` token refuses online
+   intent (`FEATURE_UNAVAILABLE`) before journaling and never silently treats it
+   as a stopped-VM attach. Online detach/replace are not part of v1.
 
 ## 8. Security
 

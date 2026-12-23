@@ -157,7 +157,9 @@ message DetachVolumeFromVmRequest {
 // ambiguous session, and is serialized/claimed durably by operation id. B3
 // extends the qualified Core path to a local raw data volume attached to a
 // VM proven Stopped in durable desired and observed state; the caller supplies
-// that durable owner as `attached_vm_id`.
+// that durable owner as `attached_vm_id`. ADR-053 (design-only) adds additive
+// `attachment_id`/`online` fields for a future qualified online attached
+// resize; absent/false preserves all existing detached/offline behavior.
 message ResizeVolumeRequest {
   Meta meta = 1;
   string volume_id = 2;
@@ -181,6 +183,21 @@ message ResizeVolumeRequest {
   // Absent/empty preserves the detached path; stord still refuses any open
   // session and never hot-plugs or calls vm.resize-disk.
   string attached_vm_id = 10;
+  // Additive (ADR-053, design-only): stord session attachment handle (Cloud
+  // Hypervisor disk id) for an online resize. Required non-empty when `online`
+  // is true; never derived from `volume_id`. Absent/empty preserves the
+  // detached/offline paths.
+  string attachment_id = 11;
+  // Additive (ADR-053, design-only): explicit online growth intent. Absent/
+  // false preserves session-free/offline behavior. When true, allows exactly
+  // the one active session keyed by (volume_id, attachment_handle =
+  // attachment_id) and bound to `attached_vm_id`, matching canonical local
+  // export path/class/kind, under the per-volume mutation gate and durable
+  // online resize claim; rejects missing/extra/unbound/mismatched/copy
+  // sessions and keeps the matching session open (never hot-plugs or calls
+  // vm.resize-disk itself). Old stord ignores the field and its session-free
+  // check refuses the active session rather than downgrading.
+  bool online = 12;
 }
 
 message PrepareSnapshotRequest {

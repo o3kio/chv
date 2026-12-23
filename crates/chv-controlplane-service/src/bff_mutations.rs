@@ -834,6 +834,8 @@ impl ControlPlaneMutationService {
                                 volume_kind: String::new(),
                                 current_size_bytes: 0,
                                 attached_vm_id: String::new(),
+                                attachment_id: String::new(),
+                                online: false,
                             },
                             coupling.as_ref(),
                         )
@@ -981,6 +983,8 @@ impl ControlPlaneMutationService {
                                 volume_kind: "data".to_string(),
                                 current_size_bytes: row.size_bytes as u64,
                                 attached_vm_id,
+                                attachment_id: String::new(),
+                                online: false,
                             },
                             coupling.as_ref(),
                         )
@@ -1619,6 +1623,7 @@ impl ControlPlaneMutationService {
                         mac_address,
                         addressing,
                     )),
+                    online: false,
                 },
                 coupling.as_ref(),
             )

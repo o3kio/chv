@@ -8,7 +8,11 @@ qualification**; non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`),
 qcow2/unknown images, online/running/paused/transitioning/unobserved attached
 volumes remain refused on core-managed nodes and legacy-only. No all-class,
 online, or all-case retirement claim is made. `chvctl vm disk resize` remains
-deferred to C1b.
+deferred to C1b. [ADR-053](../specs/adr/053-online-volume-and-network-attachment.md)
+defines the proposed design-only online extension (explicit online intent,
+matching active-session safety, storage-then-device ordering, capability token
+`online-volume-resize` default false/unadvertised, and nested-KVM gates); it
+implements nothing and changes no current qualification.
 
 ## Problem
 
@@ -187,6 +191,39 @@ per-volume reason. The resize dialog uses `mutateWithRefresh()` only, sends
 that growing the guest filesystem is the operator's job. The existing
 `/volumes/[id]` resize path and payload behavior are preserved.
 
+## Online extension (ADR-053, proposed design-only)
+
+[ADR-053](../specs/adr/053-online-volume-and-network-attachment.md) extends the
+contract for a future qualified online attached resize without changing the
+implemented stopped-only slices. The target design is additive:
+
+- `ResizeVolumeRequest` gains `online` (control-plane field 13, stord field
+  12) and `attachment_id` (control-plane field 12, stord field 11). Absent/
+  false preserves the existing detached and offline-attached behavior; when
+  online is true, `attached_vm_id` and `attachment_id` are required and the
+  attachment/disk id is never derived from `volume_id`.
+- CP/BFF admission requires strict desired+observed `Running`, the
+  `online-volume-resize` capability token, positive `expected_generation`, and
+  growth-only local raw `data` bounds; refusal happens before journaling. No
+  token is advertised today.
+- Stord keeps its per-volume gate and durable resize claim, but the online
+  path allows exactly the matching active session `(volume_id,
+  attachment_handle = attachment_id)` bound to `attached_vm_id` with matching
+  local export path/class/kind; it rejects missing/extra/unbound/mismatched/
+  copy sessions, grows the carrier to exact new size with file+parent sync,
+  keeps the matching session open, and binds online/attachment identity into
+  the claim digest. The offline path's session-free refusal is unchanged.
+- Only after durable storage growth does the Core runtime call
+  `adapter.resize_disk` with the exact disk id and desired size against the
+  reachable running VMM. Proven-not-applied VMM failure records a typed
+  storage-grown/device-pending partial state; ambiguous/lost-reply outcomes
+  enter `InspectRequired`; no automatic truncate/close/restart/legacy fallback
+  is allowed. Success is claimed only after both steps are observed; the guest
+  still must rescan/detect the device and grow its filesystem.
+- Implementation, tests, nested-KVM qualification, token enablement, and UI/
+  CLI updates are deferred to ADR-053 Phases O2–O4. Row 16 remains **Open —
+  local raw detached and offline-attached growth-only qualification**.
+
 ## Tests and residual risk
 
 Coverage spans Core operation validation/store (attached stopped acceptance,
@@ -206,8 +243,8 @@ compilation, and immutable migration checksums.
 Residual and explicitly non-scope: resize for `lvm`/`ceph`/`iscsi`/`nfs`,
 qcow2/unknown images, online/running/paused/transitioning/unobserved attached
 volumes, disk hot-plug, guest filesystem growth automation, and
-`vm.resize-disk` remain unsupported/legacy-only; `chvctl vm disk resize`
-remains deferred to C1b. Row 16 stays **Open — local raw detached and
-offline-attached growth-only qualification** until those classes/cases are
-implemented/qualified or explicitly dispositioned and the legacy handler is
-removed.
+`vm.resize-disk` remain unsupported/legacy-only or design-only per ADR-053;
+`chvctl vm disk resize` remains deferred to C1b. Row 16 stays **Open — local
+raw detached and offline-attached growth-only qualification** until those
+classes/cases are implemented/qualified or explicitly dispositioned and the
+legacy handler is removed.

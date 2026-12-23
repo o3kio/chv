@@ -132,6 +132,33 @@ operation, idempotency mapping, and `operation.accepted` event.
 - Stale-version and validation failures leave no operation, mapping, event, or
   version reservation.
 
+### Online attachment/resize intent (ADR-053, design-only)
+
+[ADR-053](adr/053-online-volume-and-network-attachment.md) defines proposed
+online extensions for running VMs: attached volume growth via `ResizeVolume`,
+disk add/attach via the existing `AttachVolume`, and new NIC attach via
+`AttachNetwork`. No new operation authority or parallel executor is
+introduced. The target contract is:
+
+- online intent is explicit (`ResizeVolumeRequest.online`/`attachment_id`,
+  `AttachNetworkRequest.online`; `AttachVolume` is classified online when the
+  target is strictly Running) and default false/absent preserves existing
+  stopped/offline canonical requests and behavior;
+- accepted online operations are Core-journaled with the VM (and volume, for
+  resize) as lock subjects, existing claim/replay/`InspectRequired` behavior,
+  durable step evidence, and strict capability-token gating before journaling;
+- `AttachVolume` remains the single dynamic disk-attach command; online intent
+  must reject VMM `NotFound` instead of staging next-boot config, while the
+  stopped path keeps its staging behavior;
+- `AttachNetwork` online intent must be a distinct branch from the stopped-only
+  stopped-VM seam; live detach/replace are not introduced; and
+- no online operation may stop/restart the VM or downgrade to legacy effectors.
+  Partial and ambiguous outcomes are typed and require retry inspection; no
+  automatic destructive rollback or false success is allowed.
+
+This section records the design only; current command/journey semantics are
+unchanged until the separate implementation phases pass.
+
 ## 5. State transitions and retry bound
 
 The implemented operation transition graph is:

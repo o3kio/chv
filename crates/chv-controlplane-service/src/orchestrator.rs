@@ -14151,6 +14151,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -14234,6 +14236,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -14307,6 +14311,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -15039,6 +15045,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -31243,6 +31251,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -31423,6 +31433,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -31862,6 +31874,8 @@ mod tests {
                     volume_kind: String::new(),
                     current_size_bytes: 0,
                     attached_vm_id: String::new(),
+                    attachment_id: String::new(),
+                    online: false,
                 },
                 None,
             )
@@ -33302,6 +33316,8 @@ mod tests {
             volume_kind: "data".into(),
             current_size_bytes: 1024,
             attached_vm_id: String::new(),
+            attachment_id: String::new(),
+            online: false,
         }
     }
 

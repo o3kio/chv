@@ -505,6 +505,29 @@ qualification, #1203):
   Design writeup:
   [`row-16-volume-resize.md`](../../design/row-16-volume-resize.md).
 
+Row 16 online design note (2026-12-23, ADR-053 design-only; no implementation
+or removal claim):
+
+- [`ADR-053`](../adr/053-online-volume-and-network-attachment.md) defines the
+  proposed contract for online growth of an attached volume on a running VM:
+  additive control-plane `ResizeVolumeRequest` fields `attachment_id = 12` and
+  `online = 13` (stord `attachment_id = 11`, `online = 12`), absent defaults
+  preserving existing detached/offline behavior, and a default-off,
+  unadvertised `online-volume-resize` compatibility token. Target admission
+  requires strict desired+observed `Running`, positive `expected_generation`,
+  growth-only local raw `data` bounds, and explicit matching attachment
+  evidence. Stord would keep its per-volume gate/durable resize claim but allow
+  only the exact matching active session `(volume_id,
+  attachment_handle = attachment_id)` bound to `attached_vm_id` (matching
+  local path/class/kind) while keeping the session open; only after durable
+  storage growth would the runtime call `adapter.resize_disk` with the exact
+  disk id/size. Partial storage-grown/device-pending and ambiguous/lost-reply
+  `InspectRequired` outcomes, no truncate/close/restart rollback, no legacy
+  downgrade, and nested-KVM qualification gates are specified. Nothing is
+  implemented by this design note: current Core resize remains detached/
+  offline-attached stopped-only and refuses active sessions; Row 16 remains
+  **Open — local raw detached and offline-attached growth-only qualification**.
+
 Row 3 update (2026-12-18, local detached raw qualification):
 
 - standalone volume restore now has a Core-managed path **only** for detached
@@ -822,6 +845,27 @@ rc.23 cut, not in rc.22/rc.23):
   effectors still fail closed `unimplemented` in core-managed. No KVM/lab/release
   qualification or legacy-removal claim is made; Row 9 remains
   **Open — pause/resume Core-routed; remaining effectors disposition required**.
+
+Row 8 online design note (2026-12-23, ADR-053 design-only; no implementation
+or removal claim):
+
+- [`ADR-053`](../adr/053-online-volume-and-network-attachment.md) defines the
+  proposed live NIC attach scope as adding/attaching a new NIC to a running VM
+  (detach/replace remain stopped-only). Control-plane `AttachNetworkRequest`
+  adds `online = 5`, absent/false preserving B1 step 1 stopped-VM behavior,
+  gated by a default-off/unadvertised `online-nic-attach` token. Target
+  execution keeps nwd's per-network serialization, transactional port/tap/
+  DHCP/policy rollback, canonical `<attachment_id>::<network_ref>` identity,
+  and `tap_created` rules, then uses a distinct Core/runtime live path calling
+  the VMM `add_net` for the exact NIC on the Running VM, observes the device,
+  and atomically converges `vm-config.json` with durable step recovery.
+  Proven pre-device failure rolls back the new port; ambiguous outcome
+  preserves it and enters `InspectRequired`; no duplicate NIC/port, no
+  shutdown/restart, and no stopped/legacy fallback. Existing `AttachNetwork`/
+  `DetachNetwork`/`ReplaceNetworkAttachment` remain stopped-only and the
+  running-VM error stays truthful. Row 8 remains **Open — stopped-VM attach/
+  detach/replace Core-routed; running hot-plug deferred** until implementation
+  and nested-KVM qualification (ADR-053 Phases O2–O4).
 
 Row 8 update (2026-12-23, B1 #1201 step 1 stopped-VM network attachments; on
 `feat/day2-b1-network-attachments`, not in rc.23 and not a removal claim):
@@ -1470,7 +1514,7 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `resume_vm` | 9 | Core-journaled `ResumeVm` (migration 0014) with non-clearing operation-scoped resume fence authorization; execution-acked replay; no `GetOperationStatus` kind mapping |
 | `attach_volume` | E07 | Core durable attach path |
 | `detach_volume` | E07 | Core durable detach path |
-| `resize_volume` | 16 | Local raw detached and offline-attached (VM desired+observed Stopped) growth-only qualification; online/non-local refused |
+| `resize_volume` | 16 | Local raw detached and offline-attached (VM desired+observed Stopped) growth-only qualification; online/non-local refused (ADR-053 design-only online extension not implemented or advertised) |
 | `snapshot_volume` | E04 | Core volume snapshot path |
 | `restore_volume` | 3 | Detached local raw qualification; unqualified classes/cases refused before side effects |
 | `delete_volume_snapshot` | 17 | Local-carrier-family standalone delete qualification |
@@ -1479,7 +1523,7 @@ tests. Legacy bodies are retained. Generic gate-placement evidence:
 | `restore_snapshot` | 4 | Narrow stopped-VM artifact qualification; unqualified cases refused before side effects |
 | `migrate_vm` | 5 | P7-4 Core-routed shared-storage memory migration (additive migrations `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql`): source/destination Core submit/wait-ack, preflight refusal metadata, destination advertised-address bind, durable receiver-URL replay and receiver-ready-gated ACK (failed journaled code on refusal/rollback or active `NeedsAttention`, `UNAVAILABLE` on timeout), fail-closed missing authority/unknown mode/authority mismatch; explicit legacy retained; CP core-managed orchestration pending P7-5 |
 | `cancel_migration` | 9 | P7-4 Core-routed journaled cancellation control (additive migrations `0015_migration_operations.sql` and `0016_migration_cleanup_pending.sql`): durable marker, idempotent replay, `not_tracked` for absent/terminal targets, bounded stop-confirmed `cancelled` only pre-send, `UNAVAILABLE` without false confirmation post-boundary or on timeout, never signals the legacy task registry and performs no hypervisor effect itself; missing authority fails closed `FEATURE_UNAVAILABLE`; explicit legacy retained; CP reaper/forward recovery for the Core lane pending P7-5 |
-| `attach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM attach: exact `core-managed` authority only (explicit `legacy` returns typed `Unsupported("attach_network requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, durable desired/observed stopped proof, runtime config+nwd port with new-port tracking and compensating rollback on failure (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details); running/unproven refused typed `Unsupported`; legacy `AddNet` retained |
+| `attach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM attach (ADR-053 design-only `online = 5` live attach not implemented or advertised; detach/replace remain stopped-only): exact `core-managed` authority only (explicit `legacy` returns typed `Unsupported("attach_network requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, durable desired/observed stopped proof, runtime config+nwd port with new-port tracking and compensating rollback on failure (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details); running/unproven refused typed `Unsupported`; legacy `AddNet` retained |
 | `detach_network` | 8 | B1 step 1 explicit Core-routed stopped-VM detach: exact `core-managed` only (legacy typed `Unsupported("detach_network requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, idempotent already-detached convergence, reverse compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details); legacy `RemoveDevice` retained |
 | `replace_network_attachment` | 8 | B1 step 1 explicit Core-routed stopped-VM replace: exact `core-managed` only (legacy typed `Unsupported("replace_network_attachment requires core-managed mode")`), additive migration `0017_network_attachment_operations.sql`, single atomic Core definition update with create-new-port-before-detach-old and compensating rollback (rollback failures typed `NetworkAttachmentRollbackFailed` preserving original failure code/context plus rollback details, not an unconditional multi-component transaction); no legacy replace carrier |
 

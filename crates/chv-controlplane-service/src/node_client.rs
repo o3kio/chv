@@ -1662,6 +1662,7 @@ impl NodeClient {
             node_id: node_id.to_string(),
             vm_id: vm_id.to_string(),
             attachment: Some(attachment),
+            online: false,
         };
         let method = "attach_network";
         let span = tracing::info_span!("attach_network", operation_id);
@@ -1812,6 +1813,8 @@ impl NodeClient {
             volume_kind: volume_kind.to_string(),
             current_size_bytes,
             attached_vm_id: attached_vm_id.unwrap_or("").to_string(),
+            attachment_id: String::new(),
+            online: false,
         };
         let method = "resize_volume";
         let span = tracing::info_span!("resize_volume", operation_id);

@@ -357,6 +357,21 @@ derived from Core execution** — never an independent authority.
   growth-only qualification**; non-local classes and online attached resize
   remain legacy-only, and `chvctl vm disk resize` remains deferred to C1b. See
   [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
+  *(Dated note, 2026-12-23 — ADR-053 design-only online disk/NIC extension:
+  [`ADR-053`](adr/053-online-volume-and-network-attachment.md) defines the
+  proposed contract for online attached volume resize (storage growth under
+  matching active-session stord claim then `adapter.resize_disk` with exact
+  attachment/disk id), online disk attach via existing `AttachVolume`
+  (explicit online classification, no stopped staging, proven-not-applied
+  unwind only, ambiguity preserves session), and live NIC attach via a
+  distinct Core/runtime path (nwd transactional port then `add_net`, config
+  convergence, partial/ambiguous handling). Additive proto fields
+  (`online`/`attachment_id`) and default-off/unadvertised compatibility tokens
+  (`online-volume-resize`, `online-volume-attach`, `online-nic-attach`) are
+  specified. Nothing is implemented by this note: Core still refuses online
+  attached resize, `AttachNetwork` remains stopped-only, executor/projection
+  capability claims are unchanged, and rows 8/16 remain Open. See ADR-053
+  Phases O1–O4.)*
   *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
   `restore_snapshot` is core-routed in core-managed mode as a VM-subject
   journal-only Core operation (`RestoreSnapshot`, additive migration
