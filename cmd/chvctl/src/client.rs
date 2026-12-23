@@ -208,10 +208,27 @@ impl BffClient {
             .map_err(|e| CliError::Http(e.to_string()))?;
 
         if status >= 400 {
-            let message = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                .unwrap_or(body);
+            // BFF errors carry `{ "message": ..., "code": ... }`; older
+            // callers/proxies may carry `error`. Surface the human message
+            // verbatim while keeping the typed code visible (the contract
+            // rows distinguish typed refusals such as VLAN_CONFLICT), falling
+            // back to the response body for non-JSON errors.
+            let message = match serde_json::from_str::<Value>(&body) {
+                Ok(value) => match (
+                    value
+                        .get("message")
+                        .or_else(|| value.get("error"))
+                        .and_then(Value::as_str),
+                    value.get("code").and_then(Value::as_str),
+                ) {
+                    (Some(text), Some(code)) if !text.contains(code) => {
+                        format!("{text} (code: {code})")
+                    }
+                    (Some(text), _) => text.to_string(),
+                    (None, _) => body,
+                },
+                Err(_) => body,
+            };
             return Err(CliError::Api { status, message });
         }
 

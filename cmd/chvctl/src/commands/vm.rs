@@ -158,6 +158,14 @@ pub enum VmCommands {
         #[command(subcommand)]
         command: VmDiskCommands,
     },
+    /// Manage a VM's network interfaces (NICs)
+    ///
+    /// The BFF/Core network attachment operations are stopped-VM only; online
+    /// NIC hot-plug is not exposed.
+    Nic {
+        #[command(subcommand)]
+        command: VmNicCommands,
+    },
     /// Manage VM snapshots
     Snapshot {
         #[command(subcommand)]
@@ -239,6 +247,101 @@ pub enum VmDiskCommands {
         /// Volume identifier
         volume_id: String,
         /// Wait for the detach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Resize a volume attached to a stopped VM (offline growth only)
+    ///
+    /// Routes to the existing volume resize mutation (`POST /v1/volumes/mutate`,
+    /// action `resize`). Core-managed resize is qualified only for local raw
+    /// data volumes, growth-only, and requires a positive expected generation.
+    /// Resizing grows the virtual disk only; expanding the guest filesystem is
+    /// the operator's job, and the attached VM must be proven Stopped.
+    Resize {
+        /// VM identifier the volume is attached to
+        vm_id: String,
+        /// Volume identifier
+        volume_id: String,
+        /// New capacity in GiB (growth-only; 1..=65536)
+        #[arg(long, value_name = "GIB")]
+        size: i64,
+        /// Caller-observed volume desired generation (must be positive)
+        #[arg(long, value_name = "GENERATION")]
+        expected_generation: u64,
+        /// Wait for the resize task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum VmNicCommands {
+    /// List NIC attachments on a VM
+    List {
+        /// VM identifier
+        vm_id: String,
+    },
+    /// Attach a NIC to a stopped VM
+    ///
+    /// Posts to `POST /v1/vms/nics/attach`. When `--attachment-id` is omitted
+    /// the server allocates a one-shot attachment id (a lost-response retry
+    /// may allocate a new suffix - inspect `vm nic list` before retrying);
+    /// when `--mac` is omitted the server derives the MAC/IPAM addressing.
+    /// Running-VM live NIC hot-plug is not exposed.
+    Add {
+        /// VM identifier
+        vm_id: String,
+        /// Network identifier
+        #[arg(long, value_name = "NETWORK")]
+        network: String,
+        /// Optional MAC address (colon-separated; canonicalized locally)
+        #[arg(long, value_name = "MAC")]
+        mac: Option<String>,
+        /// Optional explicit attachment id for retry-safe idempotency.
+        /// Omitting it is a one-shot server allocation: a lost-response retry
+        /// may allocate a new suffix, so inspect `vm nic list` before retrying.
+        #[arg(long, value_name = "ID")]
+        attachment_id: Option<String>,
+        /// Wait for the attach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Remove a NIC from a VM (destructive confirmation required)
+    Remove {
+        /// VM identifier
+        vm_id: String,
+        /// Network attachment identifier (`nic_id` from `vm nic list`)
+        attachment_id: String,
+        /// Wait for the detach task to reach a terminal status
+        #[arg(long)]
+        wait: bool,
+        /// Give up after this many seconds when --wait is set (default 900)
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Replace a NIC's network in one operation
+    ///
+    /// Posts to `POST /v1/vms/nics/replace` as a single mutation; it never
+    /// chains a separate detach and attach. Running-VM live NIC changes are
+    /// not exposed.
+    Set {
+        /// VM identifier
+        vm_id: String,
+        /// Network attachment identifier (`nic_id` from `vm nic list`)
+        attachment_id: String,
+        /// Replacement network identifier
+        #[arg(long, value_name = "NETWORK")]
+        network: String,
+        /// Wait for the replace task to reach a terminal status
         #[arg(long)]
         wait: bool,
         /// Give up after this many seconds when --wait is set (default 900)
@@ -679,6 +782,9 @@ pub async fn execute_with_confirmation(
         VmCommands::Disk { command } => {
             execute_disk(client, command, format, confirmation).await?;
         }
+        VmCommands::Nic { command } => {
+            execute_nic(client, command, format, confirmation).await?;
+        }
         VmCommands::Snapshot { command } => {
             execute_snapshot(client, command, format, confirmation).await?;
         }
@@ -1012,6 +1118,237 @@ async fn execute_disk(
                 format,
                 format!(
                     "Volume {volume_id} detach accepted from VM {vm_id}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmDiskCommands::Resize {
+            vm_id,
+            volume_id,
+            size,
+            expected_generation,
+            wait,
+            timeout,
+        } => {
+            // Local validation must run before any request: size mirrors the
+            // shared GiB/64-TiB bound and expected_generation must be positive
+            // (zero is refused even though clap requires the flag).
+            let resize_bytes = super::parse_size_gib(size, "--size")?;
+            if expected_generation == 0 {
+                return Err(CliError::Usage(
+                    "--expected-generation must be greater than zero".into(),
+                ));
+            }
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            // The BFF resize mutation derives `attached_vm_id` from the
+            // durable volume row and ignores a caller-supplied VM id. Verify
+            // the operator's `<vm_id>` against `/v1/volumes/get` first so a
+            // missing, detached, or mismatched VM/volume relation is refused
+            // locally before any mutation request (detached callers use
+            // `volume resize`).
+            let volume_view = client
+                .post("/v1/volumes/get", &json!({ "volume_id": volume_id }))
+                .await?;
+            let attached_vm_id = volume_view
+                .pointer("/summary/attached_vm_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if attached_vm_id.is_empty() {
+                return Err(CliError::Usage(format!(
+                    "volume {volume_id} is detached; vm disk resize requires it attached to VM {vm_id} (use volume resize for detached volumes)"
+                )));
+            }
+            if attached_vm_id != vm_id {
+                return Err(CliError::Usage(format!(
+                    "volume {volume_id} is attached to VM {attached_vm_id}, not VM {vm_id}; refusing mismatched VM/volume resize"
+                )));
+            }
+            // Same B3 volume resize wire contract as `volume resize` and the
+            // WebUI: attached/offline growth and stopped-VM admission are
+            // checked by the server from durable attachment and power-state
+            // evidence; the preflight above pins the operator-facing VM.
+            let body = json!({
+                "volume_id": volume_id,
+                "action": "resize",
+                "force": false,
+                "resize_bytes": resize_bytes,
+                "expected_generation": expected_generation,
+            });
+            let resp = client.post("/v1/volumes/mutate", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "Volume {volume_id} resize accepted for VM {vm_id}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            output::print_status(
+                format,
+                "Note: resizing grows the virtual disk only; expanding the guest filesystem is the operator's job.",
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate a NIC route identifier with the same safe-identifier rule the BFF
+/// enforces for `vm_id`/`attachment_id`/`network_id`; trims before sending.
+fn validate_nic_identifier(flag: &str, value: &str) -> Result<String, CliError> {
+    let trimmed = value.trim();
+    if !chv_common::is_safe_id(trimmed) {
+        return Err(CliError::Parse(format!(
+            "invalid {flag} {value:?}: must be a safe ASCII identifier (letters, digits, '.', '_', '-'; max 128 characters; no '.', '..', or ':')"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate and canonicalize an explicit `--mac` value with the same
+/// canonical form the BFF requires. Invalid values fail locally before any
+/// request.
+fn canonical_nic_mac(value: &str) -> Result<String, CliError> {
+    cellhv_core_types::canonical_mac_address(value, "mac_address").map_err(|_| {
+        CliError::Parse(format!(
+            "invalid --mac {value:?}: mac_address must be a colon-separated MAC address such as 02:00:00:00:00:01"
+        ))
+    })
+}
+
+async fn execute_nic(
+    client: &BffClient,
+    command: VmNicCommands,
+    format: &OutputFormat,
+    confirmation: &Confirmation,
+) -> Result<(), CliError> {
+    match command {
+        VmNicCommands::List { vm_id } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let resp = client
+                .post("/v1/vms/get", &json!({ "vm_id": vm_id }))
+                .await?;
+            let items = resp
+                .pointer("/summary/attached_nics")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            output::print_list(
+                &items,
+                &[
+                    "nic_id",
+                    "network_id",
+                    "network_name",
+                    "mac_address",
+                    "ip_address",
+                    "nic_model",
+                    "addressing_mode",
+                ],
+                format,
+            )?;
+        }
+        VmNicCommands::Add {
+            vm_id,
+            network,
+            mac,
+            attachment_id,
+            wait,
+            timeout,
+        } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let network_id = validate_nic_identifier("--network", &network)?;
+            let attachment_id = attachment_id
+                .as_deref()
+                .map(|id| validate_nic_identifier("--attachment-id", id))
+                .transpose()?;
+            let mac_address = mac.as_deref().map(canonical_nic_mac).transpose()?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let mut body = json!({
+                "vm_id": vm_id,
+                "network_id": network_id,
+            });
+            if let Some(attachment_id) = attachment_id {
+                body["attachment_id"] = json!(attachment_id);
+            }
+            if let Some(mac_address) = mac_address {
+                body["mac_address"] = json!(mac_address);
+            }
+            let resp = client.post("/v1/vms/nics/attach", &body).await?;
+            let attachment_id = resp
+                .get("attachment_id")
+                .and_then(Value::as_str)
+                .unwrap_or("<pending>");
+            output::print_status(
+                format,
+                format!(
+                    "NIC {attachment_id} attach accepted for VM {vm_id} on network {network_id}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmNicCommands::Remove {
+            vm_id,
+            attachment_id,
+            wait,
+            timeout,
+        } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let attachment_id = validate_nic_identifier("attachment_id", &attachment_id)?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            confirmation.confirm("remove NIC", &attachment_id)?;
+            let body = json!({
+                "vm_id": vm_id,
+                "attachment_id": attachment_id,
+            });
+            let resp = client.post("/v1/vms/nics/detach", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "NIC {attachment_id} remove accepted for VM {vm_id}{}.",
+                    task_suffix(&resp)
+                ),
+            );
+            super::task::finish_task_command(client, resp, wait, timeout, deadline, format).await?;
+        }
+        VmNicCommands::Set {
+            vm_id,
+            attachment_id,
+            network,
+            wait,
+            timeout,
+        } => {
+            let vm_id = validate_nic_identifier("vm_id", &vm_id)?;
+            let attachment_id = validate_nic_identifier("attachment_id", &attachment_id)?;
+            let network_id = validate_nic_identifier("--network", &network)?;
+            let deadline = if wait {
+                Some(super::timeout_deadline(timeout)?)
+            } else {
+                None
+            };
+            let body = json!({
+                "vm_id": vm_id,
+                "attachment_id": attachment_id,
+                "network_id": network_id,
+            });
+            let resp = client.post("/v1/vms/nics/replace", &body).await?;
+            output::print_status(
+                format,
+                format!(
+                    "NIC {attachment_id} replace accepted for VM {vm_id} to network {network_id}{}.",
                     task_suffix(&resp)
                 ),
             );

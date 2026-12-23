@@ -116,6 +116,9 @@ impl Commands {
                 vm::VmCommands::Disk {
                     command: vm::VmDiskCommands::Detach { volume_id, .. },
                 } => Some(("detach disk", volume_id)),
+                vm::VmCommands::Nic {
+                    command: vm::VmNicCommands::Remove { attachment_id, .. },
+                } => Some(("remove NIC", attachment_id)),
                 vm::VmCommands::Snapshot {
                     command: vm::VmSnapshotCommands::Restore { snapshot_id, .. },
                 } => Some(("restore snapshot", snapshot_id)),

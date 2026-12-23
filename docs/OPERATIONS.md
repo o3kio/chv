@@ -176,13 +176,14 @@ With `--output json` or `--output yaml`, stdout contains only the machine
 document (YAML is emitted by a real serializer); progress, acceptance, and
 warning lines go to stderr. Human/`table` mode keeps status lines on stdout.
 
-Destructive commands (`vm delete`, `vm disk detach`, `vm snapshot delete`,
-`vm snapshot restore`, `volume delete`, `volume detach`, `volume
-force-reclaim-clone-target`, `volume force-release-lease`, `image delete`,
-`network delete`, `node remove`, `node revoke-certificate`, `user delete`)
-prompt `Type the name to confirm` on a TTY and require the target name to be
-typed exactly; the prompt goes to stderr. For `vm disk detach` and `volume
-detach` the name is the volume id; for `vm snapshot delete` and `vm snapshot
+Destructive commands (`vm delete`, `vm disk detach`, `vm nic remove`,
+`vm snapshot delete`, `vm snapshot restore`, `volume delete`, `volume detach`,
+`volume force-reclaim-clone-target`, `volume force-release-lease`,
+`image delete`, `network delete`, `node remove`, `node revoke-certificate`,
+`user delete`) prompt `Type the name to confirm` on a TTY and require the
+target name to be typed exactly; the prompt goes to stderr. For `vm disk
+detach` and `volume detach` the name is the volume id; for `vm nic remove` it
+is the attachment id (`nic_id`); for `vm snapshot delete` and `vm snapshot
 restore` it is the snapshot id. `--yes` skips the prompt. Without a
 TTY and without `--yes`, they refuse locally before sending a request. That
 pre-startup refusal can supersede the volume force-reclaim/force-release
@@ -194,7 +195,7 @@ additional required gates on TTY/`--yes` invocations.
 | Command | Subcommands | Description |
 |---------|-------------|-------------|
 | `chvctl login` | — | Authenticate and store token |
-| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot` (alias `restart`), `delete`, `migrate`, `resize`, `disk`, `snapshot`, `console`, `boot-log`, `import` | VM lifecycle, disk, snapshot, and console management |
+| `chvctl vm` | `list`, `get`, `create`, `start`, `stop`, `reboot` (alias `restart`), `delete`, `migrate`, `resize`, `disk`, `nic`, `snapshot`, `console`, `boot-log`, `import` | VM lifecycle, disk, NIC, snapshot, and console management |
 | `chvctl node` | `list`, `get`, `drain`, `maintenance`, `pause`, `resume`, `remove`, `revoke-certificate` | Node operations |
 | `chvctl image` | `list`, `import`, `delete` | Disk image management |
 | `chvctl volume` | `list`, `create`, `attach`, `detach`, `resize`, `snapshot`, `clone`, `delete`, `force-reclaim-clone-target`, `force-release-lease`, `migrate`, `migration-status` | Storage volumes |
@@ -228,7 +229,7 @@ watch conventions.
 `chvctl vm reboot <vm_id>` and `chvctl vm restart <vm_id>` are equivalent;
 both send the VM mutate action `restart`.
 
-#### VM Disks, Snapshots, Console, and Boot Log
+#### VM Disks, NICs, Snapshots, Console, and Boot Log
 
 - `chvctl vm disk list <vm_id> [--output table|json|yaml]` — list the
   volumes attached to a VM from `/v1/vms/get` (`summary.attached_volumes`).
@@ -252,6 +253,46 @@ both send the VM mutate action `restart`.
   — detach a volume through `POST /v1/volumes/mutate` (`action = "detach"`,
   `force = false`, `vm_id`). Destructive confirmation is required (typed
   volume id or `--yes`).
+- `chvctl vm disk resize <vm_id> <volume_id> --size <GiB>
+  --expected-generation <n> [--wait [--timeout <seconds>]]` — resize an
+  attached volume through the same B3 `POST /v1/volumes/mutate` resize path
+  (`action = "resize"`, `force = false`, `resize_bytes = GiB × 1024^3`,
+  `expected_generation`). `--size` is GiB (`1..=65536`);
+  `--expected-generation` is required and must be positive (`0` rejected
+  locally before any request). Before the mutation the CLI reads
+  `POST /v1/volumes/get` and requires `summary.attached_vm_id` to equal
+  `<vm_id>`; a missing (404), detached, or mismatched VM/volume relation is
+  refused locally with no resize mutation request (detached volumes use
+  `volume resize`). Core-managed resize is qualified only for local raw `data`
+  volumes, growth-only, with the attached VM proven `Stopped` in durable
+  desired and observed state; running/online resize is not exposed and server
+  stopped-VM-only refusals are surfaced verbatim. Resizing grows the virtual
+  disk only; expanding the guest filesystem is the operator's job (the CLI
+  prints this note to status/stderr).
+- `chvctl vm nic list <vm_id>` — list NIC attachments from `POST /v1/vms/get`
+  (`summary.attached_nics`). Table columns: `nic_id`, `network_id`,
+  `network_name`, `mac_address`, `ip_address`, `nic_model`,
+  `addressing_mode`. `nic_id` is the attachment id used by `vm nic remove`
+  and `vm nic set`.
+- `chvctl vm nic add <vm_id> --network <network> [--mac <mac>]
+  [--attachment-id <id>] [--wait [--timeout <seconds>]]` — attach a NIC via
+  `POST /v1/vms/nics/attach` (`vm_id`, `network_id`, plus optional canonical
+  `mac_address` and explicit `attachment_id`). Identifiers are validated
+  locally and `--mac` is canonicalized locally before any request. Omitting
+  `--attachment-id` is a one-shot server allocation: a lost-response retry may
+  allocate a new suffix, so inspect `vm nic list` before retrying; an explicit
+  stable `--attachment-id` lets a retry converge/replay on the control plane.
+  Core network attachment is stopped-VM only; running-VM live NIC hot-plug is
+  not exposed.
+- `chvctl vm nic remove <vm_id> <attachment_id> [--wait [--timeout
+  <seconds>]]` — destructively detach a NIC via `POST /v1/vms/nics/detach`
+  (`vm_id`, `attachment_id`). Destructive confirmation is required (typed
+  attachment id or `--yes`); local validation runs before the prompt.
+- `chvctl vm nic set <vm_id> <attachment_id> --network <network> [--wait
+  [--timeout <seconds>]]` — replace a NIC's network in one operation via
+  `POST /v1/vms/nics/replace` (`vm_id`, `attachment_id`, `network_id`); it
+  never chains separate detach and attach. Running-VM live NIC changes are not
+  exposed.
 - `chvctl volume attach <volume_id> --vm <vm_id> [--wait [--timeout
   <seconds>]]` — attach a volume via `POST /v1/volumes/mutate` (`action =
   "attach"`, `force = false`, `vm_id`).
@@ -319,7 +360,8 @@ both send the VM mutate action `restart`.
   polling only — it makes no streaming claim.
 
 New mutating verbs (`vm disk add`, `vm disk attach`, `vm disk detach`,
-`volume attach`, `volume detach`, `volume resize`, `vm snapshot create`,
+`vm disk resize`, `vm nic add`, `vm nic remove`, `vm nic set`, `volume
+attach`, `volume detach`, `volume resize`, `vm snapshot create`,
 `vm snapshot restore`) share the existing bounded wait contract:
 `--wait` polls the accepted task through `task watch` semantics with
 `--timeout` defaulting to `900` seconds, exits non-zero on terminal failure,
@@ -332,9 +374,11 @@ delete` is asynchronous-task-free (synchronous) as described above: in
 as its single document (there is no task-bearing `accepted`/`status`
 combined document).
 
-**Deferred CLI surfaces:** `chvctl vm disk resize` is not implemented yet
-(deferred until B3), and VM NIC verbs (`chvctl vm nic ...`) are not
-implemented yet (deferred until B1). Use the BFF/API routes in the meantime.
+**Deferred CLI surfaces:** running-VM online disk resize and live NIC
+attach/detach/replace are not implemented (ADR-053 design-only; no CLI flag or
+capability claim). The stopped/offline `chvctl vm disk resize` and `chvctl vm
+nic ...` commands are implemented for the merged B1/B3 Core-backed operations
+and remain refused by the server for running/unknown-state VMs.
 
 > **Removed groups:** the `chvctl storage` and `chvctl backup` command
 > groups were removed (#372) — every subcommand 404'd against routes
@@ -389,9 +433,13 @@ chvctl vm set <VM_ID> --label env=prod --label tier=web --expected-generation 7
 chvctl vm set <VM_ID> --clear-description --clear-labels
 chvctl vm list --label env=prod
 
-# Disk and snapshot operations
+# Disk, NIC, and snapshot operations
 chvctl vm disk add <VM_ID> --size 10 --class local --wait
 chvctl vm disk list <VM_ID>
+chvctl vm disk resize <VM_ID> <VOLUME_ID> --size 20 --expected-generation <N> --wait
+chvctl vm nic list <VM_ID>
+chvctl vm nic add <VM_ID> --network <NETWORK_ID> --attachment-id <NIC_ID> --wait
+chvctl vm nic set <VM_ID> <NIC_ID> --network <NEW_NETWORK_ID> --wait
 chvctl vm snapshot create <VM_ID> --name pre-upgrade --wait
 chvctl vm snapshot list <VM_ID>
 chvctl vm snapshot restore <SNAPSHOT_ID> --expected-generation <N> --wait
@@ -1447,9 +1495,13 @@ retrying or cleaning up manually.
 ### Standalone Volume Resize on Core-Managed Nodes (Row 16)
 
 `POST /v1/volumes/mutate` with `action = "resize"` (and the legacy lifecycle
-`ResizeVolume` RPC behind it) resizes a standalone volume. There is no
-`chvctl volume resize` command; direct API callers use the mutate route. On a
-core-managed node the Core-journaled `ResizeVolume` operation is qualified
+`ResizeVolume` RPC behind it) resizes a standalone volume. `chvctl volume
+resize <volume_id> --size <GiB> [--expected-generation <n>]` drives detached or
+attached volumes directly, while `chvctl vm disk resize <vm_id> <volume_id>
+--size <GiB> --expected-generation <n>` first verifies the VM/volume relation
+through `POST /v1/volumes/get` and refuses missing/detached/mismatched VM
+attachments locally before the mutation. On a core-managed node the
+Core-journaled `ResizeVolume` operation is qualified
 **only** for local raw `data` standalone volumes with no NFS export linkage,
 safe volume/owner IDs, positive bounded growth-only sizes
 (`new_size_bytes > current capacity_bytes`), and a positive
@@ -1516,7 +1568,9 @@ existing dynamic `AttachVolume` hotplug is not a live-KVM-qualified online
 claim. Do not attempt operator workarounds that stop/restart VMs, bypass
 tokens, or use legacy handlers on core-managed nodes; wait for separate
 implementation/lab qualification. Host exposure, when implemented, will not
-mean guest filesystem growth or guest NIC configuration.
+mean guest filesystem growth or guest NIC configuration. The stopped/offline
+`chvctl vm disk resize` and `chvctl vm nic ...` commands are not online
+controls and remain refused for running VMs.
 
 Operational checks:
 
